@@ -1,0 +1,28 @@
+# compactc
+
+A from-scratch, MIT-licensed Rust compiler for Verilog-A semiconductor compact device models, targeting both the Open Simulator Device Interface (OSDI) ABI and in-process batched SIMD evaluation kernels.
+
+**Status: seed skeleton only.** This repository holds the plan, the clean-room
+MIT licence boundary, and the Cargo workspace skeleton.
+
+## Why build this
+
+Circuit simulation ([capsaicin](https://github.com/2AMLogic/capsaicin), ngspice) and multi-corner cell characterization ([chronos](https://github.com/2AMLogic/chronos)) depend on standard Verilog-A compact models (BSIM-CMG, PSP 103, VBIC, HICUM, MEXTRAM), while reproducible open-PDK setup ([pdks](https://github.com/2AMLogic/pdks)) needs portable native builds on both x86_64 and Linux/macOS arm64 with zero GPL compiler dependency. `compactc` compiles published compact-model equations directly to OSDI shared objects and vectorized evaluation kernels with analytical automatic-differentiation Jacobians.
+
+## The plan
+
+1. **Licence gate and black-box differential OSDI harness.** Enforce `cargo-deny`, copyleft notice checks, and spec-route PR isolation alongside an automated differential runner invoking external `ngspice`.
+2. **Verilog-AMS analog subset front end.** Preprocessor (`\`include`, `\`define`, `\`ifdef`), lexer, parser, and semantic type-checker for disciplines, natures, parameters, internal nodes, and branch contributions (`I(a,b) <+ ...`, `ddt(...)`).
+3. **Symbolic / automatic differentiation (`dI/dV`, `dQ/dV`, noise).** Exact derivative DAG construction with CSE, numerical conditioning guards (`limexp`, smooth clamping), and Stamp sparsity discovery.
+4. **OSDI v0.3/v0.4 shared-library backend.** Portable C-ABI descriptor emission and native code generation verified bit-for-bit in `ngspice` on CMC standard models (nonlinear R/C/diode, EKV, PSP 103, BSIM-CMG 107/111).
+5. **Batched SIMD Rust kernel backend.** Structure-of-arrays multi-instance device evaluation for [capsaicin](https://github.com/2AMLogic/capsaicin) and [chronos](https://github.com/2AMLogic/chronos).
+
+## Correctness
+
+Every module is tested against analytical / synthetic cases with known exact
+answers and differentially checked against ngspice and OpenVAF run strictly as external black-box binaries — sharing zero
+oracle source code.
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).

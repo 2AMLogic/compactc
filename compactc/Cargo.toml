@@ -1,0 +1,12 @@
+[package]
+name = "compactc"
+description = "From-scratch MIT Rust Verilog-A to OSDI and batched SIMD compact-model compiler. Placeholder release: no functionality yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["verilog-a", "osdi", "spice", "compact-model", "eda"]
+categories = ["compilers", "science"]
