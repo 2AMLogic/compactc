@@ -1,8 +1,9 @@
 use std::f64::consts::TAU;
+use std::path::{Path, PathBuf};
 use std::process::id;
 use std::time::{Duration, Instant};
 
-use compactc_harness::{Analysis, Compare, Deck, Error, Harness, RawFormat, Tolerance};
+use compactc_harness::{Analysis, Compare, Deck, Error, Harness, Ngspice, RawFormat, Tolerance};
 
 fn harness() -> Option<Harness> {
     match Harness::from_env() {
@@ -102,6 +103,29 @@ fn dc_ac_and_op_runs_parse() {
     for (index, value) in sweep.iter().enumerate() {
         assert!(close(out.samples[index].re, 0.5 * value, 1e-12));
     }
+
+    let descending = harness
+        .run(
+            &divider,
+            &Analysis::Dc {
+                source: "V1".to_owned(),
+                start: 1.0,
+                stop: 0.0,
+                step: -0.5,
+            },
+        )
+        .unwrap();
+    assert_eq!(descending.sweep().unwrap(), [1.0, 0.5, 0.0]);
+    assert_eq!(
+        descending
+            .signal("v(out)")
+            .unwrap()
+            .samples
+            .iter()
+            .map(|sample| sample.re)
+            .collect::<Vec<_>>(),
+        [0.5, 0.25, 0.0]
+    );
 
     let plot = harness.run(&divider, &Analysis::Op).unwrap();
     assert_eq!(plot.plot_name(), "Operating Point");
@@ -261,6 +285,63 @@ fn a_differential_run_passes_for_identical_decks_and_fails_for_a_changed_resisto
 }
 
 #[test]
+fn missing_requested_vectors_fail_on_either_deck() {
+    let Some(harness) = harness() else { return };
+    let divider = Deck::new("divider")
+        .line("V1 in 0 1")
+        .line("R1 in out 1k")
+        .line("R2 out 0 1k");
+    let correct = divider.clone().saves(["V(IN)", "v(out)"]);
+    let compare = Compare::new(Tolerance::new(1e-9, 1e-6));
+    for name in ["v(ouut)", "i(not_a_source)"] {
+        let misspelled = divider.clone().saves(["v(in)", name]);
+        for (reference, candidate) in [(&misspelled, &correct), (&correct, &misspelled)] {
+            let err = harness
+                .compare(reference, candidate, &Analysis::Op, &compare)
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::MissingSavedVector { name: missing } if missing == name),
+                "{err}"
+            );
+        }
+    }
+    let misspelled = divider.line(".save v(in) v(ouut)");
+    let err = harness.run(&misspelled, &Analysis::Op).unwrap_err();
+    assert!(matches!(err, Error::MissingSavedVector { .. }), "{err}");
+}
+
+#[cfg(unix)]
+fn relative_to_caller(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap();
+    let caller = std::env::current_dir().unwrap();
+    let mut relative = PathBuf::new();
+    for _ in caller.components().skip(1) {
+        relative.push("..");
+    }
+    relative.join(absolute.strip_prefix("/").unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_binary_and_path_entries_work_from_the_scratch_directory() {
+    let Some(harness) = harness() else { return };
+    let binary = relative_to_caller(harness.ngspice().path());
+    let deck = Deck::new("relative binary")
+        .line("V1 in 0 1")
+        .line("R1 in 0 1k")
+        .saves(["v(in)"]);
+    let explicit = Ngspice::discover(Some(binary.as_os_str()), None)
+        .unwrap()
+        .unwrap();
+    assert!(Harness::new(explicit).run(&deck, &Analysis::Op).is_ok());
+    if binary.file_name().unwrap() == "ngspice" {
+        let path = std::env::join_paths([binary.parent().unwrap()]).unwrap();
+        let found = Ngspice::discover(None, Some(&path)).unwrap().unwrap();
+        assert!(Harness::new(found).run(&deck, &Analysis::Op).is_ok());
+    }
+}
+
+#[test]
 fn a_missing_osdi_library_is_a_failure_not_a_hang() {
     let Some(harness) = harness() else { return };
     let missing = std::env::temp_dir().join(format!("compactc-harness-missing-{}.osdi", id()));
@@ -273,8 +354,26 @@ fn a_missing_osdi_library_is_a_failure_not_a_hang() {
     let started = Instant::now();
     let err = harness.run(&deck, &Analysis::Op).unwrap_err();
     assert!(matches!(err, Error::Failed { .. }), "{err}");
+    assert!(err.to_string().contains("OSDI load failure"), "{err}");
+    assert!(err.to_string().contains("Error opening osdi lib"), "{err}");
+    assert!(err.to_string().contains("exit code 0"), "{err}");
     assert!(err.to_string().contains("output tail:"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(30));
+    #[cfg(unix)]
+    {
+        let relative = relative_to_caller(&missing);
+        let deck = Deck::new("relative missing library")
+            .pre_osdi(relative)
+            .line("V1 in 0 1")
+            .line("R1 in 0 1k");
+        let err = harness.run(&deck, &Analysis::Op).unwrap_err();
+        assert!(err.to_string().contains("OSDI load failure"), "{err}");
+        assert!(
+            err.to_string()
+                .contains(missing.file_name().unwrap().to_str().unwrap()),
+            "{err}"
+        );
+    }
 }
 
 #[test]

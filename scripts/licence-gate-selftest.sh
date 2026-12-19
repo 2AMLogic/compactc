@@ -117,6 +117,43 @@ EOF
 git -C "$repo" add -A
 expect 1 "notice: spelled-out GNU General Public License header fails" --grep docs/notes.md -- in_repo "$repo" notice
 
+fresh wrapped-licence
+printf '%s\n' '// GNU General Public' '// License' >"$repo/docs/wrapped.md"
+git -C "$repo" add -A
+expect 1 "notice: a wrapped licence name fails" --grep docs/wrapped.md:1 -- in_repo "$repo" notice
+
+fresh wrapped-declaration
+printf '%s\n' 'Licensed' 'under the GNU General Public' 'License.' >>"$repo/README.md"
+git -C "$repo" add -A
+expect 1 "notice: a wrapped declaration in governance docs fails" --grep README.md -- in_repo "$repo" notice
+
+for encoding in UTF-16 UTF-16LE UTF-16BE UTF-32 UTF-32LE UTF-32BE; do
+  fresh "encoded-$encoding"
+  printf '%s\n' 'SPDX-License-Identifier: GPL-3.0' | iconv -f UTF-8 -t "$encoding" >"$repo/docs/encoded.md"
+  git -C "$repo" add -A
+  expect 1 "notice: a $encoding declaration fails" --grep docs/encoded.md:1 -- in_repo "$repo" notice
+done
+
+fresh encoded-mixed-language
+printf '%s\n' '許可通知のための文書説明文' '許可通知のための文書説明文' 'GPL-3.0' | iconv -f UTF-8 -t UTF-16BE >"$repo/docs/encoded.md"
+git -C "$repo" add -A
+expect 1 "notice: BOM-less Unicode with mostly non-ASCII text fails" --grep docs/encoded.md:3 -- in_repo "$repo" notice
+
+fresh missing-tracked-file
+rm "$repo/compactc/src/lib.rs"
+expect 2 "notice: an unreadable tracked file fails the scan" --grep "cannot scan compactc/src/lib.rs" -- in_repo "$repo" notice
+
+fresh failed-file-list
+real_git=$(command -v git)
+mkdir "$repo/bin"
+cat >"$repo/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ \$1 == ls-files ]]; then exit 42; fi
+exec "$real_git" "\$@"
+EOF
+chmod +x "$repo/bin/git"
+expect 2 "notice: a failed tracked file list fails the scan" --grep "cannot list tracked files" -- in_env "$repo" "PATH=$repo/bin:$PATH" -- notice
+
 fresh bare-mention
 printf '%s\n' 'The oracle is LGPL-2.1; run it as a black box.' >"$repo/docs/oracle.md"
 git -C "$repo" add -A

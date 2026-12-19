@@ -1,7 +1,7 @@
 //! ngspice decks that hold exactly one analysis.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The frequency sweep of an AC analysis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +107,16 @@ impl Analysis {
                 }
                 finite(".dc", "start", *start)?;
                 finite(".dc", "stop", *stop)?;
-                positive(".dc", "step", *step)
+                finite(".dc", "step", *step)?;
+                if *step == 0.0
+                    || (*start < *stop && *step < 0.0)
+                    || (*start > *stop && *step > 0.0)
+                {
+                    return Err(DeckError::InvalidAnalysis(
+                        ".dc step must be nonzero and point toward stop".to_owned(),
+                    ));
+                }
+                Ok(())
             }
             Self::Ac {
                 points,
@@ -151,7 +160,7 @@ pub enum RawFormat {
 ///     .line("R1 in out 1k")
 ///     .saves(["v(out)", "i(v1)"]);
 /// let text = deck.render(&Analysis::Tran { step: 1e-6, stop: 1e-3 }, RawFormat::Binary).unwrap();
-/// assert!(text.starts_with("rc low-pass\npre_osdi /models/rc.osdi\n.option interp\n"));
+/// assert!(text.starts_with("rc low-pass\n.control\npre_osdi /models/rc.osdi\n.endc\n.option interp\n"));
 /// assert!(text.ends_with(".tran 0.000001 0.001\n.save v(out) i(v1)\n.end\n"));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,7 +183,7 @@ pub enum DeckError {
         /// The card.
         card: String,
     },
-    /// An analysis number is not finite, or not positive where it must be.
+    /// An analysis argument is invalid.
     InvalidAnalysis(String),
 }
 
@@ -212,7 +221,8 @@ impl Deck {
         }
     }
 
-    /// Loads an OSDI shared object with `pre_osdi` before the netlist.
+    /// Loads an OSDI shared object with `pre_osdi` in the control block.
+    /// Relative paths are resolved against the caller's directory by Harness::run.
     pub fn pre_osdi(mut self, path: impl Into<PathBuf>) -> Self {
         self.osdi.push(path.into());
         self
@@ -234,8 +244,37 @@ impl Deck {
         self
     }
 
+    pub(crate) fn requested_vectors(&self) -> impl Iterator<Item = &str> {
+        let save_cards = self.lines.iter().filter_map(|line| {
+            let mut fields = line.trim_start().splitn(2, char::is_whitespace);
+            if fields.next()?.eq_ignore_ascii_case(".save") {
+                fields.next()
+            } else {
+                None
+            }
+        });
+        self.saves
+            .iter()
+            .map(String::as_str)
+            .chain(save_cards)
+            .flat_map(str::split_whitespace)
+            .filter(|name| {
+                let name = name.to_ascii_lowercase();
+                (name.starts_with("v(") || name.starts_with("i(")) && name.ends_with(')')
+            })
+    }
+
     /// The netlist text for `analysis`.
     pub fn render(&self, analysis: &Analysis, format: RawFormat) -> Result<String, DeckError> {
+        self.render_with_base(analysis, format, None)
+    }
+
+    pub(crate) fn render_with_base(
+        &self,
+        analysis: &Analysis,
+        format: RawFormat,
+        base: Option<&Path>,
+    ) -> Result<String, DeckError> {
         analysis.validate()?;
         let line_break = |what: &'static str, text: &str| {
             (text.contains('\n') || text.contains('\r')).then_some(DeckError::Newline(what))
@@ -266,13 +305,22 @@ impl Deck {
         }
         let mut out = String::from(&self.title);
         out.push('\n');
-        if format == RawFormat::Ascii {
-            out.push_str(".control\nset filetype=ascii\n.endc\n");
-        }
-        for path in &self.osdi {
-            out.push_str("pre_osdi ");
-            out.push_str(&path.to_string_lossy());
-            out.push('\n');
+        if format == RawFormat::Ascii || !self.osdi.is_empty() {
+            out.push_str(".control\n");
+            if format == RawFormat::Ascii {
+                out.push_str("set filetype=ascii\n");
+            }
+            for path in &self.osdi {
+                let resolved = base.map(|base| base.join(path));
+                let path = resolved.as_deref().unwrap_or(path);
+                if let Some(err) = line_break("pre_osdi path", &path.to_string_lossy()) {
+                    return Err(err);
+                }
+                out.push_str("pre_osdi ");
+                out.push_str(&path.to_string_lossy());
+                out.push('\n');
+            }
+            out.push_str(".endc\n");
         }
         if matches!(analysis, Analysis::Tran { .. }) {
             out.push_str(".option interp\n");
@@ -311,7 +359,7 @@ mod tests {
         let text = rc_deck().render(&Analysis::Op, RawFormat::Binary).unwrap();
         assert_eq!(
             text,
-            "rc low-pass\npre_osdi /models/rc.osdi\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1u\n.op\n.save v(out) i(v1)\n.end\n"
+            "rc low-pass\n.control\npre_osdi /models/rc.osdi\n.endc\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1u\n.op\n.save v(out) i(v1)\n.end\n"
         );
     }
 
@@ -329,7 +377,9 @@ mod tests {
             .pre_osdi("/a/first.osdi")
             .pre_osdi("/b/second.osdi");
         let text = deck.render(&Analysis::Op, RawFormat::Binary).unwrap();
-        assert!(text.starts_with("t\npre_osdi /a/first.osdi\npre_osdi /b/second.osdi\n.op\n.end\n"));
+        assert!(text.starts_with(
+            "t\n.control\npre_osdi /a/first.osdi\npre_osdi /b/second.osdi\n.endc\n.op\n.end\n"
+        ));
     }
 
     #[test]
@@ -372,9 +422,9 @@ mod tests {
         };
         let text = rc_deck().render(&tran, RawFormat::Binary).unwrap();
         assert_eq!(text.matches(".option interp\n").count(), 1);
-        assert!(
-            text.starts_with("rc low-pass\npre_osdi /models/rc.osdi\n.option interp\nV1 in 0 1\n")
-        );
+        assert!(text.starts_with(
+            "rc low-pass\n.control\npre_osdi /models/rc.osdi\n.endc\n.option interp\nV1 in 0 1\n"
+        ));
         let others = [
             Analysis::Op,
             Analysis::Dc {
@@ -401,7 +451,7 @@ mod tests {
     #[test]
     fn the_ascii_format_selects_ascii_raw_output() {
         let text = rc_deck().render(&Analysis::Op, RawFormat::Ascii).unwrap();
-        assert!(text.starts_with("rc low-pass\n.control\nset filetype=ascii\n.endc\npre_osdi /models/rc.osdi\nV1 in 0 1\n"));
+        assert!(text.starts_with("rc low-pass\n.control\nset filetype=ascii\npre_osdi /models/rc.osdi\n.endc\nV1 in 0 1\n"));
         assert!(text.ends_with(".op\n.save v(out) i(v1)\n.end\n"));
     }
 
@@ -522,6 +572,7 @@ mod tests {
 
         for valid in [
             dc("V1", 0.0, 5.0, 1.0),
+            dc("V1", 5.0, 0.0, -1.0),
             dc("v(in,out)", -5.0, 5.0, 0.5),
             ac(10, 1.0, 1e6),
             tran(1e-6, 1e-3),
@@ -533,6 +584,8 @@ mod tests {
             dc("V 1", 0.0, 5.0, 1.0),
             dc("V1", f64::NAN, 5.0, 1.0),
             dc("V1", 0.0, 5.0, 0.0),
+            dc("V1", 0.0, 5.0, -1.0),
+            dc("V1", 5.0, 0.0, 1.0),
             dc("V1", 0.0, 5.0, f64::INFINITY),
             ac(0, 1.0, 1e6),
             ac(10, 0.0, 1e6),

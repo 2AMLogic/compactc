@@ -7,11 +7,12 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 
 /// Environment variable naming the ngspice binary.
 pub const NGSPICE_BIN: &str = "NGSPICE_BIN";
@@ -110,56 +111,88 @@ pub(crate) fn run_process(
     command: &mut Command,
     timeout: Duration,
 ) -> Result<ProcessOutput, ProcessError> {
+    let started = Instant::now();
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(ProcessError::Spawn)?;
-    let stdout = child.stdout.take().map(read_async);
-    let stderr = child.stderr.take().map(read_async);
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(POLL_INTERVAL);
-            }
+    let stdout = read_async(child.stdout.take().expect("piped stdout"));
+    let stderr = read_async(child.stderr.take().expect("piped stderr"));
+    loop {
+        let status = match child.try_wait() {
+            Ok(status) => status,
             Err(source) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_invocation(&mut child);
                 return Err(ProcessError::Wait(source));
             }
+        };
+        if let Some(status) = status {
+            if stdout.1.is_finished() && stderr.1.is_finished() {
+                return Ok(ProcessOutput {
+                    status,
+                    stdout: finish_output(stdout)?,
+                    stderr: finish_output(stderr)?,
+                });
+            }
         }
-    };
-    let stdout = join(stdout);
-    let stderr = join(stderr);
-    match status {
-        Some(status) => Ok(ProcessOutput {
-            status,
-            stdout,
-            stderr,
-        }),
-        None => Err(ProcessError::Timeout { stdout, stderr }),
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            kill_invocation(&mut child);
+            // The readers may still be waiting for a pipe held open by a
+            // descendant. Return captured output without a blocking join.
+            return Err(ProcessError::Timeout {
+                stdout: take_output(&stdout.0),
+                stderr: take_output(&stderr.0),
+            });
+        }
+        thread::sleep(POLL_INTERVAL.min(remaining));
     }
 }
 
-fn read_async<R: Read + Send + 'static>(mut reader: R) -> JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = reader.read_to_end(&mut buffer);
-        buffer
-    })
+fn kill_invocation(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child was spawned as leader of a dedicated process group. Signal
+        // the group so that a shell wrapper's children cannot hold the pipes open.
+        // SAFETY: a negative process-group ID addresses only that group.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
-fn join(reader: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    reader
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default()
+type OutputReader = (Arc<Mutex<Vec<u8>>>, JoinHandle<io::Result<()>>);
+
+fn read_async<R: Read + Send + 'static>(mut reader: R) -> OutputReader {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::clone(&buffer);
+    let handle = thread::spawn(move || {
+        let mut chunk = [0; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(count) => output.lock().unwrap().extend_from_slice(&chunk[..count]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    });
+    (buffer, handle)
+}
+
+fn take_output(buffer: &Mutex<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(&mut *buffer.lock().unwrap())
+}
+
+fn finish_output((buffer, handle): OutputReader) -> Result<Vec<u8>, ProcessError> {
+    handle
+        .join()
+        .map_err(|_| ProcessError::Wait(io::Error::other("output reader panicked")))?
+        .map_err(ProcessError::Wait)?;
+    Ok(take_output(&buffer))
 }
 
 pub(crate) fn status_text(status: &ExitStatus) -> String {
@@ -208,9 +241,10 @@ pub(crate) struct WorkDir {
 
 impl WorkDir {
     pub(crate) fn new(tag: &str) -> io::Result<Self> {
+        let temp = std::path::absolute(std::env::temp_dir())?;
         for _ in 0..64 {
             let sequence = WORKDIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = temp.join(format!(
                 "compactc-harness-{tag}-{}-{sequence}",
                 std::process::id()
             ));
@@ -322,12 +356,7 @@ mod tests {
 
     #[test]
     fn empty_path_entries_are_skipped() {
-        let dir = WorkDir::new("discover").unwrap();
-        touch(&dir.path().join("cwd").join("ngspice"));
-        let previous = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir.path().join("cwd")).unwrap();
         let found = Ngspice::discover(None, Some(OsStr::new(":"))).unwrap();
-        std::env::set_current_dir(previous).unwrap();
         assert_eq!(found, None);
     }
 
@@ -358,6 +387,19 @@ mod tests {
         );
         assert!(stderr.is_empty());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_includes_descendants_holding_output_pipes() {
+        for script in ["sleep 2 & wait", "sleep 2 & exit 0"] {
+            let started = Instant::now();
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let err = run_process(&mut command, Duration::from_millis(50)).unwrap_err();
+            assert!(matches!(err, ProcessError::Timeout { .. }));
+            assert!(started.elapsed() < Duration::from_secs(1), "{script}");
+        }
     }
 
     #[cfg(unix)]

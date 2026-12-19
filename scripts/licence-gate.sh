@@ -13,12 +13,6 @@ EXCLUDED=(
   ':(exclude)scripts/licence-gate-selftest.sh'
 )
 
-COPYLEFT_RE='(^|[^[:alnum:]_])(A?GPL|LGPL)|GNU +(Affero +|Lesser +|Library +)?General Public License'
-DECLARATION_RE="SPDX[-_ ]?Licen[cs]e|Licen[cs]ed (under|as)|Licen[cs]e[\"']?[[:space:]]*[:=]|is free software|redistribut|Free Software Foundation"
-HEADER_MAX_LINES=10
-SOURCE_LICENCE_RE='^Licen[cs]e:[[:space:]]+[A-Za-z0-9][A-Za-z0-9.+-]{0,59}[[:space:]]*$'
-LICENCE_KEY_RE='^Licen[cs]e[[:space:]]*:'
-
 usage() {
   cat <<EOF
 usage: scripts/licence-gate.sh <command>
@@ -64,52 +58,115 @@ die() {
   exit "$rc"
 }
 
-is_source_licence_field() {
-  local path=$1 lineno=$2 text=$3 blank end fields
-  grep -qE -- "$SOURCE_LICENCE_RE" <<<"$text" || return 1
-  blank=$(awk '/^[[:space:]]*$/ { print NR; exit }' "$path")
-  end=$((blank ? blank - 1 : HEADER_MAX_LINES))
-  ((end <= HEADER_MAX_LINES)) || end=$HEADER_MAX_LINES
-  ((lineno <= end)) || return 1
-  fields=$(head -n "$end" -- "$path" | grep -ciE -- "$LICENCE_KEY_RE") || true
-  ((fields == 1))
-}
-
-is_documented_mention() {
-  local path=$1 lineno=$2 text=$3
-  case "$path" in
-    CONTRIBUTING.md | CLAUDE.md | README.md) ! grep -qiE -- "$DECLARATION_RE" "$path" ;;
-    docs/specs/*.md | docs/sources.md) is_source_licence_field "$path" "$lineno" "$text" ;;
-    *) return 1 ;;
-  esac
-}
-
-validate_patterns() {
-  local re rc
-  for re in "$COPYLEFT_RE" "$DECLARATION_RE" "$SOURCE_LICENCE_RE" "$LICENCE_KEY_RE"; do
-    rc=0
-    grep -qE -- "$re" </dev/null || rc=$?
-    [[ $rc -eq 1 ]] || die 2 "invalid pattern: $re"
-  done
-}
-
 cmd_notice() {
-  local path hit lineno text findings=0
-  while IFS= read -r -d '' path; do
-    while IFS= read -r hit; do
-      lineno=${hit%%:*}
-      text=${hit#*:}
-      if is_documented_mention "$path" "$lineno" "$text"; then continue; fi
-      printf '%s:%s:%s\n' "$path" "$lineno" "$text"
-      findings=$((findings + 1))
-    done < <(grep -nIiE -e "$COPYLEFT_RE" -- "$path" || true)
-  done < <(git ls-files -z -- . "${EXCLUDED[@]}")
-  if ((findings)); then
-    err "$findings copyleft-notice finding(s): every tracked file must be MIT-clean (CONTRIBUTING.md, \"The one hard rule\")"
-    err "copyleft licences may be named only in README.md, CONTRIBUTING.md and CLAUDE.md, never declared, or recorded as the single 'Licence:' header field of a docs/specs/*.md file or docs/sources.md"
-    exit 1
-  fi
-  note "notice: no copyleft licence text in tracked files"
+  # Scan the whole decoded file, preserving original line numbers for findings.
+  # A checked subprocess and explicit file reads make an incomplete scan fatal.
+  python3 - "${EXCLUDED[@]}" <<'PYTHON'
+import codecs
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+# A licence name can wrap onto the next line, including in a source comment.
+space = r"(?:[^\S\n]|\n(?:[ \t]*(?://+|\*|#|--|;))?)+"
+copyleft = re.compile(
+    r"(?<!\w)(?:A?GPL|LGPL)|GNU" + space
+    + r"(?:(?:Affero|Lesser|Library)" + space + r")?General"
+    + space + "Public" + space + "Licen[cs]e", re.IGNORECASE
+)
+declaration = re.compile(
+    r"SPDX[-_ ]?Licen[cs]e|Licen[cs]ed" + space + r"(?:under|as)"
+    + r"|Licen[cs]e[\"']?\s*[:=]|is" + space + "free" + space + "software"
+    + r"|redistribut|Free" + space + "Software" + space + "Foundation",
+    re.IGNORECASE
+)
+source_licence = re.compile(r"Licen[cs]e:[ \t]+[A-Za-z0-9][A-Za-z0-9.+-]{0,59}\s*")
+licence_key = re.compile(r"^Licen[cs]e\s*:", re.IGNORECASE)
+
+
+def decode(data):
+    for bom, encoding in (
+        (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+        (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"),
+        (codecs.BOM_UTF8, "utf-8-sig"),
+    ):
+        if data.startswith(bom):
+            return data.decode(encoding)
+    if b"\0" not in data:
+        return data.decode("utf-8", errors="surrogateescape")
+    # A BOM-less UTF-16 or UTF-32 file may contain non-ASCII text around
+    # the licence. Try both byte orders and require a decoded licence name.
+    # Binary blobs containing ordinary ASCII tokens remain exempt.
+    for encoding, width in (
+        ("utf-32-le", 4), ("utf-32-be", 4),
+        ("utf-16-le", 2), ("utf-16-be", 2),
+    ):
+        if len(data) % width:
+            continue
+        try:
+            text = data.decode(encoding)
+        except UnicodeError:
+            continue
+        if "\0" not in text and copyleft.search(text):
+            return text
+    return None
+
+
+def scan(path):
+    text = decode(Path(path).read_bytes())
+    if text is None:
+        return 0
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if path in ("CONTRIBUTING.md", "CLAUDE.md", "README.md") and not declaration.search(text):
+        return 0
+
+    allowed_line = None
+    if path == "docs/sources.md" or (path.startswith("docs/specs/") and path.endswith(".md")):
+        header = []
+        for line in lines[:10]:
+            if not line.strip():
+                break
+            header.append(line)
+        fields = [index for index, line in enumerate(header) if licence_key.match(line)]
+        if len(fields) == 1 and source_licence.fullmatch(header[fields[0]]):
+            allowed_line = fields[0]
+
+    findings = set()
+    for match in copyleft.finditer(text):
+        start = text.count("\n", 0, match.start())
+        end = text.count("\n", 0, match.end())
+        if start == end == allowed_line:
+            continue
+        findings.add(start)
+    for index in sorted(findings):
+        print(f"{path}:{index + 1}:{lines[index]}")
+    return len(findings)
+
+
+try:
+    listed = subprocess.check_output(["git", "ls-files", "-z", "--", ".", *sys.argv[1:]])
+except (OSError, subprocess.CalledProcessError) as err:
+    print(f"licence-gate: notice: cannot list tracked files: {err}", file=sys.stderr)
+    sys.exit(2)
+
+findings = 0
+for filename in listed.split(b"\0"):
+    if not filename:
+        continue
+    path = filename.decode(sys.getfilesystemencoding(), errors="surrogateescape")
+    try:
+        findings += scan(path)
+    except (OSError, UnicodeError) as err:
+        print(f"licence-gate: notice: cannot scan {path}: {err}", file=sys.stderr)
+        sys.exit(2)
+if findings:
+    print(f"licence-gate: {findings} copyleft-notice finding(s): every tracked file must be MIT-clean", file=sys.stderr)
+    print("licence-gate: copyleft licences may be named only in README.md, CONTRIBUTING.md and CLAUDE.md, never declared, or recorded as the single 'Licence:' header field of a docs/specs/*.md file or docs/sources.md", file=sys.stderr)
+    sys.exit(1)
+print("licence-gate: notice: no copyleft licence text in tracked files")
+PYTHON
 }
 
 cmd_spec_route() {
@@ -162,7 +219,6 @@ main() {
   esac
   git rev-parse --show-toplevel >/dev/null 2>&1 || die 2 "not inside a git repository"
   cd "$(git rev-parse --show-toplevel)"
-  validate_patterns
   case "$cmd" in
     notice) [[ $# -eq 0 ]] || die 2 "notice: unknown argument '$1'"; cmd_notice ;;
     spec-route)

@@ -105,6 +105,9 @@ impl RawData {
                 }
                 "Binary:" | "Values:" => {
                     points = header_count(&header, "No. Points", lines.line)?;
+                    if variables.is_empty() {
+                        return Err(ParseError::new(lines.line, "missing Variables section"));
+                    }
                     complex = is_complex(&header);
                     data = Some(read_data(
                         &mut lines,
@@ -748,6 +751,19 @@ mod tests {
             parse_error(&binary(&no_variables, &REAL_VALUES)).message,
             "invalid No. Variables: '0'"
         );
+    }
+
+    #[test]
+    fn data_without_a_variable_table_is_rejected() {
+        for marker in ["Values:", "Binary:"] {
+            for payload in ["", "unexpected data"] {
+                let bytes = format!("No. Points: 1\nNo. Variables: 1\n{marker}\n{payload}");
+                assert_eq!(
+                    parse_error(bytes.as_bytes()).message,
+                    "missing Variables section"
+                );
+            }
+        }
     }
 
     #[test]

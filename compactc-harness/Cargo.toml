@@ -8,3 +8,6 @@ repository.workspace = true
 authors.workspace = true
 readme = "README.md"
 publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

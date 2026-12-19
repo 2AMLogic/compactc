@@ -30,7 +30,7 @@ pub enum Error {
         /// The last of its output.
         output: String,
     },
-    /// ngspice exited unsuccessfully or was killed by a signal.
+    /// ngspice exited unsuccessfully, was killed by a signal, or failed to load a library.
     Failed {
         /// How it ended, such as `exit code 1` or `signal 11`.
         status: String,
@@ -44,6 +44,11 @@ pub enum Error {
     },
     /// The `.raw` file is malformed.
     Parse(ParseError),
+    /// A requested voltage or current vector is absent from the plot.
+    MissingSavedVector {
+        /// The requested vector.
+        name: String,
+    },
     /// The two plots cannot be compared as asked.
     Compare(CompareError),
 }
@@ -67,6 +72,9 @@ impl fmt::Display for Error {
                 )
             }
             Self::Parse(err) => write!(f, "cannot parse the raw file: {err}"),
+            Self::MissingSavedVector { name } => {
+                write!(f, "requested vector {name} is missing from the plot")
+            }
             Self::Compare(err) => write!(f, "{err}"),
         }
     }
@@ -80,7 +88,10 @@ impl std::error::Error for Error {
             Self::Io { source, .. } => Some(source),
             Self::Parse(err) => Some(err),
             Self::Compare(err) => Some(err),
-            Self::Timeout { .. } | Self::Failed { .. } | Self::NoRawFile { .. } => None,
+            Self::Timeout { .. }
+            | Self::Failed { .. }
+            | Self::NoRawFile { .. }
+            | Self::MissingSavedVector { .. } => None,
         }
     }
 }

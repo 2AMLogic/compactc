@@ -45,7 +45,9 @@ impl Tolerance {
 
     /// Whether `candidate` is within tolerance of `reference`.
     pub fn allows(&self, candidate: f64, reference: f64) -> bool {
-        (candidate - reference).abs() <= self.bound(reference)
+        candidate.is_finite()
+            && reference.is_finite()
+            && (candidate - reference).abs() <= self.bound(reference)
     }
 }
 
@@ -152,11 +154,19 @@ impl fmt::Display for Comparison {
                     Component::Re => "re",
                     Component::Im => "im",
                 };
-                writeln!(
-                    f,
-                    " {part}: candidate {:.6e} reference {:.6e} |a-b| {:.6e} > allowed {:.6e}",
-                    mismatch.candidate, mismatch.reference, mismatch.abs_diff, mismatch.allowed
-                )?;
+                if !mismatch.reference.is_finite() || !mismatch.candidate.is_finite() {
+                    writeln!(
+                        f,
+                        " {part}: non-finite sample (candidate {:.6e}, reference {:.6e})",
+                        mismatch.candidate, mismatch.reference
+                    )?;
+                } else {
+                    writeln!(
+                        f,
+                        " {part}: candidate {:.6e} reference {:.6e} |a-b| {:.6e} > allowed {:.6e}",
+                        mismatch.candidate, mismatch.reference, mismatch.abs_diff, mismatch.allowed
+                    )?;
+                }
             }
             let unreported = signal.mismatch_count - signal.mismatches.len();
             if unreported > 0 {
@@ -493,7 +503,29 @@ mod tests {
         assert!(!tolerance.allows(1.0, f64::NAN));
         assert!(!tolerance.allows(f64::INFINITY, f64::INFINITY));
         assert!(!tolerance.allows(f64::NEG_INFINITY, 1.0));
+        assert!(!tolerance.allows(1.0, f64::INFINITY));
+        assert!(!tolerance.allows(1.0, f64::NEG_INFINITY));
         assert!(tolerance.allows(f64::MAX, f64::MAX));
+    }
+
+    #[test]
+    fn nonfinite_samples_and_sweep_values_fail_on_either_side() {
+        let compare = Compare::new(Tolerance::new(1e-9, 1e-6));
+        let finite = signal("v(out)", &[0.0], &[1.0]);
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let invalid = signal("v(out)", &[0.0], &[value]);
+            assert!(!compare.signals(&invalid, &finite).unwrap().passes());
+            assert!(!compare.signals(&finite, &invalid).unwrap().passes());
+            let invalid = signal("v(out)", &[value], &[1.0]);
+            assert!(matches!(
+                compare.signals(&invalid, &finite),
+                Err(CompareError::Sweep { .. })
+            ));
+            assert!(matches!(
+                compare.signals(&finite, &invalid),
+                Err(CompareError::Sweep { .. })
+            ));
+        }
     }
 
     #[test]
