@@ -108,7 +108,7 @@ pub use search::{bundled_header, Options, BUNDLED_DIR};
 pub use source::{BytePos, FileId, Loc, SourceFile, SourceMap, Span};
 
 #[cfg(test)]
-mod testutil {
+pub(crate) mod testutil {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

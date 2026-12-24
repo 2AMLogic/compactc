@@ -43,6 +43,23 @@ pub enum Kind {
     IncludeDepthExceeded,
     /// A file cannot be read, or its text is not UTF-8.
     UnreadableFile,
+    /// A block comment is never closed.
+    UnterminatedComment,
+    /// A string is not closed on its line.
+    UnterminatedString,
+    /// An attribute instance `(* ... *)` is never closed.
+    UnterminatedAttribute,
+    /// A number is not written in a form the LRM defines.
+    MalformedNumber,
+    /// A character begins no token.
+    StrayCharacter,
+    /// The text the parser reads still holds a compiler directive, which
+    /// the preprocessor has not removed.
+    CompilerDirective,
+    /// A token other than the one the grammar needs stands in the way.
+    UnexpectedToken,
+    /// Expressions nest deeper than the parser follows.
+    NestingTooDeep,
 }
 
 /// One thing that went wrong.

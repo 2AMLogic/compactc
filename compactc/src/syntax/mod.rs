@@ -1,0 +1,191 @@
+//! Tokens and declarations: the second stage of the front end.
+//!
+//! [`parse`] reads the text the preprocessor hands on and returns the
+//! declarations it finds, each with the source it was written in. [`lex`]
+//! stops before that, at the tokens.
+//!
+//! ```
+//! use compactc::preproc::{expand_includes_source, Options};
+//! use compactc::syntax::{self, ExprKind, Item, ModuleItem, Number};
+//!
+//! let out = expand_includes_source(
+//!     "resistor.va",
+//!     concat!(
+//!         "module resistor(p, n);\n",
+//!         "  inout p, n;\n",
+//!         "  electrical p, n;\n",
+//!         "  parameter real r = 1k from (0:inf);\n",
+//!         "endmodule\n",
+//!     ),
+//!     &Options::default(),
+//! )
+//! .unwrap();
+//! let parsed = syntax::parse(&out, &syntax::Options::default());
+//! assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+//!
+//! let [Item::Module(module)] = parsed.items() else { panic!("one module") };
+//! assert_eq!(module.name.name, "resistor");
+//! let ports: Vec<&str> = module.ports.iter().map(|port| port.name.name.as_str()).collect();
+//! assert_eq!(ports, ["p", "n"]);
+//!
+//! let [.., ModuleItem::Parameter(parameters)] = &module.items[..] else {
+//!     panic!("the parameter")
+//! };
+//! let [parameter] = &parameters.params[..] else { panic!("one parameter") };
+//! assert_eq!(parameter.name.name, "r");
+//! assert_eq!(parameter.default.kind, ExprKind::Number(Number::Real(1000.0)));
+//! ```
+//!
+//! # What is parsed
+//!
+//! The lexer and the parser follow the published Accellera Verilog-AMS LRM;
+//! each function and type cites the clause it comes from, with the clause
+//! numbers of Accellera Std VAMS-2023 and of version 2.4, which agree for
+//! every one cited.
+//!
+//! - **Tokens** (clause 2): white space and comments (2.3, 2.4), operators
+//!   (2.5), numbers in decimal, exponent and scaled notation and based
+//!   numbers (2.6), strings (2.7), simple, escaped and system names and
+//!   keywords (2.8), and the `(*` and `*)` of attributes (2.9).
+//! - **Attributes** `(* name = value *)` before a declaration (2.9).
+//! - **Natures**, with their parent and their attributes (3.6.1).
+//! - **Disciplines**, with their nature bindings, domain, overridden
+//!   attributes and attributes of their own (3.6.2).
+//! - **Modules**: the header with its ports and parameters (6.2, 6.5), and
+//!   in the body the ports by direction (6.5.2.2), nets of a discipline
+//!   (3.6.3), grounds (3.6.4), parameters with their ranges and exclusions
+//!   (3.4), `integer` and `real` variables (3.2) and named branches
+//!   (3.12).
+//! - **Expressions** as far as those declarations hold them: the literals,
+//!   names, calls and operators of 4.2. The analog behavior of a module,
+//!   its statements and contributions, is parsed by a later stage.
+//!
+//! # Source
+//!
+//! The input is a [`Preprocessed`]: text and the map from each of its bytes
+//! back to the file, line and column it came from. Every token and every
+//! node of the tree keeps a [`Span`] of that source. A token or a node that
+//! an expanded `include` runs through has its two ends in two files; each
+//! end is still a real position, and a diagnostic reports the first.
+//!
+//! # Diagnostics
+//!
+//! A malformed token and a token out of place are reported where they stand,
+//! as an error with a [`Kind`], and the parser goes on to read what follows
+//! a declaration it cannot read. One parse records at most
+//! [`Options::max_diagnostics`] of them and counts the rest. The render
+//! [`Parsed::render`] writes names the file, line and column of each, with
+//! the chain of `include` directives that led there.
+//!
+//! Nothing in the text makes a lex or a parse panic or loop. Expressions
+//! nesting deeper than 128 levels are reported and left unread.
+
+use crate::preproc::Preprocessed;
+
+mod ast;
+mod lexer;
+mod parser;
+mod token;
+
+pub use crate::preproc::{
+    BytePos, Diagnostic, Diagnostics, FileId, Kind, Loc, Severity, SourceFile, SourceMap, Span,
+};
+pub use ast::{
+    Attribute, BinaryOp, Bound, BranchDecl, BranchTerminals, Declarator, Direction, DisciplineDecl,
+    DisciplineItem, Domain, Exclusion, Expr, ExprKind, GroundDecl, Ident, Item, ModuleDecl,
+    ModuleItem, NatureAttribute, NatureDecl, NatureParent, NodeDecl, Parameter, ParameterDecl,
+    Port, PortDecl, Range, Side, Type, UnaryOp, ValueRange, VarDecl,
+};
+pub use token::{Keyword, Number, Punct, Token, TokenKind};
+
+/// Settings of a parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The greatest number of diagnostics one lex or parse records.
+    pub max_diagnostics: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_diagnostics: 100,
+        }
+    }
+}
+
+/// What one parse found.
+#[derive(Debug)]
+pub struct Parsed {
+    items: Vec<Item>,
+    diags: Diagnostics,
+}
+
+impl Parsed {
+    /// The declarations, in the order they are written, each as complete
+    /// as the parser could read it.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// What went wrong, in the order it was found.
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diags
+    }
+
+    /// Whether anything went wrong, counted whether or not it was recorded.
+    pub fn has_errors(&self) -> bool {
+        self.diags.has_errors()
+    }
+
+    /// The diagnostics as text: one line each with the file, line and
+    /// column it was found at and the line of every `include` that led
+    /// there, and a last line counting those not recorded.
+    pub fn render(&self, source: &Preprocessed) -> String {
+        self.diags.render(source.source_map())
+    }
+}
+
+/// The tokens of one text, and what was malformed in it.
+#[derive(Debug)]
+pub struct Lexed<'a> {
+    tokens: Vec<Token<'a>>,
+    diags: Diagnostics,
+}
+
+impl<'a> Lexed<'a> {
+    /// The tokens in order, the last of which is the end of the text.
+    pub fn tokens(&self) -> &[Token<'a>] {
+        &self.tokens
+    }
+
+    /// The tokens in order, without the diagnostics.
+    pub fn into_tokens(self) -> Vec<Token<'a>> {
+        self.tokens
+    }
+
+    /// What went wrong, in the order it was found.
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diags
+    }
+
+    /// Whether anything went wrong, counted whether or not it was recorded.
+    pub fn has_errors(&self) -> bool {
+        self.diags.has_errors()
+    }
+}
+
+/// Cuts the text of `source` into tokens and records what is malformed.
+pub fn lex<'a>(source: &'a Preprocessed, options: &Options) -> Lexed<'a> {
+    let mut diags = Diagnostics::with_limit(options.max_diagnostics);
+    let tokens = lexer::lex(source, &mut diags);
+    Lexed { tokens, diags }
+}
+
+/// Parses the declarations of the text of `source`, the output of the
+/// preprocessor, and records what is wrong.
+pub fn parse(source: &Preprocessed, options: &Options) -> Parsed {
+    let mut diags = Diagnostics::with_limit(options.max_diagnostics);
+    let tokens = lexer::lex(source, &mut diags);
+    let items = parser::parse(&tokens, &mut diags);
+    Parsed { items, diags }
+}
