@@ -29,7 +29,56 @@ runs in its scratch directory.
 Set `OPENVAF_BIN` to an external OpenVAF executable that emits an OSDI version
 supported by the selected ngspice to exercise the library-loading integration
 test. It compiles a small resistor model and checks the simulated current.
-For example, OpenVAF-Reloaded v24.0.2mob emits OSDI 0.4, supported by ngspice 47.
+
+Measured on 2026-12-24 with each program run as a black box: OpenVAF-Reloaded
+v24.0.2mob emits OSDI 0.4, which the ngspice 47 build below loads and the
+ngspice 42 build refuses. Its Linux x86_64 binary (`openvaf-r` in
+`openvaf-r-v24.0.2mob-linux-x86_64.tar.gz`) compiles the test's resistor model
+to a library whose `OSDI_VERSION_MAJOR` and `OSDI_VERSION_MINOR` are 0 and 4.
+With that binary as `OPENVAF_BIN`, run from the repository root:
+
+```sh
+cargo test -p compactc-harness --lib an_external_osdi_resistor
+NGSPICE_BIN=/usr/bin/ngspice cargo test -p compactc-harness --lib an_external_osdi_resistor
+```
+
+The first command passes with ngspice 47 (`ngspice-47`, created Fri Nov 13
+23:19:32 UTC 2026). The second fails with ngspice 42 (`ngspice-42`, Ubuntu
+package `42+ds-3build1`, created Sun Mar 31 20:15:14 UTC 2024): the test
+reports `OSDI load failure: Error: Library <path> couldn't be loaded!`, and
+ngspice's output names both versions, `NGSPICE only supports OSDI v0.3 but
+"<path>" targets v0.4!`. `ngspice -v` prints each creation date.
+
+A stub that exports only the version symbols does not predict what a build
+loads, so do not probe a build with one. To see why, compile this stub and
+load it, then again with `OSDI_VERSION_MINOR = 3`, and a third time with `4`
+plus one more line, `uint32_t OSDI_DESCRIPTOR_SIZE = 360;`, which the
+compiled library also exports:
+
+```sh
+cd "$(mktemp -d)"
+cat > probe.c <<'C'
+#include <stdint.h>
+uint32_t OSDI_VERSION_MAJOR = 0;
+uint32_t OSDI_VERSION_MINOR = 4;
+uint32_t OSDI_NUM_DESCRIPTORS = 0;
+char OSDI_DESCRIPTORS[1] = {0};
+C
+gcc -shared -fPIC -o probe.osdi probe.c
+printf 'osdi probe\n.control\npre_osdi %s/probe.osdi\n.endc\nV1 in 0 1\nR1 in 0 1k\n.op\n.save v(in)\n.end\n' "$PWD" > deck.cir
+ngspice -n -b -r plot.raw deck.cir
+```
+
+| Stub | ngspice 47 | ngspice 42 |
+| --- | --- | --- |
+| `OSDI_VERSION_MINOR = 3` | loads | loads |
+| `OSDI_VERSION_MINOR = 4` | refuses | refuses |
+| 0.4 with `OSDI_DESCRIPTOR_SIZE` | loads | refuses |
+
+A refusal does not fail the ngspice run, which exits 0 and writes a plot, so
+read its diagnostic instead: `Error: Library <path> couldn't be loaded!`, then
+`NGSPICE only supports OSDI v0.3 but "<path>" uses v0.4!` on ngspice 47 and
+`targets v0.4!` on ngspice 42.
 
 ## Differential run
 
