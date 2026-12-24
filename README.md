@@ -2,8 +2,11 @@
 
 A from-scratch, MIT-licensed Rust compiler for Verilog-A semiconductor compact device models, targeting both the Open Simulator Device Interface (OSDI) ABI and in-process batched SIMD evaluation kernels.
 
-**Status: seed skeleton only.** This repository holds the plan, the clean-room
-MIT licence boundary, and the Cargo workspace skeleton.
+**Status: early development; `compactc` does not compile models yet.** This
+repository holds the plan, the clean-room MIT licence boundary and its CI gate,
+the `include` stage of the preprocessor, the OSDI v0.3 ABI declarations with an
+in-process loader, and a black-box ngspice test harness
+([`compactc-harness`](compactc-harness/README.md)).
 
 ## Why build this
 
