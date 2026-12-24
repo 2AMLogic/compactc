@@ -1,0 +1,127 @@
+// compactc standard nature and discipline header.
+//
+// Written from scratch for compactc from the behaviour the Accellera
+// Verilog-AMS Language Reference Manual defines for natures and disciplines
+// (Accellera Std VAMS-2023, 3.6.1 and 3.6.2, with the standard names and
+// default tolerances of Annex D.1). No text is taken from that annex or from
+// any other tool's copy of disciplines.vams.
+//
+// Two groups of the standard are covered here:
+//
+//   Electrical
+//     natures      Charge, Current, Flux and Voltage
+//     disciplines  electrical (conservative), current and voltage (signal flow)
+//
+//   Thermal
+//     natures      Power and Temperature
+//     discipline   thermal (conservative)
+//
+// Every nature states the units of its access function, the access function
+// itself and abstol, the tolerance its signals are converged to (3.6.1.2).
+// Current is the time derivative of Charge and Voltage that of Flux, which
+// ddt_nature and idt_nature record. A discipline with both a potential and a
+// flow nature is conservative; one with a single nature is signal flow.
+//
+// To replace a default abstol, define the nature's *_ABSTOL macro, such as
+// VOLTAGE_ABSTOL, before including this file.
+//
+// Including this file again is harmless: the first inclusion defines
+// DISCIPLINES_VAMS and each later one is skipped.
+`ifndef DISCIPLINES_VAMS
+`define DISCIPLINES_VAMS 1
+
+// Charge, in coulombs.
+nature Charge;
+  units = "coul";
+  access = Q;
+  ddt_nature = Current;
+`ifdef CHARGE_ABSTOL
+  abstol = `CHARGE_ABSTOL;
+`else
+  abstol = 1e-14;
+`endif
+endnature
+
+// Current, in amperes.
+nature Current;
+  units = "A";
+  access = I;
+  idt_nature = Charge;
+`ifdef CURRENT_ABSTOL
+  abstol = `CURRENT_ABSTOL;
+`else
+  abstol = 1e-12;
+`endif
+endnature
+
+// Flux, in webers.
+nature Flux;
+  units = "Wb";
+  access = Phi;
+  ddt_nature = Voltage;
+`ifdef FLUX_ABSTOL
+  abstol = `FLUX_ABSTOL;
+`else
+  abstol = 1e-9;
+`endif
+endnature
+
+// Voltage, in volts.
+nature Voltage;
+  units = "V";
+  access = V;
+  idt_nature = Flux;
+`ifdef VOLTAGE_ABSTOL
+  abstol = `VOLTAGE_ABSTOL;
+`else
+  abstol = 1e-6;
+`endif
+endnature
+
+// Conservative: Kirchhoff's laws govern both the Voltage across a branch
+// and the Current through it.
+discipline electrical;
+  potential Voltage;
+  flow Current;
+enddiscipline
+
+// Signal flow: a branch of this discipline carries a Current only.
+discipline current;
+  flow Current;
+enddiscipline
+
+// Signal flow: a branch of this discipline carries a Voltage only.
+discipline voltage;
+  potential Voltage;
+enddiscipline
+
+// Power, in watts.
+nature Power;
+  units = "W";
+  access = Pwr;
+`ifdef POWER_ABSTOL
+  abstol = `POWER_ABSTOL;
+`else
+  abstol = 1e-9;
+`endif
+endnature
+
+// Temperature, in kelvins.
+nature Temperature;
+  units = "K";
+  access = Temp;
+`ifdef TEMPERATURE_ABSTOL
+  abstol = `TEMPERATURE_ABSTOL;
+`else
+  abstol = 1e-4;
+`endif
+endnature
+
+// Conservative: Kirchhoff's laws govern both the Temperature difference
+// across a branch and the Power flowing through it.
+discipline thermal;
+  potential Temperature;
+  flow Power;
+enddiscipline
+
+`endif

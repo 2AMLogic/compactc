@@ -1,15 +1,12 @@
 //! `compactc` — from-scratch mit rust verilog-a to osdi and batched simd compact-model compiler.
 //!
-//! What exists so far is [`osdi`]: the OSDI v0.3 binary interface and an
-//! in-process loader for device libraries compiled to it. The rest follows the
-//! workspace plan.
+//! The crate holds the stages of the compiler as they are built, in the order
+//! a model passes through them. So far that is [`preproc`], which reads source
+//! files, expands `include` directives and maps every byte of the result back
+//! to the file, line and column it came from.
+//!
+//! Beside the stages, [`osdi`] holds the OSDI v0.3 binary interface and an
+//! in-process loader for device libraries compiled to it.
 
 pub mod osdi;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn skeleton_builds() {
-        assert_eq!(2 + 2, 4);
-    }
-}
+pub mod preproc;
