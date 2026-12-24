@@ -1,0 +1,721 @@
+//! The declarations a parse finds, each keeping the source it was written
+//! in.
+//!
+//! Every node holds a [`Span`]: the exact bytes of the source it was written
+//! in. A span lies in one file unless an expanded `include` runs through
+//! the node, in which case its two ends are still real positions, in the
+//! two files.
+
+use crate::preproc::Span;
+
+use super::token::Number;
+
+/// A name as it is written in the source, with the span it has there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ident {
+    /// The name itself, without the backslash an escaped identifier is
+    /// written with (Accellera Verilog-AMS LRM, 2.8.1).
+    pub name: String,
+    /// Where the name is written.
+    pub span: Span,
+}
+
+/// An expression, with the exact span of the source it is written in.
+///
+/// Parentheses are not kept as nodes of their own: the span of the
+/// expression they group covers them, so that `(1 + 2) * 3` is a
+/// multiplication of an addition written as `(1 + 2)` by `3`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    /// What the expression is.
+    pub kind: ExprKind,
+    /// Where the expression is written.
+    pub span: Span,
+}
+
+impl Expr {
+    /// The expression that stands where the parser expected one and found
+    /// none: it keeps the declarations around it whole.
+    pub fn missing(span: Span) -> Self {
+        Self {
+            kind: ExprKind::Missing,
+            span,
+        }
+    }
+
+    /// Whether the parser found no expression here.
+    pub fn is_missing(&self) -> bool {
+        self.kind == ExprKind::Missing
+    }
+}
+
+/// What an [`Expr`] is. The operators are those of Accellera Verilog-AMS
+/// LRM, 4.2, a literal is a number (2.6) or a string (2.7).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    /// A number as it is written.
+    Number(Number),
+    /// A string literal, with its escape sequences resolved.
+    Str(String),
+    /// A name: a parameter, a variable, a net, or a system function such
+    /// as `$vt` written without its parentheses.
+    Ident(Ident),
+    /// The keyword `inf`, infinity (Accellera Verilog-AMS LRM, 3.4.2). A
+    /// negative infinity is [`Unary`](Self::Unary) minus of it.
+    Inf,
+    /// A unary operator and its operand.
+    Unary {
+        /// The operator.
+        op: UnaryOp,
+        /// What it is applied to.
+        operand: Box<Expr>,
+    },
+    /// A binary operator and its two operands.
+    Binary {
+        /// The operator.
+        op: BinaryOp,
+        /// The operand on the left.
+        lhs: Box<Expr>,
+        /// The operand on the right.
+        rhs: Box<Expr>,
+    },
+    /// `condition ? then : otherwise`.
+    Conditional {
+        /// What chooses between the two.
+        condition: Box<Expr>,
+        /// The value when the condition holds.
+        then: Box<Expr>,
+        /// The value when it does not.
+        otherwise: Box<Expr>,
+    },
+    /// A call `callee(arguments)`. The callee is an identifier, a keyword
+    /// the language names a function by, such as `exp`, or a system name.
+    Call {
+        /// The name of the function.
+        callee: Ident,
+        /// The arguments, in order.
+        args: Vec<Expr>,
+    },
+    /// The expression the parser expected and did not find.
+    Missing,
+}
+
+/// A unary operator (Accellera Verilog-AMS LRM, 4.2, Table 4-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    /// `+`
+    Plus,
+    /// `-`
+    Minus,
+    /// `!`
+    LogicalNot,
+    /// `~`
+    BitNot,
+    /// `&`
+    ReduceAnd,
+    /// `~&`
+    Nand,
+    /// `|`
+    ReduceOr,
+    /// `~|`
+    Nor,
+    /// `^`
+    ReduceXor,
+    /// `~^` and `^~`
+    Xnor,
+}
+
+/// A binary operator (Accellera Verilog-AMS LRM, 4.2, Table 4-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinaryOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Rem,
+    /// `**`
+    Pow,
+    /// `<<`
+    Shl,
+    /// `>>`
+    Shr,
+    /// `<<<`
+    Ashl,
+    /// `>>>`
+    Ashr,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `===`
+    CaseEq,
+    /// `!==`
+    CaseNe,
+    /// `&`
+    BitAnd,
+    /// `^`
+    BitXor,
+    /// `^~` and `~^`
+    BitXnor,
+    /// `|`
+    BitOr,
+    /// `&&`
+    LogAnd,
+    /// `||`
+    LogOr,
+}
+
+/// One `name = value` of an attribute instance (Accellera Verilog-AMS LRM,
+/// 2.9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attribute {
+    /// The name of the attribute.
+    pub name: Ident,
+    /// The value assigned to it, or `None` when none is, in which case the
+    /// LRM takes the value of the attribute to be 1.
+    pub value: Option<Expr>,
+    /// Where the attribute is written, from its name to its value.
+    pub span: Span,
+}
+
+/// The direction of a port (Accellera Verilog-AMS LRM, 6.5.2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Direction {
+    /// `inout`
+    Inout,
+    /// `input`
+    Input,
+    /// `output`
+    Output,
+}
+
+impl Direction {
+    /// The keyword the direction is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inout => "inout",
+            Self::Input => "input",
+            Self::Output => "output",
+        }
+    }
+}
+
+/// Whether a nature is bound to the potential or to the flow of a
+/// discipline (Accellera Verilog-AMS LRM, 3.6.2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// `potential`
+    Potential,
+    /// `flow`
+    Flow,
+}
+
+/// The domain of a discipline (Accellera Verilog-AMS LRM, 3.6.2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Domain {
+    /// `continuous`
+    Continuous,
+    /// `discrete`
+    Discrete,
+}
+
+/// A nature attribute and the value assigned to it (Accellera Verilog-AMS
+/// LRM, 3.6.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NatureAttribute {
+    /// The attribute: `abstol`, `access`, `ddt_nature`, `idt_nature`,
+    /// `units`, or one the model defines (3.6.1.3).
+    pub name: Ident,
+    /// The value assigned to it.
+    pub value: Expr,
+    /// Where the attribute is written, from its name to the semicolon.
+    pub span: Span,
+}
+
+/// What a nature is derived from (Accellera Verilog-AMS LRM, 3.6.1.1,
+/// 3.6.2.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NatureParent {
+    /// Another nature.
+    Nature(Ident),
+    /// The nature a discipline binds to its potential or to its flow, as
+    /// in `ttl.flow`.
+    Discipline {
+        /// The discipline.
+        name: Ident,
+        /// Which of its two natures.
+        side: Side,
+    },
+}
+
+/// A `nature` declaration (Accellera Verilog-AMS LRM, 3.6.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NatureDecl {
+    /// The name of the nature.
+    pub name: Ident,
+    /// The nature this one is derived from, if any.
+    pub parent: Option<NatureParent>,
+    /// The attributes, in the order they are written.
+    pub attributes: Vec<NatureAttribute>,
+    /// From `nature` to `endnature`.
+    pub span: Span,
+}
+
+impl NatureDecl {
+    /// The attribute called `name`, or `None` when the nature defines no
+    /// such attribute.
+    pub fn attribute(&self, name: &str) -> Option<&NatureAttribute> {
+        self.attributes
+            .iter()
+            .find(|attribute| attribute.name.name == name)
+    }
+}
+
+/// One item of a `discipline` declaration (Accellera Verilog-AMS LRM,
+/// 3.6.2).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DisciplineItem {
+    /// A nature binding, `potential Voltage;` or `flow Current;`
+    /// (3.6.2.1).
+    Binding {
+        /// Whether the nature is bound to the potential or to the flow.
+        side: Side,
+        /// The nature.
+        nature: Ident,
+        /// From `potential` or `flow` to the semicolon.
+        span: Span,
+    },
+    /// A domain binding, `domain continuous;` or `domain discrete;`
+    /// (3.6.2.2).
+    Domain {
+        /// The domain.
+        value: Domain,
+        /// From `domain` to the semicolon.
+        span: Span,
+    },
+    /// An attribute of the bound nature overridden, as in
+    /// `flow.abstol = 10u;` (3.6.2.5).
+    Override {
+        /// Whether the nature is bound to the potential or to the flow.
+        side: Side,
+        /// The attribute overridden, such as `abstol`.
+        attribute: Ident,
+        /// The value given to it.
+        value: Expr,
+        /// From `potential` or `flow` to the semicolon.
+        span: Span,
+    },
+    /// An attribute the model defines for the discipline (3.6.2.7).
+    Attribute {
+        /// The name of the attribute.
+        name: Ident,
+        /// The value assigned to it.
+        value: Expr,
+        /// From the name to the semicolon.
+        span: Span,
+    },
+}
+
+/// A `discipline` declaration (Accellera Verilog-AMS LRM, 3.6.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisciplineDecl {
+    /// The name of the discipline.
+    pub name: Ident,
+    /// The bindings and attributes, in the order they are written.
+    pub items: Vec<DisciplineItem>,
+    /// From `discipline` to `enddiscipline`.
+    pub span: Span,
+}
+
+impl DisciplineDecl {
+    /// The nature bound to the potential, if any.
+    pub fn potential(&self) -> Option<&Ident> {
+        self.items.iter().find_map(|item| match item {
+            DisciplineItem::Binding {
+                side: Side::Potential,
+                nature,
+                ..
+            } => Some(nature),
+            _ => None,
+        })
+    }
+
+    /// The nature bound to the flow, if any.
+    pub fn flow(&self) -> Option<&Ident> {
+        self.items.iter().find_map(|item| match item {
+            DisciplineItem::Binding {
+                side: Side::Flow,
+                nature,
+                ..
+            } => Some(nature),
+            _ => None,
+        })
+    }
+
+    /// The domain declared, if any.
+    pub fn domain(&self) -> Option<Domain> {
+        self.items.iter().find_map(|item| match item {
+            DisciplineItem::Domain { value, .. } => Some(*value),
+            _ => None,
+        })
+    }
+}
+
+/// A port of the module header (Accellera Verilog-AMS LRM, 6.5.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Port {
+    /// The name of the port.
+    pub name: Ident,
+    /// The attributes written before the port, or before the declaration
+    /// of the ports it continues.
+    pub attributes: Vec<Attribute>,
+    /// The direction the header declares the port with, if it declares
+    /// one (6.5.2.2); otherwise the module body declares it.
+    pub direction: Option<Direction>,
+    /// The discipline the header declares the port with, if it declares
+    /// one (6.5.2.1).
+    pub discipline: Option<Ident>,
+    /// From the direction or the name of the port to its name.
+    pub span: Span,
+}
+
+/// The declaration of a module's ports by direction (Accellera
+/// Verilog-AMS LRM, 6.5.2.2), such as `inout electrical a, b;`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortDecl {
+    /// The attributes written before the declaration.
+    pub attributes: Vec<Attribute>,
+    /// The direction of every port of the declaration.
+    pub direction: Direction,
+    /// The discipline of the ports, if the declaration names one.
+    pub discipline: Option<Ident>,
+    /// The ports, in the order they are written.
+    pub ports: Vec<Ident>,
+    /// From the direction to the semicolon.
+    pub span: Span,
+}
+
+/// One net or variable of a declaration, with the value it starts from
+/// when the declaration gives one (Accellera Verilog-AMS LRM, 3.2, 3.6.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declarator {
+    /// The name of the net or the variable.
+    pub name: Ident,
+    /// The value assigned to it in the declaration, if any.
+    pub initial: Option<Expr>,
+    /// From the name to the value.
+    pub span: Span,
+}
+
+/// A declaration of nets of a discipline (Accellera Verilog-AMS LRM,
+/// 3.6.3), such as `electrical n1, n2;`. A net used by the analog behavior
+/// is an internal node of the module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeDecl {
+    /// The attributes written before the declaration.
+    pub attributes: Vec<Attribute>,
+    /// The discipline of every net of the declaration.
+    pub discipline: Ident,
+    /// The nets, in the order they are written.
+    pub nodes: Vec<Declarator>,
+    /// From the discipline to the semicolon.
+    pub span: Span,
+}
+
+/// A declaration of nets as the global reference node (Accellera
+/// Verilog-AMS LRM, 3.6.4), such as `ground gnd;`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundDecl {
+    /// The attributes written before the declaration.
+    pub attributes: Vec<Attribute>,
+    /// The discipline of the nets, if the declaration names one.
+    pub discipline: Option<Ident>,
+    /// The nets, in the order they are written.
+    pub nodes: Vec<Ident>,
+    /// From `ground` to the semicolon.
+    pub span: Span,
+}
+
+/// The type of a parameter or of a variable (Accellera Verilog-AMS LRM,
+/// 3.2, 3.4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    /// `integer`
+    Integer,
+    /// `real`
+    Real,
+}
+
+impl Type {
+    /// The keyword the type is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Integer => "integer",
+            Self::Real => "real",
+        }
+    }
+}
+
+/// One end of a [`Range`] (Accellera Verilog-AMS LRM, 3.4.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    /// The value of the end, an expression or `inf`.
+    pub value: Expr,
+    /// Whether the end belongs to the range: `[` and `]` include it, `(`
+    /// and `)` leave it out.
+    pub inclusive: bool,
+}
+
+/// A range of values between two bounds, written `[lo:hi]`, `(lo:hi]`,
+/// `[lo:hi)` or `(lo:hi)` (Accellera Verilog-AMS LRM, 3.4.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Range {
+    /// The lower end.
+    pub lo: Bound,
+    /// The upper end.
+    pub hi: Bound,
+    /// From the opening bracket to the closing one.
+    pub span: Span,
+}
+
+/// A range of values a parameter may not take (Accellera Verilog-AMS LRM,
+/// 3.4.2): one value after `exclude`, or a range written as after `from`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Exclusion {
+    /// One value, as in `exclude 0`.
+    Value(Expr),
+    /// A range, as in `exclude (10:20)`.
+    Range(Range),
+}
+
+/// What a parameter's values shall satisfy, or shall not (Accellera
+/// Verilog-AMS LRM, 3.4.2).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValueRange {
+    /// `from [0:inf)`: the value of the parameter shall lie in the range.
+    From(Range),
+    /// `exclude 0`: the value of the parameter shall be neither this
+    /// value nor in this range.
+    Exclude(Exclusion),
+}
+
+/// One parameter of a `parameter` declaration (Accellera Verilog-AMS LRM,
+/// 3.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parameter {
+    /// The name of the parameter.
+    pub name: Ident,
+    /// The default value of the parameter.
+    pub default: Expr,
+    /// The ranges its value shall lie in and the values it shall not take,
+    /// in the order they are written.
+    pub ranges: Vec<ValueRange>,
+    /// From the name to the last range.
+    pub span: Span,
+}
+
+/// A `parameter` declaration (Accellera Verilog-AMS LRM, 3.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParameterDecl {
+    /// The attributes written before the declaration.
+    pub attributes: Vec<Attribute>,
+    /// The type of every parameter of the declaration.
+    pub ty: Type,
+    /// The parameters, in the order they are written.
+    pub params: Vec<Parameter>,
+    /// From `parameter` to the semicolon, or to the end of the list the
+    /// declaration stands in.
+    pub span: Span,
+}
+
+/// A declaration of `integer` or `real` variables (Accellera Verilog-AMS
+/// LRM, 3.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VarDecl {
+    /// The attributes written before the declaration.
+    pub attributes: Vec<Attribute>,
+    /// The type of every variable of the declaration.
+    pub ty: Type,
+    /// The variables, in the order they are written.
+    pub vars: Vec<Declarator>,
+    /// From the type to the semicolon.
+    pub span: Span,
+}
+
+/// The terminals of a named branch (Accellera Verilog-AMS LRM, 3.12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchTerminals {
+    /// A branch from one net to another, or from the net to the ground
+    /// when `to` is `None`.
+    Nets {
+        /// The net the branch starts from.
+        from: Ident,
+        /// The net the branch ends at, when a second one is given.
+        to: Option<Ident>,
+    },
+    /// A branch between the two sides of a port, as in `branch (<p>)`. It
+    /// gives access to the flow into the module through the port (3.12.1).
+    Port(Ident),
+}
+
+/// A declaration of named branches (Accellera Verilog-AMS LRM, 3.12), such
+/// as `branch (a, b) ab;`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchDecl {
+    /// The attributes written before the declaration.
+    pub attributes: Vec<Attribute>,
+    /// The nets, or the port, the branches stand between.
+    pub terminals: BranchTerminals,
+    /// The names of the branches, in the order they are written.
+    pub names: Vec<Ident>,
+    /// From `branch` to the semicolon.
+    pub span: Span,
+}
+
+/// One declaration inside a module.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModuleItem {
+    /// A declaration of ports by direction (Accellera Verilog-AMS LRM,
+    /// 6.5.2.2).
+    Port(PortDecl),
+    /// A declaration of nets of a discipline (3.6.3).
+    Node(NodeDecl),
+    /// A declaration of the ground nets (3.6.4).
+    Ground(GroundDecl),
+    /// A `parameter` declaration (3.4).
+    Parameter(ParameterDecl),
+    /// A declaration of `integer` or `real` variables (3.2).
+    Variable(VarDecl),
+    /// A declaration of named branches (3.12).
+    Branch(BranchDecl),
+}
+
+/// A `module` declaration (Accellera Verilog-AMS LRM, 6.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleDecl {
+    /// The attributes written before the declaration.
+    pub attributes: Vec<Attribute>,
+    /// The name of the module.
+    pub name: Ident,
+    /// The parameters declared in the module header, as in
+    /// `#(parameter real w = 1)`, in the order they are written.
+    pub parameters: Vec<ParameterDecl>,
+    /// The ports of the module header, in the order they are written.
+    pub ports: Vec<Port>,
+    /// The declarations of the module body, in the order they are written.
+    pub items: Vec<ModuleItem>,
+    /// From `module` to `endmodule`.
+    pub span: Span,
+}
+
+/// One declaration at the top level of a source text. Natures and
+/// disciplines are declared at the same level as modules (Accellera
+/// Verilog-AMS LRM, 3.13.1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    /// A `nature` declaration (Accellera Verilog-AMS LRM, 3.6.1).
+    Nature(NatureDecl),
+    /// A `discipline` declaration (3.6.2).
+    Discipline(DisciplineDecl),
+    /// A `module` declaration (6.2).
+    Module(ModuleDecl),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preproc::BytePos;
+
+    fn ident(name: &str, at: usize) -> Ident {
+        Ident {
+            name: name.to_owned(),
+            span: Span::new(BytePos(at), BytePos(at + name.len())),
+        }
+    }
+
+    fn nature_attribute(name: &str, at: usize) -> NatureAttribute {
+        NatureAttribute {
+            name: ident(name, at),
+            value: Expr::missing(Span::new(BytePos(at), BytePos(at))),
+            span: Span::new(BytePos(at), BytePos(at + name.len())),
+        }
+    }
+
+    #[test]
+    fn a_nature_finds_its_attributes_by_name() {
+        let nature = NatureDecl {
+            name: ident("Voltage", 0),
+            parent: None,
+            attributes: vec![
+                nature_attribute("units", 10),
+                nature_attribute("access", 20),
+            ],
+            span: Span::new(BytePos(0), BytePos(30)),
+        };
+        assert_eq!(
+            nature.attribute("units").map(|a| a.name.name.as_str()),
+            Some("units")
+        );
+        assert_eq!(nature.attribute("abstol"), None);
+        assert_eq!(nature.attribute("Units"), None);
+    }
+
+    #[test]
+    fn a_discipline_finds_its_bindings_and_its_domain() {
+        let side = |side, name: &str| DisciplineItem::Binding {
+            side,
+            nature: ident(name, 0),
+            span: Span::new(BytePos(0), BytePos(1)),
+        };
+        let discipline = DisciplineDecl {
+            name: ident("electrical", 0),
+            items: vec![
+                DisciplineItem::Domain {
+                    value: Domain::Continuous,
+                    span: Span::new(BytePos(0), BytePos(1)),
+                },
+                side(Side::Potential, "Voltage"),
+                side(Side::Flow, "Current"),
+            ],
+            span: Span::new(BytePos(0), BytePos(2)),
+        };
+        assert_eq!(
+            discipline.potential().map(|n| n.name.as_str()),
+            Some("Voltage")
+        );
+        assert_eq!(discipline.flow().map(|n| n.name.as_str()), Some("Current"));
+        assert_eq!(discipline.domain(), Some(Domain::Continuous));
+
+        let signal_flow = DisciplineDecl {
+            name: ident("current", 0),
+            items: discipline.items[2..].to_vec(),
+            span: Span::new(BytePos(0), BytePos(2)),
+        };
+        assert_eq!(signal_flow.potential(), None);
+        assert_eq!(signal_flow.domain(), None);
+    }
+
+    #[test]
+    fn a_missing_expression_is_known_by_its_kind() {
+        let span = Span::new(BytePos(3), BytePos(3));
+        assert!(Expr::missing(span).is_missing());
+        assert!(!Expr {
+            kind: ExprKind::Inf,
+            span
+        }
+        .is_missing());
+    }
+}
