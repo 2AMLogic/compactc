@@ -1,0 +1,13 @@
+[package]
+name = "compactc-harness"
+description = "Black-box ngspice differential test harness for compactc OSDI models."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

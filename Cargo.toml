@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["compactc"]
+members = ["compactc", "compactc-harness"]
 
 [workspace.package]
 version = "0.0.0"
