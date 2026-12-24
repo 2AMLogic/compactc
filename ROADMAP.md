@@ -5,7 +5,7 @@ compact device models into OSDI shared objects and into in-process batched
 SIMD evaluation kernels, with analytical automatic-differentiation Jacobians
 ([`README.md`](README.md)). It is driving toward compiling the CMC standard
 models (nonlinear R/C/diode, EKV, PSP 103, BSIM-CMG 107/111) to portable
-native builds on x86_64 and arm64, Linux and macOS, with zero GPL compiler
+native builds on x86_64 and arm64, Linux and macOS, with zero copyleft compiler
 dependency, and toward a structure-of-arrays multi-instance kernel backend for
 [capsaicin](https://github.com/2AMLogic/capsaicin) and
 [chronos](https://github.com/2AMLogic/chronos). Every stage is checked against
@@ -117,7 +117,7 @@ Ruled out by the repository's own rules:
 - Copying or translating code, comments, grammars, lookup tables, error
   messages or test fixtures from another EDA tool
   ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
-- Any GPL compiler dependency, or linking or sharing source with an oracle.
+- Any copyleft compiler dependency, or linking or sharing source with an oracle.
   ngspice and OpenVAF are run as external black-box programs only
   ([`README.md`](README.md), [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 - Engine code written by a session that has read a copyleft source. Such a
