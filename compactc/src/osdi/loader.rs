@@ -89,6 +89,11 @@ pub enum DescriptorProblem {
     ParamOpvar,
     /// `num_params + num_opvars` does not fit a `u32` (§5.1.15).
     Count,
+    /// An entry of `param_opvar` has a null `name` table (§5.3.1).
+    ParamNames,
+    /// An offset the descriptor's counts require is
+    /// [`NO_OFFSET`](abi::NO_OFFSET); names which.
+    MissingOffset(&'static str),
     /// The instance data is too small for an array the simulator writes into
     /// it, or for the bounded step `eval` writes (§5.1.9, §5.1.16-5.1.20).
     InstanceSize,
@@ -116,6 +121,13 @@ impl fmt::Display for DescriptorProblem {
                 f,
                 "its parameter list is a null pointer although it has parameters or operating point variables"
             ),
+            Self::ParamNames => write!(
+                f,
+                "a parameter or operating point variable has a null pointer for its names"
+            ),
+            Self::MissingOffset(name) => {
+                write!(f, "its {name} is unused (UINT32_MAX) although the device needs it")
+            }
             Self::Count => write!(f, "its parameter and operating point counts overflow"),
             Self::InstanceSize => write!(
                 f,
@@ -296,8 +308,14 @@ impl<'lib> ParamOpvar<'lib> {
     /// The canonical name followed by its aliases (§5.3.1); an entry is `None`
     /// when it is absent or not UTF-8.
     pub fn names(&self) -> impl ExactSizeIterator<Item = Option<&str>> + '_ {
-        // SAFETY: `name` addresses `1 + num_alias` names of the loaded library.
-        let names = unsafe { table(self.raw.name, self.raw.num_alias.saturating_add(1)) };
+        let count = if self.raw.name.is_null() {
+            0
+        } else {
+            self.raw.num_alias.saturating_add(1)
+        };
+        // SAFETY: a non-null `name` addresses `1 + num_alias` names of the
+        // loaded library.
+        let names = unsafe { table(self.raw.name, count) };
         names.iter().map(|ptr| {
             // SAFETY: each name belongs to the loaded library.
             unsafe { text(*ptr) }
@@ -348,36 +366,62 @@ fn param_count(raw: &OsdiDescriptor) -> u32 {
     raw.num_params.saturating_add(raw.num_opvars)
 }
 
+/// Whether an entry of `param_opvar` lacks its table of names. Call only once
+/// `param_opvar` is known to be non-null when it has entries.
+fn null_names(raw: &OsdiDescriptor) -> bool {
+    // SAFETY: `param_opvar` addresses `num_params + num_opvars` entries of the
+    // loaded library (§5.1.15).
+    let entries = unsafe { table(raw.param_opvar, param_count(raw)) };
+    entries.iter().any(|entry| entry.name.is_null())
+}
+
 fn validate(raw: &OsdiDescriptor) -> Result<(), DescriptorProblem> {
     let listed = |count: u32, ptr: *const c_void| count == 0 || !ptr.is_null();
     let word = std::mem::size_of::<u32>() as u64;
-    let mut regions = [
+    let instance = u64::from(raw.instance_size);
+    // The parts of the instance data the simulator or `eval` write: each
+    // offset, its length, and whether the device cannot do without it. A module
+    // without `$bound_step` leaves that offset unused (§5.1.20), as does any
+    // array with no elements.
+    let regions = [
         (
-            u64::from(raw.node_mapping_offset),
+            "node_mapping_offset",
+            raw.node_mapping_offset,
             u64::from(raw.num_nodes) * word,
+            raw.num_nodes != 0,
         ),
         (
-            u64::from(raw.jacobian_ptr_resist_offset),
+            "jacobian_ptr_resist_offset",
+            raw.jacobian_ptr_resist_offset,
             u64::from(raw.num_jacobian_entries) * std::mem::size_of::<*mut f64>() as u64,
+            raw.num_jacobian_entries != 0,
         ),
         (
-            u64::from(raw.state_idx_off),
+            "state_idx_off",
+            raw.state_idx_off,
             u64::from(raw.num_states) * word,
+            raw.num_states != 0,
         ),
         (
-            u64::from(raw.collapsed_offset),
+            "collapsed_offset",
+            raw.collapsed_offset,
             u64::from(raw.num_collapsible),
+            raw.num_collapsible != 0,
         ),
         (
-            u64::from(raw.bound_step_offset),
+            "bound_step_offset",
+            raw.bound_step_offset,
             std::mem::size_of::<f64>() as u64,
+            false,
         ),
     ];
-    regions.sort_unstable();
-    let instance = u64::from(raw.instance_size);
-    let fits = regions
-        .iter()
-        .all(|&(offset, len)| offset <= instance && len <= instance - offset);
+    let missing = regions.iter().find_map(|&(name, offset, _, required)| {
+        (required && offset == abi::NO_OFFSET).then_some(name)
+    });
+    let fits = regions.iter().all(|&(_, offset, len, _)| {
+        let offset_in_data = u64::from(offset);
+        offset == abi::NO_OFFSET || (offset_in_data <= instance && len <= instance - offset_in_data)
+    });
     let problem = if raw.name.is_null() {
         DescriptorProblem::Name
     } else if !listed(raw.num_nodes, raw.nodes.cast()) {
@@ -394,6 +438,10 @@ fn validate(raw: &OsdiDescriptor) -> Result<(), DescriptorProblem> {
         DescriptorProblem::Count
     } else if !listed(param_count(raw), raw.param_opvar.cast()) {
         DescriptorProblem::ParamOpvar
+    } else if null_names(raw) {
+        DescriptorProblem::ParamNames
+    } else if let Some(name) = missing {
+        DescriptorProblem::MissingOffset(name)
     } else if !fits {
         DescriptorProblem::InstanceSize
     } else {
@@ -536,7 +584,13 @@ impl Library {
     ///
     /// The library must declare a version supported by [`Version::V0_3`]
     /// (§2.1) and every descriptor it exports must be valid (§5.1); otherwise
-    /// nothing of it is handed out.
+    /// nothing of it is handed out. Validation checks null pointers and the
+    /// instance data offsets; it cannot check that the counts a library
+    /// declares match the length of its tables.
+    ///
+    /// This is a safe wrapper over `dlopen`, which runs the file's
+    /// initialisers before anything is checked: `path` must name a file the
+    /// caller trusts to run as code.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LoadError> {
         let path = path.as_ref();
         // SAFETY: loading a library runs whatever initialisation code it

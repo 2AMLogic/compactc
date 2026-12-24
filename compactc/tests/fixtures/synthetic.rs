@@ -29,8 +29,10 @@
 //! parameters, then the operating point variables, with `num_params` counting
 //! both kinds of parameter, which gives the table length of §5.1.15.
 //!
-//! Compiling with `--cfg malformed="nodes"`, `"size"` or `"eval"` breaks the
-//! descriptor in that one way, for the loader's rejection tests.
+//! Compiling with `--cfg malformed="nodes"`, `"size"`, `"offset"`, `"names"`
+//! or `"eval"` breaks the descriptor in that one way, for the loader's
+//! rejection tests. `--cfg unused="bound_step"` marks that offset unused, as a
+//! module without `$bound_step` does (§5.1.20).
 
 #[path = "../../src/osdi/abi.rs"]
 mod abi;
@@ -212,6 +214,18 @@ static PARAMS: Frozen<[OsdiParamOpvar; 6]> = Frozen([
     param(&ID_NAMES.0, c"current through the probe", c"A", param::KIND_OPVAR | REAL),
 ]);
 
+/// A parameter table whose entries have no names.
+static NAMELESS: Frozen<[OsdiParamOpvar; 6]> = Frozen(
+    [OsdiParamOpvar {
+        name: std::ptr::null(),
+        num_alias: 0,
+        description: std::ptr::null(),
+        units: std::ptr::null(),
+        flags: REAL,
+        len: 0,
+    }; 6],
+);
+
 static PROBE: Frozen<OsdiDescriptor> = Frozen(OsdiDescriptor {
     name: text(c"compactc_probe"),
     num_nodes: 3,
@@ -231,12 +245,24 @@ static PROBE: Frozen<OsdiDescriptor> = Frozen(OsdiDescriptor {
     num_params: 5,
     num_instance_params: 1,
     num_opvars: 1,
-    param_opvar: PARAMS.0.as_ptr(),
-    node_mapping_offset: offset_of!(Instance, node_mapping) as u32,
+    param_opvar: if cfg!(malformed = "names") {
+        NAMELESS.0.as_ptr()
+    } else {
+        PARAMS.0.as_ptr()
+    },
+    node_mapping_offset: if cfg!(malformed = "offset") {
+        NO_OFFSET
+    } else {
+        offset_of!(Instance, node_mapping) as u32
+    },
     jacobian_ptr_resist_offset: offset_of!(Instance, jacobian_ptr_resist) as u32,
     num_states: 0,
-    state_idx_off: offset_of!(Instance, bound_step) as u32,
-    bound_step_offset: offset_of!(Instance, bound_step) as u32,
+    state_idx_off: NO_OFFSET,
+    bound_step_offset: if cfg!(unused = "bound_step") {
+        NO_OFFSET
+    } else {
+        offset_of!(Instance, bound_step) as u32
+    },
     instance_size: if cfg!(malformed = "size") {
         8
     } else {

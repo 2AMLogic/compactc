@@ -438,11 +438,12 @@ fn the_fixture_loads_with_its_version_and_metadata() {
         raw.collapsed_offset,
         raw.node_mapping_offset,
         raw.jacobian_ptr_resist_offset,
-        raw.state_idx_off,
         raw.bound_step_offset,
     ] {
         assert!(offset < raw.instance_size);
     }
+    // No states, so nothing to index (§5.1.19).
+    assert_eq!(raw.state_idx_off, NO_OFFSET);
 
     let nodes: Vec<_> = descriptor.nodes().collect();
     assert_eq!(nodes.len(), 3);
@@ -889,6 +890,22 @@ fn a_library_without_the_exported_symbols_is_rejected() {
 }
 
 #[test]
+fn a_descriptor_that_leaves_optional_offsets_unused_loads() {
+    let scratch = Scratch::new("unused");
+    let library = common::compile(
+        scratch.path(),
+        "unused",
+        &fixture_source(),
+        &["unused=\"bound_step\""],
+    );
+    let library = Library::open(&library).unwrap();
+    let descriptor = library.descriptors().next().unwrap();
+    let raw = descriptor.raw();
+    assert_eq!(raw.bound_step_offset, NO_OFFSET);
+    assert_eq!((raw.num_states, raw.state_idx_off), (0, NO_OFFSET));
+}
+
+#[test]
 fn a_malformed_descriptor_is_rejected() {
     for (problem, expected, text) in [
         (
@@ -900,6 +917,16 @@ fn a_malformed_descriptor_is_rejected() {
             "size",
             DescriptorProblem::InstanceSize,
             "its instance data is too small for what the simulator and eval write into it",
+        ),
+        (
+            "offset",
+            DescriptorProblem::MissingOffset("node_mapping_offset"),
+            "its node_mapping_offset is unused (UINT32_MAX) although the device needs it",
+        ),
+        (
+            "names",
+            DescriptorProblem::ParamNames,
+            "a parameter or operating point variable has a null pointer for its names",
         ),
         (
             "eval",
