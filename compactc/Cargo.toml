@@ -1,6 +1,6 @@
 [package]
 name = "compactc"
-description = "From-scratch MIT Rust Verilog-A to OSDI and batched SIMD compact-model compiler. Placeholder release: no functionality yet."
+description = "From-scratch MIT Rust Verilog-A to OSDI and batched SIMD compact-model compiler. Early build: OSDI v0.3 ABI declarations and an in-process loader."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,9 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["verilog-a", "osdi", "spice", "compact-model", "eda"]
 categories = ["compilers", "science"]
+
+[dependencies]
+libloading = "0.8"
+
+[dev-dependencies]
+compactc-harness = { path = "../compactc-harness" }
