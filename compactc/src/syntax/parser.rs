@@ -14,8 +14,10 @@
 //! it can still read: it skips to the end of the declaration it is in, or
 //! past a declaration it cannot read at all, and reports each of them at
 //! most once. Nothing it reads makes it panic or loop: every step either
-//! consumes a token or ends a construct, and expressions nesting deeper
-//! than [`MAX_DEPTH`] are not followed.
+//! consumes a token or ends a construct. An expression is not followed when
+//! it nests deeper than [`MAX_DEPTH`] or holds more than [`MAX_OPERATORS`]
+//! binary operators, which together bound both the recursion of the parser
+//! and the height of the tree it builds.
 
 use crate::preproc::{BytePos, Diagnostic, Diagnostics, Kind, Span};
 
@@ -26,6 +28,12 @@ use super::token::{Keyword, Punct, Token, TokenKind};
 /// How deep expressions may nest before the parser stops following them.
 const MAX_DEPTH: u32 = 128;
 
+/// How many binary operators one expression may hold before the parser stops
+/// following it. A chain such as `a + b + c` is read without recursion but
+/// builds a tree as high as it is long, which recursion over the tree, its
+/// drop included, has to survive.
+const MAX_OPERATORS: u32 = 512;
+
 /// Parses `tokens`, which end with the end of the text, and records what is
 /// wrong in `diags`. Returns the declarations, as much of each as it could
 /// read.
@@ -35,6 +43,7 @@ pub(super) fn parse<'a>(tokens: &[Token<'a>], diags: &'a mut Diagnostics) -> Vec
         pos: 0,
         diags,
         depth: 0,
+        operators: 0,
         overflow: false,
     }
     .source_text()
@@ -147,6 +156,8 @@ struct Parser<'t> {
     pos: usize,
     diags: &'t mut Diagnostics,
     depth: u32,
+    /// The binary operators read in the current expression.
+    operators: u32,
     /// Set when an expression nests too deep, until the parser has left
     /// that expression: the errors of the levels it leaves are not reported.
     overflow: bool,
@@ -909,13 +920,20 @@ impl<'t> Parser<'t> {
     /// conditional operator, which associates right to left. `what` names
     /// the expression where it is missing.
     fn expr(&mut self, what: &str) -> Expr {
+        let start = self.pos;
+        self.operators = 0;
         let operand = self.unary(what);
         let expr = self.binary_rest(operand, 0);
-        if self.overflow {
-            self.overflow = false;
-            self.skip_unfollowed_expression();
+        if !self.overflow {
+            return expr;
         }
-        expr
+        self.overflow = false;
+        // Skip from where the expression starts, so that every bracket it
+        // opens is counted and a `,` inside one does not end it.
+        self.pos = start;
+        let span = self.span();
+        self.skip_unfollowed_expression();
+        Expr::missing(span)
     }
 
     /// Skips an expression the parser stopped following: past the
@@ -950,17 +968,20 @@ impl<'t> Parser<'t> {
     fn binary_rest(&mut self, operand: Expr, min: u8) -> Expr {
         let mut lhs = operand;
         while let TokenKind::Punct(punct) = self.kind() {
+            if self.overflow {
+                break;
+            }
             if punct == Punct::Question {
                 if min > 0 {
                     break;
                 }
                 self.bump();
-                let then = self.sub_expr(0);
+                let then = self.conditional_arm();
                 self.expect_punct(
                     Punct::Colon,
                     "`:` between the two alternatives of a conditional expression",
                 );
-                let otherwise = self.sub_expr(0);
+                let otherwise = self.conditional_arm();
                 let span = Span::new(lhs.span.lo, otherwise.span.hi);
                 lhs = Expr {
                     kind: ExprKind::Conditional {
@@ -978,6 +999,13 @@ impl<'t> Parser<'t> {
             if precedence < min {
                 break;
             }
+            if self.operators == MAX_OPERATORS {
+                self.give_up(format!(
+                    "the expression has more than {MAX_OPERATORS} binary operators, more than the parser follows"
+                ));
+                break;
+            }
+            self.operators += 1;
             self.bump();
             let rhs = self.sub_expr(precedence + 1);
             let span = Span::new(lhs.span.lo, rhs.span.hi);
@@ -993,6 +1021,14 @@ impl<'t> Parser<'t> {
         lhs
     }
 
+    /// One of the two alternatives of a conditional expression, which
+    /// nests a level: either may be a conditional in turn.
+    fn conditional_arm(&mut self) -> Expr {
+        let span = self.span();
+        self.nested(|parser| parser.sub_expr(0))
+            .unwrap_or_else(|| Expr::missing(span))
+    }
+
     fn unary(&mut self, what: &str) -> Expr {
         let TokenKind::Punct(punct) = self.kind() else {
             return self.primary(what);
@@ -1000,19 +1036,19 @@ impl<'t> Parser<'t> {
         let Some(op) = unary_operator(punct) else {
             return self.primary(what);
         };
-        if !self.enter() {
-            return Expr::missing(self.span());
-        }
-        let start = self.bump();
-        let operand = self.unary("an operand");
-        self.depth -= 1;
-        Expr {
-            kind: ExprKind::Unary {
-                op,
-                operand: Box::new(operand),
-            },
-            span: self.since(start.span),
-        }
+        let span = self.span();
+        self.nested(|parser| {
+            let start = parser.bump();
+            let operand = parser.unary("an operand");
+            Expr {
+                kind: ExprKind::Unary {
+                    op,
+                    operand: Box::new(operand),
+                },
+                span: parser.since(start.span),
+            }
+        })
+        .unwrap_or_else(|| Expr::missing(span))
     }
 
     fn primary(&mut self, what: &str) -> Expr {
@@ -1048,15 +1084,15 @@ impl<'t> Parser<'t> {
                 self.name_or_call(token)
             }
             TokenKind::Punct(Punct::LParen) => {
-                if !self.enter() {
-                    return Expr::missing(self.span());
-                }
-                let open = self.bump().span;
-                let mut inner = self.sub_expr(0);
-                self.depth -= 1;
-                self.expect_punct(Punct::RParen, "`)` to close the parenthesized expression");
-                inner.span = Span::new(open.lo, self.prev_end());
-                inner
+                let span = self.span();
+                self.nested(|parser| {
+                    let open = parser.bump().span;
+                    let mut inner = parser.sub_expr(0);
+                    parser.expect_punct(Punct::RParen, "`)` to close the parenthesized expression");
+                    inner.span = Span::new(open.lo, parser.prev_end());
+                    inner
+                })
+                .unwrap_or_else(|| Expr::missing(span))
             }
             _ => {
                 self.expected(what);
@@ -1078,43 +1114,51 @@ impl<'t> Parser<'t> {
                 kind: ExprKind::Ident(name),
             };
         }
-        if !self.enter() {
-            return Expr::missing(name.span);
-        }
-        self.bump();
-        let mut args = Vec::new();
-        if !self.at_punct(Punct::RParen) {
-            loop {
-                args.push(self.sub_expr(0));
-                if !self.eat_punct(Punct::Comma) {
-                    break;
+        let span = name.span;
+        self.nested(|parser| {
+            parser.bump();
+            let mut args = Vec::new();
+            if !parser.at_punct(Punct::RParen) {
+                loop {
+                    args.push(parser.sub_expr(0));
+                    if parser.overflow || !parser.eat_punct(Punct::Comma) {
+                        break;
+                    }
                 }
             }
-        }
-        self.depth -= 1;
-        self.expect_punct(Punct::RParen, "`,` or `)` after the arguments of the call");
-        let span = self.since(name.span);
-        Expr {
-            kind: ExprKind::Call { callee: name, args },
-            span,
-        }
+            parser.expect_punct(Punct::RParen, "`,` or `)` after the arguments of the call");
+            let span = parser.since(name.span);
+            Expr {
+                kind: ExprKind::Call { callee: name, args },
+                span,
+            }
+        })
+        .unwrap_or_else(|| Expr::missing(span))
     }
 
-    /// Counts a level of nesting. `false` when the expression nests deeper
-    /// than [`MAX_DEPTH`], from where the parser does not follow it.
-    fn enter(&mut self) -> bool {
+    /// Reads with `read` what stands one level of nesting down. `None`,
+    /// without reading, when that is deeper than [`MAX_DEPTH`]. This is the
+    /// only place the depth changes, so every level counted is given back.
+    fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.depth == MAX_DEPTH {
+            self.give_up(format!(
+                "the expression nests more than {MAX_DEPTH} levels deep, deeper than the parser follows"
+            ));
+            return None;
+        }
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        let read = read(self);
+        self.depth -= 1;
+        Some(read)
+    }
+
+    /// Stops following the current expression, and reports why, once.
+    fn give_up(&mut self, message: String) {
+        if !self.overflow {
             self.overflow = true;
             let span = self.span();
-            self.error(
-                Kind::NestingTooDeep,
-                span,
-                format!("the expression nests more than {MAX_DEPTH} levels deep, deeper than the parser follows"),
-            );
-            return false;
+            self.error(Kind::NestingTooDeep, span, message);
         }
-        true
     }
 
     fn token(&self) -> Token<'t> {
@@ -1198,9 +1242,7 @@ impl<'t> Parser<'t> {
         if self.eat_punct(punct) {
             return true;
         }
-        if !self.overflow {
-            self.expected(what);
-        }
+        self.expected(what);
         false
     }
 
@@ -1218,6 +1260,11 @@ impl<'t> Parser<'t> {
     }
 
     fn expected(&mut self, what: &str) {
+        // What follows an expression given up on is skipped, not read, so
+        // nothing missing from it is worth a report.
+        if self.overflow {
+            return;
+        }
         let token = self.token();
         self.error(
             Kind::UnexpectedToken,
@@ -2664,6 +2711,63 @@ mod tests {
         let parsed = parse(&shallow);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
         assert!(!parameters(&parsed.module())[0].default.is_missing());
+    }
+
+    #[test]
+    fn a_long_chain_of_conditionals_or_operators_is_reported_not_followed() {
+        let n = 100_000;
+        let texts = [
+            format!("{}1{}", "1?".repeat(n), ":1".repeat(n)),
+            format!("{}1", "1?1:".repeat(n)),
+            format!("1{}", "+1".repeat(n)),
+            format!("f(1{}, 3)", "+1".repeat(n)),
+            // Within the depth limit, yet with every precedence level at
+            // each depth.
+            format!(
+                "{}1{}",
+                "1||1&&1|1^1&1==1<1<<1+1*1**(".repeat(128),
+                ")".repeat(128)
+            ),
+        ];
+        for text in &texts {
+            let parsed = parse(&format!(
+                "module m;\n  parameter real r = {text}, s = 2;\nendmodule\n"
+            ));
+            assert_eq!(parsed.kinds(), [Kind::NestingTooDeep], "{}", &text[..20]);
+            let [Item::Module(module)] = &parsed.items[..] else {
+                panic!("one module")
+            };
+            let [r, s] = parameters(module)[..] else {
+                panic!("the declaration after the long one is read too")
+            };
+            assert!(r.default.is_missing(), "{}", &text[..20]);
+            assert_eq!((name(&s.name), shape(&s.default)), ("s", int(2)));
+        }
+
+        let longest = format!(
+            "module m;\n  parameter real r = 1{};\nendmodule\n",
+            "+1".repeat(512)
+        );
+        let parsed = parse(&longest);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
+        // Walking the highest tree the parser builds does not overflow.
+        assert!(!format!("{:?}", parsed.items.clone()).is_empty());
+    }
+
+    #[test]
+    fn an_expression_too_deep_does_not_change_how_the_next_ones_are_read() {
+        let deep = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        let text = format!(
+            "module m;\n{}  parameter real ok = (-f((1)));\nendmodule\n",
+            format!("  parameter real r = {deep};\n").repeat(130)
+        );
+        let parsed = parse(&text);
+        let [Item::Module(module)] = &parsed.items[..] else {
+            panic!("one module")
+        };
+        let params = parameters(module);
+        assert_eq!(params.len(), 131);
+        assert!(!holds_missing(&params[130].default));
     }
 
     #[test]

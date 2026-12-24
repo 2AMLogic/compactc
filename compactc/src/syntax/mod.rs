@@ -77,8 +77,9 @@
 //! [`Parsed::render`] writes names the file, line and column of each, with
 //! the chain of `include` directives that led there.
 //!
-//! Nothing in the text makes a lex or a parse panic or loop. Expressions
-//! nesting deeper than 128 levels are reported and left unread.
+//! Nothing in the text makes a lex or a parse panic or loop. An expression
+//! that nests deeper than 128 levels, or holds more than 512 binary
+//! operators, is reported and left unread.
 
 use crate::preproc::Preprocessed;
 

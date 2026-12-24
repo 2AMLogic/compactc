@@ -58,7 +58,8 @@ pub enum Kind {
     CompilerDirective,
     /// A token other than the one the grammar needs stands in the way.
     UnexpectedToken,
-    /// Expressions nest deeper than the parser follows.
+    /// An expression nests deeper, or chains more binary operators, than the
+    /// parser follows.
     NestingTooDeep,
 }
 
