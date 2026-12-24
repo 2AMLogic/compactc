@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #30**: feat: lex Verilog-A and parse its declarations
+- **Issue #6** (closed): Lex Verilog-A and parse nature, discipline, module and parameter declarations
 - **PR #28**: Add the OSDI v0.3 ABI declarations and an in-process loader
 - **PR #27**: feat: add the include stage of the front end with standard headers
 - **PR #26**: docs: back the harness README OSDI version claims with measurements
