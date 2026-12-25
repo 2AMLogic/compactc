@@ -1,19 +1,14 @@
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
-use std::process::id;
+use std::process::{id, Command};
 use std::time::{Duration, Instant};
 
 use compactc_harness::{Analysis, Compare, Deck, Error, Harness, Ngspice, RawFormat, Tolerance};
 
 fn harness() -> Option<Harness> {
-    match Harness::from_env() {
-        Ok(Some(harness)) => Some(harness),
-        Ok(None) => {
-            eprintln!("skipping: no ngspice binary found; set NGSPICE_BIN or put ngspice on PATH");
-            None
-        }
-        Err(err) => panic!("NGSPICE_BIN is unusable: {err}"),
-    }
+    let harness = Harness::for_test()?;
+    eprintln!("running with {}", harness.ngspice().path().display());
+    Some(harness)
 }
 
 fn rc_low_pass(source: &str, resistor: &str) -> Deck {
@@ -26,6 +21,26 @@ fn rc_low_pass(source: &str, resistor: &str) -> Deck {
 
 fn close(actual: f64, expected: f64, tolerance: f64) -> bool {
     (actual - expected).abs() <= tolerance
+}
+
+#[test]
+fn missing_ngspice_only_fails_when_required() {
+    // Run a real test in isolation without changing the other tests' environment.
+    let mut test = Command::new(std::env::current_exe().unwrap());
+    test.args(["--exact", "dc_ac_and_op_runs_parse", "--nocapture"])
+        .env_remove("NGSPICE_BIN")
+        .env_remove("COMPACTC_REQUIRE_NGSPICE")
+        .env("PATH", "");
+
+    let optional = test.output().unwrap();
+    let stderr = String::from_utf8_lossy(&optional.stderr);
+    assert!(optional.status.success(), "{stderr}");
+    assert!(stderr.contains("skipping: no ngspice"), "{stderr}");
+
+    let required = test.env("COMPACTC_REQUIRE_NGSPICE", "1").output().unwrap();
+    let stderr = String::from_utf8_lossy(&required.stderr);
+    assert!(!required.status.success(), "{stderr}");
+    assert!(stderr.contains("COMPACTC_REQUIRE_NGSPICE"), "{stderr}");
 }
 
 #[test]

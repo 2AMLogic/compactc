@@ -16,11 +16,9 @@ use crate::raw::RawData;
 /// ```
 /// use compactc_harness::Harness;
 ///
-/// match Harness::from_env() {
-///     Ok(Some(harness)) => { /* run decks */ let _ = harness; }
-///     Ok(None) => eprintln!("skipping: no ngspice binary found"),
-///     Err(err) => panic!("NGSPICE_BIN is unusable: {err}"),
-/// }
+/// let Some(harness) = Harness::for_test() else { return };
+/// // Run decks with the harness.
+/// # let _ = harness;
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Harness {
@@ -47,6 +45,28 @@ impl Harness {
     /// when there is none.
     pub fn from_env() -> Result<Option<Harness>, Error> {
         Ok(Ngspice::from_env()?.map(Self::new))
+    }
+
+    /// Finds ngspice for a test, printing a skip notice if it is absent.
+    ///
+    /// # Panics
+    ///
+    /// If `NGSPICE_BIN` is invalid or `COMPACTC_REQUIRE_NGSPICE` is set and
+    /// no binary is found.
+    pub fn for_test() -> Option<Self> {
+        match Self::from_env() {
+            Ok(Some(harness)) => Some(harness),
+            Ok(None) => {
+                let message = "no ngspice binary found. Set NGSPICE_BIN or put ngspice on PATH";
+                assert!(
+                    std::env::var_os("COMPACTC_REQUIRE_NGSPICE").is_none(),
+                    "COMPACTC_REQUIRE_NGSPICE is set but {message}"
+                );
+                eprintln!("skipping: {message}");
+                None
+            }
+            Err(err) => panic!("{err}"),
+        }
     }
 
     /// Kills a run that takes longer than `timeout`.
@@ -218,8 +238,7 @@ mod tests {
 
     #[test]
     fn an_external_osdi_resistor_can_be_loaded_and_instantiated() {
-        let Some(harness) = Harness::from_env().unwrap() else {
-            eprintln!("skipping: no ngspice binary found");
+        let Some(harness) = Harness::for_test() else {
             return;
         };
         let Some(compiler) = std::env::var_os("OPENVAF_BIN") else {
