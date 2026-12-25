@@ -280,11 +280,6 @@ fn the_setup_routines_initialise_the_model_and_the_instance() {
         "instance rs",
     );
     assert_eq!(device.collapsed(), [false]);
-    close(
-        device.bound_step().unwrap(),
-        f64::from(u32::MAX),
-        "unbounded step",
-    );
     assert_eq!(
         device.messages(),
         [
@@ -295,6 +290,21 @@ fn the_setup_routines_initialise_the_model_and_the_instance() {
             ),
         ]
     );
+}
+
+#[test]
+fn the_step_bound_belongs_to_the_evaluated_bias() {
+    let library = Library::open(fixture()).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (bias, expected) in [([1.0, 0.5], 1.5e-3), ([1.0, 1.0], 2e-3)] {
+        let point = device.evaluate(&bias).unwrap();
+        close(point.bound_step().unwrap(), expected, "step bound");
+        assert!(device
+            .check_jacobian(&bias, Tolerance::default())
+            .unwrap()
+            .passed());
+    }
 }
 
 #[test]
@@ -385,7 +395,14 @@ fn eval_residuals_jacobian_and_operating_point_match_the_closed_forms() {
 
 #[test]
 fn the_spice_rhs_loads_add_jacobian_times_solution_minus_residual() {
-    let library = Library::open(fixture()).unwrap();
+    let scratch = Scratch::new("rhs-flags");
+    let path = common::compile(
+        scratch.path(),
+        "rhs_flags",
+        &fixture_source(),
+        &["rhs_flags"],
+    );
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     const VOLTAGES: [f64; 3] = [0.9, -0.1, 0.6];
     let mut device = Device::setup(
@@ -587,7 +604,7 @@ fn a_descriptor_that_leaves_optional_offsets_unused_loads() {
     let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
     let mut point = device.evaluate(&[0.5, 0.0]).unwrap();
     close(point.residuals().unwrap()[P].resistive, 5e-4, "current");
-    assert_eq!(device.bound_step(), None);
+    assert_eq!(point.bound_step(), None);
 }
 
 #[test]
@@ -717,19 +734,86 @@ fn finite_differences_cover_both_parts_including_unlisted_pairs() {
         .unwrap();
         let n = if rs == 0.0 { 2 } else { 3 };
         assert_eq!(device.unknowns().len(), n);
-        for bias in [
-            [1.1, 0.2, 0.7],
-            [-0.6, 0.2, -0.7],
-            [0.0; 3],
-            [12.0, -3.0, 8.0],
+        for (bias, absolute) in [
+            ([1.1, 0.2, 0.7], Tolerance::default().absolute),
+            ([-0.6, 0.2, -0.7], Tolerance::default().absolute),
+            ([0.0; 3], Tolerance::default().absolute),
+            // On the high-current branch the default absolute tolerance
+            // is below the resolution of a perturbation of a zero stamp.
+            ([12.0, -3.0, 8.0], 1e-13),
         ] {
-            let report = device
-                .check_jacobian(&bias[..n], Default::default())
-                .unwrap();
+            let tolerance = Tolerance {
+                absolute,
+                ..Tolerance::default()
+            };
+            let report = device.check_jacobian(&bias[..n], tolerance).unwrap();
             assert!(report.passed(), "{report:?}");
             assert_eq!(report.checked, 2 * n * n);
         }
+        if rs != 0.0 {
+            let report = device
+                .check_jacobian(&[12.0, -3.0, 8.0], Tolerance::default())
+                .unwrap();
+            assert!(
+                report.details.iter().any(|detail| detail.row == "n"
+                    && detail.column == "p"
+                    && detail.part == Part::Resistive
+                    && detail.finding == Finding::Inconclusive),
+                "{report:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn current_and_charge_can_share_an_output_slot() {
+    let scratch = Scratch::new("shared-output");
+    let path = common::compile(
+        scratch.path(),
+        "shared_output",
+        &fixture_source(),
+        &["shared_output"],
+    );
+    let library = Library::open(path).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let node = descriptor.nodes().nth(N).unwrap().raw();
+    assert_eq!(node.resist_residual_off, node.react_residual_off);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let bias = [1.0, 0.0];
+    let point = device.evaluate(&bias).unwrap();
+    let stored = point.stored_residuals();
+    close(stored[N].resistive, -1e-3, "stored current");
+    close(stored[N].reactive, -1e-3, "stored charge");
+    let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+    assert!(report.passed(), "{report:?}");
+}
+
+#[test]
+fn rounded_samples_cannot_clear_a_missing_stamp() {
+    let (_scratch, path) = malformed("rounded_derivative");
+    let library = Library::open(path).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[("rs", 500.0)]).unwrap();
+    let report = device
+        .check_jacobian(&[0.0; 3], Tolerance::default())
+        .unwrap();
+    assert!(!report.passed(), "{report:?}");
+    assert!(
+        report.details.iter().any(|detail| detail.row == "p"
+            && detail.column == "n"
+            && detail.part == Part::Resistive
+            && matches!(
+                detail.finding,
+                Finding::Inconclusive | Finding::MissingEntry
+            )),
+        "{report:?}"
+    );
+    let looser = Tolerance {
+        absolute: 1e-10,
+        ..Tolerance::default()
+    };
+    let report = device.check_jacobian(&[0.0; 3], looser).unwrap();
+    assert!(report.passed(), "{report:?}");
 }
 
 #[test]
@@ -842,6 +926,7 @@ fn unsafe_layouts_and_unavailable_loads_return_errors() {
         "no_react_ptr",
         "misaligned",
         "overlap",
+        "output_overlaps_pointer",
         "jac_node",
         "collapse_node",
         "states",

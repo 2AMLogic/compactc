@@ -20,9 +20,12 @@ by name or alias.
 Pass one voltage per `Device::unknowns()` entry to `evaluate`. A collapsed
 group shares one voltage and the global reference is fixed at zero.
 `Evaluation::residuals` and `Evaluation::jacobian` use that same order.
+`Evaluation::bound_step` reads the step bound for that bias, when present.
 `Device::check_jacobian` compares every pair, including absent entries,
-against finite differences at two step sizes. An inconclusive result,
-including a disagreement between one-sided slopes, fails the check.
+against finite differences at two step sizes. It retries at a larger scale
+when residual rounding obscures the tolerance. An inconclusive result,
+including unresolved rounding or disagreement between one-sided slopes,
+fails the check.
 
 The tests compile a synthetic device, `tests/fixtures/synthetic.rs`, from these
 same declarations with `rustc` and a C linker, evaluate it in-process

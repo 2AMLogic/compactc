@@ -34,6 +34,8 @@
 //! and a kink in the residual. `--cfg ground` also grounds the internal node.
 //! `--cfg unused="bound_step"` marks that offset unused, as a module
 //! without `$bound_step` does (§5.1.20).
+//! `--cfg shared_output` shares a current and charge slot.
+//! `--cfg rhs_flags` makes the SPICE loads depend on the eval flags.
 
 #[path = "../../src/osdi/abi.rs"]
 mod abi;
@@ -110,6 +112,7 @@ struct Instance {
     rs: f64,
     rs_given: bool,
     collapsed: [bool; 2],
+    eval_flags: u32,
     resist_residual: [f64; 3],
     react_residual: [f64; 3],
     jacobian_resist: [f64; ENTRIES],
@@ -179,11 +182,21 @@ const RESIDUAL: usize = offset_of!(Instance, resist_residual);
 const CHARGE: usize = offset_of!(Instance, react_residual);
 
 static NODES: Frozen<[OsdiNode; 3]> = Frozen([
-    node(c"p", if cfg!(malformed = "residual") { size_of::<Instance>() } else { RESIDUAL }, None),
+    node(
+        c"p",
+        if cfg!(malformed = "residual") {
+            size_of::<Instance>()
+        } else if cfg!(malformed = "output_overlaps_pointer") {
+            offset_of!(Instance, react_ptr) + MM * size_of::<*mut f64>()
+        } else {
+            RESIDUAL
+        },
+        None,
+    ),
     node(
         c"n",
         RESIDUAL + size_of::<f64>(),
-        Some(CHARGE + size_of::<f64>()),
+        Some(if cfg!(shared_output) { RESIDUAL } else { CHARGE } + size_of::<f64>()),
     ),
     node(
         c"mid",
@@ -429,7 +442,6 @@ unsafe extern "C" fn setup_instance(
         }
         inst.collapsed[0] = inst.rs == 0.0;
         inst.collapsed[1] = cfg!(ground);
-        inst.bound_step = u32::MAX as f64;
         (*res).flags = 0;
         (*res).num_errors = 0;
         (*res).errors = std::ptr::null_mut();
@@ -456,6 +468,7 @@ unsafe extern "C" fn eval(
         let info = &*info;
         let solution = |node: usize| *info.prev_solve.add(inst.node_mapping[node] as usize);
         let (vp, vn, vm) = (solution(0), solution(1), solution(2));
+        inst.bound_step = 1e-3 * (1.0 + vn.abs());
         let (series, series_slope) = if inst.collapsed[0] || inst.rs <= 0.0 {
             (0.0, 0.0)
         } else {
@@ -466,6 +479,11 @@ unsafe extern "C" fn eval(
         let slope = model.gm + 3.0 * model.beta * v * v;
         let charge = model.c * v + model.cj * v * v;
         let capacitance = model.c + 2.0 * model.cj * v;
+        let (charge, capacitance) = if cfg!(shared_output) {
+            (current, slope)
+        } else {
+            (charge, capacitance)
+        };
         inst.resist_residual = [series, -current, current - series];
         inst.react_residual = [0.0, -charge, charge];
         inst.jacobian_resist = [
@@ -484,6 +502,12 @@ unsafe extern "C" fn eval(
         if cfg!(malformed = "kink") {
             inst.resist_residual[0] += vp.abs();
         }
+        if cfg!(malformed = "rounded_derivative") {
+            let extra = 1.0 + 1e-12 * vn;
+            inst.resist_residual[0] += extra;
+            inst.resist_residual[2] -= extra;
+        }
+        inst.eval_flags = info.flags;
         inst.id = current;
     }
     0
@@ -550,13 +574,18 @@ unsafe fn add_spice_rhs(
     inst: *mut c_void,
     dst: *mut f64,
     prev_solve: *const f64,
-    alpha: f64,
+    alpha: Option<f64>,
 ) {
     // SAFETY: the load functions receive this descriptor's instance data, the
     // simulator's right-hand side and its previous solution.
     unsafe {
         let inst = &*inst.cast::<Instance>();
-        let jacobian = dense_jacobian(inst, alpha);
+        let required = abi::calc::RESIST_LIM_RHS
+            | if alpha.is_some() { abi::calc::REACT_LIM_RHS } else { 0 };
+        if cfg!(rhs_flags) && inst.eval_flags & (required | abi::calc::ENABLE_LIM) != required {
+            return;
+        }
+        let jacobian = dense_jacobian(inst, alpha.unwrap_or(0.0));
         for row in 0..3 {
             let mut value = 0.0;
             for column in 0..3 {
@@ -574,7 +603,7 @@ unsafe extern "C" fn load_spice_rhs_dc(
     prev_solve: *const f64,
 ) {
     // SAFETY: as for `add_spice_rhs`.
-    unsafe { add_spice_rhs(inst, dst, prev_solve, 0.0) }
+    unsafe { add_spice_rhs(inst, dst, prev_solve, None) }
 }
 
 unsafe extern "C" fn load_spice_rhs_tran(
@@ -585,7 +614,7 @@ unsafe extern "C" fn load_spice_rhs_tran(
     alpha: f64,
 ) {
     // SAFETY: as for `add_spice_rhs`.
-    unsafe { add_spice_rhs(inst, dst, prev_solve, alpha) }
+    unsafe { add_spice_rhs(inst, dst, prev_solve, Some(alpha)) }
 }
 
 const REACTIVE: [usize; 4] = [MM, MN, NM, NN];

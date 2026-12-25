@@ -197,35 +197,44 @@ fn setup_result(stage: &'static str, result: OsdiInitInfo) -> Result<(), EvalErr
 // Supplement loader validation before any callbacks run. In particular no
 // simulator-written pointer may overlap a mapping index or an eval output.
 fn validate(descriptor: Descriptor<'_>) -> Result<(), EvalError> {
+    #[derive(Clone, Copy)]
+    enum Storage {
+        Exclusive(Layout),
+        OutputDouble,
+    }
+
     let raw = descriptor.raw();
     if raw.num_states != 0 {
         return Err(EvalError::States(raw.num_states));
     }
     let mut regions = Vec::new();
-    let mut field = |name, offset: u32, count: u32, layout: Layout| {
+    let mut field = |name, offset: u32, count: u32, storage: Storage| {
         if count == 0 {
             return Ok(());
         }
+        let (layout, shared) = match storage {
+            Storage::Exclusive(layout) => (layout, false),
+            Storage::OutputDouble => (Layout::new::<f64>(), true),
+        };
         let end = u64::from(offset) + u64::from(count) * layout.size() as u64;
         if !(offset as usize).is_multiple_of(layout.align()) || end > u64::from(raw.instance_size) {
             return Err(EvalError::InvalidOffset(name, offset));
         }
-        regions.push((offset, end as u32, name));
+        regions.push((offset, end as u32, name, shared));
         Ok(())
     };
-    let pointer = Layout::new::<*mut f64>();
-    let double = Layout::new::<f64>();
+    let pointer = Storage::Exclusive(Layout::new::<*mut f64>());
     field(
         "node_mapping_offset",
         raw.node_mapping_offset,
         raw.num_nodes,
-        Layout::new::<u32>(),
+        Storage::Exclusive(Layout::new::<u32>()),
     )?;
     field(
         "collapsed_offset",
         raw.collapsed_offset,
         raw.num_collapsible,
-        Layout::new::<u8>(),
+        Storage::Exclusive(Layout::new::<u8>()),
     )?;
     field(
         "jacobian_ptr_resist_offset",
@@ -234,7 +243,12 @@ fn validate(descriptor: Descriptor<'_>) -> Result<(), EvalError> {
         pointer,
     )?;
     if raw.bound_step_offset != NO_OFFSET {
-        field("bound_step_offset", raw.bound_step_offset, 1, double)?;
+        field(
+            "bound_step_offset",
+            raw.bound_step_offset,
+            1,
+            Storage::OutputDouble,
+        )?;
     }
     for node in descriptor.nodes() {
         let node = node.raw();
@@ -245,7 +259,7 @@ fn validate(descriptor: Descriptor<'_>) -> Result<(), EvalError> {
             ("react_limit_rhs_off", node.react_limit_rhs_off),
         ] {
             if offset != NO_OFFSET {
-                field(name, offset, 1, double)?;
+                field(name, offset, 1, Storage::OutputDouble)?;
             }
         }
     }
@@ -270,6 +284,13 @@ fn validate(descriptor: Descriptor<'_>) -> Result<(), EvalError> {
         }
     }
     regions.sort_unstable();
+    // A library may store identical eval outputs in the same double slot.
+    // Coalesce exact output aliases before checking all remaining overlaps.
+    regions.dedup_by(
+        |(a_start, a_end, _, a_shared), (b_start, b_end, _, b_shared)| {
+            *a_shared && *b_shared && a_start == b_start && a_end == b_end
+        },
+    );
     for pair in regions.windows(2) {
         if pair[0].1 > pair[1].0 {
             return Err(EvalError::InvalidOffset(pair[1].2, pair[1].0));
@@ -432,12 +453,6 @@ impl<'lib> Device<'lib> {
             .filter(|&i| i < self.unknowns.len())
     }
 
-    /// Step bound in seconds (§5.1.20), absent for devices without $bound_step.
-    pub fn bound_step(&self) -> Option<f64> {
-        let offset = self.descriptor.raw().bound_step_offset;
-        (offset != NO_OFFSET).then(|| self.read_double(offset))
-    }
-
     fn read_double(&self, offset: u32) -> f64 {
         // SAFETY: validate checked these aligned double fields (§5.1.20,
         // §§5.4.4–5.4.5) within the zero-initialized instance.
@@ -528,6 +543,9 @@ impl<'lib> Device<'lib> {
                 | calc::REACT_RESIDUAL
                 | calc::RESIST_JACOBIAN
                 | calc::REACT_JACOBIAN
+                // The SPICE RHS loads need these even when limiting is disabled.
+                | calc::RESIST_LIM_RHS
+                | calc::REACT_LIM_RHS
                 | calc::OP
                 | calc::ANALYSIS_DC
                 | calc::ANALYSIS_STATIC,
@@ -550,6 +568,13 @@ impl<'lib> Device<'lib> {
 }
 
 impl Evaluation<'_, '_> {
+    /// Step bound in seconds at this bias (§5.1.20), absent for devices
+    /// without `$bound_step`.
+    pub fn bound_step(&self) -> Option<f64> {
+        let offset = self.device.descriptor.raw().bound_step_offset;
+        (offset != NO_OFFSET).then(|| self.device.read_double(offset))
+    }
+
     /// Read a scalar operating point variable calculated by this eval.
     pub fn opvar(&mut self, name: &str) -> Result<f64, EvalError> {
         self.device.access(name, param::KIND_OPVAR, None)
@@ -630,8 +655,9 @@ impl Evaluation<'_, '_> {
         let raw = self.device.descriptor.raw();
         let inst = self.device.instance_ptr();
         let model = self.device.model_ptr();
-        // SAFETY: §§3.10–3.11 receive the evaluated buffers, the matching
-        // solution and an initialized destination with all mapped slots.
+        // SAFETY: §§3.10–3.11 receive the evaluated buffers (including
+        // both limit RHS terms), the matching solution and an initialized
+        // destination with all mapped slots.
         unsafe {
             match alpha {
                 None => raw
