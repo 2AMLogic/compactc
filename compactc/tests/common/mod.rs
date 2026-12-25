@@ -1,6 +1,7 @@
-//! Shared by the OSDI tests: compiles the fixture with `rustc` and keeps the
-//! scratch files of a test in one place. Each test binary compiles this module
-//! on its own and uses the part it needs.
+//! Shared by the integration tests of the `compactc` crate: keeps the scratch
+//! files of a test in one place, compiles the OSDI fixture with `rustc`, and
+//! holds the helpers more than one test binary needs. Each test binary
+//! compiles this module on its own and uses the part it needs.
 
 #![allow(dead_code)]
 
@@ -22,7 +23,7 @@ impl Scratch {
         let temp = std::env::temp_dir();
         for _ in 0..64 {
             let path = temp.join(format!(
-                "compactc-osdi-{tag}-{}-{}",
+                "compactc-{tag}-{}-{}",
                 std::process::id(),
                 SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
@@ -38,6 +39,16 @@ impl Scratch {
     /// The directory.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Writes `text` to the file `name` under the directory, creating the
+    /// directories it needs, and returns the file's path.
+    pub fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.path.join(name);
+        std::fs::create_dir_all(path.parent().expect("a parent directory"))
+            .expect("create a directory");
+        std::fs::write(&path, text).expect("write a file");
+        path
     }
 }
 
@@ -94,10 +105,19 @@ pub fn compile(dir: &Path, name: &str, source: &Path, cfgs: &[&str]) -> PathBuf 
     library
 }
 
-/// Writes `source` into `dir` as `name.rs`, with the ABI declarations of
-/// [`abi_source`] available as module `abi`, and returns its path.
-pub fn write_source(dir: &Path, name: &str, source: &str) -> PathBuf {
-    let path = dir.join(format!("{name}.rs"));
-    std::fs::write(&path, source).unwrap_or_else(|err| panic!("cannot write the source: {err}"));
-    path
+/// The path as text, to compare with the names a source map gives its files.
+pub fn shown(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// A small deterministic generator, so that a test is repeatable.
+pub struct Sequence(pub u64);
+
+impl Sequence {
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
 }

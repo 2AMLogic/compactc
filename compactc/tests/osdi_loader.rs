@@ -91,9 +91,8 @@ fn malformed(problem: &str) -> (Scratch, PathBuf) {
 
 /// Builds a library that exports nothing but an OSDI version.
 fn version_only(scratch: &Scratch, name: &str, major: u32, minor: u32) -> PathBuf {
-    let source = common::write_source(
-        scratch.path(),
-        name,
+    let source = scratch.write(
+        &format!("{name}.rs"),
         &format!(
             "#[no_mangle] pub static OSDI_VERSION_MAJOR: u32 = {major};\n\
              #[no_mangle] pub static OSDI_VERSION_MINOR: u32 = {minor};\n"
@@ -859,11 +858,7 @@ fn an_unsupported_version_is_rejected_before_anything_else_is_read() {
 #[test]
 fn a_library_without_the_exported_symbols_is_rejected() {
     let scratch = Scratch::new("no-symbols");
-    let source = common::write_source(
-        scratch.path(),
-        "plain",
-        "#[no_mangle] pub static UNRELATED: u32 = 1;\n",
-    );
+    let source = scratch.write("plain.rs", "#[no_mangle] pub static UNRELATED: u32 = 1;\n");
     let library = common::compile(scratch.path(), "plain", &source, &[]);
     let err = Library::open(&library).unwrap_err();
     assert!(matches!(
