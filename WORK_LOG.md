@@ -10,6 +10,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #38**: test: share one scratch-directory helper across the compactc tests
+- **PR #35**: docs: correct ROADMAP.md status to match main and the tracker
+- **Issue #37** (closed): Consolidate the duplicated scratch-directory and generator helpers in the compactc tests
+- **Issue #34** (closed): Correct ROADMAP.md, which still says that no compiler code, licence gate or harness is on main
+
 ### 2026-12-24
 
 - **PR #30**: feat: lex Verilog-A and parse its declarations
