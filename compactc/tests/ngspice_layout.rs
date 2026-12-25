@@ -4,7 +4,7 @@
 //! and a transient analysis. The in-process loader cannot catch a layout it
 //! and the fixture share by construction; a simulator can.
 //!
-//! Without an ngspice binary the test skips with a notice.
+//! Without ngspice the test skips unless `COMPACTC_REQUIRE_NGSPICE` is set.
 
 mod common;
 
@@ -32,17 +32,6 @@ fn fixture() -> &'static PathBuf {
         .1
 }
 
-fn harness() -> Option<Harness> {
-    match Harness::from_env() {
-        Ok(Some(harness)) => Some(harness),
-        Ok(None) => {
-            eprintln!("skipping: no ngspice binary found; set NGSPICE_BIN or put ngspice on PATH");
-            None
-        }
-        Err(err) => panic!("NGSPICE_BIN is unusable: {err}"),
-    }
-}
-
 fn close(actual: f64, expected: f64, tolerance: f64, what: &str) {
     assert!(
         (actual - expected).abs() <= tolerance,
@@ -52,7 +41,9 @@ fn close(actual: f64, expected: f64, tolerance: f64, what: &str) {
 
 #[test]
 fn ngspice_loads_the_fixture_and_simulates_its_known_values() {
-    let Some(harness) = harness() else { return };
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
     let version = Command::new(harness.ngspice().path())
         .arg("-v")
         .output()

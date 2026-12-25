@@ -51,7 +51,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
-      - run: cargo test --workspace
+      - name: Install ngspice
+        run: |
+          sudo apt-get update --error-on=any
+          sudo apt-get install -y --no-install-recommends ngspice
+          dpkg-query -W ngspice
+          /usr/bin/ngspice -v
+      - run: cargo test --workspace -- --show-output
+        env:
+          NGSPICE_BIN: /usr/bin/ngspice
+          COMPACTC_REQUIRE_NGSPICE: "1"
 
   licence:
     name: licence
