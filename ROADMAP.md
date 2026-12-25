@@ -12,7 +12,7 @@ dependency, and toward a structure-of-arrays multi-instance kernel backend for
 cases with known exact answers and differentially against ngspice and OpenVAF
 run strictly as external black-box binaries, sharing no oracle source code.
 
-Status as of 2026-12-21, `main` @ `1062d1b`. This file orders the work. It is
+Status as of 2026-12-25, `main` @ `4947af9`. This file orders the work. It is
 not the plan of record and not the backlog: the plan is
 [`README.md` §The plan](README.md#the-plan), the licence boundary is
 [`CONTRIBUTING.md`](CONTRIBUTING.md), the working rules are
@@ -21,65 +21,109 @@ below. `WORK_PLAN.md` is a generated snapshot of tracker labels, not direction.
 
 ## Where it stands
 
-Seed skeleton only, as the README says.
+Plan item 1 is on `main`, and so are the first two stages of the front end
+of plan item 2. `compactc` does not compile a model yet.
 
-- **On `main`:** the five-item plan ([`README.md`](README.md)), the clean-room
-  licence rule and the spec route for copyleft sources
-  ([`CONTRIBUTING.md`](CONTRIBUTING.md)), the specification header format
-  ([`docs/specs/README.md`](docs/specs/README.md)), a one-crate Cargo
-  workspace whose only code is a placeholder test
-  ([`compactc/src/lib.rs`](compactc/src/lib.rs)), and CI running fmt, strict
-  clippy and tests on Linux x86_64 and Linux arm64
-  ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-- **Not on `main`:** any compiler code. There is no preprocessor, lexer,
-  parser, type-checker, differentiator, OSDI backend or SIMD backend, no
-  licence gate in CI, no differential harness, no specification under
-  `docs/specs/`, and no macOS runner in CI.
-- **No measurements exist.** Nothing in this repository may yet claim a speed
-  or an accuracy figure ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance
-  claims").
+- **On `main`:**
+  - The five-item plan ([`README.md`](README.md)), the clean-room licence
+    rule and the spec route for copyleft sources
+    ([`CONTRIBUTING.md`](CONTRIBUTING.md)), and the specification header
+    format ([`docs/specs/README.md`](docs/specs/README.md)).
+  - **The licence gate**, plan item 1 (**#1**, closed by PR #16): the
+    `cargo-deny` allow list ([`deny.toml`](deny.toml)), and the copyleft
+    notice scan and the spec-route PR isolation
+    ([`scripts/licence-gate.sh`](scripts/licence-gate.sh)).
+  - **The black-box differential harness**, plan item 1 (**#1**): the
+    `compactc-harness` crate, which runs an external ngspice and compares
+    the plots it writes
+    ([`compactc-harness/src/lib.rs`](compactc-harness/src/lib.rs)).
+  - **Source mapping, `include` resolution and the clean-room standard
+    headers**, plan item 2 (**#4**, closed by PR #27): the `include` stage
+    of the preprocessor
+    ([`compactc/src/preproc.rs`](compactc/src/preproc.rs)), with
+    `disciplines.vams` and `constants.vams` bundled
+    ([`compactc/include/disciplines.vams`](compactc/include/disciplines.vams)).
+  - **The lexer and the declaration parser**, plan item 2 (**#6**, closed
+    by PR #30): tokens, then natures, disciplines and modules as far as
+    their declarations
+    ([`compactc/src/syntax/mod.rs`](compactc/src/syntax/mod.rs)).
+  - **The OSDI v0.3 ABI declarations and an in-process loader** (**#12**,
+    closed by PR #28)
+    ([`compactc/src/osdi/mod.rs`](compactc/src/osdi/mod.rs)).
+  - A two-crate Cargo workspace, `compactc` and `compactc-harness`
+    ([`Cargo.toml`](Cargo.toml)), and CI running fmt, strict clippy and
+    tests on Linux x86_64 and Linux arm64, and the licence gate on Linux
+    x86_64 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- **Not on `main`:**
+  - Macro expansion and conditional directives (**#5**).
+  - The analog behavior of a module: analog statements, branch
+    contributions and expressions (**#8**), and resolution and
+    type-checking (**#9**).
+  - Differentiation (**#10**, **#11**) and code generation: no native OSDI
+    backend (**#13**) and no SIMD backend. No model is compiled by
+    `compactc`. The OSDI tests load a synthetic fixture that `rustc`
+    compiles ([`compactc/README.md`](compactc/README.md)), and the harness
+    test that needs a compiled model takes it from an external OpenVAF.
+  - An evaluator for a loaded device in the crate. The one that exists is
+    private to a test
+    ([`compactc/tests/osdi_loader.rs`](compactc/tests/osdi_loader.rs))
+    (**#33**).
+  - ngspice in CI: no job installs it, so every test that needs it skips
+    (**#32**).
+  - A macOS runner in CI (**#14**), and any specification under
+    `docs/specs/` other than its [`README.md`](docs/specs/README.md).
+- **No speed or accuracy figure exists for `compactc`.** The measurements on
+  `main` are of external programs run as black boxes:
+  [`compactc-harness/README.md`](compactc-harness/README.md) records which
+  ngspice build loads an OSDI v0.4 library and what a transient plot file
+  holds, and
+  [`compactc/tests/fixtures/synthetic.rs`](compactc/tests/fixtures/synthetic.rs)
+  records the residual sign conventions and the parameter table order that
+  ngspice 42 and 47 accept. A speed or accuracy claim still has to cite the
+  benchmark, hardware, reference version and reproducing command
+  ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
 ## Now
 
-Plan item 1: the licence gate and the black-box differential harness.
+Nothing is held, and three open issues have no blocker that is still open.
 
-- **#1** (`loom:important`, the only prioritised issue): `cargo-deny`, the
-  copyleft notice scan, spec-route PR isolation, and a `compactc-harness`
-  crate that drives an external ngspice. Implemented by PR **#16**, which is
-  approved and not yet merged; see
-  [Blocked and waiting](#blocked-and-waiting). Every other open issue depends
-  on it, directly or through a chain.
+- **#5** (`loom:important`, the only `loom:issue`): macros and nested
+  conditional directives, which the preprocessor does not interpret yet.
+  Unblocked since #4 closed. See
+  [Blocked and waiting](#blocked-and-waiting) for what waits on it.
+- **#32** (`loom:building`): run the ngspice differential tests in CI, where
+  each one skips today. Unblocked. It gives the harness tests and the OSDI
+  layout check their first run in CI.
+- **#33** (`loom:triage`): an in-process evaluator for a loaded OSDI device,
+  and a check of each Jacobian entry against a finite difference of the
+  residual. Unblocked since #12 closed. Its body names #13 and #14 as the
+  users of that check.
 
 ## Next
 
-Each of these is filed and parked behind the issue named. They are listed in
-dependency order, which is the order to build them.
+Each of these is filed and parked behind an issue that is still open. They
+are listed in dependency order, which is the order to build them. A blocker
+that has closed is not named.
 
-Plan item 2, the Verilog-AMS analog front end (parent **#2**):
+Plan item 2, the Verilog-AMS analog front end. Parent **#2** waits on #5, #8
+and #9:
 
-1. **#4** source mapping, `` `include `` resolution and clean-room standard
-   headers. Waits on #1.
-2. **#5** macros and nested conditional directives. Waits on #4.
-3. **#6** lexer and declaration parsing (natures, disciplines, modules,
-   parameters). Waits on #4.
-4. **#8** analog statements, branch contributions and expressions. Waits on
-   #5 and #6.
-5. **#9** resolution and type-checking into a typed HIR with branch
+1. **#8** analog statements, branch contributions and expressions. Waits on
+   #5.
+2. **#9** resolution and type-checking into a typed HIR with branch
    orientation. Waits on #8.
 
 Plan items 3 and 4, scoped to two-terminal resistor, capacitor and diode
-models on OSDI v0.3 (parent **#3**):
+models on OSDI v0.3. Parent **#3** waits on #10, #11, #13 and #14:
 
-6. **#10** lower contributions to static and dynamic expression DAGs with
+3. **#10** lower contributions to static and dynamic expression DAGs with
    common-subexpression elimination. Waits on #9.
-7. **#11** differentiate the DAGs and extract sparse Jacobian stamps. Waits
+4. **#11** differentiate the DAGs and extract sparse Jacobian stamps. Waits
    on #10.
-8. **#12** OSDI v0.3 ABI declarations, descriptor exports and an in-process
-   loader. Waits only on #1, so it can proceed alongside the front end.
-9. **#13** compile resistor, capacitor and diode models to native OSDI
-   libraries. Waits on #11 and #12.
-10. **#14** native OSDI portability and ngspice DC, AC and transient parity,
-    including a macOS arm64 CI job. Waits on #1 and #13.
+5. **#13** compile resistor, capacitor and diode models to native OSDI
+   libraries. Waits on #11.
+6. **#14** native OSDI portability and ngspice DC, AC and transient parity,
+   including a macOS arm64 CI job. Waits on #13.
 
 ## Later
 
@@ -102,12 +146,11 @@ cite the plan item it advances.
 
 ## Blocked and waiting
 
-- **PR #16 (closes #1)** is approved and held by the merge-risk check for
-  touching a `Cargo.toml` (digest in #15). It needs a human merge decision.
-  This one hold gates the whole backlog: #4 and #12 wait on #1 directly and
-  everything else waits on them.
-- **#17** corrects an OSDI version claim in `compactc-harness/README.md`, a
-  file that exists only in PR #16. It waits on #16 merging.
+- **Nothing is held.** PR #16 merged on 2026-12-24, and the #15 digest,
+  last updated 2026-12-23, lists no held pull request.
+- **#5 holds the chain in Next.** #8 waits on it alone, and #9, #10, #11,
+  #13 and #14 wait on #8 through one another. The other blockers these
+  issues were parked on have closed: #1, #4, #6 and #12.
 - **#15** is an auto-maintained digest of held pull requests, not a work item.
 
 ## Not planned
@@ -131,9 +174,11 @@ Ruled out by the repository's own rules:
 ## Open direction questions
 
 1. Is OSDI v0.4 still a target? Plan item 4 in `README.md` says "v0.3/v0.4",
-   every filed issue (#3, #12, #13, #14) targets v0.3 only, and #17 reports
-   that the ngspice builds it measured reject a v0.4 library. If v0.4 stays,
-   which external binary is its oracle?
+   every filed issue (#3, #12, #13, #14) targets v0.3 only, and
+   [`compactc-harness/README.md`](compactc-harness/README.md) records that
+   the ngspice 47 build loads a v0.4 library compiled by OpenVAF-Reloaded
+   while the ngspice 42 build refuses it. If v0.4 stays, which external
+   binary is its oracle?
 2. In what order do the CMC models follow resistor, capacitor and diode?
    Plan item 4 lists EKV, PSP 103 and BSIM-CMG 107/111 without ordering them,
    and `README.md` §Why build this also names VBIC, HICUM and MEXTRAM, which
