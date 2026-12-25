@@ -5,53 +5,12 @@
 //! The directives inside the bundled headers are not interpreted until macros
 //! and conditionals are processed, so their content is asserted textually.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use common::{shown, Scratch, Sequence};
 use compactc::preproc::{
     bundled_header, expand_includes, expand_includes_source, Loc, Options, BUNDLED_DIR,
 };
-
-/// A directory under the system temporary directory that is removed when
-/// dropped.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = Self {
-            path: std::env::temp_dir().join(format!(
-                "compactc-preproc-{tag}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            )),
-        };
-        std::fs::create_dir_all(&dir.path).expect("create the temporary directory");
-        dir
-    }
-
-    /// Writes `text` to the file `name` under the directory, creating the
-    /// directories it needs, and returns the file's path.
-    fn write(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.path.join(name);
-        std::fs::create_dir_all(path.parent().expect("a parent directory"))
-            .expect("create a directory");
-        std::fs::write(&path, text).expect("write a file");
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn shown(path: &Path) -> String {
-    path.display().to_string()
-}
 
 /// The names of every file the output came from, in the order they were read.
 fn names(out: &compactc::preproc::Preprocessed) -> Vec<String> {
@@ -193,7 +152,7 @@ fn bundled_headers_resolve_with_no_search_path_configured() {
     assert_eq!(map.snippet(second), Some("`include \"constants.vams\""));
 
     // The same from a file on disk.
-    let temp = TempDir::new("bundled");
+    let temp = Scratch::new("bundled");
     let root = temp.write("deep/model.va", MODEL);
     let out = expand_includes(&root, &Options::default()).expect("no diagnostic");
     assert_eq!(
@@ -387,7 +346,7 @@ fn constants_vams_defines_the_standard_constants() {
 #[test]
 fn a_file_is_looked_for_beside_its_includer_then_in_the_search_paths_then_among_the_bundled_headers(
 ) {
-    let temp = TempDir::new("order");
+    let temp = Scratch::new("order");
     let model = temp.write(
         "here/model.va",
         concat!(
@@ -401,7 +360,7 @@ fn a_file_is_looked_for_beside_its_includer_then_in_the_search_paths_then_among_
     temp.write("one/constants.vams", "// constants, first search path");
     temp.write("two/shared.vams", "// shared, second search path");
     temp.write("two/constants.vams", "// constants, second search path");
-    let path = |name: &str| temp.path.join(name);
+    let path = |name: &str| temp.path().join(name);
     let options = |names: &[&str]| Options {
         search_paths: names.iter().map(|name| path(name)).collect(),
         ..Options::default()
@@ -490,7 +449,7 @@ fn a_file_is_looked_for_beside_its_includer_then_in_the_search_paths_then_among_
     );
 
     // With nothing of the user's on the way, both headers come from compactc.
-    let temp = TempDir::new("order-bundled");
+    let temp = Scratch::new("order-bundled");
     let model = temp.write(
         "elsewhere/model.va",
         concat!(
@@ -511,7 +470,7 @@ fn a_file_is_looked_for_beside_its_includer_then_in_the_search_paths_then_among_
 
 #[test]
 fn two_inclusions_of_one_file_are_told_apart_by_their_include_chains() {
-    let temp = TempDir::new("repeated");
+    let temp = Scratch::new("repeated");
     let top = temp.write("top.va", "`include \"a.va\"\n`include \"a.va\"\n");
     temp.write("a.va", "// a\n`include \"b.va\"\n");
     temp.write("b.va", "// b\n");
@@ -566,14 +525,14 @@ fn an_include_inside_a_comment_or_a_string_literal_is_not_expanded() {
         "\\`include \"escaped.va\"\n",
     );
     const INCLUDED: &str = "`include \"real.va\"\n";
-    let temp = TempDir::new("left-alone");
+    let temp = Scratch::new("left-alone");
     let top = temp.write("top.va", &format!("{LEFT_ALONE}{INCLUDED}"));
 
     // None of the six files exists, so trying to include any other would fail.
     let failure = expand_includes(&top, &Options::default()).expect_err("real.va is missing");
     let message = format!(
         "cannot find include file \"real.va\"; searched {}, {BUNDLED_DIR}/real.va",
-        shown(&temp.path.join("real.va"))
+        shown(&temp.path().join("real.va"))
     );
     assert_eq!(failure.diagnostics().len(), 1);
     assert_eq!(
@@ -590,20 +549,8 @@ fn an_include_inside_a_comment_or_a_string_literal_is_not_expanded() {
     assert_eq!(out.text(), format!("{LEFT_ALONE}// real\n\n"));
     assert_eq!(
         names(&out),
-        [shown(&top), shown(&temp.path.join("real.va"))]
+        [shown(&top), shown(&temp.path().join("real.va"))]
     );
-}
-
-/// A small deterministic generator, so that the test below is repeatable.
-struct Sequence(u64);
-
-impl Sequence {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
 }
 
 #[test]
@@ -647,8 +594,8 @@ fn arbitrary_text_neither_panics_nor_yields_an_unspanned_diagnostic() {
         "a/*b*/c",
         "\"`include \\\"s.va\\\"",
     ];
-    let temp = TempDir::new("arbitrary");
-    let root = shown(&temp.path.join("top.va"));
+    let temp = Scratch::new("arbitrary");
+    let root = shown(&temp.path().join("top.va"));
     let mut sequence = Sequence(0x9e37_79b9_7f4a_7c15);
     let (mut clean, mut failed) = (0, 0);
     for _ in 0..20_000 {

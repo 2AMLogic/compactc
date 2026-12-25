@@ -6,9 +6,9 @@
 //! and conditionals are processed, so the header is parsed from a form of it
 //! this test frees of directives itself, and once as it is.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use common::{shown, Scratch, Sequence};
 use compactc::preproc::{
     bundled_header, expand_includes, expand_includes_source, Options as SourceOptions,
 };
@@ -16,47 +16,6 @@ use compactc::syntax::{
     self, BytePos, DisciplineItem, ExprKind, Item, Kind, ModuleItem, NatureDecl, Number, Side,
     TokenKind, ValueRange,
 };
-
-/// A directory under the system temporary directory that is removed when
-/// dropped.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = Self {
-            path: std::env::temp_dir().join(format!(
-                "compactc-syntax-{tag}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            )),
-        };
-        std::fs::create_dir_all(&dir.path).expect("create the temporary directory");
-        dir
-    }
-
-    /// Writes `text` to the file `name` under the directory and returns its
-    /// path.
-    fn write(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.path.join(name);
-        std::fs::create_dir_all(path.parent().expect("a parent directory"))
-            .expect("create a directory");
-        std::fs::write(&path, text).expect("write a file");
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn shown(path: &Path) -> String {
-    path.display().to_string()
-}
 
 const MODEL: &str = concat!(
     "`include \"disciplines.vams\"\n",
@@ -136,7 +95,7 @@ fn the_bundled_disciplines_header_parses_into_its_natures_and_disciplines() {
     assert!(text.contains("abstol = 1e-14;"));
     assert!(!text.contains("`CHARGE_ABSTOL"));
 
-    let temp = TempDir::new("disciplines");
+    let temp = Scratch::new("disciplines");
     let included = temp.write("disciplines.vams", &text);
     let root = temp.write("model.va", MODEL);
     let out = expand_includes(&root, &SourceOptions::default()).expect("no diagnostic");
@@ -448,7 +407,7 @@ fn directives_left_in_the_text_are_reported_and_the_declarations_are_still_read(
 
 #[test]
 fn a_diagnostic_in_an_included_file_names_that_file_and_its_line_and_column() {
-    let temp = TempDir::new("included");
+    let temp = Scratch::new("included");
     let header = temp.write(
         "dir/sub/disciplines.vams",
         concat!(
@@ -573,7 +532,7 @@ fn diagnostics_are_bounded_and_the_rest_is_counted() {
 
 #[test]
 fn tokens_carry_the_source_they_were_written_in() {
-    let temp = TempDir::new("tokens");
+    let temp = Scratch::new("tokens");
     let leaf = temp.write("leaf.va", "(* units = \"A\" *)\nparameter real r = 1.5p;\n");
     let root = temp.write("top.va", "`include \"leaf.va\"module m(a);\nendmodule\n");
     let out = expand_includes(&root, &SourceOptions::default()).expect("no diagnostic");
@@ -842,18 +801,6 @@ fn malformed_text_reports_its_span_and_never_panics() {
             rendered.starts_with("model.va:1:") && rendered.contains(": error: expected "),
             "{cut:?}: {rendered}"
         );
-    }
-}
-
-/// A small deterministic generator, so that the test below is repeatable.
-struct Sequence(u64);
-
-impl Sequence {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
     }
 }
 
