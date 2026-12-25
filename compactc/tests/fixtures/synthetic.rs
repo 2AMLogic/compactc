@@ -17,22 +17,23 @@
 //! q = c v + cj v^2           dq/dv = c + 2 cj v
 //! ```
 //!
-//! A node's resistive residual is the current the device feeds into it, which
-//! is minus the current leaving it through the device, and so is what the
-//! right-hand side of (2.1) receives; its reactive residual is the charge
-//! whose derivative is the current leaving it through the device. The Jacobian
-//! entries are the derivatives of the currents and of the charges with respect
-//! to the node voltages, so a capacitance enters the matrix like a
-//! conductance. These are the signs ngspice 42 and 47 solve correctly
-//! (measured; see `tests/ngspice_layout.rs`). The same measurements show them
+//! Both Jacobians differentiate the stored residuals (OSDI v0.3 §2.4).
+//! Resistive current leaves the node, and the reactive part is the charge
+//! whose time derivative leaves it. SPICE receives Jx minus the current.
+//! The external RC test in `osdi_loader.rs` checks both stored signs.
+//! ngspice 42 and 47 constrain the SPICE RHS and the transient charge,
+//! but changing the stored current sign and compensating in the SPICE
+//! load leaves the operating point unchanged. The layout test shows them
 //! reading the parameter table as the instance parameters, then the model
 //! parameters, then the operating point variables, with `num_params` counting
 //! both kinds of parameter, which gives the table length of §5.1.15.
 //!
 //! Compiling with `--cfg malformed="nodes"`, `"size"`, `"offset"`, `"names"`
-//! or `"eval"` breaks the descriptor in that one way, for the loader's
-//! rejection tests. `--cfg unused="bound_step"` marks that offset unused, as a
-//! module without `$bound_step` does (§5.1.20).
+//! or `"eval"` breaks the descriptor for loader tests. Other variants
+//! exercise bad offsets, indices, missing loads, faulty Jacobian stamps
+//! and a kink in the residual. `--cfg ground` also grounds the internal node.
+//! `--cfg unused="bound_step"` marks that offset unused, as a module
+//! without `$bound_step` does (§5.1.20).
 
 #[path = "../../src/osdi/abi.rs"]
 mod abi;
@@ -83,6 +84,8 @@ const CJ: u32 = 4;
 const ID: u32 = 5;
 
 const ENTRIES: usize = 7;
+// Omit the final (n,n) stamp from both the descriptor and the loads.
+const STAMPS: usize = if cfg!(malformed = "missing") { NN } else { ENTRIES };
 const MM: usize = 3;
 const MN: usize = 4;
 const NM: usize = 5;
@@ -106,7 +109,7 @@ struct Instance {
     bound_step: f64,
     rs: f64,
     rs_given: bool,
-    collapsed: [bool; 1],
+    collapsed: [bool; 2],
     resist_residual: [f64; 3],
     react_residual: [f64; 3],
     jacobian_resist: [f64; ENTRIES],
@@ -141,6 +144,9 @@ const fn entry(row: u32, column: u32, react: Option<usize>, flags: u32) -> OsdiJ
             node_2: column,
         },
         react_ptr_off: match react {
+            Some(MM) if cfg!(malformed = "no_react_ptr") => NO_OFFSET,
+            Some(MM) if cfg!(malformed = "react_ptr") => size_of::<Instance>() as u32,
+            Some(MM) if cfg!(malformed = "overlap") => offset_of!(Instance, node_mapping) as u32,
             Some(index) => (offset_of!(Instance, react_ptr) + index * size_of::<*mut f64>()) as u32,
             None => NO_OFFSET,
         },
@@ -173,7 +179,7 @@ const RESIDUAL: usize = offset_of!(Instance, resist_residual);
 const CHARGE: usize = offset_of!(Instance, react_residual);
 
 static NODES: Frozen<[OsdiNode; 3]> = Frozen([
-    node(c"p", RESIDUAL, None),
+    node(c"p", if cfg!(malformed = "residual") { size_of::<Instance>() } else { RESIDUAL }, None),
     node(
         c"n",
         RESIDUAL + size_of::<f64>(),
@@ -187,16 +193,23 @@ static NODES: Frozen<[OsdiNode; 3]> = Frozen([
 ]);
 
 static JACOBIAN: Frozen<[OsdiJacobianEntry; ENTRIES]> = Frozen([
-    entry(P, P, None, RESIST | RESIST_CONST),
+    entry(P, if cfg!(malformed = "jac_node") { 3 } else { P }, None, RESIST | RESIST_CONST),
     entry(P, MID, None, RESIST | RESIST_CONST),
     entry(MID, P, None, RESIST | RESIST_CONST),
     entry(MID, MID, Some(MM), RESIST | REACT),
-    entry(MID, N, Some(MN), RESIST | REACT),
+    if cfg!(malformed = "swapped") {
+        entry(N, MID, Some(MN), RESIST | REACT)
+    } else {
+        entry(MID, N, Some(MN), RESIST | REACT)
+    },
     entry(N, MID, Some(NM), RESIST | REACT),
     entry(N, N, Some(NN), RESIST | REACT),
 ]);
 
-static COLLAPSIBLE: Frozen<[OsdiNodePair; 1]> = Frozen([OsdiNodePair { node_1: P, node_2: MID }]);
+static COLLAPSIBLE: Frozen<[OsdiNodePair; 2]> = Frozen([
+    OsdiNodePair { node_1: P, node_2: if cfg!(malformed = "collapse_node") { 3 } else { MID } },
+    OsdiNodePair { node_1: MID, node_2: u32::MAX },
+]);
 
 static ID_NAMES: Frozen<[*const c_char; 1]> = Frozen([text(c"id")]);
 static RS_NAMES: Frozen<[*const c_char; 2]> = Frozen([text(c"rs"), text(c"rser")]);
@@ -235,9 +248,9 @@ static PROBE: Frozen<OsdiDescriptor> = Frozen(OsdiDescriptor {
     } else {
         NODES.0.as_ptr()
     },
-    num_jacobian_entries: ENTRIES as u32,
+    num_jacobian_entries: STAMPS as u32,
     jacobian_entries: JACOBIAN.0.as_ptr(),
-    num_collapsible: 1,
+    num_collapsible: if cfg!(ground) { 2 } else { 1 },
     collapsible: COLLAPSIBLE.0.as_ptr(),
     collapsed_offset: offset_of!(Instance, collapsed) as u32,
     noise_sources: std::ptr::null(),
@@ -252,12 +265,14 @@ static PROBE: Frozen<OsdiDescriptor> = Frozen(OsdiDescriptor {
     },
     node_mapping_offset: if cfg!(malformed = "offset") {
         NO_OFFSET
+    } else if cfg!(malformed = "misaligned") {
+        1
     } else {
         offset_of!(Instance, node_mapping) as u32
     },
     jacobian_ptr_resist_offset: offset_of!(Instance, jacobian_ptr_resist) as u32,
-    num_states: 0,
-    state_idx_off: NO_OFFSET,
+    num_states: if cfg!(malformed = "states") { 1 } else { 0 },
+    state_idx_off: if cfg!(malformed = "states") { 0 } else { NO_OFFSET },
     bound_step_offset: if cfg!(unused = "bound_step") {
         NO_OFFSET
     } else {
@@ -281,7 +296,7 @@ static PROBE: Frozen<OsdiDescriptor> = Frozen(OsdiDescriptor {
     load_spice_rhs_dc: Some(load_spice_rhs_dc),
     load_spice_rhs_tran: Some(load_spice_rhs_tran),
     load_jacobian_resist: Some(load_jacobian_resist),
-    load_jacobian_react: Some(load_jacobian_react),
+    load_jacobian_react: if cfg!(malformed = "null_load") { None } else { Some(load_jacobian_react) },
     load_jacobian_tran: Some(load_jacobian_tran),
 });
 
@@ -413,6 +428,7 @@ unsafe extern "C" fn setup_instance(
             return;
         }
         inst.collapsed[0] = inst.rs == 0.0;
+        inst.collapsed[1] = cfg!(ground);
         inst.bound_step = u32::MAX as f64;
         (*res).flags = 0;
         (*res).num_errors = 0;
@@ -428,6 +444,9 @@ unsafe extern "C" fn eval(
     model: *mut c_void,
     info: *mut OsdiSimInfo,
 ) -> u32 {
+    if cfg!(malformed = "eval_flags") {
+        return abi::eval_ret::FATAL;
+    }
     // SAFETY: §3.4 gives `inst` and `model` as this descriptor's data and
     // `info` as the simulator's `OsdiSimInfo`; §5.1.16 has the simulator store
     // the node mapping before calling.
@@ -447,7 +466,7 @@ unsafe extern "C" fn eval(
         let slope = model.gm + 3.0 * model.beta * v * v;
         let charge = model.c * v + model.cj * v * v;
         let capacitance = model.c + 2.0 * model.cj * v;
-        inst.resist_residual = [-series, current, series - current];
+        inst.resist_residual = [series, -current, current - series];
         inst.react_residual = [0.0, -charge, charge];
         inst.jacobian_resist = [
             series_slope,
@@ -459,6 +478,12 @@ unsafe extern "C" fn eval(
             slope,
         ];
         inst.jacobian_react = [0.0, 0.0, 0.0, capacitance, -capacitance, -capacitance, capacitance];
+        if cfg!(malformed = "sign") {
+            inst.jacobian_react[MN] *= -1.0;
+        }
+        if cfg!(malformed = "kink") {
+            inst.resist_residual[0] += vp.abs();
+        }
         inst.id = current;
     }
     0
@@ -510,7 +535,7 @@ unsafe extern "C" fn load_limits(inst: *mut c_void, _model: *mut c_void, dst: *m
 /// `alpha` times the reactive ones.
 unsafe fn dense_jacobian(inst: &Instance, alpha: f64) -> [[f64; 3]; 3] {
     let mut dense = [[0.0; 3]; 3];
-    for index in 0..ENTRIES {
+    for index in 0..STAMPS {
         let row = JACOBIAN.0[index].nodes.node_1 as usize;
         let column = JACOBIAN.0[index].nodes.node_2 as usize;
         dense[row][column] =
@@ -520,7 +545,7 @@ unsafe fn dense_jacobian(inst: &Instance, alpha: f64) -> [[f64; 3]; 3] {
 }
 
 /// Adds the SPICE right-hand side of (2.2) to `dst` (§3.10, §3.11): `J x`
-/// minus the KCL residual `F`, which is minus the stored residual.
+/// minus the stored KCL residual `F`.
 unsafe fn add_spice_rhs(
     inst: *mut c_void,
     dst: *mut f64,
@@ -537,7 +562,7 @@ unsafe fn add_spice_rhs(
             for column in 0..3 {
                 value += jacobian[row][column] * *prev_solve.add(inst.node_mapping[column] as usize);
             }
-            *dst.add(inst.node_mapping[row] as usize) += value + inst.resist_residual[row];
+            *dst.add(inst.node_mapping[row] as usize) += value - inst.resist_residual[row];
         }
     }
 }
@@ -569,7 +594,7 @@ unsafe extern "C" fn load_jacobian_resist(inst: *mut c_void, _model: *mut c_void
     // SAFETY: the simulator stored one pointer per entry before calling (§5.1.17).
     unsafe {
         let inst = &*inst.cast::<Instance>();
-        for index in 0..ENTRIES {
+        for index in 0..STAMPS {
             *inst.jacobian_ptr_resist[index] += inst.jacobian_resist[index];
         }
     }
@@ -579,7 +604,7 @@ unsafe extern "C" fn load_jacobian_react(inst: *mut c_void, _model: *mut c_void,
     // SAFETY: the simulator stored the reactive pointers before calling (§5.5.2).
     unsafe {
         let inst = &*inst.cast::<Instance>();
-        for index in REACTIVE {
+        for index in REACTIVE.into_iter().filter(|&i| i < STAMPS) {
             *inst.react_ptr[index] += alpha * inst.jacobian_react[index];
         }
     }
@@ -589,7 +614,7 @@ unsafe extern "C" fn load_jacobian_tran(inst: *mut c_void, _model: *mut c_void, 
     // SAFETY: as for `load_jacobian_resist`.
     unsafe {
         let inst = &*inst.cast::<Instance>();
-        for index in 0..ENTRIES {
+        for index in 0..STAMPS {
             *inst.jacobian_ptr_resist[index] +=
                 inst.jacobian_resist[index] + alpha * inst.jacobian_react[index];
         }

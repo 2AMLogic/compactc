@@ -18,6 +18,10 @@ use super::abi::{
     OsdiNodePair, OsdiParamOpvar, Version,
 };
 
+// Multiple opens of the same file can share a single §4.1.1 callback slot.
+// Exclude writes to that slot while a device can call through it.
+pub(super) static LOG_SLOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// A loaded OSDI device library.
 ///
 /// The library stays mapped until this value is dropped, so nothing borrowed
@@ -262,8 +266,8 @@ impl<'lib> Descriptor<'lib> {
         unsafe { table(self.raw.collapsible, self.raw.num_collapsible) }
     }
 
-    /// The operating point variables, the instance parameters and the model
-    /// parameters, in that order (§5.1.15).
+    /// Parameters and operating point variables in the library's table
+    /// order (§5.1.15). Use [`ParamOpvar::kind`] to determine each scope.
     pub fn param_opvar(&self) -> impl ExactSizeIterator<Item = ParamOpvar<'lib>> + use<'lib> {
         // SAFETY: `param_opvar` addresses the `num_params + num_opvars`
         // entries of the loaded library, which `validate` checked (§5.1.15).
@@ -588,6 +592,9 @@ impl Library {
     /// instance data offsets; it cannot check that the counts a library
     /// declares match the length of its tables.
     ///
+    /// When the §4.1 log slot is present and empty, the loader installs the
+    /// recorder used by [`super::Device::messages`].
+    ///
     /// This is a safe wrapper over `dlopen`, which runs the file's
     /// initialisers before anything is checked: `path` must name a file the
     /// caller trusts to run as code.
@@ -602,13 +609,15 @@ impl Library {
         // SAFETY: the pointers stay valid because `handle` is moved into the
         // `Library` and keeps the library mapped for exactly as long.
         let exports = unsafe { read(&handle, path)? };
-        Ok(Self {
+        let library = Self {
             path: path.to_path_buf(),
             handle,
             version: exports.version,
             descriptors: exports.descriptors,
             lim_functions: exports.lim_functions,
-        })
+        };
+        library.install_log(super::eval::record, false);
+        Ok(library)
     }
 
     /// The file the library was loaded from.
@@ -661,9 +670,18 @@ impl Library {
     /// Installs `log` as the library's `osdi_log` callback (§4.1), through
     /// which the library reports the messages its Verilog-A code emits.
     ///
+    /// This replaces the default recorder for all opens of the same library.
+    /// The callback must treat evaluator handles as opaque and must not
+    /// reenter the loader while the slot is in use.
+    ///
     /// Returns `false` when the library does not export the callback, which it
     /// may when its code emits no messages (§4).
     pub fn set_log_callback(&self, log: OsdiLogFn) -> bool {
+        self.install_log(log, true)
+    }
+
+    fn install_log(&self, log: OsdiLogFn, replace: bool) -> bool {
+        let _guard = LOG_SLOT.write().unwrap();
         // SAFETY: `osdi_log` is a function pointer slot of the library's own
         // making (§4.1.1); writing a function into it is its purpose.
         let Ok(slot) = (unsafe {
@@ -674,7 +692,11 @@ impl Library {
         };
         // SAFETY: as above; the slot is written only while `self` keeps the
         // library mapped.
-        unsafe { **slot = Some(log) };
+        unsafe {
+            if replace || (**slot).is_none() {
+                **slot = Some(log);
+            }
+        }
         true
     }
 }
