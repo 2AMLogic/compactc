@@ -87,14 +87,13 @@ of plan item 2. `compactc` does not compile a model yet.
 
 Nothing is held, and three open issues have no blocker that is still open.
 
-- **#5** (`loom:important`, the only `loom:issue`): macros and nested
-  conditional directives, which the preprocessor does not interpret yet.
-  Unblocked since #4 closed. See
+- **#5** (`loom:important`): macros and nested conditional directives, which
+  the preprocessor does not interpret yet. Unblocked since #4 closed. See
   [Blocked and waiting](#blocked-and-waiting) for what waits on it.
-- **#32** (`loom:building`): run the ngspice differential tests in CI, where
+- **#32**: run the ngspice differential tests in CI, where
   each one skips today. Unblocked. It gives the harness tests and the OSDI
   layout check their first run in CI.
-- **#33** (`loom:triage`): an in-process evaluator for a loaded OSDI device,
+- **#33**: an in-process evaluator for a loaded OSDI device,
   and a check of each Jacobian entry against a finite difference of the
   residual. Unblocked since #12 closed. Its body names #13 and #14 as the
   users of that check.
