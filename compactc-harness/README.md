@@ -9,15 +9,23 @@ See the [workspace README](../README.md) for the architecture and plan.
 
 ## The ngspice binary
 
-`Harness::from_env` runs the binary named by `NGSPICE_BIN`, or the first
-`ngspice` on `PATH`, and returns `Ok(None)` when there is none, so a test that
-needs ngspice skips cleanly:
+`Harness::from_env` finds the binary named by `NGSPICE_BIN`, or the first
+`ngspice` on `PATH`, and returns `Ok(None)` when there is none.
+`Harness::for_test` uses that lookup and prints a skip notice if ngspice is
+absent. When `COMPACTC_REQUIRE_NGSPICE` is set to any value, a missing binary
+fails the test.
 
 ```rust
-let Some(harness) = Harness::from_env().unwrap() else {
-    eprintln!("skipping: no ngspice binary found; set NGSPICE_BIN or put ngspice on PATH");
-    return;
-};
+let Some(harness) = Harness::for_test() else { return };
+```
+
+Both Linux CI runners (x86_64 and arm64) install ngspice from Ubuntu 24.04
+(currently ngspice 42, package `42+ds-3build1`). CI logs the package version,
+the binary used by each harness test and the values returned by the OSDI
+layout check. To reproduce the test step with that package installed, run
+
+```sh
+NGSPICE_BIN=/usr/bin/ngspice COMPACTC_REQUIRE_NGSPICE=1 cargo test --workspace -- --show-output
 ```
 
 A `NGSPICE_BIN` that names no file is an error, never a silent fallback to
@@ -26,9 +34,10 @@ never its sources. Relative executable paths, PATH entries and OSDI library
 paths are resolved against the caller's working directory before ngspice
 runs in its scratch directory.
 
-Set `OPENVAF_BIN` to an external OpenVAF executable that emits an OSDI version
-supported by the selected ngspice to exercise the library-loading integration
-test. It compiles a small resistor model and checks the simulated current.
+OpenVAF remains optional. To run the library-loading integration test, set
+`OPENVAF_BIN` to an external OpenVAF executable that emits an OSDI version
+supported by the selected ngspice. The test compiles a small resistor model
+and checks the simulated current.
 
 Measured on 2026-12-24 with each program run as a black box: OpenVAF-Reloaded
 v24.0.2mob emits OSDI 0.4, which the ngspice 47 build below loads and the
