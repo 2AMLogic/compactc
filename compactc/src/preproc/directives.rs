@@ -1,0 +1,1858 @@
+//! The directives beyond `include`: macros, by `define, `undef and their
+//! uses, and the conditional directives `ifdef, `ifndef, `elsif, `else and
+//! `endif, as the Accellera Verilog-AMS LRM defines them (2.8.4).
+//!
+//! A macro is never copied into the output. Its text is a piece of the file
+//! that defines it, and the pass walks that piece where the macro is used,
+//! as it walks a file that is included: each formal parameter it meets in
+//! the text leads to the argument the use supplies, which is a piece of the
+//! file the use is in. What a use writes is therefore located in the one
+//! file and in the other, byte for byte, and what goes wrong inside a use is
+//! reported at the use.
+//!
+//! A macro can use another macro. The uses are expanded when the text they
+//! stand in is reached, and only there: a use in a branch that a conditional
+//! directive leaves out is never expanded, and a macro is expanded as it is
+//! defined at that moment. A macro whose text leads back to itself is
+//! reported, and so is a chain that nests deeper than [`MAX_MACRO_DEPTH`] or
+//! grows past the bounds of [`Options`](super::Options).
+//!
+//! Conditional directives nest within a file, and each file closes its own:
+//! a conditional left open in an `include` file, or an `else` that has no
+//! `ifdef` before it in the same file, is reported where it stands. A macro
+//! is defined from its `define` to the end of the pass, over every file.
+//!
+//! An include guard, the `ifndef a header opens with and the `endif it ends
+//! with, makes a header that is being included already harmless to include
+//! again: nothing it guards is reached. [`include_guard`] tells such a file.
+
+use std::ops::Range;
+
+use super::diag::Kind;
+use super::expand::{Fragment, Macro, Pass, MAX_MACRO_DEPTH};
+use super::scan::{
+    self, ident_end, is_ident_start, is_space, line_break, non_code_at, Directive, Item,
+};
+use super::source::{BytePos, Span};
+
+/// Which directive of a conditional a directive is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Conditional {
+    IfDef,
+    IfNotDef,
+    Elsif,
+    Else,
+    Endif,
+}
+
+impl Conditional {
+    /// The conditional directive of the name `name`, when it is one.
+    pub(super) fn of(name: &str) -> Option<Self> {
+        match name {
+            "ifdef" => Some(Self::IfDef),
+            "ifndef" => Some(Self::IfNotDef),
+            "elsif" => Some(Self::Elsif),
+            "else" => Some(Self::Else),
+            "endif" => Some(Self::Endif),
+            _ => None,
+        }
+    }
+}
+
+/// One use of a macro with parameters, as the pass reads it from the text
+/// around it.
+struct Use {
+    /// Each argument, a piece of the text the use is in.
+    arguments: Vec<Fragment>,
+    /// The text that follows the closing parenthesis on the item that holds
+    /// it, which belongs to the text around the use.
+    tail: Option<Range<usize>>,
+    /// The use itself, from its grave accent to the closing parenthesis.
+    span: Span,
+    /// The index of the item the walk goes on with.
+    next: usize,
+}
+
+/// One `ifdef or `ifndef of a file that is still open, and which of its
+/// branches have been taken so far.
+pub(super) struct Open<'a> {
+    /// Whether the text around the conditional is active: no branch of a
+    /// conditional inside an inactive branch is ever taken.
+    parent: bool,
+    /// Whether a branch of the conditional has been taken.
+    taken: bool,
+    /// Whether the branch that is open now is active.
+    pub(super) active: bool,
+    /// Whether an `else has been seen.
+    else_seen: bool,
+    /// The keyword of the directive that opened the conditional.
+    pub(super) opening: Span,
+    /// That keyword, and the macro name it names.
+    pub(super) written: &'a str,
+    pub(super) name: &'a str,
+}
+
+/// The include guard of the text of a file: whether the conditional it
+/// opens with is `ifndef, and the macro that conditional names. A file has
+/// one when its first directive is an `ifdef or an `ifndef with a macro
+/// name, its last directive is the `endif that closes it, and no
+/// conditional in the file closes before that one. The text that lies before
+/// the first directive and after the last is left alone by the guard, and
+/// the rest is reached only when the guard is not engaged.
+pub(super) fn include_guard(text: &str) -> Option<(bool, &str)> {
+    let items = scan::scan(text, BytePos(0));
+    let directives: Vec<Directive<'_>> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Directive(directive) => Some(*directive),
+            Item::Text { .. } => None,
+        })
+        .collect();
+    let first = directives[0];
+    let last = *directives.last()?;
+    let negated = match first.name {
+        "ifndef" => true,
+        "ifdef" => false,
+        _ => return None,
+    };
+    if first.operand.is_empty() || last.name != "endif" {
+        return None;
+    }
+    let mut depth = 0usize;
+    for directive in &directives[..directives.len() - 1] {
+        match directive.name {
+            "ifdef" | "ifndef" => depth += 1,
+            "endif" => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth == 0 {
+            return None;
+        }
+    }
+    Some((negated, &text[first.operand.lo.0..first.operand.hi.0]))
+}
+
+impl Pass<'_> {
+    /// Handles one conditional directive, in an active branch or not: the
+    /// directives have to be followed either way to find the `endif that
+    /// closes the conditional.
+    pub(super) fn conditional<'a>(
+        &mut self,
+        directive: Conditional,
+        found: Directive<'a>,
+        fragment: &'a Fragment,
+        conds: &mut Vec<Open<'a>>,
+    ) {
+        if !fragment.whole_file {
+            self.in_expansion(
+                found.keyword,
+                format!(
+                    "a `{} directive cannot be produced by macro expansion",
+                    found.name
+                ),
+            );
+            return;
+        }
+        let keyword = found.keyword;
+        let name = &fragment.text[fragment.range_of(found.operand)];
+        match directive {
+            Conditional::IfDef | Conditional::IfNotDef => {
+                let parent = Pass::active(conds);
+                let on = !name.is_empty()
+                    && self.macros.contains_key(name) == (directive == Conditional::IfDef);
+                if name.is_empty() {
+                    self.error(
+                        Kind::MalformedDirective,
+                        keyword,
+                        format!("`{} is not followed by a macro name", found.name),
+                    );
+                }
+                conds.push(Open {
+                    parent,
+                    taken: on,
+                    active: parent && on,
+                    else_seen: false,
+                    opening: keyword,
+                    written: found.name,
+                    name,
+                });
+            }
+            Conditional::Elsif => {
+                let Some(top) = conds.last_mut() else {
+                    self.error(
+                        Kind::UnbalancedConditional,
+                        keyword,
+                        "`elsif follows no `ifdef or `ifndef",
+                    );
+                    return;
+                };
+                if top.else_seen {
+                    self.error(
+                        Kind::UnbalancedConditional,
+                        keyword,
+                        format!("`elsif follows the `else of `{} {}", top.written, top.name),
+                    );
+                    top.active = false;
+                } else if name.is_empty() {
+                    self.error(
+                        Kind::MalformedDirective,
+                        keyword,
+                        "`elsif is not followed by a macro name",
+                    );
+                    top.active = false;
+                } else {
+                    top.active = top.parent && !top.taken && self.macros.contains_key(name);
+                    top.taken |= top.active;
+                }
+            }
+            Conditional::Else => {
+                let Some(top) = conds.last_mut() else {
+                    self.error(
+                        Kind::UnbalancedConditional,
+                        keyword,
+                        "`else follows no `ifdef or `ifndef",
+                    );
+                    return;
+                };
+                if top.else_seen {
+                    self.error(
+                        Kind::UnbalancedConditional,
+                        keyword,
+                        format!(
+                            "a second `else follows the `else of `{} {}",
+                            top.written, top.name
+                        ),
+                    );
+                    top.active = false;
+                } else {
+                    top.active = top.parent && !top.taken;
+                    top.taken = true;
+                    top.else_seen = true;
+                }
+            }
+            Conditional::Endif => {
+                if conds.pop().is_none() {
+                    self.error(
+                        Kind::UnbalancedConditional,
+                        keyword,
+                        "`endif closes no `ifdef or `ifndef",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Defines the macro a `define directive names, as it is written.
+    pub(super) fn define(&mut self, found: Directive<'_>, fragment: &Fragment) {
+        if !fragment.whole_file {
+            self.in_expansion(
+                found.keyword,
+                "a `define cannot be produced by macro expansion".to_owned(),
+            );
+            return;
+        }
+        let operand = fragment.range_of(found.operand);
+        let bytes = &fragment.text.as_bytes()[operand.clone()];
+        let at = |range: Range<usize>| {
+            Span::new(
+                BytePos(fragment.base.0 + operand.start + range.start),
+                BytePos(fragment.base.0 + operand.start + range.end),
+            )
+        };
+        let mut name = 0;
+        while matches!(bytes.get(name), Some(b' ' | b'\t')) {
+            name += 1;
+        }
+        if !bytes.get(name).is_some_and(|byte| is_ident_start(*byte)) {
+            self.error(
+                Kind::MalformedDefine,
+                found.keyword,
+                "`define is not followed by a macro name",
+            );
+            return;
+        }
+        let name_end = ident_end(bytes, name);
+        let (params, after) = if bytes.get(name_end) == Some(&b'(') {
+            match parse_parameters(bytes, name_end) {
+                Ok(found) => (Some(found.0), found.1),
+                Err(where_) => {
+                    let word = &fragment.text[operand.start + name..operand.start + name_end];
+                    // The list, through the character that is out of place.
+                    let mut end = (where_ + 1).min(bytes.len());
+                    while bytes.get(end).is_some_and(|byte| byte & 0xc0 == 0x80) {
+                        end += 1;
+                    }
+                    self.error(
+                        Kind::MalformedDefine,
+                        at(name_end..end),
+                        format!("the parameter list of macro `{word} is malformed"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            (None, name_end)
+        };
+        let body = body_range(bytes, after);
+        self.macros.insert(
+            fragment.text[operand.start + name..operand.start + name_end].into(),
+            Macro {
+                text: fragment.text.clone(),
+                base: fragment.base,
+                params: params.map(|params| {
+                    params
+                        .iter()
+                        .map(|range| operand.start + range.start..operand.start + range.end)
+                        .collect()
+                }),
+                body: operand.start + body.start..operand.start + body.end,
+            },
+        );
+    }
+
+    /// Removes the macro an `undef` directive names, when it is defined.
+    pub(super) fn undef(&mut self, found: Directive<'_>, fragment: &Fragment) {
+        if !fragment.whole_file {
+            self.in_expansion(
+                found.keyword,
+                "an `undef cannot be produced by macro expansion".to_owned(),
+            );
+            return;
+        }
+        let range = fragment.range_of(found.operand);
+        if range.is_empty() {
+            self.error(
+                Kind::MalformedDirective,
+                found.keyword,
+                "`undef is not followed by a macro name",
+            );
+            return;
+        }
+        self.macros.remove(&fragment.text[range]);
+    }
+
+    /// Expands the use of the macro `name`, the directive `found` at the
+    /// item `i`, and returns the index of the item the walk goes on with. A
+    /// macro with parameters takes its arguments from the text that follows
+    /// the use.
+    pub(super) fn expand_use<'a>(
+        &mut self,
+        name: &'a str,
+        found: Directive<'a>,
+        fragment: &Fragment,
+        items: &[Item<'a>],
+        i: usize,
+    ) -> usize {
+        let Some(defined) = self.macros.get(name).cloned() else {
+            let inside = self.inside();
+            self.error(
+                Kind::UndefinedMacro,
+                found.keyword,
+                format!("undefined macro `{name}{inside}"),
+            );
+            return i + 1;
+        };
+        let Some(params) = &defined.params else {
+            self.expand(&defined, name, None, found.keyword);
+            return i + 1;
+        };
+        let Some(Use {
+            arguments,
+            tail,
+            span: invocation,
+            next,
+        }) = self.arguments(found, fragment, items, i, params.len())
+        else {
+            return i + 1;
+        };
+        let (takes, given) = (params.len(), arguments.len());
+        if takes != given {
+            self.error(
+                Kind::MalformedMacroUse,
+                invocation,
+                match (takes, given) {
+                    (1, 1) => format!("macro `{name} takes 1 argument, but 1 is given"),
+                    (1, _) => format!("macro `{name} takes 1 argument, but {given} are given"),
+                    (_, 1) => format!("macro `{name} takes {takes} arguments, but 1 is given"),
+                    (_, _) => {
+                        format!("macro `{name} takes {takes} arguments, but {given} are given")
+                    }
+                },
+            );
+        } else {
+            self.expand(&defined, name, Some(arguments), invocation);
+        }
+        if let Some(tail) = tail {
+            self.emit_text(fragment, tail);
+        }
+        next
+    }
+
+    /// The arguments of the use, at the item `i`, of a macro with `count`
+    /// parameters. `None` once a malformed use is reported.
+    fn arguments<'a>(
+        &mut self,
+        found: Directive<'a>,
+        fragment: &Fragment,
+        items: &[Item<'a>],
+        i: usize,
+        count: usize,
+    ) -> Option<Use> {
+        let name = found.name;
+        // The opening parenthesis: the first thing but white space after the
+        // macro name.
+        let mut opened = None;
+        for item in &items[i + 1..] {
+            let Item::Text { span } = *item else {
+                break;
+            };
+            let range = fragment.range_of(span);
+            let text = &fragment.text[range.clone()];
+            match text.bytes().position(|byte| !is_space(byte)) {
+                Some(k) if text.as_bytes()[k] == b'(' => {
+                    opened = Some(range.start + k + 1);
+                    break;
+                }
+                Some(_) => break,
+                None => continue,
+            }
+        }
+        let Some(from) = opened else {
+            self.error(
+                Kind::MalformedMacroUse,
+                found.keyword,
+                format!(
+                    "macro `{name} takes {count} {}, but is used without any",
+                    if count == 1 { "argument" } else { "arguments" }
+                ),
+            );
+            return None;
+        };
+        // The arguments: what lies between the parentheses, split at the
+        // commas that lie directly inside them. A parenthesis or a comma
+        // inside a comment, a string or an escaped identifier does not count.
+        let mut arguments = Vec::new();
+        let mut depth = 1usize;
+        let mut start = from;
+        let mut resume = from;
+        let mut closed = None;
+        'items: for (n, item) in items.iter().enumerate().skip(i + 1) {
+            match *item {
+                Item::Directive(inner) => resume = inner.span().hi.0 - fragment.base.0,
+                Item::Text { span } => {
+                    let range = fragment.range_of(span);
+                    let bytes = &fragment.text.as_bytes()[range.clone()];
+                    let mut k = resume.max(range.start) - range.start;
+                    while k < bytes.len() {
+                        if let Some(end) = non_code_at(bytes, k) {
+                            k = end;
+                            continue;
+                        }
+                        let at = range.start + k;
+                        match bytes[k] {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    closed = Some((n, at, range.end));
+                                    break 'items;
+                                }
+                            }
+                            b',' if depth == 1 => {
+                                arguments.push(fragment.part(start..at));
+                                start = at + 1;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    resume = range.end;
+                }
+            }
+        }
+        let Some((n, close, end)) = closed else {
+            self.error(
+                Kind::MalformedMacroUse,
+                found.keyword,
+                format!("the arguments of macro `{name} are not closed by a parenthesis"),
+            );
+            return None;
+        };
+        // Nothing between the parentheses is one empty argument, unless the
+        // macro has no parameter at all.
+        let last = fragment.part(start..close);
+        if !(count == 0 && arguments.is_empty() && last.range.is_empty()) {
+            arguments.push(last);
+        }
+        Some(Use {
+            arguments,
+            tail: Some(close + 1..end).filter(|tail| !tail.is_empty()),
+            span: Span::new(found.keyword.lo, BytePos(fragment.base.0 + close + 1)),
+            next: n + 1,
+        })
+    }
+
+    /// Expands one use of the macro `defined`: walks its text with the
+    /// arguments bound to the formal parameters, after checking that the
+    /// expansion neither recurses nor outgrows the bounds.
+    fn expand(
+        &mut self,
+        defined: &Macro,
+        name: &str,
+        arguments: Option<Vec<Fragment>>,
+        invocation: Span,
+    ) {
+        let outermost = self.outermost(name);
+        if self.depth >= MAX_MACRO_DEPTH {
+            self.error(
+                Kind::MacroDepthExceeded,
+                invocation,
+                format!(
+                    "macro expansion nests deeper than {MAX_MACRO_DEPTH} levels in the expansion of `{outermost}"
+                ),
+            );
+            return;
+        }
+        if self.expansions >= self.options.max_expansions {
+            if !self.stopped() {
+                self.error(
+                    Kind::ExpansionsExceeded,
+                    invocation,
+                    format!(
+                        "macro expansion reaches {}, the limit of {}, in the expansion of `{outermost}",
+                        self.expansions, self.options.max_expansions
+                    ),
+                );
+            }
+            self.exhausted = true;
+            return;
+        }
+        if self.active.iter().any(|active| active.as_ref() == name) {
+            self.error(
+                Kind::RecursiveMacro,
+                invocation,
+                format!("macro `{name} expands into itself"),
+            );
+            return;
+        }
+        let env = arguments.map(|arguments| {
+            let params = defined.params.as_deref().unwrap_or_default();
+            self.bindings
+                .push(params.iter().cloned().zip(arguments).collect());
+            self.bindings.len() - 1
+        });
+        let body = Fragment {
+            text: defined.text.clone(),
+            base: defined.base,
+            range: defined.body.clone(),
+            env,
+            whole_file: false,
+            macro_text: true,
+        };
+        self.depth += 1;
+        self.expansions += 1;
+        self.active.push(name.into());
+        let outer = self.invocation;
+        if self.invocation.is_none() {
+            self.invocation = Some(invocation);
+        }
+        self.walk(&body);
+        self.invocation = outer;
+        self.active.pop();
+        self.depth -= 1;
+    }
+
+    /// Appends a run of the text of a macro: each formal parameter it holds
+    /// gives way to the argument of the use, and each line continuation
+    /// becomes one space, located at its backslash.
+    pub(super) fn emit_macro_text(&mut self, fragment: &Fragment, range: Range<usize>) {
+        let bytes = fragment.text.as_bytes();
+        let base = fragment.base.0;
+        let mut i = range.start;
+        let mut copied = i;
+        while i < range.end && !self.stopped() {
+            if bytes[i] == b'\\' {
+                let continued = line_break(bytes, i + 1);
+                if continued > 0 {
+                    self.emit(fragment, copied..i);
+                    self.emit_continuation(BytePos(base + i));
+                    i += 1 + continued;
+                    copied = i;
+                    continue;
+                }
+            }
+            if let Some(end) = non_code_at(bytes, i) {
+                i = end.min(range.end);
+                continue;
+            }
+            if is_ident_start(bytes[i]) {
+                let end = ident_end(bytes, i);
+                let word = &fragment.text[i..end];
+                let argument = fragment.env.and_then(|env| {
+                    self.bindings[env]
+                        .iter()
+                        .find(|(param, _)| &fragment.text[param.clone()] == word)
+                        .map(|(_, argument)| argument.clone())
+                });
+                if let Some(argument) = argument {
+                    self.emit(fragment, copied..i);
+                    self.walk_argument(&argument);
+                    copied = end;
+                }
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        self.emit(fragment, copied..range.end);
+    }
+
+    /// Walks an argument of a macro use. An argument written in the source
+    /// text is a use of its own: a macro that is being expanded around it
+    /// may be used in it again, and what goes wrong in it is reported there.
+    fn walk_argument(&mut self, argument: &Fragment) {
+        if argument.macro_text {
+            self.walk(argument);
+            return;
+        }
+        let (active, invocation) = (std::mem::take(&mut self.active), self.invocation.take());
+        let argument_of = std::mem::replace(&mut self.argument_of, active.last().cloned());
+        self.walk(argument);
+        self.active = active;
+        self.argument_of = argument_of;
+        self.invocation = invocation;
+    }
+
+    /// Records that a directive stands in what a macro expands to, where it
+    /// has no meaning.
+    fn in_expansion(&mut self, keyword: Span, what: String) {
+        let inside = self.inside();
+        self.error(
+            Kind::DirectiveInExpansion,
+            keyword,
+            format!("{what}{inside}"),
+        );
+    }
+
+    /// The name of the macro whose use in the source text began the
+    /// expansion under way, or `name` when there is none.
+    fn outermost(&self, name: &str) -> String {
+        self.active
+            .first()
+            .map_or_else(|| name.to_owned(), |name| name.to_string())
+    }
+
+    /// `, in the text of macro `M` or `, in an argument of macro `M`, when
+    /// the pass is inside the expansion of one.
+    fn inside(&self) -> String {
+        if let Some(name) = self.active.last() {
+            return format!(", in the text of macro `{name}");
+        }
+        self.argument_of
+            .as_deref()
+            .map_or_else(String::new, |name| {
+                format!(", in an argument of macro `{name}")
+            })
+    }
+}
+
+/// The formal parameters of a macro whose parameter list opens at `open`,
+/// and where the list ends. `Err` is where the list departs from
+/// `( )` or `( identifier { , identifier } )`.
+fn parse_parameters(bytes: &[u8], open: usize) -> Result<(Vec<Range<usize>>, usize), usize> {
+    let mut params = Vec::new();
+    let mut i = open + 1;
+    loop {
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        if params.is_empty() && bytes.get(i) == Some(&b')') {
+            return Ok((params, i + 1));
+        }
+        let start = i;
+        i = ident_end(bytes, i);
+        if i == start || !is_ident_start(bytes[start]) {
+            return Err(start);
+        }
+        params.push(start..i);
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b')') => return Ok((params, i + 1)),
+            _ => return Err(i),
+        }
+    }
+}
+
+/// The range of the text of a macro in the operand of its `define`, which
+/// begins at `from`: to the end of the operand, without the white space and
+/// the line continuations at either end.
+fn body_range(bytes: &[u8], from: usize) -> Range<usize> {
+    let mut lo = from;
+    loop {
+        match bytes.get(lo) {
+            Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0c) => lo += 1,
+            Some(b'\\') if line_break(bytes, lo + 1) > 0 => lo += 1 + line_break(bytes, lo + 1),
+            _ => break,
+        }
+    }
+    let mut hi = bytes.len();
+    while hi > lo {
+        match bytes[hi - 1] {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0c => hi -= 1,
+            b'\\' if line_break(bytes, hi) > 0 => hi -= 1,
+            _ => break,
+        }
+    }
+    lo..hi
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preproc::testutil::TempDir;
+    use crate::preproc::{
+        preprocess, preprocess_source, Diagnostic, Failure, Kind, Loc, Options, Preprocessed,
+        Severity, Span,
+    };
+    use std::path::Path;
+
+    fn preprocessed(text: &str) -> Result<Preprocessed, Failure> {
+        preprocess_source("top.va", text, &Options::default())
+    }
+
+    /// The output of `text`, which holds no diagnostic.
+    fn output(text: &str) -> Preprocessed {
+        preprocessed(text).unwrap_or_else(|failure| panic!("{}", failure))
+    }
+
+    fn failing(text: &str) -> Failure {
+        preprocessed(text).expect_err("the pass fails")
+    }
+
+    fn diags(failure: &Failure) -> Vec<&Diagnostic> {
+        failure.diagnostics().iter().collect()
+    }
+
+    fn kinds(failure: &Failure) -> Vec<Kind> {
+        diags(failure)
+            .into_iter()
+            .map(|diagnostic| diagnostic.kind)
+            .collect()
+    }
+
+    fn messages(failure: &Failure) -> Vec<String> {
+        diags(failure)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect()
+    }
+
+    /// The source each diagnostic is anchored to.
+    fn snippets(failure: &Failure) -> Vec<&str> {
+        diags(failure)
+            .into_iter()
+            .map(|diagnostic| {
+                failure
+                    .source_map()
+                    .snippet(diagnostic.span.expect("a span"))
+                    .expect("in one file")
+            })
+            .collect()
+    }
+
+    /// Where each diagnostic is, as `(line, column)` in its file.
+    fn places(failure: &Failure) -> Vec<(usize, usize)> {
+        diags(failure)
+            .into_iter()
+            .map(|diagnostic| {
+                let loc = failure
+                    .source_map()
+                    .lookup(diagnostic.span.expect("a span").lo)
+                    .expect("located");
+                (loc.line, loc.column)
+            })
+            .collect()
+    }
+
+    /// The file, line and column the output byte at `offset` came from.
+    fn place(out: &Preprocessed, offset: usize) -> (String, usize, usize) {
+        let loc = out.locate(offset).expect("located");
+        let name = out.source_map().file(loc.file).name().to_owned();
+        (name, loc.line, loc.column)
+    }
+
+    /// The line and column the first byte of the first `needle` came from.
+    fn line_column(out: &Preprocessed, needle: &str) -> (usize, usize) {
+        let (_, line, column) = place(out, out.text().find(needle).expect("the needle"));
+        (line, column)
+    }
+
+    fn shown(path: &Path) -> String {
+        path.display().to_string()
+    }
+
+    #[test]
+    fn an_object_like_macro_is_replaced_by_its_text() {
+        let out = output("`define TWO 2\na = `TWO; `TWO;`TWO\n");
+        assert_eq!(out.text(), "\na = 2; 2;2\n");
+        let out = output("`define EMPTY\nx = 1; `EMPTY y = 2;\n");
+        assert_eq!(out.text(), "\nx = 1;  y = 2;\n");
+    }
+
+    #[test]
+    fn the_text_of_a_macro_is_trimmed_and_keeps_its_comments_and_strings() {
+        let out = output("`define TEXT  \"a b\" /* c */  \n`TEXT\n");
+        assert_eq!(out.text(), "\n\"a b\" /* c */\n");
+    }
+
+    #[test]
+    fn a_macro_with_parameters_takes_its_arguments() {
+        let out = output(concat!(
+            "`define SQ(x) ((x) * (x))\n",
+            "a = `SQ(b); c = `SQ(d + e); f = `SQ(g(1, 2));\n",
+            "`define TWO(a, b) a - b\n",
+            "h = `TWO(1, 2); i = `TWO( (3), (4) );\n",
+            "j = `TWO (5,\n",
+            "        6);\n",
+        ));
+        assert_eq!(
+            out.text(),
+            concat!(
+                "\n",
+                "a = ((b) * (b)); c = ((d + e) * (d + e)); f = ((g(1, 2)) * (g(1, 2)));\n",
+                "\n",
+                "h = 1 - 2; i = (3) - (4);\n",
+                "j = 5 - 6;\n"
+            )
+        );
+    }
+
+    #[test]
+    fn arguments_are_read_past_comments_strings_and_escaped_identifiers() {
+        let out = output(concat!(
+            "`define FIRST(a, b) a\n",
+            "`define OTHER(a, b) a + b\n",
+            "x = `FIRST(/* , */ 1, 2);\n",
+            "y = `FIRST(\"a,b\", 2);\n",
+            "z = `FIRST(\\a,b 1, 2);\n",
+            "w = `FIRST(`\"a, b`\", 2);\n",
+            "v = `FIRST(`OTHER(1, 2), 3);\n",
+        ));
+        assert_eq!(
+            out.text(),
+            "\n\nx = /* , */ 1;\ny = \"a,b\";\nz = \\a,b 1;\nw = `\"a, b`\";\nv = 1 + 2;\n"
+        );
+    }
+
+    #[test]
+    fn a_parameter_is_replaced_only_as_a_whole_identifier() {
+        let out = output(concat!(
+            "`define F(a) a + aa + a1 + \"a\" + /* a */ \\a + `\"a`\"\n",
+            "b = `F(x);\n",
+        ));
+        assert_eq!(
+            out.text(),
+            "\nb = x + aa + a1 + \"a\" + /* a */ \\a + `\"a`\";\n"
+        );
+    }
+
+    #[test]
+    fn a_parameter_may_hold_a_macro_use_and_a_use_may_take_one_as_an_argument() {
+        let out = output(concat!(
+            "`define ONE 1\n",
+            "`define ID(x) x\n",
+            "`define TWICE(x) x, x\n",
+            "a = `TWICE(`ID(`ONE));\n",
+            "b = `ID(`TWICE(2));\n",
+        ));
+        assert_eq!(out.text(), "\n\n\na = 1, 1;\nb = 2, 2;\n");
+    }
+
+    #[test]
+    fn a_formal_parameter_is_replaced_in_a_nested_use_but_not_in_its_own_argument() {
+        let out = output("`define ID(x) x\n`define F(x) `ID(x) + x\nlet y = `F(z);\n");
+        assert_eq!(out.text(), "\n\nlet y = z + z;\n");
+    }
+
+    #[test]
+    fn a_macro_is_expanded_as_it_is_defined_when_it_is_used() {
+        let out = output(concat!(
+            "`define N 1\n",
+            "`define M `N\n",
+            "a = `M;\n",
+            "`define N 2\n",
+            "b = `M;\n",
+        ));
+        assert_eq!(out.text(), "\n\na = 1;\n\nb = 2;\n");
+        let failure = failing("`define N 1\n`undef N\n`N\n`undef MISSING\n`MISSING\n");
+        assert_eq!(
+            kinds(&failure),
+            [Kind::UndefinedMacro, Kind::UndefinedMacro]
+        );
+        assert_eq!(
+            messages(&failure),
+            ["undefined macro `N", "undefined macro `MISSING"]
+        );
+    }
+
+    #[test]
+    fn a_use_in_source_text_is_not_recursion_but_a_use_in_macro_text_is() {
+        let out = output("`define ID(x) x\na = `ID(`ID(1));\n");
+        assert_eq!(out.text(), "\na = 1;\n");
+
+        let failure = failing("`define A `A\n`A\n");
+        assert_eq!(kinds(&failure), [Kind::RecursiveMacro]);
+        assert_eq!(messages(&failure), ["macro `A expands into itself"]);
+        assert_eq!(snippets(&failure), ["`A"]);
+
+        let failure = failing("`define A `B\n`define B `A\nx = `A;\n");
+        assert_eq!(kinds(&failure), [Kind::RecursiveMacro]);
+        assert_eq!(snippets(&failure), ["`A"]);
+
+        let failure = failing("`define A(x) x\n`define B `A(`B)\n`B\n");
+        assert_eq!(kinds(&failure), [Kind::RecursiveMacro]);
+        assert_eq!(messages(&failure), ["macro `B expands into itself"]);
+    }
+
+    #[test]
+    fn a_chain_that_nests_too_deep_is_reported() {
+        let mut text = String::from("`define L0 1\n");
+        for n in 1..MAX_MACRO_DEPTH {
+            text.push_str(&format!("`define L{n} `L{}\n", n - 1));
+        }
+        text.push_str(&format!("a = `L{};\n", MAX_MACRO_DEPTH - 1));
+        let out = output(&text);
+        assert_eq!(out.text().trim(), "a = 1;");
+        text.push_str(&format!(
+            "`define L{0} `L{1}\na = `L{0};\n",
+            MAX_MACRO_DEPTH,
+            MAX_MACRO_DEPTH - 1
+        ));
+        let failure = failing(&text);
+        assert_eq!(kinds(&failure), [Kind::MacroDepthExceeded]);
+        assert_eq!(
+            messages(&failure),
+            [format!(
+                "macro expansion nests deeper than {MAX_MACRO_DEPTH} levels in the expansion of `L{MAX_MACRO_DEPTH}"
+            )]
+        );
+        assert_eq!(snippets(&failure), ["`L128"]);
+    }
+
+    #[test]
+    fn a_chain_that_doubles_is_bounded_by_the_size_of_the_output() {
+        let mut text = String::from("`define D0 1234567890\n");
+        for n in 1..40 {
+            text.push_str(&format!("`define D{n} `D{} + `D{}\n", n - 1, n - 1));
+        }
+        text.push_str("a = `D39;\n");
+        let options = Options {
+            max_output_bytes: 1024,
+            ..Options::default()
+        };
+        let failure = preprocess_source("top.va", &text, &options).expect_err("too large");
+        assert_eq!(kinds(&failure), [Kind::OutputTooLarge]);
+        let [message] = &messages(&failure)[..] else {
+            panic!("one diagnostic")
+        };
+        assert!(
+            message.starts_with("the preprocessed text would pass 10"),
+            "{message}"
+        );
+        assert!(message.ends_with(" bytes, the limit of 1024"), "{message}");
+        assert_eq!(snippets(&failure), ["`D39"]);
+        assert_eq!(failure.source_map().files().len(), 1);
+        // A shorter chain of the same kind ends as it should.
+        let short = text.replace("a = `D39;", "a = `D6;");
+        let out = preprocess_source("top.va", &short, &options).expect("within the bound");
+        assert_eq!(
+            out.text().trim_start_matches('\n'),
+            format!("a = {};\n", vec!["1234567890"; 64].join(" + "))
+        );
+    }
+
+    #[test]
+    fn a_chain_that_doubles_into_nothing_is_bounded_by_the_number_of_expansions() {
+        let mut text = String::from("`define E0\n");
+        for n in 1..32 {
+            text.push_str(&format!("`define E{n} `E{} `E{}\n", n - 1, n - 1));
+        }
+        text.push_str("a = `E31;\nb = 2;\n");
+        let options = Options {
+            max_expansions: 1000,
+            ..Options::default()
+        };
+        let failure = preprocess_source("top.va", &text, &options).expect_err("too many");
+        assert_eq!(kinds(&failure), [Kind::ExpansionsExceeded]);
+        assert_eq!(
+            messages(&failure),
+            ["macro expansion reaches 1000, the limit of 1000, in the expansion of `E31"]
+        );
+        assert_eq!(snippets(&failure), ["`E31"]);
+        // A chain within the bounds ends as it should: `E8 expands 511 times.
+        let text = text.replace("a = `E31;", "a = `E8;");
+        let out = preprocess_source("top.va", &text, &options).expect("within the bounds");
+        assert_eq!(
+            out.text().trim_start_matches('\n'),
+            format!("a = {};\nb = 2;\n", " ".repeat(255))
+        );
+    }
+
+    #[test]
+    fn a_continued_line_of_a_macro_becomes_one_space_located_at_its_backslash() {
+        let out = output("`define F(a) (a + \\\n        1)\nb = `F(2);\n");
+        assert_eq!(out.text(), "\nb = (2 +          1);\n");
+        let file = out.source_map().files()[0].id();
+        let plus = out.text().find('+').expect("the plus");
+        assert_eq!(
+            out.locate(plus),
+            Some(Loc {
+                file,
+                line: 1,
+                column: 17
+            })
+        );
+        // The space stands for the continuation, and is located at its
+        // backslash.
+        let space = out.text().find("+ ").expect("the space") + 2;
+        let at = out.origin(space).expect("located");
+        assert_eq!(
+            out.source_map().snippet(Span::new(at, BytePos(at.0 + 1))),
+            Some("\\")
+        );
+        assert_eq!(out.locate(space).map(|loc| loc.line), Some(1));
+        // What follows the continuation is on the continued line, and the
+        // argument is where the macro is used.
+        let one = out.text().find("1)").expect("the one");
+        assert_eq!(line_column(&out, &out.text()[one..one + 1]), (2, 9));
+        let two = out.text().find("(2").expect("the two") + 1;
+        assert_eq!(line_column(&out, &out.text()[two..two + 1]), (3, 8));
+    }
+
+    #[test]
+    fn a_macro_text_that_ends_in_a_continuation_is_trimmed() {
+        let out = output("`define X 1 \\\n\n`define Y(a) \\\n  a \\\n\na = `X; b = `Y(2);\n");
+        assert_eq!(out.text(), "\n\na = 1; b = 2;\n");
+    }
+
+    #[test]
+    fn output_bytes_from_the_text_of_a_macro_and_from_its_arguments_are_located_where_they_come_from(
+    ) {
+        let out = output("`define SUM(a, b) (a) + (b)\nq = `SUM(x, y);\n");
+        assert_eq!(out.text(), "\nq = (x) + (y);\n");
+        assert_eq!(line_column(&out, "q = ("), (2, 1));
+        // Each parenthesis and the operator come from the text of the macro.
+        for (needle, column) in [("(x)", 19), ("+ (", 23), ("(y)", 25)] {
+            let at = out.text().find(needle).expect("a needle");
+            assert_eq!(
+                place(&out, at),
+                ("top.va".to_owned(), 1, column),
+                "{needle}"
+            );
+        }
+        // Each argument comes from where the macro is used.
+        for (needle, column) in [("(x)", 10), ("(y)", 13)] {
+            let at = out.text().find(needle).expect("a needle") + 1;
+            assert_eq!(
+                place(&out, at),
+                ("top.va".to_owned(), 2, column),
+                "{needle}"
+            );
+        }
+        assert_eq!(line_column(&out, ";"), (2, 15));
+        assert_eq!(line_column(&out, "\n"), (1, 28));
+        // Past the end of the text is past the last line break of the file.
+        assert_eq!(place(&out, out.text().len()), ("top.va".to_owned(), 3, 1));
+        assert_eq!(out.locate(out.text().len() + 1), None);
+        // A token that an expansion splices together has its two ends in two
+        // places, both real.
+        let x = out.text().find('x').expect("x");
+        let paren = out.text().find("(x)").expect("(x)");
+        assert_eq!(out.span_of(paren..paren + 2), None);
+        let body = out.span_of(paren..paren + 1).expect("the parenthesis");
+        assert_eq!(out.source_map().snippet(body), Some("("));
+        let argument = out.span_of(x..x + 1).expect("the argument");
+        assert_eq!(out.source_map().snippet(argument), Some("x"));
+        assert_eq!(out.span_of(x..x + 2), None);
+    }
+
+    #[test]
+    fn every_output_byte_is_a_byte_of_a_file_or_the_space_of_a_continuation() {
+        let text = concat!(
+            "`define F(a, b) /* `NOT_A_MACRO */ (a) + \\\n  (b) \"s`NOT_EITHER\" end\n",
+            "`define G `F(1, `H)\n",
+            "`define H 3\n",
+            "x = `G; y = `F(`G, `H);\n",
+        );
+        let out = output(text);
+        assert_eq!(
+            out.text(),
+            concat!(
+                "\n\n\n",
+                "x = /* `NOT_A_MACRO */ (1) +    (3) \"s`NOT_EITHER\" end; ",
+                "y = /* `NOT_A_MACRO */ (/* `NOT_A_MACRO */ (1) +    (3) \"s`NOT_EITHER\" end)",
+                " +    (3) \"s`NOT_EITHER\" end;\n"
+            )
+        );
+        let mut offset = 0;
+        for byte in out.text().bytes() {
+            let at = out.origin(offset).expect("located");
+            let source = out
+                .source_map()
+                .snippet(Span::new(at, BytePos(at.0 + 1)))
+                .expect("in a file");
+            assert!(
+                source.as_bytes()[0] == byte || (byte == b' ' && source == "\\"),
+                "{offset}: {byte:?} maps to {source:?}"
+            );
+            offset += 1;
+        }
+        assert_eq!(offset, out.text().len());
+    }
+
+    #[test]
+    fn a_diagnostic_inside_an_expansion_names_the_invocation() {
+        let failure = failing(concat!(
+            "`define F(a) a + `MISSING\n",
+            "first = `F(1);\n",
+            "second = `F(`ALSO_MISSING);\n",
+        ));
+        assert_eq!(kinds(&failure), [Kind::UndefinedMacro; 3]);
+        assert_eq!(
+            messages(&failure),
+            [
+                "undefined macro `MISSING, in the text of macro `F",
+                "undefined macro `ALSO_MISSING, in an argument of macro `F",
+                "undefined macro `MISSING, in the text of macro `F"
+            ]
+        );
+        // What is wrong in the text of the macro is reported where the
+        // macro is used. What is wrong in an argument is written in the
+        // source text, and is reported where it is written.
+        assert_eq!(
+            snippets(&failure),
+            ["`F(1)", "`ALSO_MISSING", "`F(`ALSO_MISSING)"]
+        );
+        assert_eq!(places(&failure), [(2, 9), (3, 13), (3, 10)]);
+
+        let failure = failing("`define OUTER `INNER\n`define INNER `INNER\n`OUTER\n");
+        assert_eq!(snippets(&failure), ["`OUTER"]);
+        assert_eq!(
+            failure.to_string(),
+            "top.va:3:1: error: macro `INNER expands into itself\n"
+        );
+    }
+
+    #[test]
+    fn an_undefined_macro_is_reported_where_it_stands() {
+        let failure = failing("a = `NOPE;\nb = `also_nope;\n");
+        assert_eq!(
+            kinds(&failure),
+            [Kind::UndefinedMacro, Kind::UndefinedMacro]
+        );
+        assert_eq!(places(&failure), [(1, 5), (2, 5)]);
+        assert_eq!(snippets(&failure), ["`NOPE", "`also_nope"]);
+        assert_eq!(
+            failure.diagnostics().iter().next().map(|d| d.severity),
+            Some(Severity::Error)
+        );
+        assert_eq!(
+            failure.to_string(),
+            "top.va:1:5: error: undefined macro `NOPE\ntop.va:2:5: error: undefined macro `also_nope\n"
+        );
+    }
+
+    #[test]
+    fn malformed_uses_are_reported() {
+        let failure = failing(concat!(
+            "`define F(a, b) a\n",
+            "x = `F;\n",
+            "y = `F 1;\n",
+            "z = `F(1);\n",
+            "w = `F(1, 2, 3);\n",
+            "v = `F(1,\n",
+        ));
+        assert_eq!(kinds(&failure), [Kind::MalformedMacroUse; 5]);
+        assert_eq!(
+            messages(&failure),
+            [
+                "macro `F takes 2 arguments, but is used without any",
+                "macro `F takes 2 arguments, but is used without any",
+                "macro `F takes 2 arguments, but 1 is given",
+                "macro `F takes 2 arguments, but 3 are given",
+                "the arguments of macro `F are not closed by a parenthesis"
+            ]
+        );
+        assert_eq!(
+            snippets(&failure),
+            ["`F", "`F", "`F(1)", "`F(1, 2, 3)", "`F"]
+        );
+        assert_eq!(places(&failure), [(2, 5), (3, 5), (4, 5), (5, 5), (6, 5)]);
+    }
+
+    #[test]
+    fn a_macro_with_one_parameter_takes_one_empty_argument() {
+        let out = output("`define ONE(a) [a]\nx = `ONE();\n");
+        assert_eq!(out.text(), "\nx = [];\n");
+        let out = output("`define NONE() 1\nx = `NONE();\n");
+        assert_eq!(out.text(), "\nx = 1;\n");
+        let failure = failing("`define NONE() 1\nx = `NONE(1);\n");
+        assert_eq!(
+            messages(&failure),
+            ["macro `NONE takes 0 arguments, but 1 is given"]
+        );
+    }
+
+    #[test]
+    fn malformed_defines_are_reported_and_define_nothing() {
+        let failure = failing(concat!(
+            "`define\n",
+            "`define 1X 2\n",
+            "`define F(a b) 1\n",
+            "`define G(a,) 1\n",
+            "`define H(a\n",
+            "`F\n",
+        ));
+        assert_eq!(
+            kinds(&failure),
+            [
+                Kind::MalformedDefine,
+                Kind::MalformedDefine,
+                Kind::MalformedDefine,
+                Kind::MalformedDefine,
+                Kind::MalformedDefine,
+                Kind::UndefinedMacro
+            ]
+        );
+        assert_eq!(
+            messages(&failure),
+            [
+                "`define is not followed by a macro name",
+                "`define is not followed by a macro name",
+                "the parameter list of macro `F is malformed",
+                "the parameter list of macro `G is malformed",
+                "the parameter list of macro `H is malformed",
+                "undefined macro `F"
+            ]
+        );
+        assert_eq!(
+            places(&failure),
+            [(1, 1), (2, 1), (3, 10), (4, 10), (5, 10), (6, 1)]
+        );
+        let spans: Vec<&str> = diags(&failure)
+            .iter()
+            .map(|diagnostic| {
+                failure
+                    .source_map()
+                    .snippet(diagnostic.span.expect("a span"))
+                    .expect("a span")
+            })
+            .collect();
+        assert_eq!(&spans[2..5], ["(a b", "(a,)", "(a"]);
+    }
+
+    #[test]
+    fn nested_conditionals_select_one_branch() {
+        let out = output(concat!(
+            "`define B\n",
+            "`ifdef A\n",
+            "  a\n",
+            "`elsif B\n",
+            "  `ifdef C\n",
+            "    bc\n",
+            "  `else\n",
+            "    b-not-c\n",
+            "  `endif\n",
+            "`elsif D\n",
+            "  d\n",
+            "`else\n",
+            "  neither\n",
+            "`endif\n",
+            "`ifndef B\n",
+            "  not-b\n",
+            "`else\n",
+            "  b\n",
+            "`endif\n",
+            "`ifdef B `ifdef C c `else inside `endif `endif\n",
+        ));
+        // Only the white space and the text of the branches taken remain,
+        // with the line break that follows each directive that is reached.
+        assert_eq!(
+            out.text(),
+            "\n\n  \n    b-not-c\n  \n\n\n  b\n\n  inside  \n"
+        );
+        assert_eq!(line_column(&out, "b-not-c"), (8, 5));
+        assert_eq!(line_column(&out, "inside"), (20, 27));
+    }
+
+    #[test]
+    fn an_inactive_branch_expands_nothing_defines_nothing_and_reports_nothing() {
+        let out = output(concat!(
+            "`define OUTER 1\n",
+            "`ifdef UNDEFINED\n",
+            "`define HIDDEN 2\n",
+            "a = `UNDEFINED_TOO;\n",
+            "`include \"nowhere.va\"\n",
+            "`define F(\n",
+            "`elsif ALSO_UNDEFINED\n",
+            "`include \"still-nowhere.va\"\n",
+            "`else\n",
+            "b = `OUTER; `define SHOWN 3\n",
+            "`endif\n",
+            "c = `SHOWN;\n",
+        ));
+        assert_eq!(out.text(), "\n\nb = 1; \n\nc = 3;\n");
+        assert_eq!(out.source_map().files().len(), 1);
+        // The definition inside the inactive branch was not made.
+        let failure = failing(concat!(
+            "`ifdef UNDEFINED\n",
+            "`define HIDDEN 2\n",
+            "`endif\n",
+            "c = `HIDDEN;\n",
+        ));
+        assert_eq!(messages(&failure), ["undefined macro `HIDDEN"]);
+    }
+
+    #[test]
+    fn a_branch_taken_earlier_leaves_the_later_ones_out_however_they_match() {
+        let out = output("`define A\n`ifdef A\none\n`elsif A\none-again\n`else\nother\n`endif\n");
+        assert_eq!(out.text(), "\n\none\n\n");
+        let out = output("`define A\n`ifdef B\nb\n`elsif A\na\n`else\nother\n`endif\n");
+        assert_eq!(out.text(), "\n\na\n\n");
+        let out = output("`define A\n`ifndef A\nnot-a\n`else\na\n`endif\n");
+        assert_eq!(out.text(), "\n\na\n\n");
+    }
+
+    #[test]
+    fn unterminated_and_stray_conditionals_are_reported_at_their_directive() {
+        let failure = failing("`ifdef A\n`ifndef B\nx\n`endif\ny\n");
+        assert_eq!(kinds(&failure), [Kind::UnterminatedConditional]);
+        assert_eq!(messages(&failure), ["`ifdef A is never closed by `endif"]);
+        assert_eq!(snippets(&failure), ["`ifdef"]);
+        assert_eq!(
+            failure.to_string(),
+            "top.va:1:1: error: `ifdef A is never closed by `endif\n"
+        );
+
+        let failure = failing("`else\n`elsif X\n`endif\n`ifdef Y\n`else\n`else\n`elsif Z\n");
+        assert_eq!(
+            kinds(&failure),
+            [
+                Kind::UnbalancedConditional,
+                Kind::UnbalancedConditional,
+                Kind::UnbalancedConditional,
+                Kind::UnbalancedConditional,
+                Kind::UnbalancedConditional,
+                Kind::UnterminatedConditional
+            ]
+        );
+        assert_eq!(
+            messages(&failure),
+            [
+                "`else follows no `ifdef or `ifndef",
+                "`elsif follows no `ifdef or `ifndef",
+                "`endif closes no `ifdef or `ifndef",
+                "a second `else follows the `else of `ifdef Y",
+                "`elsif follows the `else of `ifdef Y",
+                "`ifdef Y is never closed by `endif"
+            ]
+        );
+        assert_eq!(
+            places(&failure),
+            [(1, 1), (2, 1), (3, 1), (6, 1), (7, 1), (4, 1)]
+        );
+    }
+
+    #[test]
+    fn a_conditional_without_a_macro_name_is_reported_and_still_nests() {
+        let failure = failing(concat!(
+            "`ifdef\n",
+            "hidden\n",
+            "`else\n",
+            "shown\n",
+            "`endif\n",
+            "`ifndef 1X\n",
+            "more\n",
+            "`elsif\n",
+            "x\n",
+            "`endif\n",
+        ));
+        // Each one is reported once, and nothing else is: the branches
+        // are still told apart and the conditionals are still closed.
+        assert_eq!(kinds(&failure), [Kind::MalformedDirective; 3]);
+        assert_eq!(
+            messages(&failure),
+            [
+                "`ifdef is not followed by a macro name",
+                "`ifndef is not followed by a macro name",
+                "`elsif is not followed by a macro name"
+            ]
+        );
+        assert_eq!(snippets(&failure), ["`ifdef", "`ifndef", "`elsif"]);
+        let failure = failing("`undef\n");
+        assert_eq!(
+            messages(&failure),
+            ["`undef is not followed by a macro name"]
+        );
+    }
+
+    #[test]
+    fn conditionals_are_reported_that_do_not_close_in_their_own_file() {
+        let temp = TempDir::new("cond-files");
+        temp.write("open.va", "`ifdef X\n");
+        temp.write("close.va", "`endif\n");
+        let top = temp.write("top.va", "`include \"open.va\"\n`include \"close.va\"\n");
+        let failure = preprocess(&top, &Options::default()).expect_err("unbalanced");
+        assert_eq!(
+            kinds(&failure),
+            [Kind::UnterminatedConditional, Kind::UnbalancedConditional]
+        );
+        let (open, close) = (
+            shown(&temp.path().join("open.va")),
+            shown(&temp.path().join("close.va")),
+        );
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "{open}:1:1: error: `ifdef X is never closed by `endif\n  included from {top}:1:1\n\
+                 {close}:1:1: error: `endif closes no `ifdef or `ifndef\n  included from {top}:2:1\n",
+                top = shown(&top)
+            )
+        );
+    }
+
+    #[test]
+    fn definitions_are_shared_across_included_files() {
+        let temp = TempDir::new("shared");
+        temp.write(
+            "head.va",
+            "`ifndef HEAD_VA\n`define HEAD_VA\n`define FROM_HEAD 7\n`endif\n",
+        );
+        temp.write("uses.va", "u = `FROM_HEAD;\n`define FROM_USES 8\n");
+        let top = temp.write(
+            "top.va",
+            "`include \"head.va\"\n`include \"uses.va\"\nt = `FROM_USES; `FROM_HEAD;\n`include \"head.va\"\n",
+        );
+        let out = preprocess(&top, &Options::default()).expect("no diagnostic");
+        assert_eq!(out.text(), "\n\n\n\n\nu = 7;\n\n\nt = 8; 7;\n\n\n");
+        let names: Vec<&str> = out
+            .source_map()
+            .files()
+            .iter()
+            .map(|file| file.name())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                shown(&top).as_str(),
+                shown(&temp.path().join("head.va")).as_str(),
+                shown(&temp.path().join("uses.va")).as_str(),
+                shown(&temp.path().join("head.va")).as_str(),
+            ]
+        );
+        // The 7 is located in the header, the 8 in the file that defines it.
+        let seven = out.text().find("7;").expect("the seven");
+        assert_eq!(
+            place(&out, seven),
+            (shown(&temp.path().join("head.va")), 3, 19)
+        );
+        let eight = out.text().find("8;").expect("the eight");
+        assert_eq!(
+            place(&out, eight),
+            (shown(&temp.path().join("uses.va")), 2, 19)
+        );
+    }
+
+    #[test]
+    fn a_guarded_self_inclusion_succeeds_and_an_unguarded_one_is_a_cycle() {
+        let temp = TempDir::new("guards");
+        temp.write(
+            "guarded.va",
+            "// before the guard\n`ifndef GUARDED_VA\n`define GUARDED_VA\n`include \"guarded.va\"\ninside\n`endif\n// after the guard\n",
+        );
+        let top = temp.write("top.va", "`include \"guarded.va\"\n");
+        let out = preprocess(&top, &Options::default()).expect("no diagnostic");
+        // The second inclusion adds the comment before the guard and the
+        // line break after the `endif, and nothing that the guard covers.
+        assert_eq!(
+            out.text(),
+            "// before the guard\n\n\n// before the guard\n\n// after the guard\n\ninside\n\n// after the guard\n\n"
+        );
+        assert_eq!(out.source_map().files().len(), 3);
+        assert_eq!(out.text().matches("inside").count(), 1);
+        let inside = out.text().find("inside").expect("inside");
+        assert_eq!(
+            place(&out, inside),
+            (shown(&temp.path().join("guarded.va")), 5, 1)
+        );
+
+        temp.write("a.va", "`include \"b.va\"\n");
+        temp.write("b.va", "`include \"a.va\"\n");
+        let failure =
+            preprocess(&temp.path().join("a.va"), &Options::default()).expect_err("a cycle");
+        assert_eq!(kinds(&failure), [Kind::IncludeCycle]);
+        let (a, b) = (
+            shown(&temp.path().join("a.va")),
+            shown(&temp.path().join("b.va")),
+        );
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "{b}:1:1: error: cyclic include of \"a.va\": the file is already being included ({a} -> {b} -> {a})\n  included from {a}:1:1\n"
+            )
+        );
+
+        temp.write("unguarded.va", "`include \"unguarded.va\"\n");
+        let failure = preprocess(&temp.path().join("unguarded.va"), &Options::default())
+            .expect_err("a cycle");
+        assert_eq!(kinds(&failure), [Kind::IncludeCycle]);
+        assert_eq!(snippets(&failure), ["`include \"unguarded.va\""]);
+
+        // A guard that is not engaged yet is no protection.
+        temp.write(
+            "later.va",
+            "`ifndef LATER\n`include \"later.va\"\n`define LATER\n`endif\n",
+        );
+        let failure =
+            preprocess(&temp.path().join("later.va"), &Options::default()).expect_err("a cycle");
+        assert_eq!(kinds(&failure), [Kind::IncludeCycle]);
+        assert_eq!(places(&failure), [(2, 1)]);
+
+        // A guard that closes before the last directive of the file covers
+        // only part of it, and is no guard.
+        temp.write(
+            "early.va",
+            "`ifndef EARLY\n`define EARLY\n`endif\n`include \"early.va\"\n",
+        );
+        let failure =
+            preprocess(&temp.path().join("early.va"), &Options::default()).expect_err("a cycle");
+        assert_eq!(kinds(&failure), [Kind::IncludeCycle]);
+    }
+
+    #[test]
+    fn the_bundled_headers_included_twice_yield_their_definitions_once() {
+        let text = concat!(
+            "`define VOLTAGE_ABSTOL 1e-7\n",
+            "`include \"disciplines.vams\"\n",
+            "`include \"disciplines.vams\"\n",
+            "`include \"constants.vams\"\n",
+            "`include \"constants.vams\"\n",
+            "k = `P_K; pi = `M_PI;\n",
+            "model_abstol = `VOLTAGE_ABSTOL;\n",
+        );
+        let out = output(text);
+        let files: Vec<&str> = out
+            .source_map()
+            .files()
+            .iter()
+            .map(|file| file.name())
+            .collect();
+        assert_eq!(files.len(), 5);
+        assert_eq!(
+            &files[1..],
+            [
+                "<builtin>/disciplines.vams",
+                "<builtin>/disciplines.vams",
+                "<builtin>/constants.vams",
+                "<builtin>/constants.vams"
+            ]
+        );
+        // The declarations of disciplines.vams reach the output once, from
+        // its first inclusion; the second adds the comment before its guard
+        // and nothing else. The constants are defined once and expand.
+        assert_eq!(out.text().matches("discipline electrical;").count(), 1);
+        assert_eq!(out.text().matches("abstol = 1e-6;").count(), 0);
+        assert_eq!(out.text().matches(" abstol = 1e-7;").count(), 1);
+        assert_eq!(out.text().matches("model_abstol = 1e-7;").count(), 1);
+        assert_eq!(out.text().matches("abstol = 1e-12;").count(), 1);
+        assert!(!out.text().contains('`'), "{}", out.text());
+        assert!(out
+            .text()
+            .trim_end()
+            .ends_with("k = 1.380649e-23; pi = 3.1415926535897932385;\nmodel_abstol = 1e-7;"));
+        // The override in the header is the text the model wrote; the
+        // comment of the header, in each copy of the header.
+        let abstol = out.text().find("abstol = 1e-7;").expect("the override") + "abstol = ".len();
+        assert_eq!(place(&out, abstol), ("top.va".to_owned(), 1, 24));
+        let comment = out
+            .text()
+            .find("To replace a default abstol")
+            .expect("the comment");
+        let first = out.locate(comment).expect("located");
+        let again = out.text()[comment + 1..]
+            .find("To replace a default abstol")
+            .expect("twice")
+            + comment
+            + 1;
+        let second = out.locate(again).expect("located");
+        assert_eq!((first.line, first.column), (25, 4));
+        assert_eq!((second.line, second.column), (25, 4));
+        assert_ne!(first.file, second.file);
+        let k = out.text().find("k = 1.380649e-23").expect("k") + 4;
+        assert_eq!(
+            place(&out, k),
+            ("<builtin>/constants.vams".to_owned(), 58, 13)
+        );
+    }
+
+    #[test]
+    fn an_include_file_name_a_macro_supplies_is_expanded() {
+        let temp = TempDir::new("macro-include");
+        temp.write("leaf.va", "// leaf\n");
+        let top = temp.write(
+            "top.va",
+            "`define HEADER \"leaf.va\"\n`define WRAP(h) h\n`include `HEADER\n`include `WRAP(\"leaf.va\")\n`include \"leaf.va\"\n",
+        );
+        let out = preprocess(&top, &Options::default()).expect("no diagnostic");
+        assert_eq!(out.text(), "\n\n// leaf\n\n// leaf\n\n// leaf\n\n");
+        assert_eq!(out.source_map().files().len(), 4);
+        assert_eq!(
+            place(&out, out.text().find("// leaf").unwrap()),
+            (shown(&temp.path().join("leaf.va")), 1, 1)
+        );
+
+        let failure = failing("`define BAD nowhere\n`include `BAD\n`include `UNDEFINED\n");
+        assert_eq!(
+            kinds(&failure),
+            [Kind::MalformedInclude, Kind::UndefinedMacro]
+        );
+        assert_eq!(
+            messages(&failure),
+            [
+                "`include is not followed by a quoted file name",
+                "undefined macro `UNDEFINED"
+            ]
+        );
+        // The operand that a macro supplies is source text: the macro is
+        // reported where it stands.
+        assert_eq!(snippets(&failure), ["`include `BAD", "`UNDEFINED"]);
+    }
+
+    #[test]
+    fn a_macro_can_supply_an_include_directive() {
+        let temp = TempDir::new("macro-include-directive");
+        temp.write("leaf.va", "// leaf\n");
+        let top = temp.write("top.va", "`define LEAF `include \"leaf.va\"\n`LEAF\n");
+        let out = preprocess(&top, &Options::default()).expect("no diagnostic");
+        assert_eq!(out.text(), "\n// leaf\n\n");
+        assert_eq!(out.source_map().files().len(), 2);
+    }
+
+    #[test]
+    fn directives_the_pass_does_not_read_stay_in_the_text_and_are_no_macros() {
+        let out = output(concat!(
+            "`timescale 1ns/1ps\n",
+            "`resetall\n",
+            "`default_discipline electrical\n",
+            "module m; endmodule\n",
+            "`line 5 \"x.va\" 0\n",
+        ));
+        assert_eq!(
+            out.text(),
+            "`timescale 1ns/1ps\n`resetall\n`default_discipline electrical\nmodule m; endmodule\n`line 5 \"x.va\" 0\n"
+        );
+        let failure = failing("`ifdef `timescale\n`endif\n");
+        assert_eq!(kinds(&failure), [Kind::MalformedDirective]);
+    }
+
+    #[test]
+    fn a_directive_produced_by_an_expansion_is_reported_at_the_use() {
+        let failure = failing(concat!(
+            "`define D `define X 1\n",
+            "a = `D;\n",
+            "`define C `ifdef Y\n",
+            "b = `C;\n",
+            "`define F(x) x\n",
+            "c = `F(`undef F);\n",
+        ));
+        assert_eq!(kinds(&failure), [Kind::DirectiveInExpansion; 3]);
+        assert_eq!(
+            messages(&failure),
+            [
+                "a `define cannot be produced by macro expansion, in the text of macro `D",
+                "a `ifdef directive cannot be produced by macro expansion, in the text of macro `C",
+                "an `undef cannot be produced by macro expansion, in an argument of macro `F"
+            ]
+        );
+        // The first two stand in the text of a macro and are reported at
+        // its use; the third is written in the argument of the use, where
+        // it is reported.
+        assert_eq!(snippets(&failure), ["`D", "`C", "`undef"]);
+    }
+
+    #[test]
+    fn a_directive_inside_a_comment_string_or_escaped_identifier_is_not_one() {
+        let out = output(concat!(
+            "`define X 1\n",
+            "// `define X 2\n",
+            "/* `define Y 2 */ `define Z 3\n",
+            "s = \"`define Z 4\";\n",
+            "\\`define Z 5\n",
+            "`\" `define Z 6 `\"\n",
+            "a = `X`Z;\n",
+        ));
+        assert_eq!(
+            out.text(),
+            "\n// `define X 2\n/* `define Y 2 */ \ns = \"`define Z 4\";\n\\`define Z 5\n`\" `define Z 6 `\"\na = 13;\n"
+        );
+    }
+
+    #[test]
+    fn a_macro_defined_in_an_included_file_is_located_there() {
+        let temp = TempDir::new("located-macro");
+        let header = temp.write("sub/head.va", "// header\n`define ANSWER 42\n");
+        let top = temp.write("top.va", "`include \"sub/head.va\"\nx = `ANSWER;\n");
+        let out = preprocess(&top, &Options::default()).expect("no diagnostic");
+        assert_eq!(out.text(), "// header\n\n\nx = 42;\n");
+        assert_eq!(
+            place(&out, out.text().find("42").unwrap()),
+            (shown(&header), 2, 16)
+        );
+        assert_eq!(place(&out, 0), (shown(&header), 1, 1));
+        assert_eq!(place(&out, 10), (shown(&header), 2, 18));
+        assert_eq!(place(&out, 11), (shown(&top), 1, 23));
+        assert_eq!(line_column(&out, "x ="), (2, 1));
+        assert_eq!(line_column(&out, ";"), (2, 12));
+    }
+
+    #[test]
+    fn the_root_file_is_reported_once_it_is_not_read() {
+        let missing = Path::new("no-such-root.va");
+        let failure = preprocess(missing, &Options::default()).expect_err("no root");
+        assert_eq!(
+            failure.to_string(),
+            "error: cannot read \"no-such-root.va\": No such file or directory (os error 2)\n"
+        );
+    }
+
+    #[test]
+    fn arbitrary_text_neither_panics_nor_yields_an_unlocated_byte_or_an_unspanned_diagnostic() {
+        // Fragments of directives, macro uses and arguments, put together at
+        // random: defines cut off, conditionals left open or stray, uses
+        // without their arguments, and text cut off in the middle.
+        let fragments = [
+            "`define A 1",
+            "`define B(a) a + \\",
+            "`define C \"x",
+            "`define D(",
+            "`define E(a",
+            "`define F `F",
+            "`ifdef X",
+            "`ifdef",
+            "`ifndef Y",
+            "`elsif Z",
+            "`else",
+            "`endif",
+            "`undef A",
+            "`undef",
+            "`include \"x.va\"",
+            "`include \"\"",
+            "`include `A",
+            "`include \"self.va\"",
+            "`A",
+            "`B(1, 2)",
+            "`B(",
+            "`B(`A)",
+            "`B(\"a)b\", /* c */ 2)",
+            "`F",
+            "``FOO",
+            "`1",
+            "`timescale",
+            "`\"a `A` macro `\"",
+            "/*",
+            "*/",
+            "//",
+            "\"",
+            "\\",
+            "\\`A escaped",
+            "é",
+            "中",
+            "\r\n",
+            "\n",
+            " ",
+            "x = 1;",
+            "a/*b*/c",
+        ];
+        let mut sequence = Sequence(0x9e37_79b9_7f4a_7c15);
+        let (mut clean, mut failed) = (0, 0);
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..sequence.next() % 14 {
+                let fragment = (sequence.next() % fragments.len() as u64) as usize;
+                text.push_str(fragments[fragment]);
+                if sequence.next().is_multiple_of(4) {
+                    text.push('\n');
+                }
+            }
+            let options = Options {
+                max_include_depth: (sequence.next() % 3) as usize,
+                max_diagnostics: (sequence.next() % 5) as usize,
+                max_output_bytes: 64 + 8 * (sequence.next() % 64) as usize,
+                max_expansions: (sequence.next() % 64) as usize,
+                ..Options::default()
+            };
+            match preprocess_source("top.va", &text, &options) {
+                Ok(out) => {
+                    assert!(out.text().len() <= options.max_output_bytes);
+                    assert!(out.locate(out.text().len()).is_some());
+                    assert_eq!(out.locate(out.text().len() + 1), None);
+                    for offset in 0..out.text().len() + 2 {
+                        let _ = out.span_of(0..offset);
+                    }
+                    // Every character is the character of the byte it is
+                    // located at, except the one space that stands for a
+                    // line continuation, which is located at its backslash.
+                    let map = out.source_map();
+                    let mut offset = 0;
+                    for character in out.text().chars() {
+                        let at = out.origin(offset).expect("located");
+                        let width = character.len_utf8();
+                        let source = map.snippet(Span::new(at, BytePos(at.0 + width)));
+                        let continuation = character == ' '
+                            && map.snippet(Span::new(at, BytePos(at.0 + 1))) == Some("\\");
+                        assert!(
+                            source == Some(character.to_string().as_str()) || continuation,
+                            "{text:?}: {offset}: {character:?} is {source:?}"
+                        );
+                        offset += width;
+                    }
+                    for file in out.source_map().files() {
+                        assert!(out.source_map().snippet(file.span()) == Some(file.text()));
+                    }
+                    clean += 1;
+                }
+                Err(pass) => {
+                    let diagnostics = pass.diagnostics();
+                    assert!(diagnostics.len() <= options.max_diagnostics);
+                    assert!(diagnostics.has_errors());
+                    for diagnostic in diagnostics.iter() {
+                        let span = diagnostic.span.expect("a span");
+                        assert!(pass.source_map().snippet(span).is_some(), "{text:?}");
+                    }
+                    assert!(pass.to_string().contains("error:"));
+                    failed += 1;
+                }
+            }
+        }
+        assert!(
+            clean > 1000 && failed > 1000,
+            "{clean} clean, {failed} failed"
+        );
+    }
+
+    /// A deterministic pseudo-random sequence.
+    struct Sequence(u64);
+
+    impl Sequence {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+    }
+}

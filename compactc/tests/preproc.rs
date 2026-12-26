@@ -1,16 +1,22 @@
 //! `compactc::preproc` through its public interface: the headers bundled with
 //! compactc, where an included file is looked for, how repeated inclusions
-//! are told apart, and what is left alone.
+//! are told apart, what is left alone, and what the pass makes of macros and
+//! conditional directives.
 //!
-//! The directives inside the bundled headers are not interpreted until macros
-//! and conditionals are processed, so their content is asserted textually.
+//! The include stage alone, `expand_includes`, does not interpret the
+//! directives inside the bundled headers, so their content is asserted
+//! textually there; `preprocess` is asserted on what it makes of them, and on
+//! a model that a header and macros write (`tests/fixtures/parameterized`).
 
 mod common;
 
-use common::{shown, Scratch, Sequence};
+use common::{crate_dir, shown, Scratch, Sequence};
 use compactc::preproc::{
-    bundled_header, expand_includes, expand_includes_source, Loc, Options, BUNDLED_DIR,
+    bundled_header, expand_includes, expand_includes_source, preprocess, preprocess_source, Kind,
+    Loc, Options, BUNDLED_DIR, MAX_MACRO_DEPTH,
 };
+use compactc::syntax::{self, Item, ModuleItem};
+use std::path::PathBuf;
 
 /// The names of every file the output came from, in the order they were read.
 fn names(out: &compactc::preproc::Preprocessed) -> Vec<String> {
@@ -642,5 +648,379 @@ fn arbitrary_text_neither_panics_nor_yields_an_unspanned_diagnostic() {
     assert!(
         clean > 1000 && failed > 1000,
         "{clean} clean, {failed} failed"
+    );
+}
+
+/// The model of `tests/fixtures/parameterized` and its header, copied into
+/// a directory of their own under `dir`, and the path of the model.
+fn fixture(temp: &Scratch, dir: &str) -> PathBuf {
+    let from = crate_dir().join("tests/fixtures/parameterized");
+    let to = temp.path().join(dir);
+    std::fs::create_dir_all(&to).expect("create the directory");
+    for file in ["limits.vams", "parameterized.va"] {
+        std::fs::copy(from.join(file), to.join(file)).expect("copy the fixture");
+    }
+    to.join("parameterized.va")
+}
+
+/// The part of `text` from the module on: what the model itself becomes,
+/// once the headers it includes have had their say.
+fn model_part(text: &str) -> &str {
+    &text[text.find("module parameterized").expect("the module")..]
+}
+
+const NARROW: &str = concat!(
+    "module parameterized(a, b);\n",
+    "  inout a, b;\n",
+    "  electrical a, b;\n",
+    "\n",
+    "  parameter real w = 1e-6 from ( 1e-6 : 1e-4 );\n",
+    "\n",
+    "  parameter real area = ((w) * (w));\n",
+    "endmodule\n",
+);
+
+const WIDE: &str = concat!(
+    "module parameterized(a, b);\n",
+    "  inout a, b;\n",
+    "  electrical a, b;\n",
+    "\n",
+    "  parameter real w = 2 * 1e-4 from ( 1e-6 : 1e-4 );\n",
+    "\n",
+    "  parameter real area = ((w) * (w));\n",
+    "endmodule\n",
+);
+
+#[test]
+fn a_macro_parameterized_model_preprocesses_to_the_text_the_parser_reads() {
+    let temp = Scratch::new("parameterized");
+    let root = fixture(&temp, "model");
+    let limits = shown(&temp.path().join("model/limits.vams"));
+    let out = preprocess(&root, &Options::default()).expect("no diagnostic");
+    assert_eq!(
+        names(&out),
+        [
+            shown(&root),
+            format!("{BUNDLED_DIR}/disciplines.vams"),
+            limits.clone()
+        ]
+    );
+    let text = out.text();
+
+    // The standard header is interpreted: each abstol is the default, as no
+    // *_ABSTOL macro is defined, and the output holds no directive.
+    assert!(!text.contains('`'), "{text}");
+    for (declaration, count) in [
+        ("discipline electrical;", 1),
+        ("discipline current;", 1),
+        ("discipline voltage;", 1),
+        ("discipline thermal;", 1),
+        ("  abstol = 1e-14;", 1),
+        ("  abstol = 1e-12;", 1),
+        ("  abstol = 1e-9;", 2),
+        ("  abstol = 1e-6;", 1),
+        ("  abstol = 1e-4;", 1),
+    ] {
+        assert_eq!(text.matches(declaration).count(), count, "{declaration}");
+    }
+
+    // The model takes its range from the header and its declarations from
+    // its macros, and its own conditional takes the branch for the width it
+    // was not given.
+    assert_eq!(model_part(text), NARROW);
+    assert!(text.contains("// The least and the greatest width a finger may have, in metres.\n"));
+
+    // Every piece of the declarations is located where it was written: the
+    // constants in the header, the text of a macro where it is defined, and
+    // an argument where the macro is used.
+    let located = |at: usize| {
+        let loc = out.locate(at).expect("located");
+        (
+            out.source_map().file(loc.file).name().to_owned(),
+            loc.line,
+            loc.column,
+        )
+    };
+    let default = text.find("w = 1e-6").expect("the default") + "w = ".len();
+    assert_eq!(located(default), (limits.clone(), 11, 15));
+    let low = text.find("( 1e-6 :").expect("the lower bound") + 2;
+    assert_eq!(located(low), (limits.clone(), 11, 15));
+    let high = text.find(": 1e-4 )").expect("the upper bound") + 2;
+    assert_eq!(located(high), (limits, 12, 15));
+    let square = text.find("area = ((w) * (w))").expect("the square") + "area = ".len();
+    assert_eq!(located(square), (shown(&root), 11, 19));
+    assert_eq!(located(square + 1), (shown(&root), 11, 20));
+    assert_eq!(located(square + 2), (shown(&root), 22, 33));
+
+    // The parser reads it: the natures and disciplines of the standard
+    // header, then the module with the parameters the macros wrote.
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let items = parsed.items();
+    assert_eq!(items.len(), 11);
+    let [.., Item::Module(module)] = items else {
+        panic!("the module comes last: {} items", items.len())
+    };
+    assert_eq!(module.name.name, "parameterized");
+    let [ModuleItem::Parameter(parameters)] = &module.items[3..] else {
+        panic!(
+            "the parameters follow the ports, the nets and `w`: {:?}",
+            module.items.len()
+        )
+    };
+    let names: Vec<&str> = parameters
+        .params
+        .iter()
+        .map(|p| p.name.name.as_str())
+        .collect();
+    assert_eq!(names, ["area"]);
+}
+
+#[test]
+fn a_conditional_of_the_model_takes_the_other_branch_once_a_macro_is_defined() {
+    let temp = Scratch::new("parameterized-wide");
+    let model = fixture(&temp, "model");
+    let top = temp.write(
+        "model/top.va",
+        "`define WIDE\n`include \"parameterized.va\"\n",
+    );
+    let out = preprocess(&top, &Options::default()).expect("no diagnostic");
+    assert_eq!(
+        names(&out),
+        [
+            shown(&top),
+            shown(&model),
+            format!("{BUNDLED_DIR}/disciplines.vams"),
+            shown(&temp.path().join("model/limits.vams")),
+        ]
+    );
+    assert_eq!(model_part(out.text()), format!("{WIDE}\n"));
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+}
+
+#[test]
+fn a_header_with_an_include_guard_defines_its_macros_once_over_two_inclusions() {
+    let temp = Scratch::new("twice");
+    let from = crate_dir().join("tests/fixtures/parameterized/limits.vams");
+    let header = temp.path().join("limits.vams");
+    std::fs::copy(&from, &header).expect("copy the header");
+    let top = temp.write(
+        "top.va",
+        "`include \"limits.vams\"\n`include \"limits.vams\"\nw = `W_MIN; `W_MAX;\n",
+    );
+    let out = preprocess(&top, &Options::default()).expect("no diagnostic");
+    assert_eq!(names(&out), [shown(&top), shown(&header), shown(&header)]);
+    // The first inclusion writes the whole header and defines the macros;
+    // the second writes the comment that lies before the guard and the line
+    // break after the `endif, and nothing the guard covers. Both copies are
+    // located in a file of their own.
+    let lead = concat!(
+        "// compactc test fixture: the range of a width, for parameterized.va.\n",
+        "//\n",
+        "// A header with an include guard that defines macros, so that a model can\n",
+        "// take constants from a file it includes. Written from scratch for the\n",
+        "// compactc tests.\n",
+        "\n",
+    );
+    let once = concat!(
+        "\n\n\n",
+        "// The least and the greatest width a finger may have, in metres.\n",
+        "\n\n\n\n",
+    );
+    assert_eq!(
+        out.text(),
+        format!("{lead}{once}\n{lead}\n\nw = 1e-6; 1e-4;\n")
+    );
+    let second = lead.len() + once.len() + 1;
+    let (first, again) = (
+        out.locate(0).expect("located"),
+        out.locate(second).expect("located"),
+    );
+    assert_eq!((first.line, first.column), (again.line, again.column));
+    assert_ne!(first.file, again.file);
+    let (min, max) = (
+        out.text().find("w = 1e-6").expect("the minimum") + 4,
+        out.text().find("1e-4;").expect("the maximum"),
+    );
+    let (min, max) = (
+        out.locate(min).expect("located"),
+        out.locate(max).expect("located"),
+    );
+    assert_eq!((min.line, min.column), (11, 15));
+    assert_eq!((max.line, max.column), (12, 15));
+    assert_eq!(min.file, max.file);
+    assert_ne!(min.file, again.file);
+}
+
+#[test]
+fn the_bundled_headers_are_interpreted_when_a_model_includes_them() {
+    let model = concat!(
+        "`define VOLTAGE_ABSTOL 1e-7\n",
+        "`include \"disciplines.vams\"\n",
+        "`include \"constants.vams\"\n",
+        "k = `P_K; pi = `M_PI;\n",
+    );
+    let out = preprocess_source("model.va", model, &Options::default()).expect("no diagnostic");
+    let text = out.text();
+    assert!(!text.contains('`'), "{text}");
+    assert!(text.ends_with("k = 1.380649e-23; pi = 3.1415926535897932385;\n"));
+    // The abstol the model defined before the header replaces the default of
+    // the Voltage nature, and of that nature alone.
+    assert!(text.contains("  abstol = 1e-7;\n"));
+    assert!(!text.contains("  abstol = 1e-6;\n"));
+    for (nature, abstol) in [
+        ("Charge;", "1e-14"),
+        ("Current;", "1e-12"),
+        ("Flux;", "1e-9"),
+        ("Power;", "1e-9"),
+        ("Temperature;", "1e-4"),
+    ] {
+        let lines = inside(block(text, &format!("nature {nature}"), "endnature"));
+        let found = lines
+            .iter()
+            .find(|line| line.starts_with("abstol = "))
+            .expect("an abstol");
+        assert_eq!(*found, format!("abstol = {abstol};"), "{nature}");
+    }
+    let at = text.find("abstol = 1e-7;").expect("the override") + "abstol = ".len();
+    let loc = out.locate(at).expect("located");
+    assert_eq!(
+        (out.source_map().file(loc.file).name(), loc.line, loc.column),
+        ("model.va", 1, 24)
+    );
+}
+
+#[test]
+fn a_macro_used_undefined_is_reported_where_it_is_used_with_the_chain_of_includes() {
+    let temp = Scratch::new("undefined");
+    let header = temp.write("head.va", "// head\nx = `NOPE;\n");
+    let top = temp.write("top.va", "`include \"head.va\"\n");
+    let failure = preprocess(&top, &Options::default()).expect_err("undefined macro");
+    let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("one diagnostic")
+    };
+    assert_eq!(diagnostic.kind, Kind::UndefinedMacro);
+    assert_eq!(diagnostic.message, "undefined macro `NOPE");
+    assert_eq!(
+        failure.to_string(),
+        format!(
+            "{}:2:5: error: undefined macro `NOPE\n  included from {}:1:1\n",
+            shown(&header),
+            shown(&top)
+        )
+    );
+}
+
+#[test]
+fn a_chain_of_macros_that_doubles_ends_in_a_diagnostic() {
+    let mut text = String::from("`define D0 1234567890\n");
+    for n in 1..40 {
+        text.push_str(&format!("`define D{n} `D{} + `D{}\n", n - 1, n - 1));
+    }
+    text.push_str("a = `D39;\n");
+    // With the bounds as they come, the number of macro uses is what runs
+    // out first; with that bound lifted, it is the size of the output. The
+    // chain is not recursive, and nests 40 levels deep, well within the
+    // depth the pass follows.
+    let options = Options::default();
+    assert_eq!((MAX_MACRO_DEPTH, options.max_expansions), (128, 1 << 20));
+    let failure = preprocess_source("top.va", &text, &options).expect_err("too many");
+    let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("one diagnostic")
+    };
+    assert_eq!(diagnostic.kind, Kind::ExpansionsExceeded);
+    assert_eq!(
+        diagnostic.message,
+        format!(
+            "macro expansion reaches {}, the limit of {}, in the expansion of `D39",
+            options.max_expansions, options.max_expansions
+        )
+    );
+    assert_eq!(failure.source_map().files().len(), 1);
+
+    let options = Options {
+        max_output_bytes: 1 << 20,
+        max_expansions: usize::MAX,
+        ..Options::default()
+    };
+    let failure = preprocess_source("top.va", &text, &options).expect_err("too large");
+    let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("one diagnostic")
+    };
+    assert_eq!(diagnostic.kind, Kind::OutputTooLarge);
+    assert!(
+        diagnostic
+            .message
+            .starts_with("the preprocessed text would pass 10485"),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        diagnostic.message.ends_with(" bytes, the limit of 1048576"),
+        "{}",
+        diagnostic.message
+    );
+}
+
+#[test]
+fn a_directive_out_of_scope_stays_in_the_text_for_the_lexer_to_report() {
+    let text =
+        "`timescale 1ns/1ps\n`resetall\nmodule m(a);\n  inout a;\n  electrical a;\nendmodule\n";
+    let out = preprocess_source("model.va", text, &Options::default()).expect("no diagnostic");
+    assert_eq!(out.text(), text);
+    // The lexer reports the directives, and what follows them as the tokens
+    // of the language, which `1ns` and `1ps` are not.
+    let lexed = syntax::lex(&out, &syntax::Options::default());
+    let kinds: Vec<Kind> = lexed.diagnostics().iter().map(|d| d.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::CompilerDirective,
+            Kind::MalformedNumber,
+            Kind::MalformedNumber,
+            Kind::CompilerDirective
+        ]
+    );
+    let directives: Vec<_> = lexed
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == Kind::CompilerDirective)
+        .collect();
+    assert_eq!(
+        directives
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "the text still holds the compiler directive `timescale, which the parser cannot read",
+            "the text still holds the compiler directive `resetall, which the parser cannot read"
+        ]
+    );
+}
+
+#[test]
+fn an_undefined_macro_in_the_text_of_one_is_reported_at_the_use() {
+    let text = "`define F(a) a + `MISSING\n`include \"disciplines.vams\"\nx = `F(1);\n";
+    let failure = preprocess_source("model.va", text, &Options::default()).expect_err("undefined");
+    assert_eq!(
+        failure.to_string(),
+        "model.va:3:5: error: undefined macro `MISSING, in the text of macro `F\n"
+    );
+    let span = failure
+        .diagnostics()
+        .iter()
+        .next()
+        .expect("one diagnostic")
+        .span
+        .expect("a span");
+    assert_eq!(failure.source_map().snippet(span), Some("`F(1)"));
+    assert_eq!(
+        failure.source_map().lookup(span.lo),
+        Some(Loc {
+            file: failure.source_map().files()[0].id(),
+            line: 3,
+            column: 5
+        })
     );
 }

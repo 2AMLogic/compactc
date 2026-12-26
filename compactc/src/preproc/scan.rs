@@ -10,6 +10,10 @@
 //! A string literal is either a double-quoted string that stays on one line
 //! (2.7) or a `" string, which the grave accent and a double quote open and
 //! which may span lines. Both are left alone whole.
+//!
+//! The directive pass walks a file through these items again for each piece
+//! of text it expands, so the functions that tell code from comments, strings
+//! and escaped identifiers are shared here: [`non_code_at`] is the one test.
 
 use super::source::{BytePos, Span};
 
@@ -37,7 +41,9 @@ pub struct Directive<'a> {
     /// What follows the name and belongs to the directive: the quoted file
     /// name of an `include, or the rest of its line when the file name is
     /// malformed; the macro a `define defines, up to the end of its last
-    /// continued line; nothing for any other directive.
+    /// continued line; the macro name of an `ifdef, `ifndef, `elsif or `undef,
+    /// when one follows the keyword on its line; nothing for any other
+    /// directive, so the use of a macro and its arguments are separate items.
     pub operand: Span,
 }
 
@@ -70,30 +76,125 @@ struct Scanner<'a> {
     text_start: usize,
 }
 
-fn is_ident_start(byte: u8) -> bool {
+/// Whether `byte` may begin an identifier (Accellera Verilog-AMS LRM,
+/// 2.8.1).
+pub(super) fn is_ident_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_'
 }
 
-fn is_ident_continue(byte: u8) -> bool {
+/// Whether `byte` may continue an identifier (Accellera Verilog-AMS LRM,
+/// 2.8.1).
+pub(super) fn is_ident_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
-fn is_space(byte: u8) -> bool {
+pub(super) fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+}
+
+/// Where the identifier that starts at `i` ends.
+pub(super) fn ident_end(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(|byte| is_ident_continue(*byte)) {
+        i += 1;
+    }
+    i
+}
+
+/// How many bytes the line break at `i` takes: one for `\n`, two for
+/// `\r\n`, none when `i` is not at a line break.
+pub(super) fn line_break(bytes: &[u8], i: usize) -> usize {
+    match (bytes.get(i), bytes.get(i + 1)) {
+        (Some(b'\r'), Some(b'\n')) => 2,
+        (Some(b'\n'), _) => 1,
+        _ => 0,
+    }
+}
+
+/// Where the line that contains `from` ends: at its line break, or at the
+/// end of the text.
+fn line_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && line_break(bytes, i) == 0 {
+        i += 1;
+    }
+    i
+}
+
+/// Where the block comment that starts at `i` ends, at the end of the text
+/// when it is never closed.
+fn block_comment(bytes: &[u8], i: usize) -> usize {
+    let mut j = i + 2;
+    while j < bytes.len() {
+        if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+            return j + 2;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+/// Where the string literal whose opening quote is at `i` ends, and whether a
+/// closing quote ends it. A string literal ends at its line break when no
+/// closing quote comes first.
+fn string(bytes: &[u8], i: usize) -> (usize, bool) {
+    let mut j = i + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' if line_break(bytes, j + 1) == 0 => j += 2,
+            b'"' => return (j + 1, true),
+            _ if line_break(bytes, j) > 0 => return (j, false),
+            _ => j += 1,
+        }
+    }
+    (bytes.len(), false)
+}
+
+/// Where the `" string that opens at `i` ends: after its closing `"`, or at
+/// the end of the text when it is never closed.
+fn macro_string(bytes: &[u8], i: usize) -> usize {
+    let mut j = i + 2;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'`' if bytes.get(j + 1) == Some(&b'"') => return j + 2,
+            _ => j += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Where the escaped identifier that starts at `i` ends: at the white space
+/// that terminates it.
+fn escaped_identifier(bytes: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < bytes.len() && !is_space(bytes[j]) {
+        j += 1;
+    }
+    j
+}
+
+/// Where the construct at `i` that holds no directive ends, when `i` is at
+/// one: a comment (2.4), a string literal (2.7), a `" string, or an escaped
+/// identifier (2.8.1). Such text is skipped whole wherever a directive could
+/// hide, so nothing in it is read as a directive, a parameter or a bracket.
+pub(super) fn non_code_at(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes.get(i) {
+        Some(b'/') if bytes.get(i + 1) == Some(&b'/') => Some(line_end(bytes, i)),
+        Some(b'/') if bytes.get(i + 1) == Some(&b'*') => Some(block_comment(bytes, i)),
+        Some(b'"') => Some(string(bytes, i).0),
+        Some(b'`') if bytes.get(i + 1) == Some(&b'"') => Some(macro_string(bytes, i)),
+        Some(b'\\') => Some(escaped_identifier(bytes, i)),
+        _ => None,
+    }
 }
 
 impl<'a> Scanner<'a> {
     fn run(mut self) -> Vec<Item<'a>> {
         let mut i = 0;
         while i < self.bytes.len() {
-            i = match self.bytes[i] {
-                b'/' if self.bytes.get(i + 1) == Some(&b'/') => self.line_end(i),
-                b'/' if self.bytes.get(i + 1) == Some(&b'*') => self.block_comment(i),
-                b'"' => self.string(i).0,
-                b'\\' => self.escaped_identifier(i),
-                b'`' if self.bytes.get(i + 1) == Some(&b'"') => self.macro_string(i),
-                b'`' => self.directive(i).unwrap_or(i + 1),
-                _ => i + 1,
+            i = match non_code_at(self.bytes, i) {
+                Some(end) => end,
+                None if self.bytes[i] == b'`' => self.directive(i).unwrap_or(i + 1),
+                None => i + 1,
             };
         }
         self.flush(self.bytes.len());
@@ -114,77 +215,58 @@ impl<'a> Scanner<'a> {
         self.text_start = end;
     }
 
-    /// How many bytes the line break at `i` takes: one for `\n`, two for
-    /// `\r\n`, none when `i` is not at a line break.
-    fn line_break(&self, i: usize) -> usize {
-        match (self.bytes.get(i), self.bytes.get(i + 1)) {
-            (Some(b'\r'), Some(b'\n')) => 2,
-            (Some(b'\n'), _) => 1,
-            _ => 0,
+    /// Where the file name of an `include` whose name ends at `from` is, and
+    /// where the directive ends. A file name is a string literal that closes
+    /// on the same line. Without one, the operand is the rest of the line.
+    fn include_operand(&self, from: usize) -> (usize, usize) {
+        let mut quote = from;
+        while matches!(self.bytes.get(quote), Some(b' ' | b'\t')) {
+            quote += 1;
         }
+        if self.bytes.get(quote) == Some(&b'"') {
+            let (close, closed) = string(self.bytes, quote);
+            if closed {
+                return (quote, close);
+            }
+        }
+        (from, line_end(self.bytes, quote))
     }
 
-    /// Where the line that contains `from` ends: at its line break, or at the
-    /// end of the text.
-    fn line_end(&self, from: usize) -> usize {
+    /// Where the macro text of a `define` whose name ends at `from` ends: at
+    /// the first line break that no backslash precedes.
+    fn macro_text_end(&self, from: usize) -> usize {
+        let bytes = self.bytes;
         let mut i = from;
-        while i < self.bytes.len() && self.line_break(i) == 0 {
+        while i < bytes.len() {
+            let break_len = line_break(bytes, i);
+            i = match bytes[i] {
+                b'\\' if line_break(bytes, i + 1) > 0 => i + 1,
+                b'\\' => i + 2,
+                _ if break_len > 0 && i > 0 && bytes[i - 1] == b'\\' => i + break_len,
+                _ if break_len > 0 => return i,
+                b'/' if bytes.get(i + 1) == Some(&b'/') => line_end(bytes, i),
+                b'/' if bytes.get(i + 1) == Some(&b'*') => block_comment(bytes, i),
+                b'"' => string(bytes, i).0,
+                _ => i + 1,
+            };
+        }
+        bytes.len()
+    }
+
+    /// Where the macro name of an `ifdef, `ifndef, `elsif or `undef whose
+    /// keyword ends at `from` is: an identifier that follows the keyword on
+    /// its line, after optional spaces or tabs. Without one, the operand is
+    /// empty.
+    fn name_operand(&self, from: usize) -> (usize, usize) {
+        let mut i = from;
+        while matches!(self.bytes.get(i), Some(b' ' | b'\t')) {
             i += 1;
         }
-        i
-    }
-
-    /// Where the block comment that starts at `i` ends, at the end of the
-    /// text when it is never closed.
-    fn block_comment(&self, i: usize) -> usize {
-        let mut j = i + 2;
-        while j < self.bytes.len() {
-            if self.bytes[j] == b'*' && self.bytes.get(j + 1) == Some(&b'/') {
-                return j + 2;
-            }
-            j += 1;
+        if self.bytes.get(i).is_some_and(|byte| is_ident_start(*byte)) {
+            (i, ident_end(self.bytes, i))
+        } else {
+            (from, from)
         }
-        self.bytes.len()
-    }
-
-    /// Where the string literal whose opening quote is at `i` ends, and
-    /// whether a closing quote ends it. A string literal ends at its line
-    /// break when no closing quote comes first.
-    fn string(&self, i: usize) -> (usize, bool) {
-        let mut j = i + 1;
-        while j < self.bytes.len() {
-            match self.bytes[j] {
-                b'\\' if self.line_break(j + 1) == 0 => j += 2,
-                b'"' => return (j + 1, true),
-                _ if self.line_break(j) > 0 => return (j, false),
-                _ => j += 1,
-            }
-        }
-        (self.bytes.len(), false)
-    }
-
-    /// Where the `" string that opens at `i` ends: after its closing `"`, or
-    /// at the end of the text when it is never closed.
-    fn macro_string(&self, i: usize) -> usize {
-        let mut j = i + 2;
-        while j < self.bytes.len() {
-            match self.bytes[j] {
-                b'\\' => j += 2,
-                b'`' if self.bytes.get(j + 1) == Some(&b'"') => return j + 2,
-                _ => j += 1,
-            }
-        }
-        self.bytes.len()
-    }
-
-    /// Where the escaped identifier that starts at `i` ends: at the white
-    /// space that terminates it.
-    fn escaped_identifier(&self, i: usize) -> usize {
-        let mut j = i + 1;
-        while j < self.bytes.len() && !is_space(self.bytes[j]) {
-            j += 1;
-        }
-        j
     }
 
     /// The directive whose grave accent is at `i`, if a directive starts
@@ -210,6 +292,7 @@ impl<'a> Scanner<'a> {
         let (operand_start, end) = match name {
             "include" => self.include_operand(name_end),
             "define" => (name_end, self.macro_text_end(name_end)),
+            "ifdef" | "ifndef" | "elsif" | "undef" => self.name_operand(name_end),
             _ => (name_end, name_end),
         };
         self.flush(i);
@@ -220,43 +303,6 @@ impl<'a> Scanner<'a> {
         }));
         self.text_start = end;
         Some(end)
-    }
-
-    /// Where the file name of an `include` whose name ends at `from` is, and
-    /// where the directive ends. A file name is a string literal that closes
-    /// on the same line. Without one, the operand is the rest of the line.
-    fn include_operand(&self, from: usize) -> (usize, usize) {
-        let mut quote = from;
-        while matches!(self.bytes.get(quote), Some(b' ' | b'\t')) {
-            quote += 1;
-        }
-        if self.bytes.get(quote) == Some(&b'"') {
-            let (close, closed) = self.string(quote);
-            if closed {
-                return (quote, close);
-            }
-        }
-        (from, self.line_end(quote))
-    }
-
-    /// Where the macro text of a `define` whose name ends at `from` ends: at
-    /// the first line break that no backslash precedes.
-    fn macro_text_end(&self, from: usize) -> usize {
-        let mut i = from;
-        while i < self.bytes.len() {
-            let line_break = self.line_break(i);
-            i = match self.bytes[i] {
-                b'\\' if self.line_break(i + 1) > 0 => i + 1,
-                b'\\' => i + 2,
-                _ if line_break > 0 && i > 0 && self.bytes[i - 1] == b'\\' => i + line_break,
-                _ if line_break > 0 => return i,
-                b'/' if self.bytes.get(i + 1) == Some(&b'/') => self.line_end(i),
-                b'/' if self.bytes.get(i + 1) == Some(&b'*') => self.block_comment(i),
-                b'"' => self.string(i).0,
-                _ => i + 1,
-            };
-        }
-        self.bytes.len()
     }
 }
 
@@ -471,21 +517,30 @@ mod tests {
     }
 
     #[test]
-    fn every_other_directive_is_its_name_alone() {
+    fn a_conditional_or_undef_takes_the_macro_name_that_follows_it() {
         assert_eq!(
-            items("`ifdef FOO `include \"a.va\"\n`undef FOO\n"),
+            items("`ifdef FOO `include \"a.va\"\n`undef\tFOO\n`ifndef\n`elsif 1\n"),
             [
-                dir("ifdef", ""),
-                text(" FOO "),
+                dir("ifdef", "FOO"),
+                text(" "),
                 dir("include", "\"a.va\""),
                 text("\n"),
-                dir("undef", ""),
-                text(" FOO\n")
+                dir("undef", "FOO"),
+                text("\n"),
+                dir("ifndef", ""),
+                text("\n"),
+                dir("elsif", ""),
+                text(" 1\n")
             ]
         );
+    }
+
+    #[test]
+    fn the_use_of_a_macro_is_its_name_alone() {
         assert_eq!(
             items("`P_Q + `P_K"),
             [dir("P_Q", ""), text(" + "), dir("P_K", "")]
         );
+        assert_eq!(items("`F(a, b)"), [dir("F", ""), text("(a, b)")]);
     }
 }

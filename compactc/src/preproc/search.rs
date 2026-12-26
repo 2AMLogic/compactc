@@ -19,6 +19,14 @@ pub struct Options {
     pub max_include_depth: usize,
     /// The greatest number of diagnostics one pass records.
     pub max_diagnostics: usize,
+    /// The greatest number of bytes the text of one pass may hold. Macro
+    /// expansion can multiply the text it is given, so a pass that would
+    /// write more fails instead of exhausting memory.
+    pub max_output_bytes: usize,
+    /// The greatest number of macro uses one preprocessing pass expands. A
+    /// chain of macros that is not recursive can still grow at every level,
+    /// so a pass that would expand more fails instead of running on.
+    pub max_expansions: usize,
 }
 
 impl Default for Options {
@@ -27,6 +35,8 @@ impl Default for Options {
             search_paths: Vec::new(),
             max_include_depth: 64,
             max_diagnostics: 100,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_expansions: 1 << 20,
         }
     }
 }
