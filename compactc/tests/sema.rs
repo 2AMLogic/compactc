@@ -323,7 +323,7 @@ fn the_analog_fixtures_lower_to_the_hir_with_no_diagnostic() {
         assert_eq!(module.vars.len(), variables, "{file}");
         assert_eq!(module.analog.len(), 1, "{file}");
         assert!(!module.analog[0].initial, "{file}");
-        assert!(module.analog_initial().is_none(), "{file}");
+        assert!(module.analog_initial().next().is_none(), "{file}");
         for param in &module.params {
             assert_eq!(param.depth, 0, "{file}: {}", param.name.name);
             assert!(param.value.is_some(), "{file}: {}", param.name.name);
@@ -693,7 +693,8 @@ fn the_diode_branches_are_distinguishable_while_sharing_terminals() {
     );
     assert_eq!(charge.ty, Type::Real);
     // The diode keeps its conditional statement, with its `if` and `else`.
-    let StmtKind::Block(statements) = &module.analog().expect("analog").statement.kind else {
+    let StmtKind::Block(statements) = &module.analog().next().expect("analog").statement.kind
+    else {
         panic!("a block")
     };
     let StmtKind::If { arms, otherwise } = &statements[2].kind else {
@@ -781,7 +782,8 @@ fn the_parallel_rc_and_vccs_keep_their_shapes_and_typed_operands() {
     assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
     let module = model(&analyzed);
     let law = module.param("law").expect("law");
-    let StmtKind::Block(statements) = &module.analog().expect("analog").statement.kind else {
+    let StmtKind::Block(statements) = &module.analog().next().expect("analog").statement.kind
+    else {
         panic!("a block")
     };
     let StmtKind::Case {
@@ -1315,7 +1317,7 @@ fn references_resolve_to_the_nearest_declaration_that_precedes_them() {
     // x = k after the inner block: the outer block's x and its k again.
     assert_eq!(id_of_param(found[4].1), block_k);
     // The initial block writes the module's x.
-    let initial = module.analog_initial().expect("an initial block");
+    let initial = module.analog_initial().next().expect("an initial block");
     assert!(initial.initial);
     let StmtKind::Assignment { target, value } = &initial.statement.kind else {
         panic!("an assignment: {:?}", initial.statement)
@@ -1324,9 +1326,9 @@ fn references_resolve_to_the_nearest_declaration_that_precedes_them() {
         (*target, &value.kind),
         (module_x, &ExprKind::Const(Number::Real(0.0)))
     );
-    assert!(!module.analog().expect("an analog block").initial);
+    assert!(!module.analog().next().expect("an analog block").initial);
     // The outer block holds four statements; the inner one is the third.
-    let StmtKind::Block(outer) = &module.analog().expect("analog").statement.kind else {
+    let StmtKind::Block(outer) = &module.analog().next().expect("analog").statement.kind else {
         panic!("a block")
     };
     assert_eq!(outer.len(), 4);
@@ -1386,7 +1388,12 @@ fn intrinsics_check_their_argument_counts_types_and_result_types() {
     let mut expected: Vec<(Function, usize, Type)> = Vec::new();
     for (name, function) in one {
         body.push_str(&format!("    x = {name}(2);\n"));
-        expected.push((Function::Math(function), 1, Type::Real));
+        let ty = if function == Abs {
+            Type::Integer
+        } else {
+            Type::Real
+        };
+        expected.push((Function::Math(function), 1, ty));
     }
     for (name, function) in [
         ("min", Min),
@@ -1400,6 +1407,10 @@ fn intrinsics_check_their_argument_counts_types_and_result_types() {
     }
     for (call, operator, count) in [
         ("ddt(x)", Ddt, 1),
+        ("ddt(x, 1e-6)", Ddt, 2),
+        ("idt(x, 0.0, 0, 1e-6)", Idt, 4),
+        ("transition(x)", Transition, 1),
+        ("last_crossing(x)", LastCrossing, 1),
         ("limexp(x)", Limexp, 1),
         ("idt(x)", Idt, 1),
         ("idt(x, 0.0)", Idt, 2),
@@ -1425,6 +1436,10 @@ fn intrinsics_check_their_argument_counts_types_and_result_types() {
             Type::Real,
         ));
     }
+    for call in ["$temperature", "$temperature()"] {
+        body.push_str(&format!("    x = {call};\n"));
+        expected.push((Function::Temperature, 0, Type::Real));
+    }
     body.push_str("    i = $param_given(r);\n");
     expected.push((Function::ParamGiven(sema::ParamId(0)), 0, Type::Integer));
 
@@ -1446,6 +1461,7 @@ fn intrinsics_check_their_argument_counts_types_and_result_types() {
             match function {
                 Function::Operator(LastCrossing) if arg.ty == Type::Integer => {}
                 Function::Operator(Ddx) if matches!(arg.kind, ExprKind::Probe(_)) => {}
+                Function::Math(Abs) => assert_eq!(arg.ty, Type::Integer, "{value:?}"),
                 _ => assert_eq!(arg.ty, Type::Real, "{value:?}"),
             }
         }
@@ -1457,9 +1473,9 @@ fn intrinsics_check_their_argument_counts_types_and_result_types() {
         ExprKind::Convert { to: Type::Real, .. }
     ));
     // $vt() and $vt are the same call, without an argument.
-    assert_eq!(call(unconverted(found[expected.len() - 4].1)).1.len(), 0);
-    assert_eq!(call(unconverted(found[expected.len() - 3].1)).1.len(), 0);
-    assert_eq!(call(unconverted(found[expected.len() - 2].1)).1.len(), 1);
+    assert_eq!(call(unconverted(found[expected.len() - 6].1)).1.len(), 0);
+    assert_eq!(call(unconverted(found[expected.len() - 5].1)).1.len(), 0);
+    assert_eq!(call(unconverted(found[expected.len() - 4].1)).1.len(), 1);
     // The parameter of $param_given is resolved.
     assert_eq!(
         call(unconverted(found[expected.len() - 1].1)).0,
@@ -1471,15 +1487,15 @@ fn intrinsics_check_their_argument_counts_types_and_result_types() {
 fn an_invalid_intrinsic_call_is_reported_where_it_is_written() {
     let cases: [(&str, Kind, &str); 23] = [
         ("x = ddt();", Kind::InvalidCall, "ddt()"),
-        ("x = ddt(x, x);", Kind::InvalidCall, "ddt(x, x)"),
+        ("x = ddt(x, x, x);", Kind::InvalidCall, "ddt(x, x, x)"),
         ("x = ln(x, x);", Kind::InvalidCall, "ln(x, x)"),
         ("x = min(x);", Kind::InvalidCall, "min(x)"),
         (
-            "x = idt(x, 0.0, 1, 1);",
+            "x = idt(x, 0.0, 1, 1, 1);",
             Kind::InvalidCall,
-            "idt(x, 0.0, 1, 1)",
+            "idt(x, 0.0, 1, 1, 1)",
         ),
-        ("x = transition(x);", Kind::InvalidCall, "transition(x)"),
+        ("x = transition();", Kind::InvalidCall, "transition()"),
         (
             "x = slew(x, 1.0, 2.0, 3.0);",
             Kind::InvalidCall,
@@ -1502,7 +1518,11 @@ fn an_invalid_intrinsic_call_is_reported_where_it_is_written() {
         ("i = $param_given(x);", Kind::Undeclared, "x);"),
         ("i = $param_given(1);", Kind::TypeMismatch, "1)"),
         ("x = $param_given;", Kind::InvalidCall, "$param_given"),
-        ("x = $temperature;", Kind::InvalidCall, "$temperature"),
+        (
+            "x = $temperature(1.0);",
+            Kind::InvalidCall,
+            "$temperature(1.0)",
+        ),
         ("x = ln(\"s\");", Kind::TypeMismatch, "\"s\""),
         ("x = sqrt();", Kind::InvalidCall, "sqrt()"),
     ];
@@ -1516,19 +1536,19 @@ fn an_invalid_intrinsic_call_is_reported_where_it_is_written() {
     for (body, message) in [
         (
             "x = ddt();",
-            "`ddt` takes 1 argument, found 0",
+            "`ddt` takes from 1 to 2 arguments, found 0",
         ),
         (
-            "x = ddt(x, x);",
-            "`ddt` takes 1 argument, found 2",
+            "x = ddt(x, x, x);",
+            "`ddt` takes from 1 to 2 arguments, found 3",
         ),
         (
             "x = min(x);",
             "`min` takes 2 arguments, found 1",
         ),
         (
-            "x = transition(x);",
-            "`transition` takes from 2 to 5 arguments, found 1",
+            "x = transition();",
+            "`transition` takes from 1 to 5 arguments, found 0",
         ),
         (
             "x = last_crossing(x, 1.0);",
@@ -1569,7 +1589,7 @@ fn parameters_keep_their_types_ranges_and_evaluated_defaults() {
             "  parameter real one = 1 exclude 0;\n",
             "  parameter real five = 5 exclude (10:20);\n",
             "  parameter integer two = 2 from [1:3] from (0:inf);\n",
-            "  parameter real derived = two * 1.5 + sqrt(2) from (0:inf) exclude 2 exclude [4:4];\n",
+            "  parameter real derived = two * 1.5 + sqrt(2) from (0:inf) exclude 2 exclude [5:6];\n",
             "  parameter real negative = -derived from (-inf:0);\n",
             "  parameter real many = 1 exclude 2 exclude 3;\n",
             "  analog V(a) <+ zero + one + five + two + derived + negative + many;\n",
@@ -1780,7 +1800,7 @@ fn malformed_defaults_and_bounds_are_reported() {
             "parameter real q = 1 from [1:0];\n",
             Kind::InvalidParameter,
             "[1:0]",
-            "the lower bound of the range of `q` is above its upper bound",
+            "the lower bound of the range of `q` is not below its upper bound",
         ),
         (
             "real w;\n  parameter real q = 1 from [w:inf);\n",
@@ -1960,7 +1980,7 @@ fn what_cannot_be_resolved_or_typed_is_reported_at_its_file_line_and_column() {
         "wrong.va:11:5: error: `Temp` is the access function of nature `Temperature`, which the discipline `electrical` of the branch binds to neither its potential nor its flow\n",
         "wrong.va:12:5: error: `r` is a parameter and cannot be assigned to: only a variable can\n",
         "wrong.va:13:9: error: the operands of `&` shall be integers, found a real\n",
-        "wrong.va:14:9: error: `ddt` takes 1 argument, found 0\n",
+        "wrong.va:14:9: error: `ddt` takes from 1 to 2 arguments, found 0\n",
     ] {
         assert!(rendered.contains(line), "{rendered}");
     }
@@ -2105,25 +2125,21 @@ fn an_analog_initial_block_takes_no_contribution_and_no_access() {
     let (out, _, analyzed) = lower("m.va", text);
     assert_eq!(
         anchors(&out, &analyzed),
-        [
-            (Kind::InvalidContext, 8, 5),
-            (Kind::InvalidContext, 9, 9),
-            (Kind::InvalidContext, 12, 3),
-        ]
+        [(Kind::InvalidContext, 8, 5), (Kind::InvalidContext, 9, 9),]
     );
     let rendered = analyzed.render(&out);
     for line in [
         "m.va:8:5: error: a contribution shall not stand in an `analog initial` block\n",
         "m.va:9:9: error: an access function shall not be used in an `analog initial` block\n",
-        "m.va:12:3: error: a module holds one `analog` block at most, and this is a second one\n",
     ] {
         assert!(rendered.contains(line), "{rendered}");
     }
     // The initial block keeps its assignment and holes where the others
-    // stood; the first analog block is the one kept.
+    // stood; both analog blocks are kept, in the order they are written.
     let module = model(&analyzed);
-    assert_eq!(module.analog.len(), 2);
-    let initial = module.analog_initial().expect("an initial block");
+    assert_eq!(module.analog.len(), 3);
+    assert_eq!(module.analog().count(), 2);
+    let initial = module.analog_initial().next().expect("an initial block");
     assert!(initial.initial);
     let StmtKind::Block(statements) = &initial.statement.kind else {
         panic!("a block: {:?}", initial.statement)
@@ -2136,7 +2152,7 @@ fn an_analog_initial_block_takes_no_contribution_and_no_access() {
     );
     // The access in the initial block made no branch; the analog block's did.
     assert_eq!(module.branches.len(), 1);
-    let analog = module.analog().expect("an analog block");
+    let analog = module.analog().next().expect("an analog block");
     assert!(!analog.initial);
     assert_eq!(
         out.source_map().snippet(analog.span),
@@ -2654,11 +2670,11 @@ fn terminals_and_branches_are_checked_against_their_declarations() {
     // is where its discipline is missing.
     let text = concat!(
         "`include \"disciplines.vams\"\n",
-        "module m(a);\n",
-        "  inout a;\n",
+        "module m(a, g);\n",
+        "  inout a, g;\n",
         "  electrical a;\n",
         "  thermal t;\n",
-        "  ground g;\n",
+        "  real x;\n",
         "  analog begin\n",
         "    V(a, t) <+ 0;\n",
         "    V(g) <+ 0;\n",
@@ -2670,7 +2686,7 @@ fn terminals_and_branches_are_checked_against_their_declarations() {
         anchors(&out, &analyzed),
         [
             (Kind::DisciplineMismatch, 8, 5),
-            (Kind::DisciplineMismatch, 6, 10),
+            (Kind::DisciplineMismatch, 2, 13),
         ]
     );
     let rendered = analyzed.render(&out);
@@ -2682,7 +2698,7 @@ fn terminals_and_branches_are_checked_against_their_declarations() {
     );
     assert!(
         rendered.contains(
-            "m.va:6:10: error: `g` has no discipline, so no access function applies to it\n"
+            "m.va:2:13: error: `g` has no discipline, so no access function applies to it\n"
         ),
         "{rendered}"
     );
@@ -2754,9 +2770,8 @@ fn ports_nets_grounds_and_port_branches_resolve() {
     let found = probes(module);
     assert_eq!(found.len(), 6);
     let ids: Vec<sema::BranchId> = found.iter().map(|probe| probe.branch).collect();
-    let (n1, gnd, n2, p, q) = (
+    let (n1, n2, p, q) = (
         module.node("n1").expect("n1"),
-        module.node("gnd").expect("gnd"),
         module.node("n2").expect("n2"),
         module.node("p").expect("p"),
         module.node("q").expect("q"),
@@ -2769,7 +2784,7 @@ fn ports_nets_grounds_and_port_branches_resolve() {
     );
     assert_eq!(
         (module[ids[3]].from, module[ids[3]].to),
-        (Terminal::Node(gnd), Terminal::Node(n2))
+        (Terminal::Ground, Terminal::Node(n2))
     );
     assert_eq!(
         (module[ids[4]].from, module[ids[4]].to),
@@ -3169,4 +3184,148 @@ fn a_port_takes_its_discipline_and_its_direction_from_the_header_or_the_body() {
         "{}",
         analyzed.render(&out)
     );
+}
+
+#[test]
+fn invalid_calls_in_defaults_and_bounds_are_reported_and_give_no_value() {
+    for declaration in [
+        "parameter real q = sqrt(4, 9);",
+        "parameter real q = sqrt();",
+        "parameter real q = 1 from [sqrt():2];",
+        "parameter real q = 1 exclude min(1);",
+    ] {
+        let text = with_parameters(&format!("  {declaration}\n"));
+        let (kind, _, message) = one_diagnostic(&text);
+        assert_eq!(kind, Kind::InvalidCall, "{declaration}: {message}");
+    }
+}
+
+#[test]
+fn folded_values_have_the_type_and_the_arithmetic_of_the_language() {
+    for (declaration, expected) in [
+        ("parameter integer q = (3.0 < 4.0) / 2;", Number::Int(0)),
+        ("parameter integer q = (1.5 && 2.5) / 2;", Number::Int(0)),
+        ("parameter integer q = abs(-5) / 2;", Number::Int(2)),
+        (
+            "parameter integer q = max(3, min(9, 5)) / 2;",
+            Number::Int(2),
+        ),
+        ("parameter real q = 5.5 % 2.0;", Number::Real(1.5)),
+        ("parameter integer q = -2 >> 1;", Number::Int(2147483647)),
+        ("parameter integer q = -2 >>> 1;", Number::Int(-1)),
+        ("parameter integer q = 0 && (1 / 0);", Number::Int(0)),
+        ("parameter integer q = 1 || (1 / 0);", Number::Int(1)),
+        (
+            "parameter real q = 5 from [0:1] from [4:6];",
+            Number::Real(5.0),
+        ),
+    ] {
+        let text = with_parameters(&format!("  {declaration}\n"));
+        let (out, _, analyzed) = lower("m.va", &text);
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let found = param_value(model(&analyzed), "q").1;
+        assert_eq!(found, Some(expected), "{declaration}");
+    }
+}
+
+#[test]
+fn what_is_no_constant_or_no_range_is_reported() {
+    for (declaration, kind) in [
+        (
+            "parameter integer q = 2147483647 + 1;",
+            Kind::InvalidParameter,
+        ),
+        ("parameter real q = 1 ? 2.0 : V(a);", Kind::InvalidParameter),
+        (
+            "parameter real q = 1 from [0:V(a)];",
+            Kind::InvalidParameter,
+        ),
+        ("parameter real q = 2 from [2:2];", Kind::InvalidParameter),
+        (
+            "parameter real q = 3 from [0:1] from [4:6];",
+            Kind::OutOfRange,
+        ),
+    ] {
+        let text = with_parameters(&format!("  {declaration}\n"));
+        let (found, _, message) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{declaration}: {message}");
+    }
+}
+
+#[test]
+fn analog_operators_stand_only_where_they_can_be_evaluated() {
+    for body in [
+        "if (V(a) > 0) I(b) <+ ddt(V(b));",
+        "if (x > 0) x = 1.0; else x = idt(1.0);",
+        "case (i) 0: x = ddt(x); endcase",
+        "x = V(a) > 0 ? limexp(x) : 0.0;",
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (kind, _, message) = one_diagnostic(&text);
+        assert_eq!(kind, Kind::InvalidContext, "{body}: {message}");
+    }
+    let text = framed(concat!(
+        "    if (r > 0 && $param_given(r)) I(b) <+ ddt(V(b));\n",
+        "    case (r) 1.0: x = ddt(x); default: x = 0.0; endcase\n",
+        "    if (V(a) > 0) x = ddx(x, V(a));\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+
+    let text = "module m;\n  real x;\n  analog initial x = ddt(1.0);\nendmodule\n";
+    assert_eq!(one_diagnostic(text).0, Kind::InvalidContext);
+    let text = framed("    case (i) default: x = 1.0; default: x = 2.0; endcase\n");
+    assert_eq!(one_diagnostic(&text).0, Kind::Redeclared);
+}
+
+#[test]
+fn an_explicit_ground_is_the_reference_node() {
+    for ground in [
+        "electrical g;\n  ground g;",
+        "ground g;\n  electrical g;",
+        "ground electrical g;",
+    ] {
+        let text = format!(
+            "`include \"disciplines.vams\"\nmodule m(p);\n  inout p;\n  electrical p;\n  {ground}\n  analog I(p) <+ I(g, p);\nendmodule\n"
+        );
+        let (out, _, analyzed) = lower("m.va", &text);
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let found = probes(model(&analyzed));
+        assert_eq!(model(&analyzed).branches.len(), 1, "{ground}");
+        assert!(found
+            .iter()
+            .all(|probe| probe.orientation == Orientation::Reverse));
+    }
+}
+
+#[test]
+fn branch_endpoints_access_kinds_and_accessors_are_checked() {
+    let module = |declarations: &str, body: &str| {
+        format!(
+            "`include \"disciplines.vams\"\n{declarations}module m(p, n);\n  inout p, n;\n  electrical p;\n  voltage n;\n  thermal t;\n  analog begin\n    {body}\n  end\nendmodule\n"
+        )
+    };
+    let (out, _, analyzed) = lower("m.va", &module("", "V(p, n) <+ 0.0;"));
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    for (body, kind) in [
+        ("V(p) <+ V(<p>);", Kind::InvalidContext),
+        ("V(p) <+ V(p, p);", Kind::InvalidContext),
+    ] {
+        let (found, _, message) = one_diagnostic(&module("", body));
+        assert_eq!(found, kind, "{body}: {message}");
+    }
+    let through =
+        module("", "I(through) <+ 0.0;").replace("  analog", "  branch (<p>) through;\n  analog");
+    assert_eq!(one_diagnostic(&through).0, Kind::InvalidContext);
+    let named = module("", ";").replace("  analog", "  branch (p, t) pt;\n  analog");
+    assert_eq!(one_diagnostic(&named).0, Kind::DisciplineMismatch);
+    let shadowed = module("", "V = V(p);").replace("  analog", "  real V;\n  analog");
+    assert_eq!(one_diagnostic(&shadowed).0, Kind::InvalidCall);
+    for declarations in [
+        "nature Other;\n  access = V;\nendnature\n",
+        "nature Other : Voltage;\n  access = W;\nendnature\n",
+    ] {
+        let (found, _, message) = one_diagnostic(&module(declarations, ";"));
+        assert_eq!(found, Kind::Redeclared, "{declarations}: {message}");
+    }
 }
