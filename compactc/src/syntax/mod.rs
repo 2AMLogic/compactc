@@ -67,6 +67,9 @@
 //! node of the tree keeps a [`Span`] of that source. A token or a node that
 //! an expanded `include` runs through has its two ends in two files; each
 //! end is still a real position, and a diagnostic reports the first.
+//! Macro operands keep their individual spelling locations. When a construct
+//! combines different pieces of an expansion, its span uses the invocation
+//! to locate those pieces together.
 //!
 //! # Diagnostics
 //!
@@ -186,7 +189,7 @@ pub fn lex<'a>(source: &'a Preprocessed, options: &Options) -> Lexed<'a> {
 /// preprocessor, and records what is wrong.
 pub fn parse(source: &Preprocessed, options: &Options) -> Parsed {
     let mut diags = Diagnostics::with_limit(options.max_diagnostics);
-    let tokens = lexer::lex(source, &mut diags);
-    let items = parser::parse(&tokens, &mut diags);
+    let tokens = lexer::lexemes(source, &mut diags);
+    let items = parser::parse(source, &tokens, &mut diags);
     Parsed { items, diags }
 }

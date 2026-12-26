@@ -41,6 +41,33 @@ pub enum Kind {
     /// [`Options::max_include_depth`](super::Options::max_include_depth)
     /// allows.
     IncludeDepthExceeded,
+    /// A grave accent names a macro that is not defined, and is no compiler
+    /// directive.
+    UndefinedMacro,
+    /// A macro definition has a missing or reserved name or a malformed parameter list.
+    MalformedDefine,
+    /// A macro with parameters is used without a well-formed argument list,
+    /// or with another number of arguments than it has parameters.
+    MalformedMacroUse,
+    /// An `ifdef, `ifndef, `elsif or `undef is not followed by a macro name.
+    MalformedDirective,
+    /// An `else, `elsif or `endif has no `ifdef or `ifndef to close, or an
+    /// `else or `elsif follows an `else.
+    UnbalancedConditional,
+    /// An `ifdef or `ifndef is never closed by an `endif`.
+    UnterminatedConditional,
+    /// A macro expands into text that uses the macro again, directly or
+    /// through other macros.
+    RecursiveMacro,
+    /// Macro expansion nests deeper than the pass follows.
+    MacroDepthExceeded,
+    /// Macro calls and argument substitutions exceed
+    /// [`Options::max_expansions`](super::Options::max_expansions).
+    ExpansionsExceeded,
+    /// The preprocessed text would be longer than
+    /// [`Options::max_output_bytes`](super::Options::max_output_bytes)
+    /// allows.
+    OutputTooLarge,
     /// A file cannot be read, or its text is not UTF-8.
     UnreadableFile,
     /// A block comment is never closed.
@@ -154,6 +181,12 @@ impl Diagnostics {
     /// recorded.
     pub fn has_errors(&self) -> bool {
         self.errors > 0
+    }
+
+    /// How many diagnostics are errors, counted whether or not they were
+    /// recorded.
+    pub(crate) fn error_count(&self) -> usize {
+        self.errors
     }
 
     /// How many diagnostics were not recorded because the limit was reached.

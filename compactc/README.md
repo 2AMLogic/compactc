@@ -42,8 +42,9 @@ emits a different OSDI version.
 
 ## Verilog-A front end
 
-`compactc::preproc` reads the source files, expands `include` directives and
-maps every byte of the result back to the file, line and column it came
+`compactc::preproc` reads the source files, expands `include` directives,
+macros and the conditional directives that select what reaches the output,
+and maps every byte of the result back to the file, line and column it came
 from. `compactc::syntax` takes that text from there: it cuts it into tokens
 and parses the declarations of natures, disciplines and modules, each keeping
 the source it was written in. What is parsed are attributes, ports, internal
@@ -54,7 +55,8 @@ Language Reference Manual and cite its clauses.
 
 `compactc::syntax::parse` returns the declarations and the diagnostics of one
 parse together: a malformed declaration is reported where it stands, and the
-parser goes on to read what follows it. Macros and conditional directives are
-not interpreted yet, so a directive that reaches the parser is reported too.
-The tests parse the nature and discipline header bundled with compactc from a
-form of it the test frees of directives itself.
+parser goes on to read what follows it. A directive the preprocessor does not
+interpret, such as `timescale`, stays in the text and is reported there. The
+tests of the syntax stage feed it the include stage alone, and parse the
+nature and discipline header bundled with compactc from a form of it the test
+frees of directives itself.

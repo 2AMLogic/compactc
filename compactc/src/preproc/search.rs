@@ -19,6 +19,12 @@ pub struct Options {
     pub max_include_depth: usize,
     /// The greatest number of diagnostics one pass records.
     pub max_diagnostics: usize,
+    /// The maximum bytes of output and, separately, the cumulative bytes
+    /// assembled for generated definitions and macro names in one pass.
+    pub max_output_bytes: usize,
+    /// The greatest number of macro calls and visits to bound arguments in
+    /// one pass, including substitutions during lookahead and in skipped text.
+    pub max_expansions: usize,
 }
 
 impl Default for Options {
@@ -27,6 +33,8 @@ impl Default for Options {
             search_paths: Vec::new(),
             max_include_depth: 64,
             max_diagnostics: 100,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_expansions: 1 << 20,
         }
     }
 }

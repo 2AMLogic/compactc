@@ -1,0 +1,14 @@
+// compactc test fixture: the range of a width, for parameterized.va.
+//
+// A header with an include guard that defines macros, so that a model can
+// take constants from a file it includes. Written from scratch for the
+// compactc tests.
+
+`ifndef LIMITS_VAMS
+`define LIMITS_VAMS
+
+// The least and the greatest width a finger may have, in metres.
+`define W_MIN 1e-6
+`define W_MAX 1e-4
+
+`endif

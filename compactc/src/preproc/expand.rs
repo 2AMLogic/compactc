@@ -1,14 +1,25 @@
-//! The include-only pass: it expands every `include` a file holds, directly
-//! or through the files it includes, and maps the result back to its sources.
+//! The preprocessing pass and its output: it walks a file and maps every
+//! byte it writes back to the source it came from. [`expand_includes`] makes
+//! the pass replace each `include` with the text of the file it names and
+//! leave every other directive alone. [`preprocess`] makes it interpret the
+//! other directives too, which is what [`directives`] adds.
 
-use std::fmt;
+use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::diag::{Diagnostic, Diagnostics, Kind};
+use super::directives::{Open, VAMS_ENABLE};
 use super::scan::{self, Directive, Item};
 use super::search::{self, FileKey, Options};
 use super::source::{BytePos, FileId, Loc, SourceMap, Span};
+
+/// How many macro uses one expansion may lie within. A macro whose text uses
+/// another macro, which uses another, is expanded as deep as this and no
+/// deeper; a chain that nests deeper is reported.
+pub const MAX_MACRO_DEPTH: usize = 128;
 
 /// Text produced by a preprocessing pass, with a map from each of its bytes
 /// to the source it came from.
@@ -16,15 +27,103 @@ use super::source::{BytePos, FileId, Loc, SourceMap, Span};
 pub struct Preprocessed {
     text: String,
     anchors: Vec<Anchor>,
+    expansions: Vec<Expansion>,
     map: SourceMap,
 }
 
 /// Where a run of output bytes starts in the source it came from. A run
-/// continues to the next anchor, or to the end of the text.
+/// continues to the next anchor, or to the end of the text. A run is one
+/// piece of source: a file the pass copies, the text of a macro, or one
+/// argument of a macro use, each at the position it has in its own file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Anchor {
     out: usize,
     src: BytePos,
+}
+
+/// Disjoint output ranges produced by outermost calls. The byte anchors
+/// give spelling locations within a call, even across different files.
+#[derive(Debug)]
+struct Expansion {
+    output: Range<usize>,
+    call: Span,
+}
+
+/// Output of an outermost call in the current file, split around inclusions.
+struct CallOutput {
+    start: usize,
+    span: Span,
+    /// Indices of segments written before included files.
+    segments: Vec<usize>,
+}
+
+impl CallOutput {
+    fn record(&self, end: usize, expansions: &mut Vec<Expansion>) {
+        if self.start < end {
+            expansions.push(Expansion {
+                output: self.start..end,
+                call: self.span,
+            });
+        }
+    }
+}
+
+/// Mapped text assembled from source runs.
+#[derive(Default)]
+pub(super) struct Output {
+    text: String,
+    anchors: Vec<Anchor>,
+    open: Option<BytePos>,
+}
+
+impl Output {
+    pub(super) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn append(&mut self, piece: &str, start: BytePos) {
+        if self.open != Some(start) {
+            self.anchors.push(Anchor {
+                out: self.text.len(),
+                src: start,
+            });
+        }
+        self.text.push_str(piece);
+        self.open = Some(BytePos(start.0 + piece.len()));
+    }
+
+    pub(super) fn into_fragment(self) -> Fragment {
+        let end = self.text.len();
+        Fragment {
+            text: self.text.into(),
+            base: BytePos(0),
+            range: 0..end,
+            env: None,
+            whole_file: false,
+            anchors: Some(self.anchors.into()),
+        }
+    }
+}
+
+fn mapped_runs<'a>(
+    text: &'a str,
+    anchors: &'a [Anchor],
+    range: Range<usize>,
+) -> impl Iterator<Item = (&'a str, BytePos)> {
+    let first = anchors
+        .partition_point(|anchor| anchor.out <= range.start)
+        .saturating_sub(1);
+    anchors[first..]
+        .iter()
+        .enumerate()
+        .take_while(move |(_, anchor)| anchor.out < range.end)
+        .filter_map(move |(i, anchor)| {
+            let from = range.start.max(anchor.out);
+            let to = anchors
+                .get(first + i + 1)
+                .map_or(range.end, |next| range.end.min(next.out));
+            (from < to).then(|| (&text[from..to], BytePos(anchor.src.0 + from - anchor.out)))
+        })
 }
 
 impl Preprocessed {
@@ -59,28 +158,56 @@ impl Preprocessed {
 
     /// The range of source the output range came from, or `None` when the
     /// range leaves the text or crosses from one run of source into another,
-    /// as the two sides of an expanded `include` do.
+    /// as the two sides of an expanded `include` or of a macro use do.
     pub fn span_of(&self, range: Range<usize>) -> Option<Span> {
-        if range.end > self.text.len() {
+        if range.start > range.end || range.end > self.text.len() {
             return None;
         }
         let next = self
             .anchors
             .partition_point(|anchor| anchor.out <= range.start);
-        let run_end = self
+        if self
             .anchors
             .get(next)
-            .map_or(self.text.len(), |anchor| anchor.out);
-        if range.end > run_end {
+            .is_some_and(|anchor| range.end > anchor.out)
+        {
             return None;
         }
-        let lo = self.origin(range.start)?;
-        let hi = if range.is_empty() {
-            lo
-        } else {
-            BytePos(self.origin(range.end - 1)?.0 + 1)
-        };
-        Some(Span::new(lo, hi))
+        let anchor = self.anchors.get(next.checked_sub(1)?)?;
+        let lo = BytePos(anchor.src.0 + (range.start - anchor.out));
+        Some(Span::new(lo, BytePos(lo.0 + range.len())))
+    }
+
+    fn call_at(&self, offset: usize) -> Option<Span> {
+        let i = self
+            .expansions
+            .partition_point(|use_| use_.output.end <= offset);
+        let expansion = self.expansions.get(i)?;
+        expansion.output.contains(&offset).then_some(expansion.call)
+    }
+
+    /// A syntax construct wholly within one source run keeps its spelling.
+    /// Across runs, macro-produced endpoints project to their invocation.
+    /// An include splice retains both source ends when they are in order.
+    /// One that begins in a header and ends after it has no such range, and
+    /// is lifted to the nearest common includer.
+    pub(crate) fn syntax_span(&self, range: Range<usize>) -> Span {
+        if let Some(spelling) = self.span_of(range.clone()) {
+            return spelling;
+        }
+        let lo = self
+            .origin(range.start)
+            .expect("syntax start in the output");
+        let end = range.end - 1;
+        let last_spelling = self.origin(end).expect("syntax end in the output");
+        let hi = BytePos(last_spelling.0 + 1);
+        match (self.call_at(range.start), self.call_at(end)) {
+            (None, None) if lo < hi => Span::new(lo, hi),
+            (first, last) => self.map.cover(
+                first.unwrap_or(Span::new(lo, lo)),
+                last.unwrap_or(Span::new(last_spelling, hi)),
+            ),
+        }
     }
 }
 
@@ -113,151 +240,727 @@ impl fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 /// Expands every `include` in the file at `root`, and in the files those
-/// include, under [`Options`].
+/// include, under [`Options`]. Every other compiler directive stays in the
+/// text as it is written, as a conditional directive never hides an
+/// `include`.
 pub fn expand_includes(root: &Path, options: &Options) -> Result<Preprocessed, Failure> {
-    let mut pass = Pass::new(options);
-    let name = root.display().to_string();
-    match search::read(root) {
-        Ok(text) => pass.start(name, text, FileKey::disk(root)),
-        Err(cause) => {
-            pass.diags.push(Diagnostic::error(
-                Kind::UnreadableFile,
-                None,
-                format!("cannot read {name:?}: {cause}"),
-            ));
-            pass.finish()
-        }
-    }
+    Pass::new(options, Mode::Includes).start_root(root)
 }
 
 /// Expands every `include` in `text`, a file called `name`, under
-/// [`Options`]. Relative `include` files are searched for beside `name`.
+/// [`Options`], as [`expand_includes`] does. Relative `include` files are
+/// searched for beside `name`.
 pub fn expand_includes_source(
     name: &str,
     text: &str,
     options: &Options,
 ) -> Result<Preprocessed, Failure> {
-    Pass::new(options).start(
+    Pass::new(options, Mode::Includes).start(
         name.to_owned(),
         text.to_owned(),
         FileKey::disk(Path::new(name)),
     )
 }
 
-struct Pass<'o> {
-    options: &'o Options,
+/// Preprocesses the file at `root`: expands its `include` directives, its
+/// macros and the conditional directives that select what reaches the
+/// output, under [`Options`]. The text that comes out holds no directive the
+/// pass interprets.
+pub fn preprocess(root: &Path, options: &Options) -> Result<Preprocessed, Failure> {
+    Pass::new(options, Mode::All).start_root(root)
+}
+
+/// Preprocesses `text`, a file called `name`, as [`preprocess`] does.
+/// Relative `include` files are searched for beside `name`.
+pub fn preprocess_source(
+    name: &str,
+    text: &str,
+    options: &Options,
+) -> Result<Preprocessed, Failure> {
+    Pass::new(options, Mode::All).start(
+        name.to_owned(),
+        text.to_owned(),
+        FileKey::disk(Path::new(name)),
+    )
+}
+
+/// How much of the compiler directives a pass interprets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `include` alone: every other directive is copied as it stands.
+    Includes,
+    /// `include`, macros and conditional directives.
+    All,
+}
+
+/// One piece of source text the pass walks: a whole file, the text of a
+/// macro, or a part of either that a macro use or an `include` names.
+#[derive(Clone)]
+pub(super) struct Fragment {
+    /// The text of the source file or a substituted definition.
+    pub(super) text: Arc<str>,
+    /// Where `text` begins in the source map for a file-backed piece.
+    pub(super) base: BytePos,
+    /// The bytes of `text` the piece covers.
+    pub(super) range: Range<usize>,
+    /// The expansion whose body contains this piece, including any arguments
+    /// written there.
+    pub(super) env: Option<Arc<Frame>>,
+    /// Whether the piece is a whole file.
+    pub(super) whole_file: bool,
+    /// Source origins for a definition assembled from several pieces.
+    /// Its scanner uses local offsets, and diagnostics use the invocation.
+    anchors: Option<Arc<[Anchor]>>,
+}
+
+impl Fragment {
+    pub(super) fn remaining(&self) -> &str {
+        &self.text[self.range.clone()]
+    }
+
+    /// Separators are interpreted in replacement text and actual arguments.
+    pub(super) fn starts_with_separator(&self) -> bool {
+        !self.whole_file && self.remaining().starts_with("``")
+    }
+
+    pub(super) fn binding(&self, name: &str) -> Option<&Argument> {
+        let frame = self.env.as_deref()?;
+        frame
+            .definition
+            .params
+            .as_deref()?
+            .iter()
+            .zip(&frame.arguments)
+            .find(|(param, _)| param.as_ref() == name)
+            .map(|(_, argument)| argument)
+    }
+
+    fn runs(&self, range: Range<usize>) -> impl Iterator<Item = (&str, BytePos)> {
+        let file_run = (self.anchors.is_none() && !range.is_empty()).then(|| {
+            (
+                &self.text[range.clone()],
+                BytePos(self.base.0 + range.start),
+            )
+        });
+        file_run.into_iter().chain(
+            self.anchors
+                .iter()
+                .flat_map(move |anchors| mapped_runs(&self.text, anchors, range.clone())),
+        )
+    }
+
+    /// The first contiguous source run of a token in a mapped fragment.
+    pub(super) fn spelling_span(&self, range: Range<usize>) -> Span {
+        if let Some((text, start)) = self.runs(range.clone()).next() {
+            Span::new(start, BytePos(start.0 + text.len()))
+        } else {
+            let at = BytePos(self.base.0 + range.start);
+            Span::new(at, at)
+        }
+    }
+
+    /// The closing offset of an argument list when it ends in file text.
+    pub(super) fn file_position(&self, offset: usize) -> Option<BytePos> {
+        self.anchors
+            .is_none()
+            .then(|| BytePos(self.base.0 + offset))
+    }
+
+    /// The byte of source the piece begins at.
+    fn start(&self) -> BytePos {
+        BytePos(self.base.0 + self.range.start)
+    }
+
+    /// The range of `span`, which lies in the piece, as a range of the
+    /// piece's file.
+    pub(super) fn range_of(&self, span: Span) -> Range<usize> {
+        span.lo.0 - self.base.0..span.hi.0 - self.base.0
+    }
+
+    /// A subrange with the same source location and argument bindings.
+    pub(super) fn part(&self, range: Range<usize>) -> Self {
+        Self {
+            range,
+            whole_file: false,
+            ..self.clone()
+        }
+    }
+}
+
+/// A macro as a `define leaves it.
+pub(super) struct Macro {
+    /// `None` for a macro without a parameter list, `Some([])` for an empty list.
+    pub(super) params: Option<Box<[Box<str>]>>,
+    /// Replacement text after resolving the arguments of a generated definition.
+    pub(super) body: Fragment,
+}
+
+/// Compare definitions independently of the source map position assigned to
+/// each inclusion of the same file.
+impl PartialEq for Macro {
+    fn eq(&self, other: &Self) -> bool {
+        self.params == other.params && self.body.remaining() == other.body.remaining()
+    }
+}
+
+/// The pieces of an actual argument, in reading order. A single argument
+/// can begin in replacement text and end in the caller.
+pub(super) type Argument = Vec<Fragment>;
+
+/// One active call. Its parent is the expansion in which the call was
+/// written, which can differ from the call that is currently using it.
+pub(super) struct Frame {
+    pub(super) name: Box<str>,
+    pub(super) parent: Option<Arc<Frame>>,
+    pub(super) definition: Arc<Macro>,
+    pub(super) arguments: Vec<Argument>,
+    /// The longest chain of frames this one keeps alive, itself included.
+    pub(super) depth: usize,
+}
+
+pub(super) struct Pass<'o> {
+    pub(super) options: &'o Options,
+    mode: Mode,
     map: SourceMap,
     diags: Diagnostics,
-    text: String,
-    anchors: Vec<Anchor>,
-    /// Where in the source the next output byte continues from.
-    open: Option<BytePos>,
+    output: Output,
+    macro_calls: Vec<Expansion>,
+    call_output: Option<CallOutput>,
     /// The files being expanded, the root first. The last is the one the
     /// pass is in.
     stack: Vec<ActiveFile>,
+    /// Unread pieces, next at the back. A replacement can read the caller's
+    /// parentheses, even when another replacement lies between the two.
+    pub(super) inputs: Vec<Fragment>,
+    /// The conditionals open in the pass, innermost last. One can be opened
+    /// in one file and closed in another.
+    pub(super) conds: Vec<Open>,
+    /// The macros defined so far.
+    pub(super) macros: Arc<BTreeMap<Box<str>, Arc<Macro>>>,
+    /// One frame per active call, including object-like macros.
+    pub(super) frames: Vec<Arc<Frame>>,
+    /// The macro whose argument, written in the source text, is being
+    /// walked, when one is.
+    pub(super) argument_of: Option<Box<str>>,
+    /// The use in source text that began the expansion under way, where what
+    /// goes wrong inside it is reported.
+    pub(super) invocation: Option<Span>,
+    /// The outermost active macro call in this file, even while walking a
+    /// source argument whose own spelling supplies the diagnostic span.
+    pub(super) outermost_use: Option<Span>,
+    /// Macro calls and argument substitutions charged to the pass.
+    pub(super) expansions: usize,
+    /// Whether the pass has given up writing, the output being too large.
+    overflowed: bool,
+    /// Bytes assembled for definitions and names that substitute arguments.
+    spelling_bytes: usize,
+    /// Whether the pass has given up expanding, there having been too many.
+    pub(super) exhausted: bool,
+    /// An `include waiting for the first nontrivia token of its operand.
+    include_operand: Option<IncludeOperand>,
+}
+
+#[derive(Clone, Copy)]
+struct IncludeOperand {
+    span: Span,
+    errors_before: usize,
 }
 
 /// A file the pass is in, and what it is known as for cycle detection.
 struct ActiveFile {
     id: FileId,
     key: FileKey,
+    /// The definitions on entry, shared until a directive changes them.
+    macros: Arc<BTreeMap<Box<str>, Arc<Macro>>>,
 }
 
 impl<'o> Pass<'o> {
-    fn new(options: &'o Options) -> Self {
+    fn new(options: &'o Options, mode: Mode) -> Self {
         Self {
             options,
+            mode,
             map: SourceMap::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
-            text: String::new(),
-            anchors: Vec::new(),
-            open: None,
+            output: Output::default(),
+            macro_calls: Vec::new(),
+            call_output: None,
             stack: Vec::new(),
+            inputs: Vec::new(),
+            conds: Vec::new(),
+            macros: Arc::default(),
+            frames: Vec::new(),
+            argument_of: None,
+            invocation: None,
+            outermost_use: None,
+            expansions: 0,
+            overflowed: false,
+            spelling_bytes: 0,
+            exhausted: false,
+            include_operand: None,
+        }
+    }
+
+    fn start_root(mut self, root: &Path) -> Result<Preprocessed, Failure> {
+        let name = root.display().to_string();
+        match search::read(root) {
+            Ok(text) => self.start(name, text, FileKey::disk(root)),
+            Err(cause) => {
+                self.diags.push(Diagnostic::error(
+                    Kind::UnreadableFile,
+                    None,
+                    format!("cannot read {name:?}: {cause}"),
+                ));
+                self.finish()
+            }
         }
     }
 
     fn start(mut self, name: String, text: String, key: FileKey) -> Result<Preprocessed, Failure> {
         let root = self.map.add_file(name, text, None);
         let start = self.map.file(root).span().lo;
-        self.anchors.push(Anchor { out: 0, src: start });
-        self.open = Some(start);
-        self.stack.push(ActiveFile { id: root, key });
-        self.expand_current(0);
+        self.output.append("", start);
+        if self.mode == Mode::All {
+            // VAMS-2023 10.5 specifies presence, with no replacement text.
+            let body = self.file_fragment(root).part(0..0);
+            Arc::make_mut(&mut self.macros)
+                .insert(VAMS_ENABLE.into(), Arc::new(Macro { params: None, body }));
+        }
+        self.stack.push(ActiveFile {
+            id: root,
+            key,
+            macros: self.macros.clone(),
+        });
+        self.walk_file(root);
+        if !self.stopped() {
+            for cond in std::mem::take(&mut self.conds) {
+                self.error(
+                    Kind::UnterminatedConditional,
+                    cond.opening,
+                    format!("`{} {} is never closed by `endif", cond.written, cond.name),
+                );
+            }
+        }
         self.finish()
     }
 
-    /// Copies the file the pass is in, replacing each of its `include`
-    /// directives with the expansion of the file it names. `depth` is how
-    /// many `include` directives lie above the file.
-    fn expand_current(&mut self, depth: usize) {
-        let (file, base) = match self.stack.last() {
-            Some(active) => (active.id, self.map.file(active.id).span().lo),
-            None => return,
-        };
-        let source = self.map.file(file).share();
-        let source: &str = &source;
-        let mut copied = 0;
-        for item in scan::scan(source, base) {
-            let Item::Directive(directive) = item else {
-                continue;
-            };
-            if directive.name != "include" {
-                continue;
-            }
-            let directive_range = relative(directive.span(), base);
-            self.emit(base, source, copied..directive_range.start);
-            self.include(&directive, source, base, depth);
-            copied = directive_range.end;
+    fn file_fragment(&self, id: FileId) -> Fragment {
+        let file = self.map.file(id);
+        Fragment {
+            text: file.share(),
+            base: file.span().lo,
+            range: 0..file.text().len(),
+            env: None,
+            whole_file: true,
+            anchors: None,
         }
-        self.emit(base, source, copied..source.len());
     }
 
-    /// Appends a range of the file that starts at `base` to the output.
-    fn emit(&mut self, base: BytePos, source: &str, range: Range<usize>) {
-        if range.is_empty() {
+    /// Give the file its own expansion scope. The caller's output mapping
+    /// stops at the include and resumes after the included file.
+    fn walk_file(&mut self, id: FileId) {
+        let mut call_output = self.call_output.take();
+        if let Some(call) = &mut call_output {
+            let end = self.output.text.len();
+            if call.start < end {
+                call.segments.push(self.macro_calls.len());
+                call.record(end, &mut self.macro_calls);
+            }
+        }
+        let invocation = self.invocation.take();
+        let argument_of = self.argument_of.take();
+        let outermost_use = self.outermost_use.take();
+        self.walk_isolated(self.file_fragment(id));
+        self.outermost_use = outermost_use;
+        self.argument_of = argument_of;
+        self.invocation = invocation;
+        if let Some(call) = &mut call_output {
+            call.start = self.output.text.len();
+        }
+        self.call_output = call_output;
+    }
+
+    /// A file boundary ends the stream available to a call.
+    fn walk_isolated(&mut self, fragment: Fragment) {
+        let enclosing = std::mem::take(&mut self.inputs);
+        self.walk(fragment);
+        self.inputs = enclosing;
+    }
+
+    pub(super) fn walk(&mut self, fragment: Fragment) {
+        let depth = self.inputs.len();
+        self.inputs.push(fragment);
+        self.walk_inputs(depth);
+    }
+
+    /// Walk the pieces just pushed. Argument parsing can advance any of
+    /// these cursors and their callers before control returns here.
+    pub(super) fn walk_inputs(&mut self, depth: usize) {
+        while self.inputs.len() > depth {
+            let fragment = self.inputs.last().unwrap().clone();
+            if !fragment.range.is_empty() && self.can_walk() {
+                // Errors in an actual written at the call site belong to
+                // that spelling, even when it supplies a nested macro use.
+                if fragment.env.is_none() && !fragment.whole_file && self.invocation.is_some() {
+                    let invocation = self.invocation.take();
+                    let argument_of = std::mem::replace(
+                        &mut self.argument_of,
+                        self.frames.last().map(|frame| frame.name.clone()),
+                    );
+                    self.walk_piece(&fragment);
+                    self.argument_of = argument_of;
+                    self.invocation = invocation;
+                } else {
+                    self.walk_piece(&fragment);
+                }
+            }
+            self.inputs.pop();
+        }
+    }
+
+    fn walk_piece(&mut self, fragment: &Fragment) {
+        while self.can_walk() {
+            let operands = if self.mode == Mode::Includes {
+                scan::Operands::All
+            } else {
+                scan::Operands::Keywords
+            };
+            let cursor = self.inputs.last_mut().unwrap();
+            let Some(item) = scan::next(
+                &fragment.text[cursor.range.clone()],
+                cursor.start(),
+                operands,
+            ) else {
+                break;
+            };
+            let range = fragment.range_of(item.span());
+            cursor.range.start = range.end;
+            match item {
+                Item::Text { .. } if !fragment.whole_file => {
+                    self.emit_macro_text(fragment, range);
+                }
+                Item::Text { .. } if self.active() => self.emit(fragment, range),
+                Item::Text { .. } => {}
+                Item::Directive(directive) if self.mode == Mode::Includes => {
+                    if directive.name == "include" && !directive.is_escaped() {
+                        let operand = &fragment.text[fragment.range_of(directive.operand)];
+                        self.include_literal(operand, directive.span());
+                    } else {
+                        self.emit(fragment, range);
+                    }
+                }
+                Item::Directive(directive) => self.directive(directive, fragment),
+            }
+        }
+    }
+
+    /// Whether the text where the walk is is active: the branch of every
+    /// conditional that is open is taken.
+    pub(super) fn active(&self) -> bool {
+        self.conds.last().is_none_or(|cond| cond.active)
+    }
+
+    /// Appends a range of `fragment` with its source origins.
+    pub(super) fn emit(&mut self, fragment: &Fragment, mut range: Range<usize>) {
+        if let Some(operand) = self.include_operand {
+            let text = &fragment.text[range.clone()];
+            let token = scan::skip_inline_trivia(text.as_bytes(), 0);
+            if token == text.len() {
+                return;
+            }
+            // Load the file before the walk resumes at the end of the
+            // filename. The current fragment and its caller stay live.
+            let invocation = self.invocation.take();
+            let filename = self.quoted_name(&text[token..], operand.span);
+            if let Some((name, _)) = filename {
+                self.include_operand = None;
+                self.include_file(name, operand.span);
+            }
+            self.invocation = invocation;
+            let Some((_, tail)) = filename else { return };
+            if !self.active() {
+                return;
+            }
+            range.start = range.end - tail.len();
+        }
+        for (text, start) in fragment.runs(range) {
+            if self.stopped() {
+                break;
+            }
+            self.emit_piece(text, start);
+        }
+    }
+
+    /// Appends `piece`, which begins at the byte `start` of a file.
+    fn emit_piece(&mut self, piece: &str, start: BytePos) {
+        if piece.is_empty() || !self.charge(piece.len(), start) {
             return;
         }
-        let end = range.end;
-        let start = BytePos(base.0 + range.start);
-        if self.open != Some(start) {
-            self.anchors.push(Anchor {
-                out: self.text.len(),
-                src: start,
-            });
-        }
-        self.text.push_str(&source[range]);
-        self.open = Some(BytePos(base.0 + end));
+        self.output.append(piece, start);
     }
 
-    /// Expands the file one `include` directive of the file the pass is in
-    /// names, or records why it cannot.
-    fn include(&mut self, directive: &Directive<'_>, source: &str, base: BytePos, depth: usize) {
-        let span = directive.span();
-        let operand = &source[relative(directive.operand, base)];
-        let trimmed = operand.trim_start_matches([' ', '\t']);
-        let name = match trimmed
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-        {
-            Some("") => {
-                self.error(
-                    Kind::MalformedInclude,
-                    span,
-                    "`include names no file: its file name is empty",
-                );
-                return;
-            }
-            Some(name) => name,
-            None => {
-                let message = if trimmed.starts_with('"') {
-                    "the file name of `include is not closed on its line"
-                } else {
-                    "`include is not followed by a quoted file name"
-                };
-                self.error(Kind::MalformedInclude, span, message);
-                return;
-            }
+    /// Appends one space for the line continuation whose backslash is the
+    /// byte `at` of the text of a macro.
+    pub(super) fn emit_continuation(&mut self, fragment: &Fragment, at: usize) {
+        if self.include_operand.is_some() || !self.active() {
+            return;
+        }
+        for (_, start) in fragment.runs(at..at + 1) {
+            self.emit_piece(" ", start);
+        }
+    }
+
+    /// Bound the spelling assembled while substituting definitions and names.
+    pub(super) fn append_spelling(
+        &mut self,
+        output: &mut Output,
+        fragment: &Fragment,
+        range: Range<usize>,
+    ) -> Option<()> {
+        let limit = self.options.max_output_bytes;
+        if range.len() > limit - self.spelling_bytes {
+            self.overflowed = true;
+            self.error(
+                Kind::OutputTooLarge,
+                Span::new(fragment.start(), fragment.start()),
+                format!("substituted macro text would pass {limit} bytes"),
+            );
+            return None;
+        }
+        self.spelling_bytes += range.len();
+        for (text, start) in fragment.runs(range) {
+            output.append(text, start);
+        }
+        Some(())
+    }
+
+    /// Charges `bytes` against the size of the output. `false` when the pass
+    /// has given up: it records why once, where `at` is.
+    fn charge(&mut self, bytes: usize, at: BytePos) -> bool {
+        let written = self.output.text.len();
+        if self.overflowed {
+            return false;
+        }
+        if written + bytes > self.options.max_output_bytes {
+            self.overflowed = true;
+            self.error(
+                Kind::OutputTooLarge,
+                Span::new(at, at),
+                format!(
+                    "the preprocessed text would pass {} bytes, the limit of {}",
+                    written + bytes,
+                    self.options.max_output_bytes
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Whether the pass has given up and every walk is to end.
+    pub(super) fn stopped(&self) -> bool {
+        self.overflowed || self.exhausted
+    }
+
+    /// An ill-formed filename also stops the current operand's expansion.
+    pub(super) fn can_walk(&self) -> bool {
+        !self.stopped()
+            && self
+                .include_operand
+                .is_none_or(|operand| self.diags.error_count() == operand.errors_before)
+    }
+
+    pub(super) fn reject_include_directive(
+        &mut self,
+        name: &str,
+        spelling: impl FnOnce() -> Span,
+    ) -> bool {
+        if self.include_operand.is_none() || !super::directives::is_compiler_directive(name) {
+            return false;
+        }
+        self.spelling_error(
+            Kind::MalformedInclude,
+            spelling(),
+            format!("expected an include filename, found compiler directive `{name}"),
+        );
+        true
+    }
+
+    /// Handles one directive with the cursor just past its keyword.
+    fn directive(&mut self, directive: Directive<'_>, fragment: &Fragment) {
+        let depth = self.inputs.len();
+        let actual = fragment.binding(directive.name);
+        let Some((spelling, escaped)) = self.directive_name(directive, fragment, actual) else {
+            self.walk_inputs(depth);
+            return;
         };
+        let literal = actual.is_none() && spelling.remaining() == directive.name;
+        self.run_directive(spelling, escaped, literal, directive.keyword, fragment);
+        self.walk_inputs(depth);
+    }
+
+    /// A separator can join a grave accent that ends one run to a name in
+    /// the next, as in ``a``b`` with `` ` `` for `a`. Rescan the two as one
+    /// use or directive. What goes wrong is reported at the outermost use.
+    pub(super) fn joined_directive(&mut self, fragment: &Fragment, grave: Range<usize>) {
+        let keyword = fragment.spelling_span(grave);
+        let depth = self.inputs.len();
+        // The join belongs to this expansion, while its name keeps the scope
+        // from which it was substituted.
+        let invocation = std::mem::replace(&mut self.invocation, self.outermost_use);
+        let argument_of = self.argument_of.take();
+        let name = self.take_name(0).and_then(|(name, escaped)| {
+            if escaped {
+                Some((name, true))
+            } else {
+                Some((self.join_name(name, true)?, false))
+            }
+        });
+        if let Some((spelling, escaped)) = name {
+            self.run_directive(spelling, escaped, false, keyword, fragment);
+        } else if self.active() && !self.stopped() {
+            self.error(
+                Kind::MalformedMacroUse,
+                keyword,
+                "expected a macro name after joining a grave accent",
+            );
+        }
+        self.walk_inputs(depth);
+        self.invocation = invocation;
+        self.argument_of = argument_of;
+    }
+
+    /// Classifies and runs the directive or macro use called `spelling`,
+    /// whose grave accent is at `at`. `literal` says that both are written
+    /// together in `fragment`.
+    fn run_directive(
+        &mut self,
+        spelling: Fragment,
+        escaped: bool,
+        literal: bool,
+        at: Span,
+        fragment: &Fragment,
+    ) {
+        let depth = self.inputs.len();
+        let name = spelling.remaining();
+        let keyword = if escaped { "" } else { name };
+        if self.reject_include_directive(keyword, || {
+            if literal {
+                fragment.spelling_span(fragment.range_of(at))
+            } else {
+                spelling.spelling_span(spelling.range.clone())
+            }
+        }) {
+            self.inputs.truncate(depth);
+            return;
+        }
+        // Keep the contiguous include spelling for diagnostics. The operand
+        // itself is consumed from the stream and may span several pieces.
+        let include_span = if literal && keyword == "include" && self.active() {
+            let from = fragment.range_of(at).end;
+            let (_, end) =
+                scan::include_operand(&fragment.text.as_bytes()[..fragment.range.end], from);
+            fragment.spelling_span(fragment.range_of(at).start..end)
+        } else {
+            at
+        };
+        let mut outermost = false;
+        if !self.control(keyword, at, include_span) && self.active() {
+            if STANDING.contains(&keyword) {
+                let tick = fragment.range_of(at).start;
+                self.emit(fragment, tick..tick + 1);
+                self.emit(&spelling, spelling.range.clone());
+            } else {
+                outermost = self.call_output.is_none();
+                if outermost {
+                    self.call_output = Some(CallOutput {
+                        start: self.output.text.len(),
+                        span: at,
+                        segments: Vec::new(),
+                    });
+                }
+                self.expand_named(name, at, fragment, spelling.env.clone());
+            }
+        }
+        self.walk_inputs(depth);
+        if outermost {
+            let mut call = self.call_output.take().unwrap();
+            let end = self.output.text.len();
+            if call.start == end && call.segments.is_empty() {
+                return;
+            }
+            // An alias may have consumed parentheses from this file. An
+            // include operand can read them from a cursor below its own.
+            call.span.hi = self
+                .inputs
+                .iter()
+                .filter(|cursor| cursor.base == fragment.base)
+                .map(Fragment::start)
+                .fold(call.span.hi, Ord::max);
+            for &index in &call.segments {
+                self.macro_calls[index].call = call.span;
+            }
+            call.record(end, &mut self.macro_calls);
+        }
+    }
+
+    fn include_literal(&mut self, operand: &str, span: Span) {
+        if let Some((name, _)) = self.quoted_name(operand, span) {
+            self.include_file(name, span);
+        }
+    }
+
+    /// Expands the macro uses of an `include operand. The first nontrivia
+    /// token emitted by that expansion names the file to process immediately.
+    pub(super) fn include_from_stream(&mut self, span: Span) {
+        let errors = self.diags.error_count();
+        let depth = self.inputs.len();
+        self.include_operand = Some(IncludeOperand {
+            span: self.invocation.unwrap_or(span),
+            errors_before: errors,
+        });
+        while self.include_operand.is_some() && self.can_walk() {
+            let Some(index) = self.next_token(0, scan::skip_inline_trivia) else {
+                break;
+            };
+            let piece = self.inputs[index].clone();
+            let text = piece.remaining();
+            if text.starts_with('"') {
+                let (close, _) = scan::string(text.as_bytes(), 0);
+                let end = piece.range.start + close;
+                self.inputs[index].range.start = end;
+                self.emit(&piece, piece.range.start..end);
+                break;
+            }
+            if !text.starts_with('`') {
+                break;
+            }
+            let Some(Item::Directive(use_)) =
+                scan::next(text, piece.start(), scan::Operands::Keywords)
+            else {
+                break;
+            };
+            let end = piece.range_of(use_.keyword).end;
+            self.inputs[index].range.start = end;
+            let top = self.inputs.len();
+            self.inputs.push(piece.part(end..end));
+            self.directive(use_, &piece);
+            self.walk_inputs(top);
+        }
+        if self.include_operand.is_some() && self.diags.error_count() == errors {
+            self.error(
+                Kind::MalformedInclude,
+                span,
+                "`include is not followed by a quoted file name",
+            );
+        }
+        // After a valid filename, any remaining argument text follows the
+        // included file. On error, discard the unfinished operand's pieces.
+        self.walk_inputs(depth);
+        self.include_operand = None;
+    }
+
+    fn include_file(&mut self, name: &str, span: Span) {
+        let depth = self.stack.len() - 1;
         if depth >= self.options.max_include_depth {
             self.error(
                 Kind::IncludeDepthExceeded,
@@ -285,21 +988,11 @@ impl<'o> Pass<'o> {
             }
         };
         let key = target.key();
-        if let Some(first) = self.stack.iter().position(|active| active.key == key) {
-            let mut chain: Vec<String> = self.stack[first..]
-                .iter()
-                .map(|active| self.map.file(active.id).name().to_owned())
-                .collect();
-            chain.push(target.name());
-            self.error(
-                Kind::IncludeCycle,
-                span,
-                format!(
-                    "cyclic include of {name:?}: the file is already being included ({})",
-                    chain.join(" -> ")
-                ),
-            );
-            return;
+        if self.mode == Mode::Includes {
+            if let Some(first) = self.stack.iter().position(|active| active.key == key) {
+                self.cycle(first, span, name, &target.name());
+                return;
+            }
         }
         let text = match target.load() {
             Ok(text) => text,
@@ -312,10 +1005,77 @@ impl<'o> Pass<'o> {
                 return;
             }
         };
-        let included = self.map.add_file(target.name(), text, Some(span));
-        self.stack.push(ActiveFile { id: included, key });
-        self.expand_current(depth + 1);
+        let target_name = target.name();
+        // Repeating the same input with the same definitions repeats the
+        // include chain. Otherwise let the normal conditional walk decide
+        // which includes are reached, even inside a partial guard.
+        if let Some(first) = self.stack.iter().position(|active| {
+            active.key == key
+                && self.map.file(active.id).text() == text
+                && active.macros == self.macros
+        }) {
+            self.cycle(first, span, name, &target_name);
+            return;
+        }
+        // A use of a macro that produced the include is what loaded the file.
+        let from = self.invocation.unwrap_or(span);
+        let included = self.map.add_file(target_name, text, Some(from));
+        self.stack.push(ActiveFile {
+            id: included,
+            key,
+            macros: self.macros.clone(),
+        });
+        self.walk_file(included);
         self.stack.pop();
+    }
+
+    /// Read one string token and leave the following text outside the name.
+    fn quoted_name<'a>(&mut self, operand: &'a str, span: Span) -> Option<(&'a str, &'a str)> {
+        let trimmed = operand.trim_start_matches([' ', '\t']);
+        let name = if trimmed.starts_with('"') {
+            let (end, closed) = scan::string(trimmed.as_bytes(), 0);
+            closed.then(|| (&trimmed[1..end - 1], &trimmed[end..]))
+        } else {
+            None
+        };
+        match name {
+            Some(("", _)) => {
+                self.error(
+                    Kind::MalformedInclude,
+                    span,
+                    "`include names no file: its file name is empty",
+                );
+                None
+            }
+            Some(token) => Some(token),
+            None => {
+                let message = if trimmed.starts_with('"') {
+                    "the file name of `include is not closed on its line"
+                } else {
+                    "`include is not followed by a quoted file name"
+                };
+                self.error(Kind::MalformedInclude, span, message);
+                None
+            }
+        }
+    }
+
+    /// Records that `include` names a file that is being included already,
+    /// the `first` of the stack being that file.
+    fn cycle(&mut self, first: usize, span: Span, name: &str, target: &str) {
+        let mut chain: Vec<String> = self.stack[first..]
+            .iter()
+            .map(|active| self.map.file(active.id).name().to_owned())
+            .collect();
+        chain.push(target.to_owned());
+        self.error(
+            Kind::IncludeCycle,
+            span,
+            format!(
+                "cyclic include of {name:?}: the file is already being included ({})",
+                chain.join(" -> ")
+            ),
+        );
     }
 
     /// The directory of the file the pass is in, or `None` when that is a
@@ -328,7 +1088,24 @@ impl<'o> Pass<'o> {
         }
     }
 
-    fn error(&mut self, kind: Kind, span: Span, message: impl Into<String>) {
+    /// Records an error. Inside an expansion, it is located where the source
+    /// text invoked the macro, which is where the reader can do something.
+    pub(super) fn error(&mut self, kind: Kind, span: Span, message: impl Into<String>) {
+        let span = self.invocation.unwrap_or(span);
+        self.diags
+            .push(Diagnostic::error(kind, Some(span), message));
+    }
+
+    /// Keep the offending spelling as the primary span and show where the
+    /// caller asked for it when it was generated by expansion.
+    pub(super) fn spelling_error(&mut self, kind: Kind, span: Span, mut message: String) {
+        let call = self
+            .invocation
+            .or_else(|| self.call_output.as_ref().map(|call| call.span));
+        if let Some(loc) = call.and_then(|call| self.map.lookup(call.lo)) {
+            let file = self.map.file(loc.file).name();
+            let _ = write!(message, " (expanded at {file}:{}:{})", loc.line, loc.column);
+        }
         self.diags
             .push(Diagnostic::error(kind, Some(span), message));
     }
@@ -341,17 +1118,36 @@ impl<'o> Pass<'o> {
             })
         } else {
             Ok(Preprocessed {
-                text: self.text,
-                anchors: self.anchors,
+                text: self.output.text,
+                anchors: self.output.anchors,
+                expansions: self.macro_calls,
                 map: self.map,
             })
         }
     }
 }
 
-fn relative(span: Span, base: BytePos) -> Range<usize> {
-    span.lo.0 - base.0..span.hi.0 - base.0
-}
+/// The compiler directives the LRM defines (Accellera VAMS-2023, 10.1)
+/// that the pass neither interprets nor treats as a macro: they stay
+/// in the text where they stand, for the parser to report.
+pub(super) const STANDING: &[&str] = &[
+    "__FILE__",
+    "__LINE__",
+    "begin_keywords",
+    "celldefine",
+    "default_discipline",
+    "default_nettype",
+    "default_transition",
+    "end_keywords",
+    "endcelldefine",
+    "line",
+    "nounconnected_drive",
+    "pragma",
+    "resetall",
+    "timescale",
+    "unconnected_drive",
+    "undefineall",
+];
 
 #[cfg(test)]
 mod tests {
@@ -403,6 +1199,19 @@ mod tests {
 
     fn shown(path: &std::path::Path) -> String {
         path.display().to_string()
+    }
+
+    #[test]
+    fn completed_calls_release_their_argument_bindings() {
+        let options = Options::default();
+        let mut pass = Pass::new(&options, Mode::All);
+        let mut text = String::from("`define DROP(x, y)\n`define CALL(x) `DROP(x, x)\n");
+        text.push_str(&"`CALL(1)".repeat(1000));
+        let root = pass.map.add_file("top.va", text, None);
+        pass.walk_file(root);
+        assert_eq!(pass.expansions, 2000);
+        assert!(pass.frames.is_empty());
+        assert!(!pass.diags.has_errors());
     }
 
     #[test]

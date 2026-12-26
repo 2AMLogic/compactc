@@ -1,0 +1,23 @@
+// compactc test fixture: a module whose declarations macros write.
+//
+// The model takes its range from limits.vams, declares its parameter through
+// macros of its own, and widens the range when WIDE is defined before the
+// model is included. Written from scratch for the compactc tests. It
+// declares and computes nothing else: the parser reads declarations alone.
+
+`include "disciplines.vams"
+`include "limits.vams"
+
+`define SQUARE(x) ((x) * (x))
+`define RANGE ( `W_MIN : `W_MAX )
+
+module parameterized(a, b);
+  inout a, b;
+  electrical a, b;
+`ifdef WIDE
+  parameter real w = 2 * `W_MAX from `RANGE;
+`else
+  parameter real w = `W_MIN from `RANGE;
+`endif
+  parameter real area = `SQUARE(w);
+endmodule

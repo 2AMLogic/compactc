@@ -2,10 +2,11 @@
 //!
 //! The crate holds the stages of the compiler as they are built, in the order
 //! a model passes through them. So far that is [`preproc`], which reads source
-//! files, expands `include` directives and maps every byte of the result back
-//! to the file, line and column it came from, and [`syntax`], which cuts that
-//! text into tokens and reads the declarations of natures, disciplines and
-//! modules from it, each with the source it was written in.
+//! files, expands `include` directives, macros and conditional directives,
+//! and maps every byte of the result back to the file, line and column it
+//! came from, and [`syntax`], which cuts that text into tokens and reads the
+//! declarations of natures, disciplines and modules from it, each with the
+//! source it was written in.
 //!
 //! Beside the stages, [`osdi`] holds the OSDI v0.3 binary interface and an
 //! in-process loader for device libraries compiled to it.

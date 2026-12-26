@@ -186,6 +186,26 @@ impl SourceMap {
         self.files[index].locate(pos)
     }
 
+    /// Lift two spelling or call sites to their nearest common including
+    /// file. Included files always have a higher index than their parent.
+    pub(crate) fn cover(&self, mut first: Span, mut last: Span) -> Span {
+        let file_of = |pos| self.files.partition_point(|file| file.span.lo <= pos) - 1;
+        loop {
+            let (a, b) = (file_of(first.lo), file_of(last.lo));
+            if a == b {
+                return Span::new(first.lo, last.hi);
+            }
+            let (span, file) = if a > b {
+                (&mut first, a)
+            } else {
+                (&mut last, b)
+            };
+            *span = self.files[file]
+                .included_from
+                .expect("nested syntax has an includer");
+        }
+    }
+
     /// The text a span covers, or `None` when it leaves its file.
     pub fn snippet(&self, span: Span) -> Option<&str> {
         let file = self.files.get(

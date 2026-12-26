@@ -19,10 +19,10 @@
 //! binary operators, which together bound both the recursion of the parser
 //! and the height of the tree it builds.
 
-use crate::preproc::{BytePos, Diagnostic, Diagnostics, Kind, Span};
+use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 
 use super::ast::*;
-use super::lexer::unescape;
+use super::lexer::{unescape, Lexeme};
 use super::token::{Keyword, Punct, Token, TokenKind};
 
 /// How deep expressions may nest before the parser stops following them.
@@ -37,8 +37,13 @@ const MAX_OPERATORS: u32 = 512;
 /// Parses `tokens`, which end with the end of the text, and records what is
 /// wrong in `diags`. Returns the declarations, as much of each as it could
 /// read.
-pub(super) fn parse<'a>(tokens: &[Token<'a>], diags: &'a mut Diagnostics) -> Vec<Item> {
+pub(super) fn parse(
+    source: &Preprocessed,
+    tokens: &[Lexeme<'_>],
+    diags: &mut Diagnostics,
+) -> Vec<Item> {
     Parser {
+        source,
         tokens,
         pos: 0,
         diags,
@@ -152,7 +157,8 @@ fn structures_declarations(keyword: Keyword) -> bool {
 }
 
 struct Parser<'t> {
-    tokens: &'t [Token<'t>],
+    source: &'t Preprocessed,
+    tokens: &'t [Lexeme<'t>],
     pos: usize,
     diags: &'t mut Diagnostics,
     depth: u32,
@@ -194,7 +200,8 @@ impl<'t> Parser<'t> {
     }
 
     fn nature(&mut self) -> NatureDecl {
-        let start = self.bump().span;
+        let start = self.pos;
+        self.bump();
         let name = self.ident("a nature name");
         let parent = if self.eat_punct(Punct::Colon) {
             Some(self.nature_parent())
@@ -240,7 +247,7 @@ impl<'t> Parser<'t> {
     /// `nature_attribute_identifier = nature_attribute_expression ;`
     /// (Accellera Verilog-AMS LRM, 3.6.1).
     fn nature_attribute(&mut self) -> Option<NatureAttribute> {
-        let start = self.span();
+        let start = self.pos;
         let name = self.word("the name of a nature attribute, such as `units` or `abstol`");
         if name.name.is_empty() {
             self.skip_item();
@@ -264,7 +271,8 @@ impl<'t> Parser<'t> {
     }
 
     fn discipline(&mut self) -> DisciplineDecl {
-        let start = self.bump().span;
+        let start = self.pos;
+        self.bump();
         let name = self.ident("a discipline name");
         self.eat_punct(Punct::Semi);
         let mut items = Vec::new();
@@ -296,7 +304,8 @@ impl<'t> Parser<'t> {
     /// the attribute it overrides and the value it gives it (Accellera
     /// Verilog-AMS LRM, 3.6.2.1, 3.6.2.5).
     fn binding(&mut self, side: Side) -> Option<DisciplineItem> {
-        let start = self.bump().span;
+        let start = self.pos;
+        self.bump();
         if !self.eat_punct(Punct::Dot) {
             let nature = self.ident("the name of a nature");
             if nature.name.is_empty() {
@@ -335,7 +344,8 @@ impl<'t> Parser<'t> {
     /// `domain continuous;` or `domain discrete;` (Accellera Verilog-AMS
     /// LRM, 3.6.2.2).
     fn domain_binding(&mut self) -> DisciplineItem {
-        let start = self.bump().span;
+        let start = self.pos;
+        self.bump();
         let value = if self.eat_keyword(Keyword::Continuous) {
             Domain::Continuous
         } else if self.eat_keyword(Keyword::Discrete) {
@@ -357,7 +367,7 @@ impl<'t> Parser<'t> {
     /// An attribute the model defines for the discipline (Accellera
     /// Verilog-AMS LRM, 3.6.2.7).
     fn discipline_attribute(&mut self) -> Option<DisciplineItem> {
-        let start = self.span();
+        let start = self.pos;
         let name = self.ident("the name of an attribute of the discipline");
         if name.name.is_empty() {
             self.skip_item();
@@ -381,7 +391,8 @@ impl<'t> Parser<'t> {
     }
 
     fn module(&mut self, attributes: Vec<Attribute>) -> ModuleDecl {
-        let start = self.bump().span;
+        let start = self.pos;
+        self.bump();
         let name = self.ident("a module name");
         let mut parameters = Vec::new();
         if self.eat_punct(Punct::Hash) {
@@ -443,7 +454,7 @@ impl<'t> Parser<'t> {
         let mut continued: Option<(Vec<Attribute>, Direction, Option<Ident>)> = None;
         while !self.at_punct(Punct::RParen) && !self.at_eof() {
             let mut attributes = self.attributes();
-            let start = self.span();
+            let start = self.pos;
             let (direction, discipline) = match port_direction(self.kind()) {
                 Some(direction) => {
                     self.bump();
@@ -516,8 +527,8 @@ impl<'t> Parser<'t> {
     /// `inout`, `input` or `output`, an optional discipline, and the ports
     /// (Accellera Verilog-AMS LRM, 6.5.2.2).
     fn port_decl(&mut self, attributes: Vec<Attribute>) -> PortDecl {
-        let start = self.bump();
-        let direction = port_direction(start.kind).unwrap_or(Direction::Inout);
+        let start = self.pos;
+        let direction = port_direction(self.bump().kind).unwrap_or(Direction::Inout);
         let discipline = self.optional_discipline();
         let ports = self.names("a port name");
         self.expect_punct(Punct::Semi, "`,` or `;` after the ports");
@@ -526,14 +537,14 @@ impl<'t> Parser<'t> {
             direction,
             discipline,
             ports,
-            span: self.since(start.span),
+            span: self.since(start),
         }
     }
 
     /// `discipline_identifier list_of_net_decl_assignments ;` (Accellera
     /// Verilog-AMS LRM, 3.6.3).
     fn node_decl(&mut self, attributes: Vec<Attribute>) -> NodeDecl {
-        let start = self.span();
+        let start = self.pos;
         let discipline = self.ident("a discipline name");
         let nodes = self.declarators("a node name");
         self.expect_punct(Punct::Semi, "`,` or `;` after the nodes");
@@ -548,7 +559,8 @@ impl<'t> Parser<'t> {
     /// `ground [discipline] list_of_net_identifiers ;` (Accellera
     /// Verilog-AMS LRM, 3.6.4).
     fn ground(&mut self, attributes: Vec<Attribute>) -> GroundDecl {
-        let start = self.bump().span;
+        let start = self.pos;
+        self.bump();
         let discipline = self.optional_discipline();
         let nodes = self.names("a node name");
         self.expect_punct(Punct::Semi, "`,` or `;` after the nodes");
@@ -565,7 +577,8 @@ impl<'t> Parser<'t> {
     /// comma that precedes another `parameter`, or at the closing
     /// parenthesis, which the caller reads.
     fn parameter(&mut self, attributes: Vec<Attribute>, header: bool) -> ParameterDecl {
-        let start = self.bump().span;
+        let start = self.pos;
+        self.bump();
         let ty = match scalar_type(self.kind()) {
             Some(ty) => {
                 self.bump();
@@ -603,7 +616,7 @@ impl<'t> Parser<'t> {
     /// `parameter_identifier = constant_expression { value_range }`
     /// (Accellera Verilog-AMS LRM, 3.4).
     fn parameter_assignment(&mut self) -> Option<Parameter> {
-        let start = self.span();
+        let start = self.pos;
         let name = self.ident("a parameter name");
         if name.name.is_empty() {
             self.synchronize(&[Punct::Comma]);
@@ -647,7 +660,7 @@ impl<'t> Parser<'t> {
     /// includes an end (Accellera Verilog-AMS LRM, 3.4.2). Each bound is a
     /// constant expression, `inf` or `-inf`.
     fn range(&mut self) -> Range {
-        let start = self.span();
+        let start = self.pos;
         let lo_inclusive = match self.kind() {
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump();
@@ -754,15 +767,15 @@ impl<'t> Parser<'t> {
 
     /// An `integer` or `real` declaration (Accellera Verilog-AMS LRM, 3.2).
     fn variable(&mut self, attributes: Vec<Attribute>) -> VarDecl {
-        let start = self.bump();
-        let ty = scalar_type(start.kind).unwrap_or(Type::Real);
+        let start = self.pos;
+        let ty = scalar_type(self.bump().kind).unwrap_or(Type::Real);
         let vars = self.declarators("a variable name");
         self.expect_punct(Punct::Semi, "`,` or `;` after the variables");
         VarDecl {
             attributes,
             ty,
             vars,
-            span: self.since(start.span),
+            span: self.since(start),
         }
     }
 
@@ -770,7 +783,8 @@ impl<'t> Parser<'t> {
     /// or a port branch `branch ( < port > ) ...` (Accellera Verilog-AMS
     /// LRM, 3.12).
     fn branch(&mut self, attributes: Vec<Attribute>) -> BranchDecl {
-        let start = self.bump().span;
+        let start = self.pos;
+        self.bump();
         if !self.expect_punct(
             Punct::LParen,
             "`(` and the terminals of the branch after `branch`",
@@ -841,7 +855,7 @@ impl<'t> Parser<'t> {
             if self.at_punct(Punct::AttrClose) || self.at_eof() {
                 break;
             }
-            let start = self.span();
+            let start = self.pos;
             let name = self.word("the name of an attribute");
             if name.name.is_empty() {
                 while !self.at_punct(Punct::AttrClose) && !self.at_eof() {
@@ -891,7 +905,7 @@ impl<'t> Parser<'t> {
     fn declarators(&mut self, what: &str) -> Vec<Declarator> {
         let mut declarators = Vec::new();
         loop {
-            let start = self.span();
+            let start = self.pos;
             let name = self.ident(what);
             if name.name.is_empty() {
                 self.synchronize(&[Punct::Comma]);
@@ -923,7 +937,7 @@ impl<'t> Parser<'t> {
         let start = self.pos;
         self.operators = 0;
         let operand = self.unary(what);
-        let expr = self.binary_rest(operand, 0);
+        let expr = self.binary_rest(start, operand, 0);
         if !self.overflow {
             return expr;
         }
@@ -959,13 +973,14 @@ impl<'t> Parser<'t> {
     /// An expression whose binary operators bind at least as strongly as
     /// `min`.
     fn sub_expr(&mut self, min: u8) -> Expr {
+        let start = self.pos;
         let operand = self.unary("an expression");
-        self.binary_rest(operand, min)
+        self.binary_rest(start, operand, min)
     }
 
     /// Reads the binary operators after `operand`, as strongly as `min`
     /// lets them bind.
-    fn binary_rest(&mut self, operand: Expr, min: u8) -> Expr {
+    fn binary_rest(&mut self, start: usize, operand: Expr, min: u8) -> Expr {
         let mut lhs = operand;
         while let TokenKind::Punct(punct) = self.kind() {
             if self.overflow {
@@ -982,7 +997,7 @@ impl<'t> Parser<'t> {
                     "`:` between the two alternatives of a conditional expression",
                 );
                 let otherwise = self.conditional_arm();
-                let span = Span::new(lhs.span.lo, otherwise.span.hi);
+                let span = self.since(start);
                 lhs = Expr {
                     kind: ExprKind::Conditional {
                         condition: Box::new(lhs),
@@ -1008,7 +1023,7 @@ impl<'t> Parser<'t> {
             self.operators += 1;
             self.bump();
             let rhs = self.sub_expr(precedence + 1);
-            let span = Span::new(lhs.span.lo, rhs.span.hi);
+            let span = self.since(start);
             lhs = Expr {
                 kind: ExprKind::Binary {
                     op,
@@ -1038,14 +1053,15 @@ impl<'t> Parser<'t> {
         };
         let span = self.span();
         self.nested(|parser| {
-            let start = parser.bump();
+            let start = parser.pos;
+            parser.bump();
             let operand = parser.unary("an operand");
             Expr {
                 kind: ExprKind::Unary {
                     op,
                     operand: Box::new(operand),
                 },
-                span: parser.since(start.span),
+                span: parser.since(start),
             }
         })
         .unwrap_or_else(|| Expr::missing(span))
@@ -1086,10 +1102,11 @@ impl<'t> Parser<'t> {
             TokenKind::Punct(Punct::LParen) => {
                 let span = self.span();
                 self.nested(|parser| {
-                    let open = parser.bump().span;
+                    let open = parser.pos;
+                    parser.bump();
                     let mut inner = parser.sub_expr(0);
                     parser.expect_punct(Punct::RParen, "`)` to close the parenthesized expression");
-                    inner.span = Span::new(open.lo, parser.prev_end());
+                    inner.span = parser.since(open);
                     inner
                 })
                 .unwrap_or_else(|| Expr::missing(span))
@@ -1115,6 +1132,7 @@ impl<'t> Parser<'t> {
             };
         }
         let span = name.span;
+        let start = self.pos - 1;
         self.nested(|parser| {
             parser.bump();
             let mut args = Vec::new();
@@ -1127,7 +1145,7 @@ impl<'t> Parser<'t> {
                 }
             }
             parser.expect_punct(Punct::RParen, "`,` or `)` after the arguments of the call");
-            let span = parser.since(name.span);
+            let span = parser.since(start);
             Expr {
                 kind: ExprKind::Call { callee: name, args },
                 span,
@@ -1162,15 +1180,15 @@ impl<'t> Parser<'t> {
     }
 
     fn token(&self) -> Token<'t> {
-        self.tokens[self.pos]
+        self.tokens[self.pos].token
     }
 
     fn kind(&self) -> TokenKind {
-        self.tokens[self.pos].kind
+        self.tokens[self.pos].token.kind
     }
 
     fn span(&self) -> Span {
-        self.tokens[self.pos].span
+        self.tokens[self.pos].token.span
     }
 
     /// The kind of the token `ahead` places after the current one; the end
@@ -1178,25 +1196,26 @@ impl<'t> Parser<'t> {
     fn peek_kind(&self, ahead: usize) -> TokenKind {
         self.tokens
             .get(self.pos + ahead)
-            .map_or(TokenKind::Eof, |token| token.kind)
+            .map_or(TokenKind::Eof, |lexeme| lexeme.token.kind)
     }
 
     fn bump(&mut self) -> Token<'t> {
-        let token = self.tokens[self.pos];
+        let token = self.token();
         if token.kind != TokenKind::Eof {
             self.pos += 1;
         }
         token
     }
 
-    fn prev_end(&self) -> BytePos {
-        self.tokens[self.pos.saturating_sub(1)].span.hi
-    }
-
-    /// The span from the start of `start` to the end of what was read
-    /// since.
-    fn since(&self, start: Span) -> Span {
-        Span::new(start.lo, self.prev_end().max(start.lo))
+    /// Locate the consumed output range as a whole. Joining token spelling
+    /// spans could join an actual argument to a different file's macro body.
+    fn since(&self, start: usize) -> Span {
+        let first = &self.tokens[start];
+        if start == self.pos {
+            return Span::new(first.token.span.lo, first.token.span.lo);
+        }
+        self.source
+            .syntax_span(first.output.start..self.tokens[self.pos - 1].output.end)
     }
 
     /// The name that stands where an identifier is missing: empty, at the
@@ -1341,6 +1360,7 @@ impl<'t> Parser<'t> {
 mod tests {
     use super::*;
     use crate::preproc::expand_includes_source;
+    use crate::preproc::BytePos;
     use crate::preproc::{expand_includes, Options as SourceOptions, Preprocessed, Severity};
     use crate::scratch::Scratch;
 
