@@ -77,3 +77,29 @@ alone, and parse the nature and discipline header bundled with compactc from
 a form of it the test frees of directives itself. The models under
 `tests/fixtures/analog`, written for these tests, pass through both stages
 with no diagnostic.
+
+`compactc::sema` takes the declarations of a parse and resolves every name in
+them: the access functions, `ddt_nature` and `idt_nature` of the natures,
+including those a derived nature takes from the nature it is derived from;
+the natures a discipline binds to its potential and to its flow; the ports,
+nets and grounds of a module, with their discipline and direction; its named
+and port branches; its parameters, with their defaults evaluated and checked
+against their ranges and exclusions; and the variables of the module and of
+its named blocks. It types every expression as real or integer, with an
+explicit node for each conversion it inserts, and checks the assignments, the
+contributions, the case statements and the calls of the mathematical
+functions, the analog operators `ddt`, `idt`, `limexp`, `absdelay`,
+`transition`, `slew`, `ddx` and `last_crossing`, and the system functions
+`$vt` and `$param_given`. It then lowers each module to a typed HIR. An access
+function applied to a net names the branch from that net to the ground, and
+applied to two nets the branch between them; whichever way round the branch
+is written, the HIR holds the one branch, and the accesses differ in
+orientation alone, so that `V(p, n)` and `I(n, p) <+` meet on one branch with
+opposite orientations. A named branch stays a branch of its own, so that two
+named branches over the same terminals, such as the junction and the
+capacitance of the diode, remain distinguishable. What cannot be resolved or
+typed is reported where it stands, with the file, line and column, and left
+out of the HIR; the other analog operators, the initial values of
+declarations and a statement the parser could not read are reported the same
+way. The models under `tests/fixtures/analog` pass through all three stages
+with no diagnostic.

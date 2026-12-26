@@ -1,0 +1,3172 @@
+//! `compactc::sema` through its public interface: the models the parser
+//! read, resolved and typed; the branch identity and orientation the HIR
+//! keeps; the types of expressions and the bindings of names; the
+//! parameters with their ranges; and what is reported of what cannot be
+//! resolved or typed.
+
+mod common;
+
+use common::{crate_dir, shown, Scratch, Sequence};
+use compactc::preproc::preprocess;
+use compactc::preproc::{preprocess_source, Options as SourceOptions, Preprocessed};
+use compactc::sema::{
+    self, AnalogOperator, Analyzed, BranchKind, CaseItem, Direction, Exclusion, Expr, ExprKind,
+    Function, Kind, MathFunction, Module, NodeKind, Number, Orientation, Probe, Range, Side, Stmt,
+    StmtKind, Terminal, Type, ValueRange,
+};
+use compactc::syntax;
+
+const RESISTOR: &str = include_str!("fixtures/analog/resistor.va");
+const PARALLEL_RC: &str = include_str!("fixtures/analog/parallel_rc.va");
+const DIODE: &str = include_str!("fixtures/analog/diode.va");
+const VCCS: &str = include_str!("fixtures/analog/vccs.va");
+
+/// The model `name`, read from `text`: the output of the preprocessor, what
+/// the parser makes of it, and what the semantic stage makes of that. These
+/// are the three stages a file passes.
+fn lower(name: &str, text: &str) -> (Preprocessed, syntax::Parsed, Analyzed) {
+    let (out, parsed, analyzed) = lower_any(name, text);
+    assert!(
+        !parsed.has_errors(),
+        "the parse succeeds: {}",
+        parsed.render(&out)
+    );
+    (out, parsed, analyzed)
+}
+
+/// Like [`lower`], for a text the parser may report: the semantic stage
+/// has to stand whatever the parser hands on.
+fn lower_any(name: &str, text: &str) -> (Preprocessed, syntax::Parsed, Analyzed) {
+    let out = preprocess_source(name, text, &SourceOptions::default())
+        .expect("the preprocessor succeeds");
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    let analyzed = sema::analyze(parsed.items(), &sema::Options::default());
+    (out, parsed, analyzed)
+}
+
+/// The last module of a pass, the one a fixture defines after the header.
+fn model(analyzed: &Analyzed) -> &Module {
+    let [.., module] = analyzed.modules() else {
+        panic!("a module comes last: {} modules", analyzed.modules().len())
+    };
+    module
+}
+
+/// The one-based line and column of the first place `needle` is in `text`.
+fn place(text: &str, needle: &str) -> (usize, usize) {
+    let at = text
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} is in the text"));
+    let before = &text[..at];
+    (
+        before.matches('\n').count() + 1,
+        before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
+    )
+}
+
+/// Where a diagnostic is anchored: the name of the file, the line and the
+/// column.
+fn anchored<'a>(out: &'a Preprocessed, diagnostic: &sema::Diagnostic) -> (&'a str, usize, usize) {
+    let map = out.source_map();
+    let span = diagnostic.span.expect("every diagnostic has a span");
+    let loc = map.lookup(span.lo).expect("the span starts in a file");
+    (map.file(loc.file).name(), loc.line, loc.column)
+}
+
+fn kinds(analyzed: &Analyzed) -> Vec<Kind> {
+    analyzed.diagnostics().iter().map(|d| d.kind).collect()
+}
+
+/// The statements of an analog block and of everything it nests, in the
+/// order they are written.
+fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
+    out.push(statement);
+    match &statement.kind {
+        StmtKind::Block(statements_in) => statements_in
+            .iter()
+            .for_each(|statement| statements(statement, out)),
+        StmtKind::If { arms, otherwise } => {
+            arms.iter().for_each(|arm| statements(&arm.statement, out));
+            if let Some(otherwise) = otherwise {
+                statements(otherwise, out);
+            }
+        }
+        StmtKind::Case { items, .. } => items.iter().for_each(|item| match item {
+            CaseItem::Labels { statement, .. } | CaseItem::Default(statement) => {
+                statements(statement, out)
+            }
+        }),
+        StmtKind::Null | StmtKind::Invalid => {}
+        StmtKind::Assignment { .. } | StmtKind::Contribution { .. } => {}
+    }
+}
+
+/// Every statement of the analog blocks of a module, nested ones included.
+fn all_statements(module: &Module) -> Vec<&Stmt> {
+    let mut found = Vec::new();
+    for block in &module.analog {
+        statements(&block.statement, &mut found);
+    }
+    found
+}
+
+/// An expression and every expression it holds, the outermost first.
+fn expressions<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    out.push(expr);
+    match &expr.kind {
+        ExprKind::Unary { operand, .. } => expressions(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expressions(lhs, out);
+            expressions(rhs, out);
+        }
+        ExprKind::Conditional {
+            condition,
+            then,
+            otherwise,
+        } => {
+            expressions(condition, out);
+            expressions(then, out);
+            expressions(otherwise, out);
+        }
+        ExprKind::Call { args, .. } => args.iter().for_each(|arg| expressions(arg, out)),
+        ExprKind::Convert { operand, .. } => expressions(operand, out),
+        ExprKind::Const(_)
+        | ExprKind::Param(_)
+        | ExprKind::Var(_)
+        | ExprKind::Probe(_)
+        | ExprKind::Invalid => {}
+    }
+}
+
+/// Every expression the analog blocks of a module hold.
+fn all_expressions(module: &Module) -> Vec<&Expr> {
+    let mut found = Vec::new();
+    for statement in all_statements(module) {
+        let roots: Vec<&Expr> = match &statement.kind {
+            StmtKind::Assignment { value, .. } | StmtKind::Contribution { value, .. } => {
+                vec![value]
+            }
+            StmtKind::If { arms, .. } => arms.iter().map(|arm| &arm.condition).collect(),
+            StmtKind::Case {
+                selector, items, ..
+            } => {
+                let mut roots = vec![selector];
+                for item in items {
+                    if let CaseItem::Labels { labels, .. } = item {
+                        roots.extend(labels);
+                    }
+                }
+                roots
+            }
+            StmtKind::Null | StmtKind::Invalid | StmtKind::Block(_) => Vec::new(),
+        };
+        for root in roots {
+            expressions(root, &mut found);
+        }
+    }
+    found
+}
+
+/// The assignments of the analog blocks of a module, in order: the variable
+/// each one writes and the value it writes.
+fn assignments(module: &Module) -> Vec<(sema::VarId, &Expr)> {
+    all_statements(module)
+        .into_iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::Assignment { target, value } => Some((*target, value)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The contributions of the analog blocks of a module.
+fn contributions(module: &Module) -> Vec<(&Probe, &Expr)> {
+    all_statements(module)
+        .into_iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::Contribution { target, value } => Some((target, value)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every access function the analog blocks of a module apply to a branch.
+fn probes(module: &Module) -> Vec<&Probe> {
+    all_expressions(module)
+        .into_iter()
+        .filter_map(|expr| match &expr.kind {
+            ExprKind::Probe(probe) => Some(probe),
+            _ => None,
+        })
+        .collect()
+}
+
+fn names(module: &Module, terminals: (Terminal, Terminal)) -> (&str, &str) {
+    let name = |terminal| match terminal {
+        Terminal::Node(id) => module[id].name.name.as_str(),
+        Terminal::Ground => "<ground>",
+    };
+    (name(terminals.0), name(terminals.1))
+}
+
+/// What a fixture declares, as the HIR shall hold it.
+struct Fixture {
+    /// The file the fixture is read under.
+    file: &'static str,
+    /// The text of the fixture.
+    text: &'static str,
+    /// The ports of the module, in order.
+    ports: &'static [&'static str],
+    /// The parameters of the module with their types, in order.
+    params: &'static [(&'static str, Type)],
+    /// How many branches the analog block accesses, named and unnamed.
+    branches: usize,
+    /// How many variables the module declares.
+    variables: usize,
+}
+
+const FIXTURES: [Fixture; 4] = [
+    Fixture {
+        file: "resistor.va",
+        text: RESISTOR,
+        ports: &["p", "n"],
+        params: &[("r", Type::Real)],
+        branches: 1,
+        variables: 0,
+    },
+    Fixture {
+        file: "parallel_rc.va",
+        text: PARALLEL_RC,
+        ports: &["p", "n"],
+        params: &[("r", Type::Real), ("c", Type::Real)],
+        branches: 1,
+        variables: 1,
+    },
+    Fixture {
+        file: "diode.va",
+        text: DIODE,
+        ports: &["a", "c"],
+        params: &[
+            ("is", Type::Real),
+            ("n", Type::Real),
+            ("cjo", Type::Real),
+            ("phi", Type::Real),
+            ("tt", Type::Real),
+        ],
+        branches: 3,
+        variables: 3,
+    },
+    Fixture {
+        file: "vccs.va",
+        text: VCCS,
+        ports: &["p", "n", "cp", "cn"],
+        params: &[("gm", Type::Real), ("law", Type::Integer)],
+        branches: 2,
+        variables: 2,
+    },
+];
+
+#[test]
+fn the_analog_fixtures_lower_to_the_hir_with_no_diagnostic() {
+    for Fixture {
+        file,
+        text,
+        ports,
+        params,
+        branches,
+        variables,
+    } in FIXTURES
+    {
+        let (out, parsed, analyzed) = lower(file, text);
+        assert!(!parsed.has_errors(), "{file}: {}", parsed.render(&out));
+        assert!(!analyzed.has_errors(), "{file}: {}", analyzed.render(&out));
+        let module = model(&analyzed);
+        assert_eq!(module.name.name, file.trim_end_matches(".va"));
+        assert_eq!(
+            module
+                .nodes
+                .iter()
+                .map(|node| (
+                    node.name.name.as_str(),
+                    matches!(node.kind, NodeKind::Port { .. })
+                ))
+                .collect::<Vec<_>>(),
+            ports.iter().map(|port| (*port, true)).collect::<Vec<_>>(),
+            "{file}"
+        );
+        for node in &module.nodes {
+            assert_eq!(
+                (
+                    matches!(
+                        node.kind,
+                        NodeKind::Port {
+                            direction: Some(Direction::Inout)
+                        }
+                    ),
+                    node.discipline.map(|id| analyzed[id].name.name.as_str())
+                ),
+                (true, Some("electrical")),
+                "{file}: {}",
+                node.name.name
+            );
+        }
+        assert_eq!(
+            module
+                .params
+                .iter()
+                .map(|param| (param.name.name.as_str(), param.ty))
+                .collect::<Vec<_>>(),
+            params,
+            "{file}"
+        );
+        assert_eq!(module.branches.len(), branches, "{file}");
+        assert_eq!(module.vars.len(), variables, "{file}");
+        assert_eq!(module.analog.len(), 1, "{file}");
+        assert!(!module.analog[0].initial, "{file}");
+        assert!(module.analog_initial().is_none(), "{file}");
+        for param in &module.params {
+            assert_eq!(param.depth, 0, "{file}: {}", param.name.name);
+            assert!(param.value.is_some(), "{file}: {}", param.name.name);
+            assert!(
+                !param.ranges.is_empty(),
+                "{file}: {} has a range",
+                param.name.name
+            );
+        }
+        // The module and everything in its analog block is written in the
+        // model file, at a real place.
+        let map = out.source_map();
+        let module_loc = map.lookup(module.span.lo).expect("located");
+        assert_eq!(map.file(module_loc.file).name(), file);
+        assert!(map.snippet(module.span).is_some(), "{file}");
+        let statement_count = all_statements(module).len();
+        let expression_count = all_expressions(module).len();
+        for statement in all_statements(module) {
+            let loc = map.lookup(statement.span.lo).expect("located");
+            assert_eq!(map.file(loc.file).name(), file, "{file}: {statement:?}");
+        }
+        for expr in all_expressions(module) {
+            let loc = map.lookup(expr.span.lo).expect("located");
+            assert_eq!(map.file(loc.file).name(), file, "{file}: {expr:?}");
+        }
+        // The header declares six natures and four disciplines, resolved.
+        assert_eq!(analyzed.natures().len(), 6, "{file}");
+        assert_eq!(analyzed.disciplines().len(), 4, "{file}");
+        let electrical = analyzed.discipline("electrical").expect("electrical");
+        assert_eq!(
+            (
+                analyzed[electrical]
+                    .potential
+                    .map(|id| analyzed[id].name.name.as_str()),
+                analyzed[electrical]
+                    .flow
+                    .map(|id| analyzed[id].name.name.as_str()),
+            ),
+            (Some("Voltage"), Some("Current"))
+        );
+        // Every statement holds at least one expression.
+        assert!(expression_count >= statement_count, "{file}");
+    }
+}
+
+#[test]
+fn the_stepped_source_lowers_with_three_taps_and_with_four() {
+    let dir = crate_dir().join("tests/fixtures/analog");
+    let top = dir.join("top.va");
+    let top = top.to_str().expect("the path is UTF-8");
+    for (defined, taps) in [("", 3), ("`define FOUR_TAPS\n", 4)] {
+        let (out, parsed, analyzed) =
+            lower(top, &format!("{defined}`include \"stepped_source.va\"\n"));
+        assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let module = model(&analyzed);
+        assert_eq!(module.name.name, "stepped_source");
+        assert_eq!(module.nodes.len(), taps + 2, "{defined:?}");
+        assert_eq!(module.node("out4").is_some(), !defined.is_empty());
+        // Each tap is a contribution to its own branch, from the output to n.
+        let found = contributions(module);
+        assert_eq!(found.len(), taps, "{defined:?}");
+        for (k, (probe, value)) in found.iter().enumerate() {
+            let branch = &module[probe.branch];
+            assert_eq!(branch.kind, BranchKind::Unnamed);
+            assert_eq!(
+                names(module, (branch.from, branch.to)),
+                (format!("out{}", k + 1).as_str(), "n")
+            );
+            assert_eq!(
+                (probe.side, probe.orientation),
+                (Side::Flow, Orientation::Forward)
+            );
+            assert_eq!(value.ty, Type::Real);
+            // gm * (vctl - (k) * `STEP): the step is a real, so the whole
+            // product is real; the index is an integer converted.
+            let ExprKind::Binary { op, lhs, rhs } = &value.kind else {
+                panic!("a product: {value:?}")
+            };
+            assert_eq!(*op, sema::BinaryOp::Mul);
+            assert!(matches!(lhs.kind, ExprKind::Param(_)));
+            let ExprKind::Binary { rhs: step, .. } = &rhs.kind else {
+                panic!("a difference: {rhs:?}")
+            };
+            let ExprKind::Binary { lhs: index, .. } = &step.kind else {
+                panic!("a product: {step:?}")
+            };
+            assert_eq!(index.ty, Type::Real);
+            assert!(matches!(
+                &index.kind,
+                ExprKind::Convert { to: Type::Real, .. }
+            ));
+        }
+        // The one assignment reads the control voltage, forward.
+        let assignments = assignments(module);
+        let [(target, value)] = &assignments[..] else {
+            panic!("one assignment: {assignments:?}")
+        };
+        assert_eq!(module[*target].name.name, "vctl");
+        let ExprKind::Probe(probe) = &value.kind else {
+            panic!("a probe: {value:?}")
+        };
+        let branch = &module[probe.branch];
+        assert_eq!(names(module, (branch.from, branch.to)), ("ctl", "n"));
+        assert_eq!(
+            (probe.side, probe.orientation),
+            (Side::Potential, Orientation::Forward)
+        );
+    }
+}
+
+#[test]
+fn reversed_accesses_and_contributions_share_a_branch_and_differ_in_orientation() {
+    let (out, parsed, analyzed) = lower(
+        "reversed.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module reversed(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  real v, w;\n",
+            "  analog begin\n",
+            "    v = V(p, n) + V(n, p);\n",
+            "    w = V(n, p) - V(p, n);\n",
+            "    I(p, n) <+ v;\n",
+            "    I(n, p) <+ w;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    );
+    let _ = parsed;
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    assert_eq!(module.branches.len(), 1, "one branch between p and n");
+    let branch = sema::BranchId(0);
+    let declared = &module[branch];
+    assert_eq!(declared.name, None);
+    assert_eq!(declared.kind, BranchKind::Unnamed);
+    assert_eq!(names(module, (declared.from, declared.to)), ("p", "n"));
+    // The branch is created where it is first accessed.
+    assert_eq!(out.source_map().snippet(declared.span), Some("V(p, n)"));
+
+    let found = probes(module);
+    let [first, second, third, fourth] = &found[..] else {
+        panic!("four accesses: {found:?}")
+    };
+    for probe in &found {
+        assert_eq!(probe.branch, branch, "{probe:?}");
+    }
+    assert_eq!(
+        (
+            first.orientation,
+            second.orientation,
+            third.orientation,
+            fourth.orientation
+        ),
+        (
+            Orientation::Forward,
+            Orientation::Reverse,
+            Orientation::Reverse,
+            Orientation::Forward
+        )
+    );
+    for probe in found {
+        assert_eq!(probe.side, Side::Potential);
+        assert_eq!(analyzed[probe.nature].name.name, "Voltage");
+    }
+    // The contributions land on the same branch, with the same orientations.
+    let found = contributions(module);
+    let [(to_forward, _), (to_reverse, _)] = &found[..] else {
+        panic!("two contributions: {found:?}")
+    };
+    assert_eq!(to_forward.branch, branch);
+    assert_eq!(to_reverse.branch, branch);
+    assert_eq!(
+        (to_forward.orientation, to_reverse.orientation),
+        (Orientation::Forward, Orientation::Reverse)
+    );
+    for probe in [to_forward, to_reverse] {
+        assert_eq!(probe.side, Side::Flow);
+        assert_eq!(analyzed[probe.nature].name.name, "Current");
+    }
+}
+
+#[test]
+fn a_one_terminal_access_resolves_to_the_net_and_the_ground() {
+    let (out, _, analyzed) = lower(
+        "shunt.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module shunt(a, b);\n",
+            "  inout a, b;\n",
+            "  electrical a, b;\n",
+            "  analog begin\n",
+            "    I(a) <+ V(a) / 1k;\n",
+            "    I(b) <+ V(b) / 1k;\n",
+            "    I(a, b) <+ 0.0;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    );
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let a = module.node("a").expect("a");
+    let b = module.node("b").expect("b");
+    assert_eq!(
+        module[b].kind,
+        NodeKind::Port {
+            direction: Some(Direction::Inout)
+        }
+    );
+    assert_eq!(
+        module
+            .branches
+            .iter()
+            .map(|branch| (names(module, (branch.from, branch.to)), branch.kind))
+            .collect::<Vec<_>>(),
+        [
+            (("a", "<ground>"), BranchKind::Unnamed),
+            (("b", "<ground>"), BranchKind::Unnamed),
+            (("a", "b"), BranchKind::Unnamed),
+        ]
+    );
+    assert_eq!(
+        module.branches[0].from,
+        Terminal::Node(a),
+        "the net is the first terminal, the ground the second"
+    );
+    assert_eq!(module.branches[0].to, Terminal::Ground);
+    // V(a) in the first contribution and I(a) on its left are one branch.
+    let found = contributions(module);
+    let [(shunt_a, value_a), (shunt_b, value_b), (bridge, _)] = &found[..] else {
+        panic!("three contributions: {found:?}")
+    };
+    let ExprKind::Binary { lhs: probe_a, .. } = &value_a.kind else {
+        panic!("a quotient: {value_a:?}")
+    };
+    let ExprKind::Binary { lhs: probe_b, .. } = &value_b.kind else {
+        panic!("a quotient: {value_b:?}")
+    };
+    let ExprKind::Probe(probe_a) = &probe_a.kind else {
+        panic!("a probe: {probe_a:?}")
+    };
+    let ExprKind::Probe(probe_b) = &probe_b.kind else {
+        panic!("a probe: {probe_b:?}")
+    };
+    assert_eq!(probe_a.branch, shunt_a.branch);
+    assert_eq!(probe_b.branch, shunt_b.branch);
+    assert_ne!(shunt_a.branch, shunt_b.branch);
+    assert_ne!(shunt_a.branch, bridge.branch);
+    for probe in [probe_a, probe_b, shunt_a, shunt_b, bridge] {
+        assert_eq!(probe.orientation, Orientation::Forward);
+    }
+    assert_eq!(
+        (
+            probe_a.side,
+            shunt_a.side,
+            probe_a.nature == analyzed.nature("Voltage").expect("Voltage"),
+            shunt_a.nature == analyzed.nature("Current").expect("Current"),
+        ),
+        (Side::Potential, Side::Flow, true, true)
+    );
+}
+
+#[test]
+fn named_branches_keep_their_declared_orientation_and_stay_distinct() {
+    let (out, _, analyzed) = lower(
+        "named.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module named(a, c);\n",
+            "  inout a, c;\n",
+            "  electrical a, c;\n",
+            "  branch (c, a) back;\n",
+            "  branch (a) leg;\n",
+            "  analog begin\n",
+            "    I(back) <+ V(back);\n",
+            "    V(leg) <+ I(leg) + V(a, c);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    );
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let a = module.node("a").expect("a");
+    let c = module.node("c").expect("c");
+    let back = module.branch("back").expect("back");
+    let leg = module.branch("leg").expect("leg");
+    assert_eq!(
+        (module[back].from, module[back].to),
+        (Terminal::Node(c), Terminal::Node(a))
+    );
+    assert_eq!(module[back].kind, BranchKind::Named);
+    assert_eq!(
+        module[back].name.as_ref().map(|name| name.name.as_str()),
+        Some("back")
+    );
+    assert_eq!(
+        (module[leg].from, module[leg].to),
+        (Terminal::Node(a), Terminal::Ground)
+    );
+    // The unnamed branch from a to c is a third one, however it is written.
+    let found = probes(module);
+    let [probe_back, probe_leg, probe_pair] = &found[..] else {
+        panic!("three accesses: {found:?}")
+    };
+    assert_eq!(probe_back.branch, back);
+    assert_eq!(probe_leg.branch, leg);
+    assert_ne!(probe_pair.branch, back);
+    assert_ne!(probe_pair.branch, leg);
+    assert_eq!(
+        (module[probe_pair.branch].from, module[probe_pair.branch].to),
+        (Terminal::Node(a), Terminal::Node(c))
+    );
+    for probe in found {
+        // Every access is written the way its branch is declared.
+        assert_eq!(probe.orientation, Orientation::Forward, "{probe:?}");
+    }
+    let found = contributions(module);
+    let [(to_back, value_back), (to_leg, _)] = &found[..] else {
+        panic!("two contributions: {found:?}")
+    };
+    assert_eq!((to_back.branch, to_back.side), (back, Side::Flow));
+    assert_eq!((to_leg.branch, to_leg.side), (leg, Side::Potential));
+    // I(back) <+ V(back): one branch, probed for its potential and
+    // contributed to for its flow, both forward.
+    assert!(
+        matches!(&value_back.kind, ExprKind::Probe(probe) if probe.branch == back && probe.side == Side::Potential && probe.orientation == Orientation::Forward)
+    );
+}
+
+#[test]
+fn the_diode_branches_are_distinguishable_while_sharing_terminals() {
+    let (out, _, analyzed) = lower("diode.va", DIODE);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let junction = module.branch("junction").expect("junction");
+    let capacitance = module.branch("capacitance").expect("capacitance");
+    assert_ne!(junction, capacitance);
+    let pair = names(module, (module[junction].from, module[junction].to));
+    assert_eq!(pair, ("a", "c"));
+    assert_eq!(
+        names(module, (module[capacitance].from, module[capacitance].to)),
+        pair
+    );
+    // The junction takes the conductive current, the capacitance the
+    // displacement current; neither reads the other's branch.
+    let found = contributions(module);
+    let [(to_junction, current), (to_capacitance, charge)] = &found[..] else {
+        panic!("two contributions: {found:?}")
+    };
+    assert_eq!(to_junction.branch, junction);
+    assert_eq!(to_capacitance.branch, capacitance);
+    for probe in [to_junction, to_capacitance] {
+        assert_eq!(
+            (probe.side, probe.orientation),
+            (Side::Flow, Orientation::Forward)
+        );
+    }
+    assert!(matches!(&current.kind, ExprKind::Var(id) if module[*id].name.name == "id"));
+    // The displacement current is the derivative of the stored charge.
+    assert!(
+        matches!(&charge.kind, ExprKind::Call { function: Function::Operator(AnalogOperator::Ddt), args } if args.len() == 1
+            && matches!(&args[0].kind, ExprKind::Var(id) if module[*id].name.name == "qd")
+            && args[0].ty == Type::Real),
+        "{charge:?}"
+    );
+    assert_eq!(charge.ty, Type::Real);
+    // The diode keeps its conditional statement, with its `if` and `else`.
+    let StmtKind::Block(statements) = &module.analog().expect("analog").statement.kind else {
+        panic!("a block")
+    };
+    let StmtKind::If { arms, otherwise } = &statements[2].kind else {
+        panic!("the conditional statement: {:?}", statements[2])
+    };
+    assert_eq!(arms.len(), 1);
+    assert!(matches!(
+        &arms[0].condition.kind,
+        ExprKind::Binary {
+            op: sema::BinaryOp::Lt,
+            ..
+        }
+    ));
+    assert_eq!(arms[0].condition.ty, Type::Integer);
+    assert!(
+        matches!(&arms[0].statement.kind, StmtKind::Block(inner) if inner.len() == 1
+            && matches!(inner[0].kind, StmtKind::Assignment { target, .. } if module[target].name.name == "qd"))
+    );
+    assert!(
+        matches!(otherwise.as_deref().map(|stmt| &stmt.kind), Some(StmtKind::Block(inner)) if inner.len() == 1
+            && matches!(inner[0].kind, StmtKind::Assignment { target, .. } if module[target].name.name == "qd"))
+    );
+    // The block voltage is read once into vd, forward from a to c.
+    let assignments = assignments(module);
+    let (vd, value) = assignments[0];
+    assert_eq!(module[vd].name.name, "vd");
+    let ExprKind::Probe(probe) = &value.kind else {
+        panic!("a probe: {value:?}")
+    };
+    assert_eq!(
+        names(module, (module[probe.branch].from, module[probe.branch].to)),
+        ("a", "c")
+    );
+    assert_eq!(probe.orientation, Orientation::Forward);
+    // It is a fourth branch, the unnamed one: the diode declares none, so
+    // it is created by this access and shares its terminals with the two.
+    assert_ne!(probe.branch, junction);
+    assert_ne!(probe.branch, capacitance);
+    assert_eq!(module.branches.len(), 3);
+}
+
+#[test]
+fn the_parallel_rc_and_vccs_keep_their_shapes_and_typed_operands() {
+    // The RC: two contributions to one unnamed branch, one with a ddt.
+    let (out, _, analyzed) = lower("parallel_rc.va", PARALLEL_RC);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let v = module.var("v").expect("v");
+    assert_eq!((module[v].depth, module[v].ty), (1, Type::Real));
+    let found = contributions(module);
+    let [(conductance, current), (capacitance, displacement)] = &found[..] else {
+        panic!("two contributions: {found:?}")
+    };
+    assert_eq!(conductance.branch, capacitance.branch);
+    assert_eq!(module[conductance.branch].name, None);
+    // v / r: the block's v over the module's r.
+    assert_eq!(
+        (
+            binary(current).op,
+            reads_variable(module, binary(current).lhs),
+            reads_parameter(module, binary(current).rhs)
+        ),
+        (sema::BinaryOp::Div, Some("v"), Some("r"))
+    );
+    // c * ddt(v): the capacitance times the derivative of the block's v.
+    assert_eq!(
+        (
+            binary(displacement).op,
+            reads_parameter(module, binary(displacement).lhs)
+        ),
+        (sema::BinaryOp::Mul, Some("c"))
+    );
+    let (function, args) = call(binary(displacement).rhs);
+    assert_eq!(function, Function::Operator(AnalogOperator::Ddt));
+    assert_eq!(args.len(), 1);
+    assert_eq!(
+        (args[0].ty, reads_variable(module, &args[0])),
+        (Type::Real, Some("v"))
+    );
+    assert_eq!(displacement.ty, Type::Real);
+
+    // The VCCS: the case statement keeps its four items, three labelled
+    // and the default, and its selector is the integer parameter.
+    let (out, _, analyzed) = lower("vccs.va", VCCS);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let law = module.param("law").expect("law");
+    let StmtKind::Block(statements) = &module.analog().expect("analog").statement.kind else {
+        panic!("a block")
+    };
+    let StmtKind::Case {
+        kind,
+        selector,
+        items,
+    } = &statements[1].kind
+    else {
+        panic!("the case statement: {:?}", statements[1])
+    };
+    assert_eq!(*kind, sema::CaseKind::Case);
+    assert!(matches!(&selector.kind, ExprKind::Param(id) if *id == law));
+    assert_eq!(
+        (selector.ty, module[law].ty, module[law].value),
+        (Type::Integer, Type::Integer, Some(Number::Int(1)))
+    );
+    let [CaseItem::Labels {
+        labels: linear_labels,
+        statement: linear,
+    }, CaseItem::Labels {
+        labels: saturating_labels,
+        statement: saturating,
+    }, CaseItem::Labels {
+        labels: softplus_labels,
+        statement: softplus,
+    }, CaseItem::Default(fallback)] = &items[..]
+    else {
+        panic!("four items: {items:?}")
+    };
+    // Each labelled item compares the selector with one integer.
+    for (labels, value) in [
+        (linear_labels, 1),
+        (saturating_labels, 2),
+        (softplus_labels, 3),
+    ] {
+        assert_eq!(labels.len(), 1);
+        assert!(
+            matches!(&labels[0].kind, ExprKind::Const(Number::Int(v)) if *v == value),
+            "{labels:?}"
+        );
+        assert_eq!(labels[0].ty, Type::Integer);
+    }
+    let functions: Vec<Vec<Function>> = [linear, saturating, softplus, fallback]
+        .into_iter()
+        .map(|statement| {
+            let StmtKind::Assignment { target, value } = &statement.kind else {
+                panic!("an assignment: {statement:?}")
+            };
+            assert_eq!(module[*target].name.name, "out");
+            all_functions(value)
+        })
+        .collect();
+    assert!(functions[0].is_empty(), "{functions:?}");
+    assert!(
+        matches!(
+            functions[1].as_slice(),
+            [Function::Math(MathFunction::Tanh)]
+        ),
+        "{functions:?}"
+    );
+    assert!(
+        matches!(
+            functions[2].as_slice(),
+            [
+                Function::Math(MathFunction::Ln),
+                Function::Math(MathFunction::Exp)
+            ]
+        ),
+        "{functions:?}"
+    );
+    assert!(
+        matches!(
+            functions[3].as_slice(),
+            [Function::Math(MathFunction::Hypot)]
+        ),
+        "{functions:?}"
+    );
+    // The output current is contributed from p to n, and reads `out`.
+    let [(output, value)] = &contributions(module)[..] else {
+        panic!("one contribution")
+    };
+    assert_eq!(
+        names(
+            module,
+            (module[output.branch].from, module[output.branch].to)
+        ),
+        ("p", "n")
+    );
+    assert!(matches!(&value.kind, ExprKind::Var(id) if module[*id].name.name == "out"));
+    // The control voltage is read from cp to cn: a second unnamed branch.
+    let (vc, control) = assignments(module)[0];
+    assert_eq!(module[vc].name.name, "vc");
+    let ExprKind::Probe(probe) = &control.kind else {
+        panic!("a probe: {control:?}")
+    };
+    assert_eq!(
+        names(module, (module[probe.branch].from, module[probe.branch].to)),
+        ("cp", "cn")
+    );
+    assert_eq!(module.branches.len(), 2);
+}
+
+/// The operator and the operands of a binary expression.
+struct Operands<'a> {
+    op: sema::BinaryOp,
+    lhs: &'a Expr,
+    rhs: &'a Expr,
+}
+
+fn binary(expr: &Expr) -> Operands<'_> {
+    match &expr.kind {
+        ExprKind::Binary { op, lhs, rhs } => Operands { op: *op, lhs, rhs },
+        _ => panic!("a binary expression: {expr:?}"),
+    }
+}
+
+/// The function and the arguments of a call.
+fn call(expr: &Expr) -> (Function, &[Expr]) {
+    match &expr.kind {
+        ExprKind::Call { function, args } => (*function, args),
+        _ => panic!("a call: {expr:?}"),
+    }
+}
+
+/// The access an expression applies to a branch.
+fn probe(expr: &Expr) -> &Probe {
+    match &expr.kind {
+        ExprKind::Probe(probe) => probe,
+        _ => panic!("an access: {expr:?}"),
+    }
+}
+
+/// The name of the variable an expression reads.
+fn reads_variable<'a>(module: &'a Module, expr: &Expr) -> Option<&'a str> {
+    match &expr.kind {
+        ExprKind::Var(id) => Some(module[*id].name.name.as_str()),
+        _ => None,
+    }
+}
+
+/// The name of the parameter an expression reads.
+fn reads_parameter<'a>(module: &'a Module, expr: &Expr) -> Option<&'a str> {
+    match &expr.kind {
+        ExprKind::Param(id) => Some(module[*id].name.name.as_str()),
+        _ => None,
+    }
+}
+
+/// The functions an expression calls, in order.
+fn all_functions(expr: &Expr) -> Vec<Function> {
+    let mut found = Vec::new();
+    let mut all = Vec::new();
+    expressions(expr, &mut all);
+    for expr in all {
+        if let ExprKind::Call { function, .. } = &expr.kind {
+            found.push(*function);
+        }
+    }
+    found
+}
+
+/// A module with two ports, a parameter, a real and an integer variable,
+/// and an analog block that holds `body`: the frame the small tests fill in.
+/// The body starts on line 9.
+fn framed(body: &str) -> String {
+    format!(
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module m(a, b);\n",
+            "  inout a, b;\n",
+            "  electrical a, b;\n",
+            "  parameter real r = 1.0;\n",
+            "  real x;\n",
+            "  integer i;\n",
+            "  analog begin\n",
+            "{}",
+            "  end\n",
+            "endmodule\n",
+        ),
+        body
+    )
+}
+
+/// A module with the parameter declarations `declarations`, which shall each
+/// stand on its own line, a port, and an analog block that reads `q`.
+fn with_parameters(declarations: &str) -> String {
+    format!(
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module m(a);\n",
+            "  inout a;\n",
+            "  electrical a;\n",
+            "{}",
+            "  analog V(a) <+ q;\n",
+            "endmodule\n",
+        ),
+        declarations
+    )
+}
+
+/// Lowers `text`, which parses cleanly, and returns the one diagnostic it
+/// expects: its kind, where it is anchored, and its message.
+fn one_diagnostic(text: &str) -> (Kind, (usize, usize), String) {
+    let (out, parsed, analyzed) = lower("m.va", text);
+    assert!(
+        !parsed.has_errors(),
+        "the parse succeeds: {}",
+        parsed.render(&out)
+    );
+    let [diagnostic] = analyzed.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("one diagnostic: {}", analyzed.render(&out))
+    };
+    let (file, line, column) = anchored(&out, diagnostic);
+    assert_eq!(file, "m.va");
+    (diagnostic.kind, (line, column), diagnostic.message.clone())
+}
+
+/// The expression under the conversions the stage put around it.
+fn unconverted(expr: &Expr) -> &Expr {
+    match &expr.kind {
+        ExprKind::Convert { operand, .. } => unconverted(operand),
+        _ => expr,
+    }
+}
+
+/// The parameter `name` declares, with its evaluated default.
+fn param_value(module: &Module, name: &str) -> (Type, Option<Number>) {
+    let param = &module[module
+        .param(name)
+        .unwrap_or_else(|| panic!("{name} is a parameter"))];
+    (param.ty, param.value)
+}
+
+/// Whether an expression, or anything it holds, is a conversion.
+fn holds_conversion(expr: &Expr) -> bool {
+    let mut all = Vec::new();
+    expressions(expr, &mut all);
+    all.iter()
+        .any(|expr| matches!(expr.kind, ExprKind::Convert { .. }))
+}
+
+#[test]
+fn expressions_are_typed_real_or_integer_and_converted_explicitly() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module types(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  parameter real r = 1k from (0:inf);\n",
+        "  parameter integer n = 2 from [1:3];\n",
+        "  real x, y;\n",
+        "  integer i, j;\n",
+        "  analog begin\n",
+        "    x = 1 + 2;\n",
+        "    y = 1 + 2.0;\n",
+        "    i = 3 * 4 - 6 / 4;\n",
+        "    j = n;\n",
+        "    x = r * 2;\n",
+        "    i = 2.6;\n",
+        "    x = -n;\n",
+        "    x = (V(a) < V(b)) ? 1 : n;\n",
+        "    y = $vt + $vt(300.0) + $param_given(r);\n",
+        "    i = !n && (n == 2);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("types.va", text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let r = module.param("r").expect("r");
+    let n = module.param("n").expect("n");
+    let found = assignments(module);
+    let names: Vec<&str> = found
+        .iter()
+        .map(|(target, _)| module[*target].name.name.as_str())
+        .collect();
+    assert_eq!(names, ["x", "y", "i", "j", "x", "i", "x", "x", "y", "i"]);
+    // The assignment destination is the declared variable, of its type.
+    assert_eq!(
+        found
+            .iter()
+            .map(|(target, value)| (module[*target].ty, value.ty))
+            .collect::<Vec<_>>(),
+        [
+            (Type::Real, Type::Real),
+            (Type::Real, Type::Real),
+            (Type::Integer, Type::Integer),
+            (Type::Integer, Type::Integer),
+            (Type::Real, Type::Real),
+            (Type::Integer, Type::Integer),
+            (Type::Real, Type::Real),
+            (Type::Real, Type::Real),
+            (Type::Real, Type::Real),
+            (Type::Integer, Type::Integer),
+        ]
+    );
+
+    // 1 + 2 is an integer sum, converted for the real variable.
+    let value = found[0].1;
+    let inner = unconverted(value);
+    assert!(matches!(
+        &value.kind,
+        ExprKind::Convert { to: Type::Real, .. }
+    ));
+    assert_eq!(
+        (binary(inner).op, inner.ty),
+        (sema::BinaryOp::Add, Type::Integer)
+    );
+    assert_eq!(
+        (&binary(inner).lhs.kind, &binary(inner).rhs.kind),
+        (
+            &ExprKind::Const(Number::Int(1)),
+            &ExprKind::Const(Number::Int(2))
+        )
+    );
+
+    // 1 + 2.0 is a real sum, with its left operand converted.
+    let value = found[1].1;
+    assert_eq!(
+        (value.ty, binary(value).op),
+        (Type::Real, sema::BinaryOp::Add)
+    );
+    assert!(
+        matches!(&binary(value).lhs.kind, ExprKind::Convert { to: Type::Real, operand } if unconverted(operand).kind == ExprKind::Const(Number::Int(1)))
+    );
+    assert_eq!(binary(value).rhs.kind, ExprKind::Const(Number::Real(2.0)));
+
+    // Integer arithmetic stays integer, with nothing converted.
+    let value = found[2].1;
+    assert_eq!(value.ty, Type::Integer);
+    assert!(!holds_conversion(value));
+    assert_eq!(binary(value).op, sema::BinaryOp::Sub);
+    assert_eq!(
+        (binary(binary(value).lhs).op, binary(binary(value).rhs).op),
+        (sema::BinaryOp::Mul, sema::BinaryOp::Div)
+    );
+
+    // An integer parameter reads into an integer variable unchanged.
+    let value = found[3].1;
+    assert_eq!(
+        (value.ty, reads_parameter(module, value)),
+        (Type::Integer, Some("n"))
+    );
+
+    // r * 2 is real: the parameter is real and the integer is converted.
+    let value = found[4].1;
+    assert_eq!(
+        (value.ty, binary(value).op),
+        (Type::Real, sema::BinaryOp::Mul)
+    );
+    assert!(matches!(&binary(value).lhs.kind, ExprKind::Param(id) if *id == r));
+    assert!(matches!(
+        &binary(value).rhs.kind,
+        ExprKind::Convert { to: Type::Real, .. }
+    ));
+
+    // A real is rounded for an integer variable.
+    assert!(
+        matches!(&found[5].1.kind, ExprKind::Convert { to: Type::Integer, operand } if matches!(&operand.kind, ExprKind::Const(Number::Real(v)) if *v == 2.6)),
+        "{:?}",
+        found[5].1
+    );
+    assert_eq!(found[5].1.ty, Type::Integer);
+
+    // -n is an integer negation, converted for x.
+    let value = found[6].1;
+    assert!(matches!(
+        &value.kind,
+        ExprKind::Convert { to: Type::Real, .. }
+    ));
+    assert!(
+        matches!(&unconverted(value).kind, ExprKind::Unary { op: sema::UnaryOp::Minus, operand } if reads_parameter(module, operand) == Some("n"))
+    );
+
+    // The conditional gives an integer here, as both alternatives are.
+    let value = unconverted(found[7].1);
+    let ExprKind::Conditional {
+        condition,
+        then,
+        otherwise,
+    } = &value.kind
+    else {
+        panic!("a conditional: {value:?}")
+    };
+    assert_eq!(
+        (value.ty, then.ty, otherwise.ty),
+        (Type::Integer, Type::Integer, Type::Integer)
+    );
+    assert_eq!(condition.ty, Type::Integer);
+    assert_eq!(
+        (
+            binary(condition).op,
+            probe(binary(condition).lhs).side,
+            probe(binary(condition).rhs).side
+        ),
+        (sema::BinaryOp::Lt, Side::Potential, Side::Potential)
+    );
+    assert_eq!(then.kind, ExprKind::Const(Number::Int(1)));
+    assert_eq!((&otherwise.kind, n), (&ExprKind::Param(n), n));
+
+    // $vt is real with or without its argument list; $param_given is an
+    // integer, converted where it joins a real sum.
+    let value = found[8].1;
+    assert_eq!(
+        (value.ty, binary(value).op),
+        (Type::Real, sema::BinaryOp::Add)
+    );
+    let sum = binary(value).lhs;
+    assert_eq!(
+        (
+            binary(sum).op,
+            call(binary(sum).lhs).0,
+            call(binary(sum).lhs).1.len()
+        ),
+        (sema::BinaryOp::Add, Function::Vt, 0)
+    );
+    assert_eq!(
+        (call(binary(sum).rhs).0, call(binary(sum).rhs).1.len()),
+        (Function::Vt, 1)
+    );
+    assert_eq!(
+        call(binary(sum).rhs).1[0].kind,
+        ExprKind::Const(Number::Real(300.0))
+    );
+    assert!(
+        matches!(&binary(value).rhs.kind, ExprKind::Convert { to: Type::Real, operand } if call(operand).0 == Function::ParamGiven(r) && operand.ty == Type::Integer),
+        "{:?}",
+        binary(value).rhs
+    );
+
+    // !n && (n == 2) is an integer, as logical operators always are.
+    let value = found[9].1;
+    assert_eq!(
+        (value.ty, binary(value).op),
+        (Type::Integer, sema::BinaryOp::LogAnd)
+    );
+    assert!(matches!(
+        &binary(value).lhs.kind,
+        ExprKind::Unary {
+            op: sema::UnaryOp::LogicalNot,
+            ..
+        }
+    ));
+    assert_eq!(binary(binary(value).rhs).op, sema::BinaryOp::Eq);
+}
+
+#[test]
+fn references_resolve_to_the_nearest_declaration_that_precedes_them() {
+    let (out, _, analyzed) = lower(
+        "scopes.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module scopes(a);\n",
+            "  inout a;\n",
+            "  electrical a;\n",
+            "  real x, y;\n",
+            "  parameter real k = 1.0;\n",
+            "  analog begin : outer\n",
+            "    real x;\n",
+            "    parameter real k = 2.0;\n",
+            "    x = 1.0;\n",
+            "    y = x + k;\n",
+            "    begin : inner\n",
+            "      integer x;\n",
+            "      x = 3;\n",
+            "      y = x;\n",
+            "    end\n",
+            "    x = k;\n",
+            "  end\n",
+            "  analog initial x = 0.0;\n",
+            "endmodule\n",
+        ),
+    );
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let (module_x, module_y) = (module.var("x").expect("x"), module.var("y").expect("y"));
+    let module_k = module.param("k").expect("k");
+    assert_eq!(
+        (
+            module[module_x].depth,
+            module[module_y].depth,
+            module[module_k].depth
+        ),
+        (0, 0, 0)
+    );
+    let variables: Vec<(&str, usize, Type)> = module
+        .vars
+        .iter()
+        .map(|var| (var.name.name.as_str(), var.depth, var.ty))
+        .collect();
+    assert_eq!(
+        variables,
+        [
+            ("x", 0, Type::Real),
+            ("y", 0, Type::Real),
+            ("x", 1, Type::Real),
+            ("x", 2, Type::Integer),
+        ]
+    );
+    let parameters: Vec<(&str, usize)> = module
+        .params
+        .iter()
+        .map(|param| (param.name.name.as_str(), param.depth))
+        .collect();
+    assert_eq!(parameters, [("k", 0), ("k", 1)]);
+    let block_x = sema::VarId(2);
+    let inner_x = sema::VarId(3);
+    let block_k = sema::ParamId(1);
+
+    // The destinations, in the order they are written.
+    let found = assignments(module);
+    let targets: Vec<sema::VarId> = found.iter().map(|(target, _)| *target).collect();
+    assert_eq!(
+        targets,
+        [block_x, module_y, inner_x, module_y, block_x, module_x]
+    );
+    // y = x + k: the block's x and the block's k.
+    assert_eq!(
+        (
+            id_of_var(binary(found[1].1).lhs),
+            id_of_param(binary(found[1].1).rhs),
+        ),
+        (block_x, block_k)
+    );
+    // x = 3 in the inner block: the integer, with nothing converted.
+    assert_eq!(found[2].1.kind, ExprKind::Const(Number::Int(3)));
+    // y = x inside the inner block: the inner integer x, converted.
+    assert!(
+        matches!(&found[3].1.kind, ExprKind::Convert { to: Type::Real, operand } if id_of_var(operand) == inner_x)
+    );
+    // x = k after the inner block: the outer block's x and its k again.
+    assert_eq!(id_of_param(found[4].1), block_k);
+    // The initial block writes the module's x.
+    let initial = module.analog_initial().expect("an initial block");
+    assert!(initial.initial);
+    let StmtKind::Assignment { target, value } = &initial.statement.kind else {
+        panic!("an assignment: {:?}", initial.statement)
+    };
+    assert_eq!(
+        (*target, &value.kind),
+        (module_x, &ExprKind::Const(Number::Real(0.0)))
+    );
+    assert!(!module.analog().expect("an analog block").initial);
+    // The outer block holds four statements; the inner one is the third.
+    let StmtKind::Block(outer) = &module.analog().expect("analog").statement.kind else {
+        panic!("a block")
+    };
+    assert_eq!(outer.len(), 4);
+    assert!(matches!(&outer[2].kind, StmtKind::Block(inner) if inner.len() == 2));
+    // Every declaration is in the model file.
+    let map = out.source_map();
+    for var in &module.vars {
+        assert!(map.lookup(var.span.lo).is_some());
+    }
+    for param in &module.params {
+        assert!(map.lookup(param.span.lo).is_some());
+    }
+}
+
+fn id_of_var(expr: &Expr) -> sema::VarId {
+    match &expr.kind {
+        ExprKind::Var(id) => *id,
+        _ => panic!("a variable: {expr:?}"),
+    }
+}
+
+fn id_of_param(expr: &Expr) -> sema::ParamId {
+    match &expr.kind {
+        ExprKind::Param(id) => *id,
+        _ => panic!("a parameter: {expr:?}"),
+    }
+}
+
+#[test]
+fn intrinsics_check_their_argument_counts_types_and_result_types() {
+    use AnalogOperator::*;
+    use MathFunction::*;
+    let one = [
+        ("ln", Ln),
+        ("ln1p", Ln1p),
+        ("log", Log),
+        ("exp", Exp),
+        ("expm1", Expm1),
+        ("sqrt", Sqrt),
+        ("abs", Abs),
+        ("floor", Floor),
+        ("ceil", Ceil),
+        ("sin", Sin),
+        ("cos", Cos),
+        ("tan", Tan),
+        ("asin", Asin),
+        ("acos", Acos),
+        ("atan", Atan),
+        ("sinh", Sinh),
+        ("cosh", Cosh),
+        ("tanh", Tanh),
+        ("asinh", Asinh),
+        ("acosh", Acosh),
+        ("atanh", Atanh),
+    ];
+    let mut body = String::new();
+    let mut expected: Vec<(Function, usize, Type)> = Vec::new();
+    for (name, function) in one {
+        body.push_str(&format!("    x = {name}(2);\n"));
+        expected.push((Function::Math(function), 1, Type::Real));
+    }
+    for (name, function) in [
+        ("min", Min),
+        ("max", Max),
+        ("pow", Pow),
+        ("atan2", Atan2),
+        ("hypot", Hypot),
+    ] {
+        body.push_str(&format!("    x = {name}(x, 1);\n"));
+        expected.push((Function::Math(function), 2, Type::Real));
+    }
+    for (call, operator, count) in [
+        ("ddt(x)", Ddt, 1),
+        ("limexp(x)", Limexp, 1),
+        ("idt(x)", Idt, 1),
+        ("idt(x, 0.0)", Idt, 2),
+        ("idt(x, 0.0, 1)", Idt, 3),
+        ("absdelay(x, 1n)", AbsDelay, 2),
+        ("absdelay(x, 1n, 2n)", AbsDelay, 3),
+        ("transition(x, 1n)", Transition, 2),
+        ("transition(x, 1n, 1n, 2n)", Transition, 4),
+        ("transition(x, 1n, 1n, 2n, 3n)", Transition, 5),
+        ("slew(x)", Slew, 1),
+        ("slew(x, 1.0, 2.0)", Slew, 3),
+        ("last_crossing(x, 1)", LastCrossing, 2),
+        ("ddx(x, V(a))", Ddx, 2),
+    ] {
+        body.push_str(&format!("    x = {call};\n"));
+        expected.push((Function::Operator(operator), count, Type::Real));
+    }
+    for call in ["$vt()", "$vt", "$vt(300)"] {
+        body.push_str(&format!("    x = {call};\n"));
+        expected.push((
+            Function::Vt,
+            if call == "$vt(300)" { 1 } else { 0 },
+            Type::Real,
+        ));
+    }
+    body.push_str("    i = $param_given(r);\n");
+    expected.push((Function::ParamGiven(sema::ParamId(0)), 0, Type::Integer));
+
+    let (out, _, analyzed) = lower("intrinsics.va", &framed(&body));
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let found = assignments(module);
+    assert_eq!(found.len(), expected.len());
+    for ((_, value), (function, count, ty)) in found.iter().zip(&expected) {
+        let (function, count, ty) = (*function, *count, *ty);
+        let value = unconverted(value);
+        assert_eq!((value.ty, function), (ty, function), "{value:?}");
+        let (called, args) = call(value);
+        assert_eq!((called, args.len()), (function, count), "{value:?}");
+        // Every argument is real, an integer one converted, except the
+        // direction of last_crossing, which stays an integer, and the
+        // branch access ddx differentiates with respect to.
+        for arg in args {
+            match function {
+                Function::Operator(LastCrossing) if arg.ty == Type::Integer => {}
+                Function::Operator(Ddx) if matches!(arg.kind, ExprKind::Probe(_)) => {}
+                _ => assert_eq!(arg.ty, Type::Real, "{value:?}"),
+            }
+        }
+    }
+    // The first call, ln(2), takes its integer converted.
+    let (_, first) = found[0];
+    assert!(matches!(
+        &call(unconverted(first)).1[0].kind,
+        ExprKind::Convert { to: Type::Real, .. }
+    ));
+    // $vt() and $vt are the same call, without an argument.
+    assert_eq!(call(unconverted(found[expected.len() - 4].1)).1.len(), 0);
+    assert_eq!(call(unconverted(found[expected.len() - 3].1)).1.len(), 0);
+    assert_eq!(call(unconverted(found[expected.len() - 2].1)).1.len(), 1);
+    // The parameter of $param_given is resolved.
+    assert_eq!(
+        call(unconverted(found[expected.len() - 1].1)).0,
+        Function::ParamGiven(module.param("r").expect("r"))
+    );
+}
+
+#[test]
+fn an_invalid_intrinsic_call_is_reported_where_it_is_written() {
+    let cases: [(&str, Kind, &str); 23] = [
+        ("x = ddt();", Kind::InvalidCall, "ddt()"),
+        ("x = ddt(x, x);", Kind::InvalidCall, "ddt(x, x)"),
+        ("x = ln(x, x);", Kind::InvalidCall, "ln(x, x)"),
+        ("x = min(x);", Kind::InvalidCall, "min(x)"),
+        (
+            "x = idt(x, 0.0, 1, 1);",
+            Kind::InvalidCall,
+            "idt(x, 0.0, 1, 1)",
+        ),
+        ("x = transition(x);", Kind::InvalidCall, "transition(x)"),
+        (
+            "x = slew(x, 1.0, 2.0, 3.0);",
+            Kind::InvalidCall,
+            "slew(x, 1.0, 2.0, 3.0)",
+        ),
+        ("x = last_crossing(x, 1.0);", Kind::TypeMismatch, "1.0)"),
+        ("x = ddx(x, r);", Kind::TypeMismatch, "r)"),
+        ("x = foo(x);", Kind::InvalidCall, "foo(x)"),
+        ("x = x(1);", Kind::InvalidCall, "x(1)"),
+        ("x = r(1);", Kind::InvalidCall, "r(1)"),
+        ("x = a(1);", Kind::InvalidCall, "a(1)"),
+        ("x = $vt(1.0, 2.0);", Kind::InvalidCall, "$vt(1.0, 2.0)"),
+        ("x = $vt(\"temp\");", Kind::TypeMismatch, "\"temp\""),
+        ("i = $param_given();", Kind::InvalidCall, "$param_given()"),
+        (
+            "i = $param_given(r, r);",
+            Kind::InvalidCall,
+            "$param_given(r, r)",
+        ),
+        ("i = $param_given(x);", Kind::Undeclared, "x);"),
+        ("i = $param_given(1);", Kind::TypeMismatch, "1)"),
+        ("x = $param_given;", Kind::InvalidCall, "$param_given"),
+        ("x = $temperature;", Kind::InvalidCall, "$temperature"),
+        ("x = ln(\"s\");", Kind::TypeMismatch, "\"s\""),
+        ("x = sqrt();", Kind::InvalidCall, "sqrt()"),
+    ];
+    for (body, kind, needle) in cases {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, message) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body:?}: {message}");
+        assert_eq!(at, place(&text, needle), "{body:?}: {message}");
+    }
+    // The messages say what the function takes.
+    for (body, message) in [
+        (
+            "x = ddt();",
+            "`ddt` takes 1 argument, found 0",
+        ),
+        (
+            "x = ddt(x, x);",
+            "`ddt` takes 1 argument, found 2",
+        ),
+        (
+            "x = min(x);",
+            "`min` takes 2 arguments, found 1",
+        ),
+        (
+            "x = transition(x);",
+            "`transition` takes from 2 to 5 arguments, found 1",
+        ),
+        (
+            "x = last_crossing(x, 1.0);",
+            "argument 2 of `last_crossing` shall be an integer, found a real",
+        ),
+        (
+            "x = ddx(x, r);",
+            "argument 2 of `ddx` shall be an access function applied to a branch, as in `V(a, b)`",
+        ),
+        (
+            "x = foo(x);",
+            "`foo` is not a function of the language: the analog block calls an access function, a mathematical function, an analog operator or a system function",
+        ),
+        (
+            "x = r(1);",
+            "`r` is a parameter: the analog block calls an access function, a mathematical function, an analog operator or a system function",
+        ),
+        (
+            "i = $param_given(x);",
+            "`x` is not a parameter",
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        assert_eq!(one_diagnostic(&text).2, message, "{body:?}");
+    }
+}
+
+#[test]
+fn parameters_keep_their_types_ranges_and_evaluated_defaults() {
+    let (out, _, analyzed) = lower(
+        "parameters.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module parameters(a);\n",
+            "  inout a;\n",
+            "  electrical a;\n",
+            "  parameter real zero = 0 from [0:inf);\n",
+            "  parameter real one = 1 exclude 0;\n",
+            "  parameter real five = 5 exclude (10:20);\n",
+            "  parameter integer two = 2 from [1:3] from (0:inf);\n",
+            "  parameter real derived = two * 1.5 + sqrt(2) from (0:inf) exclude 2 exclude [4:4];\n",
+            "  parameter real negative = -derived from (-inf:0);\n",
+            "  parameter real many = 1 exclude 2 exclude 3;\n",
+            "  analog V(a) <+ zero + one + five + two + derived + negative + many;\n",
+            "endmodule\n",
+        ),
+    );
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let named: Vec<(&str, Type)> = module
+        .params
+        .iter()
+        .map(|param| (param.name.name.as_str(), param.ty))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("zero", Type::Real),
+            ("one", Type::Real),
+            ("five", Type::Real),
+            ("two", Type::Integer),
+            ("derived", Type::Real),
+            ("negative", Type::Real),
+            ("many", Type::Real),
+        ]
+    );
+    assert_eq!(
+        param_value(module, "zero"),
+        (Type::Real, Some(Number::Real(0.0)))
+    );
+    assert_eq!(
+        param_value(module, "one"),
+        (Type::Real, Some(Number::Real(1.0)))
+    );
+    assert_eq!(
+        param_value(module, "five"),
+        (Type::Real, Some(Number::Real(5.0)))
+    );
+    assert_eq!(
+        param_value(module, "two"),
+        (Type::Integer, Some(Number::Int(2)))
+    );
+    assert_eq!(
+        param_value(module, "derived"),
+        (Type::Real, Some(Number::Real(3.0 + 2.0f64.sqrt())))
+    );
+    assert_eq!(
+        param_value(module, "negative"),
+        (Type::Real, Some(Number::Real(-(3.0 + 2.0f64.sqrt()))))
+    );
+    assert_eq!(
+        param_value(module, "many"),
+        (Type::Real, Some(Number::Real(1.0)))
+    );
+    // The defaults are typed and converted: an integer default is a real
+    // in the HIR of a real parameter, and the integer parameter's default
+    // stays an integer.
+    assert!(
+        matches!(&module[module.param("zero").expect("zero")].default.kind, ExprKind::Convert { to: Type::Real, operand } if matches!(&operand.kind, ExprKind::Const(Number::Int(0))))
+    );
+    assert_eq!(
+        module[module.param("two").expect("two")].default.kind,
+        ExprKind::Const(Number::Int(2))
+    );
+    // A default may name the parameters declared before it.
+    let derived = &module[module.param("derived").expect("derived")];
+    assert_eq!(binary(&derived.default).op, sema::BinaryOp::Add);
+    assert_eq!(reads_parameter(module, binary(&derived.default).rhs), None);
+    assert_eq!(
+        call(binary(&derived.default).rhs).0,
+        Function::Math(MathFunction::Sqrt)
+    );
+    // The ranges and exclusions are kept, with their inclusiveness and
+    // their typed bounds.
+    let zero = &module[module.param("zero").expect("zero")];
+    let [ValueRange::From(range)] = &zero.ranges[..] else {
+        panic!("one range: {:?}", zero.ranges)
+    };
+    assert_eq!((range.lo.inclusive, range.hi.inclusive), (true, false));
+    assert_eq!(
+        (&unconverted(&range.lo.value).kind, &range.hi.value.kind),
+        (
+            &ExprKind::Const(Number::Int(0)),
+            &ExprKind::Const(Number::Real(f64::INFINITY))
+        )
+    );
+    assert_eq!(out.source_map().snippet(range.span), Some("[0:inf)"));
+    let five = &module[module.param("five").expect("five")];
+    let [ValueRange::Exclude(Exclusion::Range(range))] = &five.ranges[..] else {
+        panic!("one exclusion: {:?}", five.ranges)
+    };
+    assert_eq!((range.lo.inclusive, range.hi.inclusive), (false, false));
+    assert_eq!(
+        (&range.lo.value.kind, &range.hi.value.kind),
+        (
+            &ExprKind::Const(Number::Int(10)),
+            &ExprKind::Const(Number::Int(20))
+        )
+    );
+    let two = &module[module.param("two").expect("two")];
+    assert_eq!(two.ranges.len(), 2);
+    assert!(
+        matches!(&two.ranges[1], ValueRange::From(Range { lo, hi, .. }) if !lo.inclusive && !hi.inclusive)
+    );
+    let derived = &module[module.param("derived").expect("derived")];
+    let [ValueRange::From(_), ValueRange::Exclude(Exclusion::Value(first)), ValueRange::Exclude(Exclusion::Range(closed))] =
+        &derived.ranges[..]
+    else {
+        panic!("three ranges: {:?}", derived.ranges)
+    };
+    assert_eq!(first.kind, ExprKind::Const(Number::Int(2)));
+    assert_eq!((closed.lo.inclusive, closed.hi.inclusive), (true, true));
+    // The negative default lies in a range that opens at -inf.
+    let negative = &module[module.param("negative").expect("negative")];
+    let [ValueRange::From(range)] = &negative.ranges[..] else {
+        panic!("one range: {:?}", negative.ranges)
+    };
+    let ExprKind::Unary { op, operand } = &unconverted(&range.lo.value).kind else {
+        panic!("-inf: {:?}", range.lo.value)
+    };
+    assert_eq!(
+        (*op, &operand.kind),
+        (
+            sema::UnaryOp::Minus,
+            &ExprKind::Const(Number::Real(f64::INFINITY))
+        )
+    );
+}
+
+#[test]
+fn a_default_outside_its_range_or_in_an_exclusion_is_reported_at_the_range() {
+    let cases: [(&str, Kind, &str, &str); 7] = [
+        (
+            "parameter real q = 0 from (0:inf);\n",
+            Kind::OutOfRange,
+            "(0:inf)",
+            "the default 0 of `q` lies outside its range (0:inf)",
+        ),
+        (
+            "parameter real q = 1 from [0:1);\n",
+            Kind::OutOfRange,
+            "[0:1)",
+            "the default 1 of `q` lies outside its range [0:1)",
+        ),
+        (
+            "parameter real q = 0 from (0:1];\n",
+            Kind::OutOfRange,
+            "(0:1]",
+            "the default 0 of `q` lies outside its range (0:1]",
+        ),
+        (
+            "parameter real q = 0 exclude 0;\n",
+            Kind::OutOfRange,
+            "0;",
+            "the default 0 of `q` is a value it excludes",
+        ),
+        (
+            "parameter real q = 15 exclude (10:20);\n",
+            Kind::OutOfRange,
+            "(10:20)",
+            "the default 15 of `q` lies in a range it excludes (10:20)",
+        ),
+        (
+            "parameter real q = 10 exclude [10:20];\n",
+            Kind::OutOfRange,
+            "[10:20]",
+            "the default 10 of `q` lies in a range it excludes [10:20]",
+        ),
+        (
+            "parameter integer q = 4 from [1:3];\n",
+            Kind::OutOfRange,
+            "[1:3]",
+            "the default 4 of `q` lies outside its range [1:3]",
+        ),
+    ];
+    for (declaration, kind, needle, message) in cases {
+        let text = with_parameters(&format!("  {declaration}"));
+        let (found, at, found_message) = one_diagnostic(&text);
+        assert_eq!(
+            (found, found_message.as_str()),
+            (kind, message),
+            "{declaration}"
+        );
+        assert_eq!(at, place(&text, needle), "{declaration}");
+    }
+    // The endpoints a range or an exclusion leaves out are allowed.
+    for declaration in [
+        "parameter real q = 0 from [0:inf);\n",
+        "parameter real q = 1 from [0:1];\n",
+        "parameter real q = 10 exclude (10:20);\n",
+        "parameter real q = 20 exclude (10:20);\n",
+        "parameter integer q = 1 from [1:3] from (0:inf);\n",
+    ] {
+        let (out, _, analyzed) = lower("m.va", &with_parameters(&format!("  {declaration}")));
+        assert!(
+            !analyzed.has_errors(),
+            "{declaration}: {}",
+            analyzed.render(&out)
+        );
+    }
+}
+
+#[test]
+fn malformed_defaults_and_bounds_are_reported() {
+    // A lower bound above the upper one, a bound that is not constant, a
+    // default that is not constant, and a default of the wrong type.
+    for (declaration, kind, needle, message) in [
+        (
+            "parameter real q = 1 from [1:0];\n",
+            Kind::InvalidParameter,
+            "[1:0]",
+            "the lower bound of the range of `q` is above its upper bound",
+        ),
+        (
+            "real w;\n  parameter real q = 1 from [w:inf);\n",
+            Kind::InvalidParameter,
+            "w:inf)",
+            "the lower bound of the range of `q` is not a constant expression",
+        ),
+        (
+            "real vw, other;\n  parameter real q = vw;\n",
+            Kind::InvalidParameter,
+            "vw;",
+            "the default of the parameter `q` is not a constant expression",
+        ),
+        (
+            "parameter real q = $vt;\n",
+            Kind::InvalidParameter,
+            "$vt",
+            "the default of the parameter `q` is not a constant expression",
+        ),
+        (
+            "parameter real q = ddt(1);\n",
+            Kind::InvalidParameter,
+            "ddt(1)",
+            "the default of the parameter `q` is not a constant expression",
+        ),
+        (
+            "parameter real q = \"s\";\n",
+            Kind::TypeMismatch,
+            "\"s\"",
+            "a string is not an operand of an analog expression",
+        ),
+    ] {
+        let text = with_parameters(&format!("  {declaration}"));
+        let (found, at, found_message) = one_diagnostic(&text);
+        assert_eq!(
+            (found, found_message.as_str()),
+            (kind, message),
+            "{declaration}"
+        );
+        assert_eq!(at, place(&text, needle), "{declaration}");
+    }
+    // An excluded value that is not constant.
+    let text = with_parameters("  real vw, other;\n  parameter real q = 1 exclude vw;\n");
+    let (found, at, message) = one_diagnostic(&text);
+    assert_eq!(
+        (found, message.as_str()),
+        (
+            Kind::InvalidParameter,
+            "the value `q` excludes is not a constant expression"
+        )
+    );
+    let (line, column) = place(&text, "e vw;");
+    assert_eq!(at, (line, column + 2));
+    // A bound or a default that names nothing declared before it is
+    // reported there alone: nothing further is reported of it.
+    for (declaration, expected) in [
+        (
+            "parameter real q = 1 from [x:inf);\n",
+            [Kind::Undeclared].as_slice(),
+        ),
+        (
+            "parameter real q = q0 + 1;\n  parameter real q0 = 1.0;\n",
+            [Kind::Undeclared].as_slice(),
+        ),
+        ("parameter real q = q;\n", [Kind::Undeclared].as_slice()),
+        (
+            "parameter real q = V(a);\n",
+            [Kind::InvalidParameter].as_slice(),
+        ),
+        ("parameter real q = a;\n", [Kind::TypeMismatch].as_slice()),
+    ] {
+        let (out, parsed, analyzed) = lower("m.va", &with_parameters(&format!("  {declaration}")));
+        assert!(!parsed.has_errors(), "{declaration}");
+        assert_eq!(
+            kinds(&analyzed),
+            expected,
+            "{declaration}: {}",
+            analyzed.render(&out)
+        );
+    }
+}
+
+/// The one-based line and column of the place `offset` characters after the
+/// first `needle` in `text`, which lies on the same line.
+fn place_after(text: &str, needle: &str, offset: usize) -> (usize, usize) {
+    let (line, column) = place(text, needle);
+    (line, column + offset)
+}
+
+/// The diagnostics of a pass with where each is anchored.
+fn anchors<'a>(out: &'a Preprocessed, analyzed: &'a Analyzed) -> Vec<(Kind, usize, usize)> {
+    analyzed
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let (.., line, column) = anchored(out, diagnostic);
+            (diagnostic.kind, line, column)
+        })
+        .collect()
+}
+
+#[test]
+fn what_cannot_be_resolved_or_typed_is_reported_at_its_file_line_and_column() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module wrong(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  parameter real r = 1k;\n",
+        "  real x;\n",
+        "  analog begin\n",
+        "    x = V(a, zz);\n",
+        "    I(nobranch) <+ 1.0;\n",
+        "    y = 1.0;\n",
+        "    Temp(a, b) <+ 1.0;\n",
+        "    r = 2.0;\n",
+        "    x = x & 1.5;\n",
+        "    x = ddt();\n",
+        "    I(a, b) <+ x;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("wrong.va", text);
+    assert_eq!(
+        anchors(&out, &analyzed),
+        [
+            (Kind::Undeclared, 8, 14),
+            (Kind::Undeclared, 9, 7),
+            (Kind::Undeclared, 10, 5),
+            (Kind::DisciplineMismatch, 11, 5),
+            (Kind::InvalidAssignment, 12, 5),
+            (Kind::TypeMismatch, 13, 9),
+            (Kind::InvalidCall, 14, 9),
+        ]
+    );
+    // Each is anchored at the offending name, operand or call.
+    let map = out.source_map();
+    let snippets: Vec<&str> = analyzed
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            map.snippet(diagnostic.span.expect("a span"))
+                .expect("in one file")
+        })
+        .collect();
+    assert_eq!(
+        snippets,
+        ["zz", "nobranch", "y", "Temp(a, b)", "r", "x", "ddt()"]
+    );
+    // The same places, counted from the text: the operands of `&` shall be
+    // integers, and the first real one is reported.
+    for (needle, at) in [
+        ("zz", (8, 14)),
+        ("nobranch", (9, 7)),
+        ("y = 1.0", (10, 5)),
+        ("Temp(", (11, 5)),
+        ("r = 2.0", (12, 5)),
+        ("x & 1.5", (13, 9)),
+        ("ddt()", (14, 9)),
+    ] {
+        assert_eq!(place(text, needle), at, "{needle}");
+    }
+    // The render names the file, the line and the column of each.
+    let rendered = analyzed.render(&out);
+    assert_eq!(rendered.lines().count(), 7, "{rendered}");
+    assert!(
+        rendered.lines().all(|line| line.starts_with("wrong.va:")),
+        "{rendered}"
+    );
+    assert!(
+        rendered.starts_with("wrong.va:8:14: error: `zz` is not a declared net or port\n"),
+        "{rendered}"
+    );
+    for line in [
+        "wrong.va:9:7: error: `nobranch` is neither a declared branch nor a net\n",
+        "wrong.va:10:5: error: `y` is not a declared variable\n",
+        "wrong.va:11:5: error: `Temp` is the access function of nature `Temperature`, which the discipline `electrical` of the branch binds to neither its potential nor its flow\n",
+        "wrong.va:12:5: error: `r` is a parameter and cannot be assigned to: only a variable can\n",
+        "wrong.va:13:9: error: the operands of `&` shall be integers, found a real\n",
+        "wrong.va:14:9: error: `ddt` takes 1 argument, found 0\n",
+    ] {
+        assert!(rendered.contains(line), "{rendered}");
+    }
+    // What did lower is in the HIR; each statement that did not is a hole.
+    let module = model(&analyzed);
+    let statements = all_statements(module);
+    assert_eq!(statements.len(), 9);
+    let holes = statements
+        .iter()
+        .filter(|statement| matches!(statement.kind, StmtKind::Invalid))
+        .count();
+    assert_eq!(holes, 4, "{statements:?}");
+    assert_eq!(assignments(module).len(), 3);
+    let [(target, value)] = &contributions(module)[..] else {
+        panic!("one contribution")
+    };
+    assert_eq!(
+        (
+            reads_variable(module, value).map(|_| ()),
+            map.snippet(statements[8].span),
+        ),
+        (Some(()), Some("I(a, b) <+ x;"))
+    );
+    let _ = target;
+}
+
+#[test]
+fn a_parsed_construct_outside_the_supported_subset_is_reported_with_its_span() {
+    // Analog operators the stage does not type: filters over arrays of
+    // coefficients, noise sources, and the generic `potential` and `flow`.
+    for (body, needle) in [
+        ("x = laplace_nd(x, r, r);", "laplace_nd(x, r, r)"),
+        ("x = zi_np(x, r, r);", "zi_np(x, r, r)"),
+        ("x = white_noise(r);", "white_noise(r)"),
+        ("x = analysis(\"ac\");", "analysis(\"ac\")"),
+        ("x = potential(a);", "potential(a)"),
+        ("x = flow(a);", "flow(a)"),
+        ("x = idtmod(x, 0.0, 1.0);", "idtmod(x, 0.0, 1.0)"),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (kind, at, message) = one_diagnostic(&text);
+        assert_eq!(kind, Kind::Unsupported, "{body}: {message}");
+        assert_eq!(at, place(&text, needle), "{body}: {message}");
+        assert!(
+            message.starts_with("the semantic stage does not lower a call of"),
+            "{message}"
+        );
+    }
+    let text = framed("    x = laplace_nd(x, r, r);\n");
+    let (out, _, analyzed) = lower("m.va", &text);
+    let [diagnostic] = analyzed.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("one diagnostic")
+    };
+    assert_eq!(
+        out.source_map().snippet(diagnostic.span.expect("a span")),
+        Some("laplace_nd(x, r, r)")
+    );
+    // The statement stays, with its value left out.
+    let module = model(&analyzed);
+    let [(_, value)] = &assignments(module)[..] else {
+        panic!("one assignment")
+    };
+    assert!(value.is_invalid());
+    assert_eq!(value.span, diagnostic.span.expect("a span"));
+
+    // An initial value in a declaration is parsed and not lowered.
+    for (declaration, needle, message) in [
+        (
+            "real z = 0;",
+            "0",
+            "the semantic stage does not lower an initial value in the declaration of a variable yet",
+        ),
+        (
+            "electrical c = 0;",
+            "0",
+            "the semantic stage does not lower an initial value in the declaration of a net yet",
+        ),
+    ] {
+        let text = format!(
+            concat!(
+                "`include \"disciplines.vams\"\n",
+                "module m(a);\n",
+                "  inout a;\n",
+                "  electrical a;\n",
+                "  {}\n",
+                "  analog V(a) <+ 0;\n",
+                "endmodule\n",
+            ),
+            declaration
+        );
+        let (kind, at, found) = one_diagnostic(&text);
+        assert_eq!((kind, found.as_str()), (Kind::Unsupported, message));
+        assert_eq!(at, place(&text, needle));
+    }
+
+    // A statement the parser does not read reaches the stage as it is: the
+    // stage stands it, reports it again with its span, and leaves a hole.
+    let text = framed("    for (i = 0; i < 3; i = i + 1) begin x = 1.0; end\n");
+    let (out, parsed, analyzed) = lower_any("m.va", &text);
+    assert!(parsed.has_errors());
+    assert!(parsed
+        .diagnostics()
+        .iter()
+        .all(|diagnostic| diagnostic.kind == Kind::Unsupported));
+    assert_eq!(anchors(&out, &analyzed), [(Kind::Unsupported, 9, 5)]);
+    assert_eq!(
+        out.source_map().snippet(
+            analyzed
+                .diagnostics()
+                .iter()
+                .next()
+                .expect("one")
+                .span
+                .expect("a span")
+        ),
+        Some("for (i = 0; i < 3; i = i + 1) begin x = 1.0; end")
+    );
+    let module = model(&analyzed);
+    let found = all_statements(module);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(matches!(&found[0].kind, StmtKind::Block(_)));
+    assert!(matches!(found[1].kind, StmtKind::Invalid));
+}
+
+#[test]
+fn an_analog_initial_block_takes_no_contribution_and_no_access() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  real x;\n",
+        "  analog initial begin\n",
+        "    x = 0.0;\n",
+        "    I(a) <+ 1.0;\n",
+        "    x = V(a);\n",
+        "  end\n",
+        "  analog V(a) <+ x;\n",
+        "  analog V(a) <+ 1.0;\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert_eq!(
+        anchors(&out, &analyzed),
+        [
+            (Kind::InvalidContext, 8, 5),
+            (Kind::InvalidContext, 9, 9),
+            (Kind::InvalidContext, 12, 3),
+        ]
+    );
+    let rendered = analyzed.render(&out);
+    for line in [
+        "m.va:8:5: error: a contribution shall not stand in an `analog initial` block\n",
+        "m.va:9:9: error: an access function shall not be used in an `analog initial` block\n",
+        "m.va:12:3: error: a module holds one `analog` block at most, and this is a second one\n",
+    ] {
+        assert!(rendered.contains(line), "{rendered}");
+    }
+    // The initial block keeps its assignment and holes where the others
+    // stood; the first analog block is the one kept.
+    let module = model(&analyzed);
+    assert_eq!(module.analog.len(), 2);
+    let initial = module.analog_initial().expect("an initial block");
+    assert!(initial.initial);
+    let StmtKind::Block(statements) = &initial.statement.kind else {
+        panic!("a block: {:?}", initial.statement)
+    };
+    assert_eq!(statements.len(), 3);
+    assert!(matches!(&statements[0].kind, StmtKind::Assignment { .. }));
+    assert!(matches!(statements[1].kind, StmtKind::Invalid));
+    assert!(
+        matches!(&statements[2].kind, StmtKind::Assignment { value, .. } if value.is_invalid())
+    );
+    // The access in the initial block made no branch; the analog block's did.
+    assert_eq!(module.branches.len(), 1);
+    let analog = module.analog().expect("an analog block");
+    assert!(!analog.initial);
+    assert_eq!(
+        out.source_map().snippet(analog.span),
+        Some("analog V(a) <+ x;")
+    );
+}
+
+#[test]
+fn natures_disciplines_and_access_functions_resolve() {
+    let text = concat!(
+        "nature Charge;\n",
+        "  units = \"coul\";\n",
+        "  access = Q;\n",
+        "  ddt_nature = Current;\n",
+        "endnature\n",
+        "nature Current;\n",
+        "  units = \"A\";\n",
+        "  access = I;\n",
+        "  idt_nature = Charge;\n",
+        "endnature\n",
+        "nature MyCurrent : Current;\n",
+        "  abstol = 1e-9;\n",
+        "endnature\n",
+        "nature PortFlow : d.flow;\n",
+        "endnature\n",
+        "discipline d;\n",
+        "  potential Charge;\n",
+        "  flow Current;\n",
+        "enddiscipline\n",
+        "discipline signal_flow;\n",
+        "  flow Current;\n",
+        "  domain discrete;\n",
+        "enddiscipline\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  d a, b;\n",
+        "  real x;\n",
+        "  analog begin\n",
+        "    I(a, b) <+ Q(a, b);\n",
+        "    x = I(b, a);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("natures.va", text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let named: Vec<&str> = analyzed
+        .natures()
+        .iter()
+        .map(|nature| nature.name.name.as_str())
+        .collect();
+    assert_eq!(named, ["Charge", "Current", "MyCurrent", "PortFlow"]);
+    let (charge, current, mine, port_flow) = (
+        analyzed.nature("Charge").expect("Charge"),
+        analyzed.nature("Current").expect("Current"),
+        analyzed.nature("MyCurrent").expect("MyCurrent"),
+        analyzed.nature("PortFlow").expect("PortFlow"),
+    );
+    assert_eq!(
+        (
+            analyzed[charge].access.as_ref().map(|a| a.name.as_str()),
+            analyzed[charge].ddt_nature,
+            analyzed[charge].idt_nature,
+            analyzed[charge].parent,
+        ),
+        (Some("Q"), Some(current), None, None)
+    );
+    assert_eq!(
+        (
+            analyzed[current].access.as_ref().map(|a| a.name.as_str()),
+            analyzed[current].ddt_nature,
+            analyzed[current].idt_nature,
+        ),
+        (Some("I"), None, Some(charge))
+    );
+    // A derived nature takes the attributes it does not declare.
+    assert_eq!(
+        (
+            analyzed[mine].parent,
+            analyzed[mine].access.as_ref().map(|a| a.name.as_str()),
+            analyzed[mine].ddt_nature,
+            analyzed[mine].idt_nature,
+        ),
+        (
+            Some(sema::NatureParent::Nature(current)),
+            Some("I"),
+            None,
+            Some(charge)
+        )
+    );
+    // A nature may be derived from a side of a discipline.
+    let d = analyzed.discipline("d").expect("d");
+    assert_eq!(
+        (
+            analyzed[port_flow].parent,
+            analyzed[port_flow].access.as_ref().map(|a| a.name.as_str()),
+        ),
+        (
+            Some(sema::NatureParent::Discipline {
+                discipline: d,
+                side: Side::Flow,
+            }),
+            Some("I")
+        )
+    );
+    assert_eq!(
+        (analyzed[d].potential, analyzed[d].flow, analyzed[d].domain,),
+        (Some(charge), Some(current), sema::Domain::Continuous)
+    );
+    let signal_flow = analyzed.discipline("signal_flow").expect("signal_flow");
+    assert_eq!(
+        (
+            analyzed[signal_flow].potential,
+            analyzed[signal_flow].flow,
+            analyzed[signal_flow].domain
+        ),
+        (None, Some(current), sema::Domain::Discrete)
+    );
+    // The attributes as written stay for the stages after this one.
+    assert_eq!(analyzed[mine].attributes.len(), 1);
+    assert_eq!(analyzed[mine].attributes[0].name.name, "abstol");
+    assert_eq!(analyzed[d].items.len(), 2);
+    // Three natures share the access function I; the one the branch's
+    // discipline binds is the one accessed, whichever way round it is
+    // written.
+    let module = model(&analyzed);
+    let [(to_current, contributed), ..] = &contributions(module)[..] else {
+        panic!("one contribution")
+    };
+    let [potential, read] = &probes(module)[..] else {
+        panic!("two accesses")
+    };
+    // The contribution adds the charge between the terminals to the branch.
+    assert_eq!(
+        (
+            probe(contributed).nature,
+            probe(contributed).side,
+            probe(contributed).orientation,
+            potential.span,
+        ),
+        (
+            charge,
+            Side::Potential,
+            Orientation::Forward,
+            contributed.span
+        )
+    );
+    for probe in [to_current, read] {
+        assert_eq!(
+            (probe.nature, probe.side),
+            (current, Side::Flow),
+            "{probe:?}"
+        );
+    }
+    assert_eq!(
+        (to_current.orientation, read.orientation),
+        (Orientation::Forward, Orientation::Reverse)
+    );
+    assert_eq!(to_current.branch, read.branch);
+    assert_eq!(module.branches.len(), 1);
+}
+
+#[test]
+fn what_is_wrong_with_a_nature_or_a_discipline_is_reported_at_its_name() {
+    let text = concat!(
+        "nature A;\n",
+        "  access = A1;\n",
+        "endnature\n",
+        "nature A;\n",
+        "  access = A2;\n",
+        "endnature\n",
+        "discipline e;\n",
+        "  potential Nothere;\n",
+        "enddiscipline\n",
+        "nature C : Nothere;\n",
+        "  access = C1;\n",
+        "endnature\n",
+        "nature D : E;\n",
+        "  access = D1;\n",
+        "endnature\n",
+        "nature E : D;\n",
+        "  access = E2;\n",
+        "endnature\n",
+        "nature F;\n",
+        "  access = 1;\n",
+        "  ddt_nature = Nothere;\n",
+        "endnature\n",
+        "discipline g;\n",
+        "  potential A;\n",
+        "  potential A;\n",
+        "enddiscipline\n",
+        "discipline h;\n",
+        "  domain continuous;\n",
+        "  domain discrete;\n",
+        "enddiscipline\n",
+        "discipline e;\n",
+        "enddiscipline\n",
+        "nature G : e.flow;\n",
+        "endnature\n",
+    );
+    let (out, _, analyzed) = lower("natures.va", text);
+    let map = out.source_map();
+    let found: Vec<(Kind, &str)> = analyzed
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let snippet = map
+                .snippet(diagnostic.span.expect("a span"))
+                .expect("in one file");
+            (diagnostic.kind, snippet)
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (Kind::Redeclared, "A"),
+            (Kind::Redeclared, "e"),
+            (Kind::Undeclared, "Nothere"),
+            (Kind::Redeclared, "potential A;"),
+            (Kind::Redeclared, "domain discrete;"),
+            (Kind::Undeclared, "Nothere"),
+            (Kind::InvalidContext, "D"),
+            (Kind::TypeMismatch, "1"),
+            (Kind::Undeclared, "Nothere"),
+            (Kind::Undeclared, "e"),
+        ],
+        "{}",
+        analyzed.render(&out)
+    );
+    let messages: Vec<&str> = analyzed
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "the nature `A` is declared a second time",
+            "the discipline `e` is declared a second time",
+            "the nature `Nothere` is not declared",
+            "the discipline `g` binds a second nature to its potential",
+            "the discipline `h` declares its domain a second time",
+            "the nature `Nothere` is not declared",
+            "the nature `D` is derived from itself",
+            "the access attribute of the nature `F` shall name a function, as in `access = V;`",
+            "the nature `Nothere` is not declared",
+            "the discipline `e` binds no nature to its flow",
+        ]
+    );
+    // The second nature A is not in the HIR; the cycle is broken at D.
+    let named: Vec<&str> = analyzed
+        .natures()
+        .iter()
+        .map(|nature| nature.name.name.as_str())
+        .collect();
+    assert_eq!(named, ["A", "C", "D", "E", "F", "G"]);
+    let (d, e, g) = (
+        analyzed.nature("D").expect("D"),
+        analyzed.nature("E").expect("E"),
+        analyzed.nature("G").expect("G"),
+    );
+    assert_eq!(
+        (analyzed[d].parent, analyzed[e].parent),
+        (None, Some(sema::NatureParent::Nature(d)))
+    );
+    assert_eq!(
+        (
+            analyzed[g].parent,
+            analyzed[g]
+                .access
+                .as_ref()
+                .map(|access| access.name.as_str())
+        ),
+        (None, None)
+    );
+}
+
+/// A module with two ports and the declarations `declarations`, which shall
+/// each end with a line break, before an analog block that reads the first
+/// port.
+fn with_declarations(declarations: &str) -> String {
+    format!(
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module m(a, b);\n",
+            "  inout a, b;\n",
+            "  electrical a, b;\n",
+            "{}",
+            "  analog V(a) <+ 0.0;\n",
+            "endmodule\n",
+        ),
+        declarations
+    )
+}
+
+#[test]
+fn terminals_and_branches_are_checked_against_their_declarations() {
+    // A declaration that does not hold.
+    for (declaration, kind, needle, offset, message) in [
+        (
+            "  electrical c, c;\n",
+            Kind::Redeclared,
+            ", c;",
+            2,
+            "`c` is declared a second time",
+        ),
+        (
+            "  nodecl c;\n",
+            Kind::Undeclared,
+            "nodecl",
+            0,
+            "the discipline `nodecl` is not declared",
+        ),
+        (
+            "  thermal b;\n",
+            Kind::Redeclared,
+            "thermal b;",
+            8,
+            "`b` is declared with the discipline `thermal` after `electrical`",
+        ),
+        (
+            "  electrical c;\n  thermal c;\n",
+            Kind::Redeclared,
+            "thermal c;",
+            8,
+            "`c` is declared a second time",
+        ),
+        (
+            "  input c;\n",
+            Kind::Undeclared,
+            "input c;",
+            6,
+            "`c` is not a port of the module header",
+        ),
+        (
+            "  real c;\n  branch (a, c) br;\n",
+            Kind::Undeclared,
+            "c) br;",
+            0,
+            "`c` is not a net",
+        ),
+        (
+            "  branch (a, zz) br;\n",
+            Kind::Undeclared,
+            "zz",
+            0,
+            "`zz` is not a declared net or port",
+        ),
+        (
+            "  branch (br2) br;\n",
+            Kind::Undeclared,
+            "br2",
+            0,
+            "`br2` is not a declared net or port",
+        ),
+        (
+            "  branch (<c>) br;\n  electrical c;\n",
+            Kind::Undeclared,
+            "<c>",
+            1,
+            "`c` is not a declared port",
+        ),
+        (
+            "  branch (a, b) br, br;\n",
+            Kind::Redeclared,
+            ", br;",
+            2,
+            "`br` is declared a second time in the same scope",
+        ),
+        (
+            "  branch (a, b) b;\n",
+            Kind::Redeclared,
+            ") b;",
+            2,
+            "`b` is declared a second time in the same scope",
+        ),
+    ] {
+        let text = with_declarations(declaration);
+        let (found, at, found_message) = one_diagnostic(&text);
+        assert_eq!(
+            (found, found_message.as_str()),
+            (kind, message),
+            "{declaration}"
+        );
+        assert_eq!(at, place_after(&text, needle, offset), "{declaration}");
+    }
+
+    // A direction declared again, the same, is harmless: the header may
+    // give the discipline and the body the direction.
+    for declarations in ["  inout a, b;\n", "  electrical a, b;\n"] {
+        let (out, _, analyzed) = lower("m.va", &with_declarations(declarations));
+        assert!(
+            !analyzed.has_errors(),
+            "{declarations:?}: {}",
+            analyzed.render(&out)
+        );
+    }
+
+    // A port that ends without a discipline.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, c);\n",
+        "  inout a, c;\n",
+        "  electrical a;\n",
+        "  analog V(a) <+ 0;\n",
+        "endmodule\n",
+    );
+    let (kind, at, message) = one_diagnostic(text);
+    assert_eq!(
+        (kind, message.as_str()),
+        (
+            Kind::DisciplineMismatch,
+            "the port `c` has no discipline, and no access function applies to it"
+        )
+    );
+    assert_eq!(at, place_after(text, "(a, c)", 4));
+    // Accessed, the port is reported once, by the access.
+    let text = format!(
+        "{}{}",
+        &text[..text
+            .find("  analog V(a) <+ 0;\n")
+            .expect("the analog block")],
+        "  analog V(c) <+ 0;\nendmodule\n"
+    );
+    let (kind, at, message) = one_diagnostic(&text);
+    assert_eq!(
+        (kind, message.as_str()),
+        (
+            Kind::DisciplineMismatch,
+            "`c` has no discipline, so no access function applies to it"
+        )
+    );
+    assert_eq!(at, place_after(&text, "(a, c)", 4));
+
+    // A use that does not hold, in the analog block.
+    for (body, kind, needle, offset, message) in [
+        (
+            "V(x) <+ 1.0;",
+            Kind::Undeclared,
+            "x)",
+            0,
+            "`x` is not a branch or a net",
+        ),
+        (
+            "x = I(ab);",
+            Kind::Undeclared,
+            "ab",
+            0,
+            "`ab` is neither a declared branch nor a net",
+        ),
+        (
+            "V(a, x) <+ 1.0;",
+            Kind::Undeclared,
+            "x)",
+            0,
+            "`x` is not a net",
+        ),
+        (
+            "x = I(<n>);",
+            Kind::Undeclared,
+            "n>",
+            0,
+            "`n` is not a declared port",
+        ),
+        (
+            "W(a) <+ 1.0;",
+            Kind::Undeclared,
+            "W",
+            0,
+            "`W` is not the access function of a declared nature",
+        ),
+        (
+            "x = a;",
+            Kind::TypeMismatch,
+            "a;",
+            0,
+            "`a` is a net and not a value: access it through an access function, as in `V(a)`",
+        ),
+        (
+            "x = V;",
+            Kind::TypeMismatch,
+            "V;",
+            0,
+            "`V` is an access function: apply it to a branch, as in `V(a, b)`",
+        ),
+        (
+            "x = V(a, b, a);",
+            Kind::InvalidCall,
+            "V(a, b, a)",
+            0,
+            "`V` takes the name of a branch, or of one or two nets, found 3 names",
+        ),
+        (
+            "x = V(1.0);",
+            Kind::TypeMismatch,
+            "V(1.0)",
+            2,
+            "`V` takes the name of a branch, or of one or two nets, as in `V(a, b)`",
+        ),
+        (
+            "ab = 1.0;",
+            Kind::Undeclared,
+            "ab",
+            0,
+            "`ab` is not a declared variable",
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, found_message) = one_diagnostic(&text);
+        assert_eq!((found, found_message.as_str()), (kind, message), "{body}");
+        assert_eq!(at, place_after(&text, needle, offset), "{body}");
+    }
+
+    // Nets of two disciplines make no branch, and a net without one has no
+    // access function: that is reported where the net is declared, as that
+    // is where its discipline is missing.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  thermal t;\n",
+        "  ground g;\n",
+        "  analog begin\n",
+        "    V(a, t) <+ 0;\n",
+        "    V(g) <+ 0;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert_eq!(
+        anchors(&out, &analyzed),
+        [
+            (Kind::DisciplineMismatch, 8, 5),
+            (Kind::DisciplineMismatch, 6, 10),
+        ]
+    );
+    let rendered = analyzed.render(&out);
+    assert!(
+        rendered.contains(
+            "m.va:8:5: error: no branch runs between `a` and `t`: they have the disciplines `electrical` and `thermal`\n"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "m.va:6:10: error: `g` has no discipline, so no access function applies to it\n"
+        ),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn ports_nets_grounds_and_port_branches_resolve() {
+    let (out, _, analyzed) = lower(
+        "terminals.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module terminals(p, q);\n",
+            "  input q;\n",
+            "  electrical p, q, n1, n2;\n",
+            "  ground electrical gnd;\n",
+            "  branch (<p>) through;\n",
+            "  real x;\n",
+            "  analog begin\n",
+            "    x = I(<p>) + I(through) + I(n1) + I(gnd, n2) + V(p, q) + V(q);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    );
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let electrical = analyzed.discipline("electrical").expect("electrical");
+    let terminals: Vec<(&str, Option<Direction>, sema::NodeKind)> = module
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.name.name.as_str(),
+                match node.kind {
+                    NodeKind::Port { direction } => direction,
+                    _ => None,
+                },
+                match node.kind {
+                    NodeKind::Port { .. } => NodeKind::Port { direction: None },
+                    other => other,
+                },
+            )
+        })
+        .collect();
+    assert_eq!(
+        terminals,
+        [
+            ("p", None, NodeKind::Port { direction: None }),
+            (
+                "q",
+                Some(Direction::Input),
+                NodeKind::Port { direction: None }
+            ),
+            ("n1", None, NodeKind::Internal),
+            ("n2", None, NodeKind::Internal),
+            ("gnd", None, NodeKind::Ground),
+        ]
+    );
+    assert!(module
+        .nodes
+        .iter()
+        .all(|node| node.discipline == Some(electrical)));
+    // The port branch is one branch, named or written between angle brackets.
+    let through = module.branch("through").expect("through");
+    assert_eq!(module[through].kind, BranchKind::Port);
+    assert_eq!(
+        names(module, (module[through].from, module[through].to)),
+        ("p", "<ground>")
+    );
+    let found = probes(module);
+    assert_eq!(found.len(), 6);
+    let ids: Vec<sema::BranchId> = found.iter().map(|probe| probe.branch).collect();
+    let (n1, gnd, n2, p, q) = (
+        module.node("n1").expect("n1"),
+        module.node("gnd").expect("gnd"),
+        module.node("n2").expect("n2"),
+        module.node("p").expect("p"),
+        module.node("q").expect("q"),
+    );
+    assert_eq!(ids[0], through);
+    assert_eq!(ids[1], through);
+    assert_eq!(
+        (module[ids[2]].kind, module[ids[2]].from, module[ids[2]].to),
+        (BranchKind::Unnamed, Terminal::Node(n1), Terminal::Ground)
+    );
+    assert_eq!(
+        (module[ids[3]].from, module[ids[3]].to),
+        (Terminal::Node(gnd), Terminal::Node(n2))
+    );
+    assert_eq!(
+        (module[ids[4]].from, module[ids[4]].to),
+        (Terminal::Node(p), Terminal::Node(q))
+    );
+    assert_eq!(
+        (module[ids[5]].from, module[ids[5]].to),
+        (Terminal::Node(q), Terminal::Ground)
+    );
+    assert_eq!(module.branches.len(), 5);
+    assert!(found
+        .iter()
+        .all(|probe| probe.orientation == Orientation::Forward));
+    assert_eq!(found[0].side, Side::Flow);
+    assert_eq!(found[4].side, Side::Potential);
+    // The name of a port branch is kept beside the branch it names.
+    assert_eq!(
+        out.source_map().snippet(module[through].span),
+        Some("branch (<p>) through;")
+    );
+}
+
+#[test]
+fn diagnostics_are_bounded_and_the_rest_is_counted() {
+    let text = framed(concat!(
+        "    x = V(zz);\n",
+        "    x = V(yy);\n",
+        "    x = V(xx);\n",
+        "    x = V(ww);\n",
+        "    x = V(vv);\n",
+    ));
+    let out = preprocess_source("m.va", &text, &SourceOptions::default()).expect("no include");
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors());
+    let options = sema::Options { max_diagnostics: 2 };
+    let analyzed = sema::analyze(parsed.items(), &options);
+    assert_eq!(analyzed.diagnostics().len(), 2);
+    assert_eq!(analyzed.diagnostics().suppressed(), 3);
+    assert!(analyzed.has_errors());
+    let rendered = analyzed.render(&out);
+    assert_eq!(rendered.lines().count(), 3, "{rendered}");
+    assert!(
+        rendered.ends_with("error: 3 further diagnostics were not recorded, the limit being 2\n"),
+        "{rendered}"
+    );
+    assert!(rendered.starts_with("m.va:9:11: error: `zz` is neither a declared branch nor a net\n"));
+    // What was recorded lowered all the same.
+    let module = model(&analyzed);
+    assert_eq!(module.nodes.len(), 2);
+    assert_eq!(assignments(module).len(), 5);
+    assert_eq!(module.branches.len(), 0);
+}
+
+#[test]
+fn a_diagnostic_in_an_included_file_names_that_file_and_its_line_and_column() {
+    let temp = Scratch::new("sema-included");
+    let header = temp.write(
+        "dir/sub/parts.vams",
+        concat!(
+            "// a nature whose derivative names no nature\n",
+            "nature Speed;\n",
+            "  units = \"m/s\";\n",
+            "  access = Kmh;\n",
+            "  ddt_nature = Acceleration;\n",
+            "endnature\n",
+        ),
+    );
+    let root = temp.write(
+        "m.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "`include \"dir/sub/parts.vams\"\n",
+            "module m(a);\n",
+            "  inout a;\n",
+            "  electrical a;\n",
+            "  analog V(a) <+ 0;\n",
+            "endmodule\n",
+        ),
+    );
+    let out = preprocess(&root, &SourceOptions::default()).expect("the preprocessor succeeds");
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let analyzed = sema::analyze(parsed.items(), &sema::Options::default());
+    let (.., line, column) = anchored(&out, analyzed.diagnostics().iter().next().expect("one"));
+    assert_eq!((line, column), (5, 16));
+    assert_eq!(
+        anchored(&out, analyzed.diagnostics().iter().next().expect("one")),
+        (shown(&header).as_str(), 5, 16)
+    );
+    assert_eq!(analyzed.diagnostics().len(), 1);
+    let rendered = analyzed.render(&out);
+    assert!(
+        rendered.contains(&format!(
+            "{}:5:16: error: the nature `Acceleration` is not declared\n  included from {}:{}:{}\n",
+            shown(&header),
+            shown(&root),
+            2,
+            1
+        )),
+        "{rendered}"
+    );
+    // The nature itself is resolved as far as it can be.
+    let speed = analyzed.nature("Speed").expect("Speed");
+    assert_eq!(
+        (
+            analyzed[speed]
+                .access
+                .as_ref()
+                .map(|access| access.name.as_str()),
+            analyzed[speed].ddt_nature,
+        ),
+        (Some("Kmh"), None)
+    );
+    assert_eq!(analyzed.natures().len(), 7);
+}
+
+#[test]
+fn arbitrary_text_neither_panics_nor_yields_an_unspanned_diagnostic() {
+    // Fragments of declarations and statements, put together at random:
+    // names declared or not, constructs complete or cut off.
+    let fragments = [
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "endmodule\n",
+        "inout a, b;\n",
+        "electrical a, b;\n",
+        "thermal t;\n",
+        "ground g;\n",
+        "ground electrical g;\n",
+        "real x;\n",
+        "real x = 0;\n",
+        "integer i;\n",
+        "parameter real r = 1;\n",
+        "parameter integer n = 1 from [0:2];\n",
+        "parameter real q = x;\n",
+        "branch (a, b) ab;\n",
+        "branch (<a>) pb;\n",
+        "branch (zz) nb;\n",
+        "analog ",
+        "analog initial ",
+        "begin\n",
+        "end\n",
+        "begin : blk\n",
+        "x = 1;\n",
+        "i = x;\n",
+        "x = y;\n",
+        "V(a) <+ 1;\n",
+        "I(a, b) <+ x;\n",
+        "Temp(a, b) <+ 1;\n",
+        "I(<b>) <+ 1;\n",
+        "x = V(a, b) + I(ab) * I(<a>) + V(t) + Kmh(a);\n",
+        "x = ddt(x) + limexp(r) + ln(1) + laplace_nd(x, x, x);\n",
+        "x = $vt + $param_given(r) + $param_given(x);\n",
+        "if (x) ",
+        "else ",
+        "case (n) ",
+        "casex (x) ",
+        "endcase\n",
+        "default: ",
+        "1: x = 1;\n",
+        "for (i = 0; i < 2; i = i + 1) ",
+        "@(cross(V(a))) ",
+        ";",
+        "nature N;\naccess = A;\nddt_nature = N;\nendnature\n",
+        "discipline d;\npotential Voltage;\nenddiscipline\n",
+        "discipline d;\nflow Nothere;\nenddiscipline\n",
+        "x",
+        "a",
+        "b",
+        "(",
+        ")",
+        ",",
+        "1.5",
+        "\"s\"",
+        "$vt",
+        "zz",
+        "\n",
+        " ",
+    ];
+    let mut sequence = Sequence(0x6368_5a6e_89b1_2f4d);
+    let (mut clean, mut failed, mut statements, mut modules) = (0, 0, 0, 0);
+    for _ in 0..20_000 {
+        let mut text = String::new();
+        for _ in 0..sequence.next() % 14 {
+            text.push_str(fragments[(sequence.next() % fragments.len() as u64) as usize]);
+            if sequence.next().is_multiple_of(3) {
+                text.push('\n');
+            }
+        }
+        let options = sema::Options {
+            max_diagnostics: (sequence.next() % 6) as usize,
+        };
+        let out = preprocess_source("top.va", &text, &SourceOptions::default())
+            .expect("the preprocessor succeeds");
+        let parsed = syntax::parse(&out, &syntax::Options::default());
+        let analyzed = sema::analyze(parsed.items(), &options);
+        let map = out.source_map();
+        assert!(
+            analyzed.diagnostics().len() <= options.max_diagnostics,
+            "{text:?}"
+        );
+        for diagnostic in analyzed.diagnostics().iter() {
+            let span = diagnostic.span.expect("a span");
+            assert!(map.lookup(span.lo).is_some(), "{text:?}: {diagnostic}");
+            assert!(!diagnostic.message.is_empty());
+            assert!(!span.is_empty(), "{text:?}: {diagnostic}");
+        }
+        let rendered = analyzed.render(&out);
+        assert_eq!(
+            rendered.lines().count(),
+            analyzed.diagnostics().len() + usize::from(analyzed.diagnostics().suppressed() > 0),
+            "{text:?}: {rendered}"
+        );
+        // Every span the HIR keeps starts in a file of the map.
+        let located = |span: sema::Span| {
+            assert!(map.lookup(span.lo).is_some(), "{text:?}: {span:?}");
+        };
+        for nature in analyzed.natures() {
+            located(nature.span);
+            located(nature.name.span);
+        }
+        for discipline in analyzed.disciplines() {
+            located(discipline.span);
+            located(discipline.name.span);
+        }
+        for module in analyzed.modules() {
+            modules += 1;
+            located(module.span);
+            located(module.name.span);
+            for node in &module.nodes {
+                located(node.span);
+            }
+            for branch in &module.branches {
+                located(branch.span);
+            }
+            for param in &module.params {
+                located(param.span);
+            }
+            for var in &module.vars {
+                located(var.span);
+            }
+            for block in &module.analog {
+                located(block.span);
+            }
+            let found = all_statements(module);
+            statements += found.len();
+            for statement in found {
+                located(statement.span);
+            }
+            for expr in all_expressions(module) {
+                located(expr.span);
+            }
+        }
+        if analyzed.has_errors() {
+            failed += 1;
+        } else {
+            clean += 1;
+        }
+    }
+    assert!(
+        clean > 1000 && failed > 1000 && statements > 100,
+        "{clean} clean, {failed} failed, {statements} statements, {modules} modules"
+    );
+}
+
+#[test]
+fn a_case_statement_compares_like_with_like() {
+    // A real value compares with no integer expression, as rounding it would
+    // change what it is compared with; an integer value compares with a real
+    // expression as a real, which loses nothing.
+    let text = framed("    case (x) 1: x = 1.0; 2.0: x = 2.0; default: x = 3.0; endcase\n");
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let statements = all_statements(module);
+    let StmtKind::Case {
+        selector, items, ..
+    } = &statements[1].kind
+    else {
+        panic!("the case statement: {statements:?}")
+    };
+    assert_eq!(selector.ty, Type::Real);
+    assert_eq!(items.len(), 3);
+    let CaseItem::Labels { labels, .. } = &items[0] else {
+        panic!("a labelled item: {items:?}")
+    };
+    let CaseItem::Labels { labels: second, .. } = &items[1] else {
+        panic!("a labelled item: {items:?}")
+    };
+    assert_eq!(labels.len(), 1);
+    assert!(
+        matches!(&labels[0].kind, ExprKind::Convert { to: Type::Real, operand } if matches!(&operand.kind, ExprKind::Const(Number::Int(1)))),
+        "{labels:?}"
+    );
+    assert_eq!(
+        (&second[0].kind, second[0].ty),
+        (&ExprKind::Const(Number::Real(2.0)), Type::Real)
+    );
+    assert!(matches!(&items[2], CaseItem::Default(_)));
+
+    // `casex` and `casez` compare bits, so they take integers alone.
+    for (body, expected) in [
+        (
+            "case (i) 1.5: x = 1.0; endcase",
+            [Kind::TypeMismatch].as_slice(),
+        ),
+        (
+            "casex (x) 1: x = 1.0; endcase",
+            [Kind::TypeMismatch].as_slice(),
+        ),
+        (
+            "casez (i) 1.5, 2.5: x = 1.0; endcase",
+            [Kind::TypeMismatch; 2].as_slice(),
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (out, _, analyzed) = lower("m.va", &text);
+        assert_eq!(
+            kinds(&analyzed),
+            expected,
+            "{body}: {}",
+            analyzed.render(&out)
+        );
+        for diagnostic in analyzed.diagnostics().iter() {
+            assert!(
+                diagnostic
+                    .message
+                    .ends_with("shall be an integer, found a real"),
+                "{body}: {}",
+                diagnostic.message
+            );
+        }
+    }
+    let text = framed("    case (i) 1.5: x = 1.0; endcase\n");
+    let (kind, at, message) = one_diagnostic(&text);
+    assert_eq!(kind, Kind::TypeMismatch);
+    assert_eq!(
+        message,
+        "a value a `case` compares with shall be an integer, found a real"
+    );
+    assert_eq!(at, place(&text, "1.5:"));
+    let text = framed("    casex (x) 1: x = 1.0; endcase\n");
+    let (_, at, message) = one_diagnostic(&text);
+    assert_eq!(
+        message,
+        "the expression a `casex` compares with shall be an integer, found a real"
+    );
+    assert_eq!(at, place_after(&text, "casex (x)", 7), "at the selector");
+}
+
+#[test]
+fn a_port_takes_its_discipline_and_its_direction_from_the_header_or_the_body() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(inout electrical a, input b);\n",
+        "  electrical b;\n",
+        "  analog V(a, b) <+ 0;\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let electrical = analyzed.discipline("electrical").expect("electrical");
+    let (a, b) = (module.node("a").expect("a"), module.node("b").expect("b"));
+    assert_eq!(
+        (
+            module[a].kind,
+            module[a].discipline,
+            module[b].kind,
+            module[b].discipline,
+        ),
+        (
+            NodeKind::Port {
+                direction: Some(Direction::Inout),
+            },
+            Some(electrical),
+            NodeKind::Port {
+                direction: Some(Direction::Input),
+            },
+            Some(electrical),
+        )
+    );
+    assert_eq!(module.nodes.len(), 2);
+
+    // A discipline the header names and the unit lacks is reported in the
+    // header, once, and the port has none where it is accessed.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(inout nothere a);\n",
+        "  analog V(a) <+ 0;\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert_eq!(
+        anchors(&out, &analyzed),
+        [(Kind::Undeclared, 2, 16), (Kind::DisciplineMismatch, 2, 24),],
+        "{}",
+        analyzed.render(&out)
+    );
+}

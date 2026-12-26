@@ -85,9 +85,37 @@ pub enum Kind {
     CompilerDirective,
     /// A token other than the one the grammar needs stands in the way.
     UnexpectedToken,
-    /// A construct of the language that the parser does not support yet,
-    /// such as a loop or an event control in an analog block.
+    /// A construct of the language that a stage does not support yet: a
+    /// loop or an event control in an analog block for the parser, a filter
+    /// or a noise function for the semantic stage.
     Unsupported,
+    /// A name denotes nothing the construct needs: it is declared nowhere,
+    /// or it is declared as another kind of thing.
+    Undeclared,
+    /// A name is declared a second time where its first declaration stands.
+    Redeclared,
+    /// An operand or an argument has a type the operator or the function
+    /// does not take.
+    TypeMismatch,
+    /// The target of an assignment is not a variable.
+    InvalidAssignment,
+    /// An access function is applied to a branch whose discipline does not
+    /// bind its nature, to a net without a discipline, or to nets of
+    /// different disciplines.
+    DisciplineMismatch,
+    /// A call names no function of the language, or passes another number
+    /// of arguments than the function takes.
+    InvalidCall,
+    /// The default of a parameter lies outside its range, or in a value or
+    /// an interval it excludes.
+    OutOfRange,
+    /// A parameter default or range is malformed: not a constant
+    /// expression, a lower bound above the upper bound, or of a type a
+    /// bound cannot have.
+    InvalidParameter,
+    /// A construct stands where the language does not permit it, such as a
+    /// contribution in an `analog initial` block.
+    InvalidContext,
     /// An expression nests deeper, or chains more binary operators, than the
     /// parser follows, or statements nest deeper than it follows.
     NestingTooDeep,

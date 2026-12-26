@@ -1,0 +1,3628 @@
+//! Resolution and type checking: the third stage of the front end.
+//!
+//! [`analyze`] takes the declarations [`syntax::parse`] read, resolves every
+//! name in them, and lowers each module to a typed HIR that the stages after
+//! this one work on. The clauses cited are those of the published Accellera
+//! Verilog-AMS LRM, with the clause numbers of Accellera Std VAMS-2023 and of
+//! version 2.4, which agree for every clause cited.
+//!
+//! ```
+//! use compactc::preproc::{preprocess_source, Options as SourceOptions};
+//! use compactc::sema::{
+//!     self, BinaryOp, ExprKind, Orientation, Side, StmtKind, Terminal, Type,
+//! };
+//! use compactc::syntax;
+//!
+//! let out = preprocess_source(
+//!     "resistor.va",
+//!     concat!(
+//!         "`include \"disciplines.vams\"\n",
+//!         "module resistor(p, n);\n",
+//!         "  inout p, n;\n",
+//!         "  electrical p, n;\n",
+//!         "  branch (p, n) ab;\n",
+//!         "  parameter real r = 1k from (0:inf);\n",
+//!         "  analog V(ab) <+ r * I(ab);\n",
+//!         "endmodule\n",
+//!     ),
+//!     &SourceOptions::default(),
+//! )
+//! .unwrap();
+//! let parsed = syntax::parse(&out, &syntax::Options::default());
+//! let analyzed = sema::analyze(parsed.items(), &sema::Options::default());
+//! assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+//!
+//! let [module] = analyzed.modules() else { panic!("one module") };
+//! assert_eq!(module.name.name, "resistor");
+//! let ab = module.branch("ab").expect("the named branch");
+//! let p = module.node("p").expect("the port");
+//! let n = module.node("n").expect("the port");
+//! assert_eq!((module[ab].from, module[ab].to), (Terminal::Node(p), Terminal::Node(n)));
+//!
+//! let StmtKind::Contribution { target, value } =
+//!     &module.analog().expect("an analog block").statement.kind
+//! else {
+//!     panic!("a contribution")
+//! };
+//! assert_eq!(
+//!     (target.branch, target.side, target.orientation),
+//!     (ab, Side::Potential, Orientation::Forward)
+//! );
+//! let ExprKind::Binary { op, lhs, rhs } = &value.kind else {
+//!     panic!("a product")
+//! };
+//! assert_eq!((*op, value.ty), (BinaryOp::Mul, Type::Real));
+//! assert!(
+//!     matches!(&lhs.kind, ExprKind::Param(id) if module[*id].name.name == "r")
+//! );
+//! assert!(
+//!     matches!(&rhs.kind, ExprKind::Probe(probe) if probe.branch == ab
+//!         && probe.side == Side::Flow && probe.orientation == Orientation::Forward)
+//! );
+//! ```
+//!
+//! # What is resolved
+//!
+//! - **Natures** (3.6.1): the nature each is derived from (3.6.1.1), and
+//!   its `access`, `ddt_nature` and `idt_nature` attributes (3.6.1.2). A
+//!   derived nature takes each of these from the nature it is derived from
+//!   when it declares none of its own. The access function of a nature is
+//!   the name an analog expression applies to a branch; two natures may
+//!   share one.
+//! - **Disciplines** (3.6.2): the natures bound to their potential and to
+//!   their flow (3.6.2.1), and their domain (3.6.2.2), continuous unless
+//!   declared otherwise.
+//! - **Terminals and branches**: the ports of the module header (6.5.1),
+//!   with the discipline (6.5.2.1) and the direction (6.5.2.2) declared for
+//!   them there or in the body; the nets of the body (3.6.3); the grounds
+//!   (3.6.4); the named branches (3.12) and the port branches (5.4.3). An
+//!   access function applied to one net names the branch from that net to
+//!   the ground, and applied to two nets the branch between them (5.4.1).
+//!   Whichever way round such a branch is written, it is lowered to the one
+//!   branch, and the accesses differ in orientation alone.
+//! - **Parameters** (3.4), with their defaults evaluated and checked against
+//!   their ranges and exclusions (3.4.2), and **variables** (3.2) of the
+//!   module and of its named blocks (5.3.2). A name resolves to the nearest
+//!   declaration that precedes it.
+//!
+//! # What is typed
+//!
+//! Every expression is real or integer (4.2). An arithmetic operator over
+//! two integers gives an integer and with a real operand gives a real, the
+//! other operand converted to real; the comparisons, the logical operators
+//! and `!` give an integer whatever their operands; `%`, the shifts, the
+//! case equality operators and the bit-wise operators take integers alone.
+//! The conditional operator gives a real when either of its alternatives is
+//! one. An assignment converts an integer to a real variable, and rounds a
+//! real to the nearest integer for an integer variable (5.7). Every
+//! conversion the stage inserts is a [`ExprKind::Convert`] node.
+//!
+//! The mathematical functions (4.3), the analog operators `ddt`, `idt`,
+//! `limexp`, `absdelay`, `transition` and `slew` (4.5), and `$vt` (clause 9)
+//! take real arguments, an integer argument converted, and give a real; the
+//! direction of `last_crossing` is an integer, and the second argument of
+//! `ddx` is a branch access. `$param_given` (clause 9) takes the name of a
+//! parameter and gives an integer. A call of another number of arguments, or
+//! of no function of the language, is reported. The other analog operators,
+//! which take arrays of coefficients or are noise sources, are reported as
+//! [`Kind::Unsupported`] where they stand. `casex` and `casez` compare bits,
+//! so what they compare shall be integers (5.8.3). An `analog initial` block
+//! holds no contribution and no access function (5.2.1), and a module holds
+//! one `analog` block and one `analog initial` block at most (5.2).
+//!
+//! An access function gives a real. It applies to a branch whose discipline
+//! binds its nature, as potential or as flow (5.5.1); an access function of
+//! a nature the discipline does not bind, on a net without a discipline or
+//! on nets of two disciplines, is reported.
+//!
+//! # The HIR
+//!
+//! The HIR owns what it holds and borrows nothing from the syntax tree.
+//! Every expression, statement, access and declaration keeps the [`Span`]
+//! of the source it was written in. Each module lists its terminals
+//! ([`Node`]), its branches ([`Branch`]), parameters ([`Param`]) and
+//! variables ([`Var`]) in tables the HIR refers to by id, so that two
+//! accesses of one branch carry the same [`BranchId`] whatever the way they
+//! are written, and a named branch stays distinct from an unnamed branch
+//! between the same terminals.
+//!
+//! # Diagnostics
+//!
+//! What cannot be resolved or typed is reported where it stands and left
+//! out of the HIR: an expression as [`ExprKind::Invalid`], of which nothing
+//! further is reported, and a statement as [`StmtKind::Invalid`]. One pass
+//! records at most [`Options::max_diagnostics`] of them and counts the
+//! rest. The render [`Analyzed::render`] names the file, line and column of
+//! each. Nothing in a syntax tree makes a pass panic or loop.
+//!
+//! [`syntax::parse`]: crate::syntax::parse
+
+use std::collections::HashMap;
+use std::mem;
+use std::ops::Index;
+
+pub use crate::preproc::{
+    BytePos, Diagnostic, Diagnostics, FileId, Kind, Loc, Preprocessed, Severity, SourceFile,
+    SourceMap, Span,
+};
+use crate::syntax::{self as ast, Keyword};
+pub use crate::syntax::{
+    BinaryOp, CaseKind, Direction, Domain, Ident, Number, Side, Type, UnaryOp,
+};
+
+macro_rules! identifiers {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
+        $(
+            $(#[$doc])*
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            pub struct $name(pub usize);
+        )*
+    };
+}
+
+identifiers! {
+    /// A nature of the compilation unit.
+    NatureId,
+    /// A discipline of the compilation unit.
+    DisciplineId,
+    /// A terminal of a module: a port, a net of its body, or a ground.
+    NodeId,
+    /// A branch of a module, named or unnamed.
+    BranchId,
+    /// A parameter of a module.
+    ParamId,
+    /// A variable of a module.
+    VarId,
+}
+
+/// A nature as the stage resolved it (Accellera Verilog-AMS LRM, 3.6.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Nature {
+    /// The name of the nature.
+    pub name: Ident,
+    /// From `nature` to `endnature`.
+    pub span: Span,
+    /// The nature this one is derived from, when it declares one that the
+    /// stage found (3.6.1.1).
+    pub parent: Option<NatureParent>,
+    /// The name of its access function (3.6.1.2): its own, or the one it
+    /// takes from the nature it is derived from.
+    pub access: Option<Ident>,
+    /// The nature the time derivative of a signal of this nature has.
+    pub ddt_nature: Option<NatureId>,
+    /// The nature the time integral of a signal of this nature has.
+    pub idt_nature: Option<NatureId>,
+    /// The attributes as they are written, for the stages after this one.
+    pub attributes: Vec<ast::NatureAttribute>,
+}
+
+/// What a nature is derived from, resolved (Accellera Verilog-AMS LRM,
+/// 3.6.1.1, 3.6.2.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NatureParent {
+    /// Another nature.
+    Nature(NatureId),
+    /// The nature a discipline binds to its potential or to its flow.
+    Discipline {
+        /// The discipline.
+        discipline: DisciplineId,
+        /// Which of its two natures.
+        side: Side,
+    },
+}
+
+/// A discipline as the stage resolved it (Accellera Verilog-AMS LRM, 3.6.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Discipline {
+    /// The name of the discipline.
+    pub name: Ident,
+    /// From `discipline` to `enddiscipline`.
+    pub span: Span,
+    /// The nature bound to the potential (3.6.2.1), if any.
+    pub potential: Option<NatureId>,
+    /// The nature bound to the flow (3.6.2.1), if any.
+    pub flow: Option<NatureId>,
+    /// The domain of the discipline (3.6.2.2): continuous unless declared.
+    pub domain: Domain,
+    /// The bindings, the overridden attributes and the attributes as they
+    /// are written, for the stages after this one.
+    pub items: Vec<ast::DisciplineItem>,
+}
+
+/// A module lowered to the HIR.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Module {
+    /// The name of the module.
+    pub name: Ident,
+    /// From `module` to `endmodule`.
+    pub span: Span,
+    /// The terminals, the ports of the header first, in the order they are
+    /// declared.
+    pub nodes: Vec<Node>,
+    /// The branches: the named ones in the order they are declared, then
+    /// each unnamed one where it is first accessed.
+    pub branches: Vec<Branch>,
+    /// The parameters, in the order they are declared.
+    pub params: Vec<Param>,
+    /// The variables, in the order they are declared.
+    pub vars: Vec<Var>,
+    /// The analog blocks, in the order they are written.
+    pub analog: Vec<Analog>,
+}
+
+/// A terminal of a module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    /// The name of the terminal.
+    pub name: Ident,
+    /// Where the terminal is declared: the port in the header, or the name
+    /// in the declaration of the body.
+    pub span: Span,
+    /// Whether it is a port, a net of the body or a ground.
+    pub kind: NodeKind,
+    /// Its discipline, if one is declared for it.
+    pub discipline: Option<DisciplineId>,
+}
+
+/// Which kind of terminal a [`Node`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeKind {
+    /// A port of the module header (Accellera Verilog-AMS LRM, 6.5.1),
+    /// with the direction declared for it (6.5.2.2), if any.
+    Port {
+        /// `inout`, `input` or `output`.
+        direction: Option<Direction>,
+    },
+    /// A net declared in the body (Accellera Verilog-AMS LRM, 3.6.3).
+    Internal,
+    /// A net declared as the ground (Accellera Verilog-AMS LRM, 3.6.4).
+    Ground,
+}
+
+/// A branch of a module: a path between two terminals (Accellera Verilog-AMS
+/// LRM, 5.4.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Branch {
+    /// The name of a named branch (Accellera Verilog-AMS LRM, 3.12); `None`
+    /// for a branch an access function creates.
+    pub name: Option<Ident>,
+    /// Where the branch is declared, or where it is first accessed.
+    pub span: Span,
+    /// Whether it is named, unnamed or a port branch.
+    pub kind: BranchKind,
+    /// The terminal the branch starts from.
+    pub from: Terminal,
+    /// The terminal it ends at.
+    pub to: Terminal,
+}
+
+/// Which kind of branch a [`Branch`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BranchKind {
+    /// A branch of a `branch` declaration (Accellera Verilog-AMS LRM,
+    /// 3.12).
+    Named,
+    /// A branch between two terminals, created by the first access function
+    /// that names them (Accellera Verilog-AMS LRM, 5.4.1).
+    Unnamed,
+    /// The branch through a port, written `(<p>)` (Accellera Verilog-AMS
+    /// LRM, 5.4.3).
+    Port,
+}
+
+/// One end of a [`Branch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Terminal {
+    /// A terminal of the module.
+    Node(NodeId),
+    /// The ground a one-terminal branch ends at.
+    Ground,
+}
+
+/// A parameter of a module (Accellera Verilog-AMS LRM, 3.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    /// The name of the parameter.
+    pub name: Ident,
+    /// From the name to the last range.
+    pub span: Span,
+    /// The type the parameter is declared with.
+    pub ty: Type,
+    /// How many blocks the parameter is declared in: 0 in the module itself.
+    pub depth: usize,
+    /// The default value, typed and converted to the type of the parameter.
+    pub default: Expr,
+    /// The default value evaluated, when it is a constant the stage can
+    /// evaluate.
+    pub value: Option<Number>,
+    /// The ranges its value shall lie in and the values and intervals it
+    /// shall stay out of, in the order they are written, with typed bounds.
+    pub ranges: Vec<ValueRange>,
+}
+
+/// A variable of a module (Accellera Verilog-AMS LRM, 3.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Var {
+    /// The name of the variable.
+    pub name: Ident,
+    /// From the name to the initial value, when there is one.
+    pub span: Span,
+    /// The type the variable is declared with.
+    pub ty: Type,
+    /// How many blocks the variable is declared in: 0 in the module itself.
+    pub depth: usize,
+}
+
+/// An analog block of a module (Accellera Verilog-AMS LRM, 5.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Analog {
+    /// Whether the block follows `analog initial` (5.2.1).
+    pub initial: bool,
+    /// From `analog` to the end of the statement.
+    pub span: Span,
+    /// The one statement of the block.
+    pub statement: Stmt,
+}
+
+/// A range of values between two bounds (Accellera Verilog-AMS LRM, 3.4.2),
+/// with typed bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Range {
+    /// The lower end.
+    pub lo: Bound,
+    /// The upper end.
+    pub hi: Bound,
+    /// From the opening bracket to the closing one.
+    pub span: Span,
+}
+
+/// One end of a [`Range`] (Accellera Verilog-AMS LRM, 3.4.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    /// The value of the end, typed.
+    pub value: Expr,
+    /// Whether the end belongs to the range: `[` and `]` include it, `(`
+    /// and `)` leave it out.
+    pub inclusive: bool,
+}
+
+/// A range of values a parameter may not take (Accellera Verilog-AMS LRM,
+/// 3.4.2): one value after `exclude`, or a range, with typed bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Exclusion {
+    /// One value, as in `exclude 0`.
+    Value(Expr),
+    /// A range, as in `exclude (10:20)`.
+    Range(Range),
+}
+
+/// What a parameter's values shall satisfy, or shall not (Accellera
+/// Verilog-AMS LRM, 3.4.2), with typed bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValueRange {
+    /// `from [0:inf)`: the value of the parameter shall lie in the range.
+    From(Range),
+    /// `exclude 0`: the value of the parameter shall be neither this value
+    /// nor in this range.
+    Exclude(Exclusion),
+}
+
+/// An expression of the HIR, with its type and the span of the source it is
+/// written in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    /// What the expression is.
+    pub kind: ExprKind,
+    /// The type of its value.
+    pub ty: Type,
+    /// Where the expression is written.
+    pub span: Span,
+}
+
+impl Expr {
+    /// Whether the expression stands where one was reported: nothing
+    /// further is reported of it.
+    pub fn is_invalid(&self) -> bool {
+        matches!(self.kind, ExprKind::Invalid)
+    }
+}
+
+/// What an [`Expr`] is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    /// A number as it is written, `inf` included.
+    Const(Number),
+    /// A parameter of the module.
+    Param(ParamId),
+    /// A variable of the module.
+    Var(VarId),
+    /// An access function applied to a branch (Accellera Verilog-AMS LRM,
+    /// 5.5.1).
+    Probe(Probe),
+    /// A unary operator and its operand, of the type the operator takes.
+    Unary {
+        /// The operator.
+        op: UnaryOp,
+        /// What it is applied to.
+        operand: Box<Expr>,
+    },
+    /// A binary operator and its two operands, both of one type.
+    Binary {
+        /// The operator.
+        op: BinaryOp,
+        /// The operand on the left.
+        lhs: Box<Expr>,
+        /// The operand on the right.
+        rhs: Box<Expr>,
+    },
+    /// `condition ? then : otherwise`, both alternatives of one type.
+    Conditional {
+        /// What chooses between the two.
+        condition: Box<Expr>,
+        /// The value when the condition holds.
+        then: Box<Expr>,
+        /// The value when it does not.
+        otherwise: Box<Expr>,
+    },
+    /// A call of an intrinsic function (Accellera Verilog-AMS LRM, 4.3,
+    /// 4.5, clause 9), with its arguments typed.
+    Call {
+        /// The function.
+        function: Function,
+        /// The arguments, in order.
+        args: Vec<Expr>,
+    },
+    /// A conversion the stage inserted: an integer where a real is taken,
+    /// or a real rounded to the nearest integer where an integer is taken.
+    Convert {
+        /// The type converted to, the type of the whole expression.
+        to: Type,
+        /// What is converted.
+        operand: Box<Expr>,
+    },
+    /// The expression the stage could not type. Its error is reported, and
+    /// nothing further is reported of it.
+    Invalid,
+}
+
+/// An access function applied to a branch, on the left of a contribution or
+/// in an expression (Accellera Verilog-AMS LRM, 5.4.1, 5.5.1, 5.6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probe {
+    /// The branch accessed.
+    pub branch: BranchId,
+    /// The nature accessed.
+    pub nature: NatureId,
+    /// Whether the potential or the flow of the branch is accessed.
+    pub side: Side,
+    /// Which way round the branch is written here.
+    pub orientation: Orientation,
+    /// From the access function to the closing parenthesis.
+    pub span: Span,
+}
+
+/// Which way round an access names a branch, in relation to the terminals
+/// the branch is declared with, or is first accessed as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Orientation {
+    /// From the terminal the branch starts from to the one it ends at.
+    Forward,
+    /// From the terminal the branch ends at to the one it starts from.
+    Reverse,
+}
+
+/// A statement of the HIR, with the span of the source it is written in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    /// What the statement is.
+    pub kind: StmtKind,
+    /// Where the statement is written.
+    pub span: Span,
+}
+
+/// What a [`Stmt`] is: the statements of the analog block (Accellera
+/// Verilog-AMS LRM, A.6.4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StmtKind {
+    /// The null statement `;` (A.6.4).
+    Null,
+    /// A sequential block (5.3.1), with its statements.
+    Block(Vec<Stmt>),
+    /// An assignment to a variable (5.7), with the value converted to the
+    /// type of the variable.
+    Assignment {
+        /// The variable assigned to.
+        target: VarId,
+        /// The value assigned to it.
+        value: Expr,
+    },
+    /// A contribution to a branch (5.6.1), with the value converted to a
+    /// real.
+    Contribution {
+        /// The branch signal contributed to.
+        target: Probe,
+        /// What is added to the signal.
+        value: Expr,
+    },
+    /// A conditional statement (5.8.1).
+    If {
+        /// The `if` first, then each `else if`.
+        arms: Vec<IfArm>,
+        /// The statement after `else`, when there is one.
+        otherwise: Option<Box<Stmt>>,
+    },
+    /// A case statement (5.8.3), every label converted to the type of the
+    /// expression it is compared with.
+    Case {
+        /// The keyword that opens it.
+        kind: CaseKind,
+        /// The expression the labels are compared with.
+        selector: Expr,
+        /// The items, in the order they are written.
+        items: Vec<CaseItem>,
+    },
+    /// A statement the stage left out: one the parser could not read, one
+    /// the parser or this stage does not support yet, or one reported by
+    /// this stage. Its error is reported, if there was one to report.
+    Invalid,
+}
+
+/// One `if` or `else if` of a conditional statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IfArm {
+    /// The condition.
+    pub condition: Expr,
+    /// The statement that runs when the condition holds.
+    pub statement: Stmt,
+}
+
+/// One item of a case statement (Accellera Verilog-AMS LRM, A.6.7).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaseItem {
+    /// `expr { , expr } : statement`.
+    Labels {
+        /// The expressions, in the order they are written.
+        labels: Vec<Expr>,
+        /// The statement.
+        statement: Stmt,
+    },
+    /// `default [ : ] statement`.
+    Default(Stmt),
+}
+
+/// An intrinsic function of the analog language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Function {
+    /// A mathematical function (Accellera Verilog-AMS LRM, 4.3).
+    Math(MathFunction),
+    /// An analog operator (Accellera Verilog-AMS LRM, 4.5).
+    Operator(AnalogOperator),
+    /// `$vt`: the thermal voltage, at the temperature of the circuit or at
+    /// the one given (Accellera Verilog-AMS LRM, clause 9).
+    Vt,
+    /// `$param_given(p)`: whether `p` was given a value from outside the
+    /// module (Accellera Verilog-AMS LRM, clause 9).
+    ParamGiven(ParamId),
+}
+
+impl Function {
+    /// The keyword or the system name the function is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Math(function) => function.as_str(),
+            Self::Operator(operator) => operator.as_str(),
+            Self::Vt => "$vt",
+            Self::ParamGiven(_) => "$param_given",
+        }
+    }
+
+    /// The fewest arguments the function takes, and the most when the count
+    /// is bounded.
+    fn arity(self) -> (usize, Option<usize>) {
+        match self {
+            Self::Math(function) => function.arity(),
+            Self::Operator(operator) => operator.arity(),
+            Self::Vt => (0, Some(1)),
+            Self::ParamGiven(_) => (1, Some(1)),
+        }
+    }
+}
+
+/// A mathematical function (Accellera Verilog-AMS LRM, 4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MathFunction {
+    /// `ln`
+    Ln,
+    /// `ln1p`
+    Ln1p,
+    /// `log`
+    Log,
+    /// `exp`
+    Exp,
+    /// `expm1`
+    Expm1,
+    /// `sqrt`
+    Sqrt,
+    /// `abs`
+    Abs,
+    /// `floor`
+    Floor,
+    /// `ceil`
+    Ceil,
+    /// `min`
+    Min,
+    /// `max`
+    Max,
+    /// `pow`
+    Pow,
+    /// `sin`
+    Sin,
+    /// `cos`
+    Cos,
+    /// `tan`
+    Tan,
+    /// `asin`
+    Asin,
+    /// `acos`
+    Acos,
+    /// `atan`
+    Atan,
+    /// `atan2`
+    Atan2,
+    /// `hypot`
+    Hypot,
+    /// `sinh`
+    Sinh,
+    /// `cosh`
+    Cosh,
+    /// `tanh`
+    Tanh,
+    /// `asinh`
+    Asinh,
+    /// `acosh`
+    Acosh,
+    /// `atanh`
+    Atanh,
+}
+
+impl MathFunction {
+    fn from_keyword(keyword: Keyword) -> Option<Self> {
+        use Keyword::*;
+        Some(match keyword {
+            Ln => Self::Ln,
+            Ln1p => Self::Ln1p,
+            Log => Self::Log,
+            Exp => Self::Exp,
+            Expm1 => Self::Expm1,
+            Sqrt => Self::Sqrt,
+            Abs => Self::Abs,
+            Floor => Self::Floor,
+            Ceil => Self::Ceil,
+            Min => Self::Min,
+            Max => Self::Max,
+            Pow => Self::Pow,
+            Sin => Self::Sin,
+            Cos => Self::Cos,
+            Tan => Self::Tan,
+            Asin => Self::Asin,
+            Acos => Self::Acos,
+            Atan => Self::Atan,
+            Atan2 => Self::Atan2,
+            Hypot => Self::Hypot,
+            Sinh => Self::Sinh,
+            Cosh => Self::Cosh,
+            Tanh => Self::Tanh,
+            Asinh => Self::Asinh,
+            Acosh => Self::Acosh,
+            Atanh => Self::Atanh,
+            _ => return None,
+        })
+    }
+
+    /// The keyword the function is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ln => "ln",
+            Self::Ln1p => "ln1p",
+            Self::Log => "log",
+            Self::Exp => "exp",
+            Self::Expm1 => "expm1",
+            Self::Sqrt => "sqrt",
+            Self::Abs => "abs",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Pow => "pow",
+            Self::Sin => "sin",
+            Self::Cos => "cos",
+            Self::Tan => "tan",
+            Self::Asin => "asin",
+            Self::Acos => "acos",
+            Self::Atan => "atan",
+            Self::Atan2 => "atan2",
+            Self::Hypot => "hypot",
+            Self::Sinh => "sinh",
+            Self::Cosh => "cosh",
+            Self::Tanh => "tanh",
+            Self::Asinh => "asinh",
+            Self::Acosh => "acosh",
+            Self::Atanh => "atanh",
+        }
+    }
+
+    fn arity(self) -> (usize, Option<usize>) {
+        let count = usize::from(matches!(
+            self,
+            Self::Min | Self::Max | Self::Pow | Self::Atan2 | Self::Hypot
+        )) + 1;
+        (count, Some(count))
+    }
+
+    /// The value of the function at `args`, which have the arity of the
+    /// function.
+    fn apply(self, args: &[f64]) -> f64 {
+        let x = args[0];
+        let y = args.get(1).copied().unwrap_or(f64::NAN);
+        match self {
+            Self::Ln => x.ln(),
+            Self::Ln1p => x.ln_1p(),
+            Self::Log => x.log10(),
+            Self::Exp => x.exp(),
+            Self::Expm1 => x.exp_m1(),
+            Self::Sqrt => x.sqrt(),
+            Self::Abs => x.abs(),
+            Self::Floor => x.floor(),
+            Self::Ceil => x.ceil(),
+            Self::Min => x.min(y),
+            Self::Max => x.max(y),
+            Self::Pow => x.powf(y),
+            Self::Sin => x.sin(),
+            Self::Cos => x.cos(),
+            Self::Tan => x.tan(),
+            Self::Asin => x.asin(),
+            Self::Acos => x.acos(),
+            Self::Atan => x.atan(),
+            Self::Atan2 => x.atan2(y),
+            Self::Hypot => x.hypot(y),
+            Self::Sinh => x.sinh(),
+            Self::Cosh => x.cosh(),
+            Self::Tanh => x.tanh(),
+            Self::Asinh => x.asinh(),
+            Self::Acosh => x.acosh(),
+            Self::Atanh => x.atanh(),
+        }
+    }
+}
+
+/// An analog operator the stage types (Accellera Verilog-AMS LRM, 4.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnalogOperator {
+    /// `ddt`: the time derivative of its operand (4.5).
+    Ddt,
+    /// `ddx`: the derivative of its first operand with respect to the
+    /// branch access that is its second (4.5).
+    Ddx,
+    /// `idt`: the time integral of its operand (4.5).
+    Idt,
+    /// `absdelay`: its operand delayed in time (4.5).
+    AbsDelay,
+    /// `transition`: its operand delayed and given finite rise and fall
+    /// times (4.5).
+    Transition,
+    /// `slew`: its operand with its slope bounded (4.5).
+    Slew,
+    /// `last_crossing`: the time its operand last crossed zero (4.5).
+    LastCrossing,
+    /// `limexp`: the exponential, limited so that it stays finite at a
+    /// large argument (4.5.13).
+    Limexp,
+}
+
+impl AnalogOperator {
+    fn from_keyword(keyword: Keyword) -> Option<Self> {
+        use Keyword::*;
+        Some(match keyword {
+            Ddt => Self::Ddt,
+            Ddx => Self::Ddx,
+            Idt => Self::Idt,
+            AbsDelay => Self::AbsDelay,
+            Transition => Self::Transition,
+            Slew => Self::Slew,
+            LastCrossing => Self::LastCrossing,
+            Limexp => Self::Limexp,
+            _ => return None,
+        })
+    }
+
+    /// The keyword the operator is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ddt => "ddt",
+            Self::Ddx => "ddx",
+            Self::Idt => "idt",
+            Self::AbsDelay => "absdelay",
+            Self::Transition => "transition",
+            Self::Slew => "slew",
+            Self::LastCrossing => "last_crossing",
+            Self::Limexp => "limexp",
+        }
+    }
+
+    fn arity(self) -> (usize, Option<usize>) {
+        match self {
+            Self::Ddt | Self::Limexp => (1, Some(1)),
+            Self::Ddx | Self::LastCrossing => (2, Some(2)),
+            Self::Idt => (1, Some(3)),
+            Self::AbsDelay => (2, Some(3)),
+            Self::Transition => (2, Some(5)),
+            Self::Slew => (1, Some(3)),
+        }
+    }
+}
+
+/// What type an argument of an intrinsic function takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Argument {
+    /// A real, an integer converted.
+    Real,
+    /// An integer alone.
+    Integer,
+    /// An access function applied to a branch.
+    Probe,
+}
+
+impl Function {
+    /// What the argument at `index` takes.
+    fn argument(self, index: usize) -> Argument {
+        match self {
+            Self::Operator(AnalogOperator::Ddx) if index == 1 => Argument::Probe,
+            Self::Operator(AnalogOperator::LastCrossing) if index == 1 => Argument::Integer,
+            _ => Argument::Real,
+        }
+    }
+}
+
+/// Settings of a semantic pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The greatest number of diagnostics one pass records.
+    pub max_diagnostics: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_diagnostics: 100,
+        }
+    }
+}
+
+/// What one semantic pass found.
+#[derive(Debug)]
+pub struct Analyzed {
+    natures: Vec<Nature>,
+    disciplines: Vec<Discipline>,
+    modules: Vec<Module>,
+    diags: Diagnostics,
+}
+
+impl Analyzed {
+    /// The natures, in the order they are written, as far as the stage
+    /// could resolve them.
+    pub fn natures(&self) -> &[Nature] {
+        &self.natures
+    }
+
+    /// The disciplines, in the order they are written.
+    pub fn disciplines(&self) -> &[Discipline] {
+        &self.disciplines
+    }
+
+    /// The modules, in the order they are written, each as complete as the
+    /// stage could lower it.
+    pub fn modules(&self) -> &[Module] {
+        &self.modules
+    }
+
+    /// The nature `name` declares.
+    pub fn nature(&self, name: &str) -> Option<NatureId> {
+        self.natures
+            .iter()
+            .position(|nature| nature.name.name == name)
+            .map(NatureId)
+    }
+
+    /// The discipline `name` declares.
+    pub fn discipline(&self, name: &str) -> Option<DisciplineId> {
+        self.disciplines
+            .iter()
+            .position(|discipline| discipline.name.name == name)
+            .map(DisciplineId)
+    }
+
+    /// What went wrong, in the order it was found.
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diags
+    }
+
+    /// Whether anything went wrong, counted whether or not it was recorded.
+    pub fn has_errors(&self) -> bool {
+        self.diags.has_errors()
+    }
+
+    /// The diagnostics as text: one line each with the file, line and
+    /// column it was found at and the line of every `include` that led
+    /// there, and a last line counting those not recorded.
+    pub fn render(&self, source: &Preprocessed) -> String {
+        self.diags.render(source.source_map())
+    }
+}
+
+impl Index<NatureId> for Analyzed {
+    type Output = Nature;
+
+    fn index(&self, id: NatureId) -> &Nature {
+        &self.natures[id.0]
+    }
+}
+
+impl Index<DisciplineId> for Analyzed {
+    type Output = Discipline;
+
+    fn index(&self, id: DisciplineId) -> &Discipline {
+        &self.disciplines[id.0]
+    }
+}
+
+impl Module {
+    /// The module with no name and nothing in it, which stands in for the
+    /// module a pass is not working on.
+    fn vacant() -> Self {
+        Self {
+            name: Ident {
+                name: String::new(),
+                span: Span::new(BytePos(0), BytePos(0)),
+            },
+            span: Span::new(BytePos(0), BytePos(0)),
+            nodes: Vec::new(),
+            branches: Vec::new(),
+            params: Vec::new(),
+            vars: Vec::new(),
+            analog: Vec::new(),
+        }
+    }
+
+    /// The terminal `name` declares.
+    pub fn node(&self, name: &str) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .position(|node| node.name.name == name)
+            .map(NodeId)
+    }
+
+    /// The named branch `name` declares.
+    pub fn branch(&self, name: &str) -> Option<BranchId> {
+        self.branches
+            .iter()
+            .position(|branch| branch.name.as_ref().is_some_and(|n| n.name == name))
+            .map(BranchId)
+    }
+
+    /// The parameter `name` declares, the first of that name in the module.
+    pub fn param(&self, name: &str) -> Option<ParamId> {
+        self.params
+            .iter()
+            .position(|param| param.name.name == name)
+            .map(ParamId)
+    }
+
+    /// The variable `name` declares, the first of that name in the module.
+    pub fn var(&self, name: &str) -> Option<VarId> {
+        self.vars
+            .iter()
+            .position(|var| var.name.name == name)
+            .map(VarId)
+    }
+
+    /// The analog block of the module, the first that is not `analog
+    /// initial`.
+    pub fn analog(&self) -> Option<&Analog> {
+        self.analog.iter().find(|block| !block.initial)
+    }
+
+    /// The `analog initial` block of the module.
+    pub fn analog_initial(&self) -> Option<&Analog> {
+        self.analog.iter().find(|block| block.initial)
+    }
+}
+
+impl Index<NodeId> for Module {
+    type Output = Node;
+
+    fn index(&self, id: NodeId) -> &Node {
+        &self.nodes[id.0]
+    }
+}
+
+impl Index<BranchId> for Module {
+    type Output = Branch;
+
+    fn index(&self, id: BranchId) -> &Branch {
+        &self.branches[id.0]
+    }
+}
+
+impl Index<ParamId> for Module {
+    type Output = Param;
+
+    fn index(&self, id: ParamId) -> &Param {
+        &self.params[id.0]
+    }
+}
+
+impl Index<VarId> for Module {
+    type Output = Var;
+
+    fn index(&self, id: VarId) -> &Var {
+        &self.vars[id.0]
+    }
+}
+
+/// Resolves and types the declarations of a parse, and lowers its modules
+/// to the HIR. `items` are what [`syntax::parse`] read; the parse's own
+/// diagnostics are not repeated, except for a construct the parser reported
+/// as unsupported, which this stage reports again where it stands.
+///
+/// [`syntax::parse`]: crate::syntax::parse
+pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
+    let mut analyzer = Analyzer {
+        diags: Diagnostics::with_limit(options.max_diagnostics),
+        natures: Vec::new(),
+        nature_parents: Vec::new(),
+        nature_states: Vec::new(),
+        disciplines: Vec::new(),
+        domain_declarations: Vec::new(),
+        access: Vec::new(),
+        modules: Vec::new(),
+        module: Module::vacant(),
+        bindings: vec![HashMap::new()],
+        analog_blocks: 0,
+        initial_blocks: 0,
+        in_initial: false,
+        without_discipline: Vec::new(),
+    };
+    for item in items {
+        match item {
+            ast::Item::Nature(decl) => analyzer.declare_nature(decl),
+            ast::Item::Discipline(decl) => analyzer.declare_discipline(decl),
+            ast::Item::Module(_) => {}
+        }
+    }
+    for index in 0..analyzer.disciplines.len() {
+        analyzer.resolve_discipline(DisciplineId(index));
+    }
+    for index in 0..analyzer.natures.len() {
+        analyzer.resolve_nature(NatureId(index));
+    }
+    analyzer.collect_access_functions();
+    for item in items {
+        if let ast::Item::Module(decl) = item {
+            analyzer.module(decl);
+        }
+    }
+    let Analyzer {
+        natures,
+        disciplines,
+        modules,
+        diags,
+        ..
+    } = analyzer;
+    Analyzed {
+        natures,
+        disciplines,
+        modules,
+        diags,
+    }
+}
+
+/// Whether the parent and the attributes of a nature are resolved yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Not yet visited.
+    Pending,
+    /// On the chain of parents being followed.
+    Active,
+    /// Resolved.
+    Done,
+}
+
+/// What a name declares in a scope: the module's, or a block's.
+#[derive(Clone, Copy)]
+enum Binding {
+    Node(NodeId),
+    Branch(BranchId),
+    Var(VarId),
+    Param(ParamId),
+}
+
+/// One thing to report about a parameter, found once the parameter is in
+/// the HIR.
+struct Finding {
+    kind: Kind,
+    span: Span,
+    message: String,
+}
+
+impl Expr {
+    fn invalid(span: Span) -> Self {
+        Self {
+            kind: ExprKind::Invalid,
+            ty: Type::Real,
+            span,
+        }
+    }
+}
+
+struct Analyzer {
+    diags: Diagnostics,
+    natures: Vec<Nature>,
+    nature_parents: Vec<Option<ast::NatureParent>>,
+    nature_states: Vec<State>,
+    disciplines: Vec<Discipline>,
+    domain_declarations: Vec<usize>,
+    /// For each access function name, the natures it belongs to.
+    access: Vec<(String, Vec<NatureId>)>,
+    modules: Vec<Module>,
+    module: Module,
+    /// The scopes inside one another, the module's first.
+    bindings: Vec<HashMap<String, Binding>>,
+    analog_blocks: usize,
+    initial_blocks: usize,
+    in_initial: bool,
+    /// The terminals already reported to have no discipline, so that the
+    /// end of the module does not report a port twice.
+    without_discipline: Vec<NodeId>,
+}
+
+impl Analyzer {
+    fn error(&mut self, kind: Kind, span: Span, message: impl Into<String>) {
+        self.diags
+            .push(Diagnostic::error(kind, Some(span), message.into()));
+    }
+
+    fn nature_id(&self, name: &str) -> Option<NatureId> {
+        self.natures
+            .iter()
+            .position(|nature| nature.name.name == name)
+            .map(NatureId)
+    }
+
+    fn discipline_id(&self, name: &str) -> Option<DisciplineId> {
+        self.disciplines
+            .iter()
+            .position(|discipline| discipline.name.name == name)
+            .map(DisciplineId)
+    }
+
+    /// The discipline `name` declares, reported where it is not declared.
+    fn known_discipline(&mut self, name: &Ident) -> Option<DisciplineId> {
+        let discipline = self.discipline_id(&name.name);
+        if discipline.is_none() {
+            self.error(
+                Kind::Undeclared,
+                name.span,
+                format!("the discipline `{}` is not declared", name.name),
+            );
+        }
+        discipline
+    }
+
+    fn declare_nature(&mut self, decl: &ast::NatureDecl) {
+        if decl.name.name.is_empty() {
+            return;
+        }
+        if self.nature_id(&decl.name.name).is_some() {
+            self.error(
+                Kind::Redeclared,
+                decl.name.span,
+                format!("the nature `{}` is declared a second time", decl.name.name),
+            );
+            return;
+        }
+        self.natures.push(Nature {
+            name: decl.name.clone(),
+            span: decl.span,
+            parent: None,
+            access: None,
+            ddt_nature: None,
+            idt_nature: None,
+            attributes: decl.attributes.clone(),
+        });
+        self.nature_parents.push(decl.parent.clone());
+        self.nature_states.push(State::Pending);
+    }
+
+    fn declare_discipline(&mut self, decl: &ast::DisciplineDecl) {
+        if decl.name.name.is_empty() {
+            return;
+        }
+        if self.discipline_id(&decl.name.name).is_some() {
+            self.error(
+                Kind::Redeclared,
+                decl.name.span,
+                format!(
+                    "the discipline `{}` is declared a second time",
+                    decl.name.name
+                ),
+            );
+            return;
+        }
+        self.disciplines.push(Discipline {
+            name: decl.name.clone(),
+            span: decl.span,
+            potential: None,
+            flow: None,
+            domain: Domain::Continuous,
+            items: decl.items.clone(),
+        });
+        self.domain_declarations.push(0);
+    }
+
+    /// Binds the natures a discipline names to its sides (Accellera
+    /// Verilog-AMS LRM, 3.6.2.1) and reads its domain (3.6.2.2).
+    fn resolve_discipline(&mut self, id: DisciplineId) {
+        let name = self.disciplines[id.0].name.name.clone();
+        let count = self.disciplines[id.0].items.len();
+        for index in 0..count {
+            match &self.disciplines[id.0].items[index] {
+                ast::DisciplineItem::Binding { side, nature, span } => {
+                    let (side, nature, span) = (*side, nature.clone(), *span);
+                    let Some(bound) = self.nature_id(&nature.name) else {
+                        self.error(
+                            Kind::Undeclared,
+                            nature.span,
+                            format!("the nature `{}` is not declared", nature.name),
+                        );
+                        continue;
+                    };
+                    let slot = match side {
+                        Side::Potential => &mut self.disciplines[id.0].potential,
+                        Side::Flow => &mut self.disciplines[id.0].flow,
+                    };
+                    if slot.replace(bound).is_some() {
+                        self.error(
+                            Kind::Redeclared,
+                            span,
+                            format!(
+                                "the discipline `{}` binds a second nature to its {}",
+                                name,
+                                side_word(side)
+                            ),
+                        );
+                    }
+                }
+                ast::DisciplineItem::Domain { value, span } => {
+                    let (value, span) = (*value, *span);
+                    self.disciplines[id.0].domain = value;
+                    self.domain_declarations[id.0] += 1;
+                    if self.domain_declarations[id.0] > 1 {
+                        self.error(
+                            Kind::Redeclared,
+                            span,
+                            format!("the discipline `{name}` declares its domain a second time"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The nature the parent of `id` names, when it is declared; nothing
+    /// is reported.
+    fn parent_target(&self, id: NatureId) -> Option<NatureId> {
+        match self.nature_parents[id.0].as_ref()? {
+            ast::NatureParent::Nature(name) => self.nature_id(&name.name),
+            ast::NatureParent::Discipline { name, side } => {
+                let discipline = self.discipline_id(&name.name)?;
+                let discipline = &self.disciplines[discipline.0];
+                match side {
+                    Side::Potential => discipline.potential,
+                    Side::Flow => discipline.flow,
+                }
+            }
+        }
+    }
+
+    /// The nature the parent of `id` names, reported where it is not, and
+    /// the parent as the HIR keeps it.
+    fn checked_parent(&mut self, id: NatureId) -> (Option<NatureParent>, Option<NatureId>) {
+        let Some(target) = self.parent_target(id) else {
+            match self.nature_parents[id.0].clone() {
+                None => {}
+                Some(ast::NatureParent::Nature(name)) => self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("the nature `{}` is not declared", name.name),
+                ),
+                Some(ast::NatureParent::Discipline { name, side }) => {
+                    if self.discipline_id(&name.name).is_none() {
+                        self.error(
+                            Kind::Undeclared,
+                            name.span,
+                            format!("the discipline `{}` is not declared", name.name),
+                        );
+                    } else {
+                        self.error(
+                            Kind::Undeclared,
+                            name.span,
+                            format!(
+                                "the discipline `{}` binds no nature to its {}",
+                                name.name,
+                                side_word(side)
+                            ),
+                        );
+                    }
+                }
+            }
+            return (None, None);
+        };
+        let parent = match self.nature_parents[id.0]
+            .as_ref()
+            .expect("a declared parent")
+        {
+            ast::NatureParent::Nature(_) => NatureParent::Nature(target),
+            ast::NatureParent::Discipline { name, side } => NatureParent::Discipline {
+                discipline: self
+                    .discipline_id(&name.name)
+                    .expect("the discipline of a resolved parent"),
+                side: *side,
+            },
+        };
+        (Some(parent), Some(target))
+    }
+
+    /// Follows the chain of parents of `id` from its root down, then gives
+    /// each nature on it the attributes it declares and the ones it takes
+    /// from its parent (Accellera Verilog-AMS LRM, 3.6.1.1, 3.6.1.2). A
+    /// chain that closes into itself is reported and broken.
+    fn resolve_nature(&mut self, id: NatureId) {
+        if self.nature_states[id.0] == State::Done {
+            return;
+        }
+        let mut path = Vec::new();
+        let mut next = Some(id);
+        let mut broken = None;
+        while let Some(at) = next {
+            match self.nature_states[at.0] {
+                State::Done => break,
+                State::Active => {
+                    let name = self.natures[at.0].name.clone();
+                    self.error(
+                        Kind::InvalidContext,
+                        name.span,
+                        format!("the nature `{}` is derived from itself", name.name),
+                    );
+                    broken = Some(at);
+                    break;
+                }
+                State::Pending => {
+                    self.nature_states[at.0] = State::Active;
+                    path.push(at);
+                    next = self.parent_target(at);
+                }
+            }
+        }
+        for at in path.iter().rev() {
+            self.resolve_nature_attributes(*at, broken == Some(*at));
+            self.nature_states[at.0] = State::Done;
+        }
+    }
+
+    fn resolve_nature_attributes(&mut self, id: NatureId, broken: bool) {
+        let name = self.natures[id.0].name.name.clone();
+        let (mut parent, target) = self.checked_parent(id);
+        let inherited = target.map_or_else(Default::default, |target| {
+            let parent = &self.natures[target.0];
+            (parent.access.clone(), parent.ddt_nature, parent.idt_nature)
+        });
+        if broken {
+            parent = None;
+        }
+        self.natures[id.0].parent = parent;
+        let (mut access, mut ddt_nature, mut idt_nature) = inherited;
+
+        let count = self.natures[id.0].attributes.len();
+        for index in 0..count {
+            let (attribute, value) = {
+                let attribute = &self.natures[id.0].attributes[index];
+                (attribute.name.name.clone(), attribute.value.clone())
+            };
+            if value.is_missing() {
+                continue;
+            }
+            match attribute.as_str() {
+                "access" => match &value.kind {
+                    ast::ExprKind::Ident(function) => access = Some(function.clone()),
+                    _ => self.error(
+                        Kind::TypeMismatch,
+                        value.span,
+                        format!(
+                            "the access attribute of the nature `{name}` shall name a function, as in `access = V;`"
+                        ),
+                    ),
+                },
+                "ddt_nature" | "idt_nature" => {
+                    let nature = match &value.kind {
+                        ast::ExprKind::Ident(nature) => match self.nature_id(&nature.name) {
+                            Some(found) => Some(found),
+                            None => {
+                                self.error(
+                                    Kind::Undeclared,
+                                    nature.span,
+                                    format!("the nature `{}` is not declared", nature.name),
+                                );
+                                None
+                            }
+                        },
+                        _ => {
+                            self.error(
+                                Kind::TypeMismatch,
+                                value.span,
+                                format!(
+                                    "the {attribute} attribute of the nature `{name}` shall name a nature"
+                                ),
+                            );
+                            None
+                        }
+                    };
+                    if attribute == "ddt_nature" {
+                        ddt_nature = nature;
+                    } else {
+                        idt_nature = nature;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.natures[id.0].access = access;
+        self.natures[id.0].ddt_nature = ddt_nature;
+        self.natures[id.0].idt_nature = idt_nature;
+    }
+
+    fn collect_access_functions(&mut self) {
+        let accesses: Vec<(String, NatureId)> = self
+            .natures
+            .iter()
+            .enumerate()
+            .filter_map(|(index, nature)| {
+                nature
+                    .access
+                    .as_ref()
+                    .map(|access| (access.name.clone(), NatureId(index)))
+            })
+            .collect();
+        for (name, id) in accesses {
+            match self.access.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, natures)) => natures.push(id),
+                None => self.access.push((name, vec![id])),
+            }
+        }
+    }
+
+    /// The natures whose access function is `name`.
+    fn access_function(&self, name: &str) -> &[NatureId] {
+        self.access
+            .iter()
+            .find(|(known, _)| known == name)
+            .map_or(&[], |(_, natures)| natures.as_slice())
+    }
+
+    fn lookup(&self, name: &str) -> Option<Binding> {
+        self.bindings
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn taken(&self, name: &str) -> bool {
+        self.bindings.last().expect("a scope").contains_key(name)
+    }
+
+    /// Reports a name the scope it is declared in already holds.
+    fn redeclared(&mut self, name: &Ident) {
+        self.error(
+            Kind::Redeclared,
+            name.span,
+            format!(
+                "`{}` is declared a second time in the same scope",
+                name.name
+            ),
+        );
+    }
+
+    /// Binds `name` in the innermost scope; `false`, after reporting it,
+    /// when the scope already holds the name.
+    fn declare(&mut self, name: &Ident, binding: Binding) -> bool {
+        if self.taken(&name.name) {
+            self.redeclared(name);
+            return false;
+        }
+        self.bindings
+            .last_mut()
+            .expect("a scope")
+            .insert(name.name.clone(), binding);
+        true
+    }
+
+    fn module(&mut self, decl: &ast::ModuleDecl) {
+        self.module = Module {
+            name: decl.name.clone(),
+            span: decl.span,
+            nodes: Vec::new(),
+            branches: Vec::new(),
+            params: Vec::new(),
+            vars: Vec::new(),
+            analog: Vec::new(),
+        };
+        self.bindings = vec![HashMap::new()];
+        self.analog_blocks = 0;
+        self.initial_blocks = 0;
+        self.in_initial = false;
+        self.without_discipline.clear();
+        for port in &decl.ports {
+            let named = port.discipline.is_some();
+            let discipline = port
+                .discipline
+                .as_ref()
+                .and_then(|name| self.known_discipline(name));
+            self.declare_node(
+                &port.name,
+                port.span,
+                discipline,
+                NodeKind::Port {
+                    direction: port.direction,
+                },
+            );
+            // A discipline the header names and the unit lacks is reported
+            // there: the end of the module need not report the port again.
+            if named && discipline.is_none() {
+                if let Some(Binding::Node(id)) = self.lookup(&port.name.name) {
+                    self.without_discipline.push(id);
+                }
+            }
+        }
+        for declaration in &decl.parameters {
+            self.parameters(declaration);
+        }
+        for item in &decl.items {
+            match item {
+                ast::ModuleItem::Port(declaration) => self.port_decl(declaration),
+                ast::ModuleItem::Node(declaration) => self.node_decl(declaration),
+                ast::ModuleItem::Ground(declaration) => self.ground(declaration),
+                ast::ModuleItem::Parameter(declaration) => self.parameters(declaration),
+                ast::ModuleItem::Variable(declaration) => self.variables(declaration),
+                ast::ModuleItem::Branch(declaration) => self.branch_decl(declaration),
+                ast::ModuleItem::Analog(block) => self.analog(block),
+                ast::ModuleItem::Unsupported { .. } => {}
+            }
+        }
+        self.finish_module();
+        self.modules
+            .push(mem::replace(&mut self.module, Module::vacant()));
+    }
+
+    /// Declares a terminal, or gives a port the discipline declared for it
+    /// a second time, in the body (Accellera Verilog-AMS LRM, 6.5.2.1).
+    fn declare_node(
+        &mut self,
+        name: &Ident,
+        span: Span,
+        discipline: Option<DisciplineId>,
+        kind: NodeKind,
+    ) {
+        if name.name.is_empty() {
+            return;
+        }
+        match self.lookup(&name.name) {
+            Some(Binding::Node(id)) => {
+                let node = &self.module.nodes[id.0];
+                let port = matches!(node.kind, NodeKind::Port { .. });
+                let nets = matches!(kind, NodeKind::Internal | NodeKind::Ground);
+                if !port || !nets {
+                    self.error(
+                        Kind::Redeclared,
+                        name.span,
+                        format!("`{}` is declared a second time", name.name),
+                    );
+                    return;
+                }
+                self.merge_discipline(id, name, discipline);
+            }
+            Some(_) => self.error(
+                Kind::Redeclared,
+                name.span,
+                format!("`{}` is declared a second time", name.name),
+            ),
+            None => {
+                self.module.nodes.push(Node {
+                    name: name.clone(),
+                    span,
+                    kind,
+                    discipline,
+                });
+                let id = Binding::Node(NodeId(self.module.nodes.len() - 1));
+                self.bindings[0].insert(name.name.clone(), id);
+            }
+        }
+    }
+
+    fn merge_discipline(&mut self, id: NodeId, name: &Ident, discipline: Option<DisciplineId>) {
+        let Some(discipline) = discipline else {
+            return;
+        };
+        let had = self.module.nodes[id.0].discipline;
+        if had == Some(discipline) {
+            return;
+        }
+        if let Some(had) = had {
+            let before = self.disciplines[had.0].name.name.clone();
+            let now = self.disciplines[discipline.0].name.name.clone();
+            self.error(
+                Kind::Redeclared,
+                name.span,
+                format!(
+                    "`{}` is declared with the discipline `{now}` after `{before}`",
+                    name.name
+                ),
+            );
+            return;
+        }
+        self.module.nodes[id.0].discipline = Some(discipline);
+    }
+
+    fn node_decl(&mut self, decl: &ast::NodeDecl) {
+        let discipline = self.known_discipline(&decl.discipline);
+        for declarator in &decl.nodes {
+            self.declare_node(
+                &declarator.name,
+                declarator.span,
+                discipline,
+                NodeKind::Internal,
+            );
+            if let Some(initial) = &declarator.initial {
+                self.error(
+                    Kind::Unsupported,
+                    initial.span,
+                    "the semantic stage does not lower an initial value in the declaration of a net yet",
+                );
+            }
+        }
+    }
+
+    fn ground(&mut self, decl: &ast::GroundDecl) {
+        let discipline = decl
+            .discipline
+            .as_ref()
+            .and_then(|name| self.known_discipline(name));
+        for name in &decl.nodes {
+            self.declare_node(name, name.span, discipline, NodeKind::Ground);
+        }
+    }
+
+    fn port_decl(&mut self, decl: &ast::PortDecl) {
+        let discipline = decl
+            .discipline
+            .as_ref()
+            .and_then(|name| self.known_discipline(name));
+        for name in &decl.ports {
+            if name.name.is_empty() {
+                continue;
+            }
+            match self.lookup(&name.name) {
+                Some(Binding::Node(id))
+                    if matches!(self.module.nodes[id.0].kind, NodeKind::Port { .. }) =>
+                {
+                    let had = match self.module.nodes[id.0].kind {
+                        NodeKind::Port { direction } => direction,
+                        _ => None,
+                    };
+                    match had {
+                        Some(had) if had != decl.direction => self.error(
+                            Kind::Redeclared,
+                            name.span,
+                            format!(
+                                "`{}` is declared with the direction `{}` after `{}`",
+                                name.name,
+                                decl.direction.as_str(),
+                                had.as_str()
+                            ),
+                        ),
+                        _ => {
+                            if let NodeKind::Port { direction } = &mut self.module.nodes[id.0].kind
+                            {
+                                *direction = Some(decl.direction);
+                            }
+                        }
+                    }
+                    self.merge_discipline(id, name, discipline);
+                }
+                Some(Binding::Node(_)) => self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!(
+                        "`{}` is a net of the module and not a port of its header",
+                        name.name
+                    ),
+                ),
+                _ => self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a port of the module header", name.name),
+                ),
+            }
+        }
+    }
+
+    fn variables(&mut self, decl: &ast::VarDecl) {
+        let depth = self.bindings.len() - 1;
+        for var in &decl.vars {
+            if var.name.name.is_empty() {
+                continue;
+            }
+            if self.taken(&var.name.name) {
+                self.redeclared(&var.name);
+                continue;
+            }
+            let id = VarId(self.module.vars.len());
+            self.module.vars.push(Var {
+                name: var.name.clone(),
+                span: var.span,
+                ty: decl.ty,
+                depth,
+            });
+            self.bindings
+                .last_mut()
+                .expect("a scope")
+                .insert(var.name.name.clone(), Binding::Var(id));
+            if let Some(initial) = &var.initial {
+                self.error(
+                    Kind::Unsupported,
+                    initial.span,
+                    "the semantic stage does not lower an initial value in the declaration of a variable yet",
+                );
+            }
+        }
+    }
+
+    /// Declares the parameters of one declaration, types their defaults and
+    /// checks them against their ranges (Accellera Verilog-AMS LRM, 3.4).
+    fn parameters(&mut self, decl: &ast::ParameterDecl) {
+        let depth = self.bindings.len() - 1;
+        for param in &decl.params {
+            if param.name.name.is_empty() {
+                continue;
+            }
+            if self.taken(&param.name.name) {
+                self.redeclared(&param.name);
+                continue;
+            }
+            let id = ParamId(self.module.params.len());
+            // The parameter is bound after its default is typed: a default
+            // cannot name the parameter it belongs to.
+            let default = convert(decl.ty, self.expr(&param.default));
+            let value = if default.is_invalid() {
+                None
+            } else {
+                evaluate(&self.module.params, &default)
+            };
+            if !default.is_invalid() && value.is_none() {
+                self.error(
+                    Kind::InvalidParameter,
+                    default.span,
+                    format!(
+                        "the default of the parameter `{}` is not a constant expression",
+                        param.name.name
+                    ),
+                );
+            }
+            let ranges = param
+                .ranges
+                .iter()
+                .map(|range| self.value_range(range))
+                .collect();
+            self.module.params.push(Param {
+                name: param.name.clone(),
+                span: param.span,
+                ty: decl.ty,
+                depth,
+                default,
+                value,
+                ranges,
+            });
+            self.bindings
+                .last_mut()
+                .expect("a scope")
+                .insert(param.name.name.clone(), Binding::Param(id));
+            for finding in range_findings(&self.module.params, id) {
+                self.error(finding.kind, finding.span, finding.message);
+            }
+        }
+    }
+
+    fn value_range(&mut self, range: &ast::ValueRange) -> ValueRange {
+        match range {
+            ast::ValueRange::From(range) => ValueRange::From(self.range(range)),
+            ast::ValueRange::Exclude(ast::Exclusion::Value(value)) => {
+                ValueRange::Exclude(Exclusion::Value(self.expr(value)))
+            }
+            ast::ValueRange::Exclude(ast::Exclusion::Range(range)) => {
+                ValueRange::Exclude(Exclusion::Range(self.range(range)))
+            }
+        }
+    }
+
+    fn range(&mut self, range: &ast::Range) -> Range {
+        Range {
+            lo: Bound {
+                value: self.expr(&range.lo.value),
+                inclusive: range.lo.inclusive,
+            },
+            hi: Bound {
+                value: self.expr(&range.hi.value),
+                inclusive: range.hi.inclusive,
+            },
+            span: range.span,
+        }
+    }
+
+    fn net(&mut self, name: &Ident) -> Option<NodeId> {
+        match self.lookup(&name.name) {
+            Some(Binding::Node(id)) => Some(id),
+            Some(_) => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a net", name.name),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a declared net or port", name.name),
+                );
+                None
+            }
+        }
+    }
+
+    fn port(&mut self, name: &Ident) -> Option<NodeId> {
+        match self.lookup(&name.name) {
+            Some(Binding::Node(id))
+                if matches!(self.module.nodes[id.0].kind, NodeKind::Port { .. }) =>
+            {
+                Some(id)
+            }
+            Some(Binding::Node(_)) => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is a net of the module and not a port", name.name),
+                );
+                None
+            }
+            Some(_) => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a port", name.name),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a declared port", name.name),
+                );
+                None
+            }
+        }
+    }
+
+    /// Declares the named branches of one declaration (Accellera
+    /// Verilog-AMS LRM, 3.12, 5.4.3). Each name is a branch of its own,
+    /// so that two names over the same terminals stay distinguishable.
+    fn branch_decl(&mut self, decl: &ast::BranchDecl) {
+        let Some((from, to, kind)) = self.branch_terminals(&decl.terminals) else {
+            return;
+        };
+        for name in &decl.names {
+            if name.name.is_empty() {
+                continue;
+            }
+            let id = BranchId(self.module.branches.len());
+            if !self.declare(name, Binding::Branch(id)) {
+                continue;
+            }
+            self.module.branches.push(Branch {
+                name: Some(name.clone()),
+                span: decl.span,
+                kind,
+                from,
+                to,
+            });
+        }
+    }
+
+    /// The terminals a branch declaration names (Accellera Verilog-AMS LRM,
+    /// 3.12): one net and the ground, two nets, or the branch through a
+    /// port.
+    fn branch_terminals(
+        &mut self,
+        terminals: &ast::BranchTerminals,
+    ) -> Option<(Terminal, Terminal, BranchKind)> {
+        match terminals {
+            ast::BranchTerminals::Nets { from, to } => {
+                let from = Terminal::Node(self.net(from)?);
+                let to = match to {
+                    Some(to) => Terminal::Node(self.net(to)?),
+                    None => Terminal::Ground,
+                };
+                Some((from, to, BranchKind::Named))
+            }
+            ast::BranchTerminals::Port(port) => Some((
+                Terminal::Node(self.port(port)?),
+                Terminal::Ground,
+                BranchKind::Port,
+            )),
+        }
+    }
+
+    fn analog(&mut self, block: &ast::AnalogBlock) {
+        let keyword = if block.initial {
+            self.initial_blocks += 1;
+            "analog initial"
+        } else {
+            self.analog_blocks += 1;
+            "analog"
+        };
+        if (block.initial && self.initial_blocks > 1) || (!block.initial && self.analog_blocks > 1)
+        {
+            self.error(
+                Kind::InvalidContext,
+                block.span,
+                format!("a module holds one `{keyword}` block at most, and this is a second one"),
+            );
+            return;
+        }
+        self.in_initial = block.initial;
+        let statement = self.statement(&block.statement);
+        self.in_initial = false;
+        self.module.analog.push(Analog {
+            initial: block.initial,
+            span: block.span,
+            statement,
+        });
+    }
+
+    fn finish_module(&mut self) {
+        let undisciplined: Vec<Ident> = self
+            .module
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(index, node)| {
+                matches!(node.kind, NodeKind::Port { .. })
+                    && node.discipline.is_none()
+                    && !self.without_discipline.contains(&NodeId(*index))
+            })
+            .map(|(_, node)| node.name.clone())
+            .collect();
+        for name in undisciplined {
+            self.error(
+                Kind::DisciplineMismatch,
+                name.span,
+                format!(
+                    "the port `{}` has no discipline, and no access function applies to it",
+                    name.name
+                ),
+            );
+        }
+    }
+
+    fn statement(&mut self, stmt: &ast::Stmt) -> Stmt {
+        let span = stmt.span;
+        let kind = match &stmt.kind {
+            ast::StmtKind::Null => StmtKind::Null,
+            ast::StmtKind::Block(block) => self.block(block),
+            ast::StmtKind::Assignment(assignment) => {
+                self.assignment(&assignment.target, &assignment.value)
+            }
+            ast::StmtKind::Contribution(contribution) => self.contribution(contribution, span),
+            ast::StmtKind::If(conditional) => self.conditional_statement(conditional),
+            ast::StmtKind::Case(case) => self.case_statement(case),
+            ast::StmtKind::Unsupported(what) => {
+                self.error(
+                    Kind::Unsupported,
+                    span,
+                    format!(
+                        "the semantic stage does not lower {} yet",
+                        unsupported_name(*what)
+                    ),
+                );
+                StmtKind::Invalid
+            }
+            ast::StmtKind::Invalid => StmtKind::Invalid,
+        };
+        Stmt { kind, span }
+    }
+
+    /// A sequential block (Accellera Verilog-AMS LRM, 5.3.1): a scope of
+    /// its own for the parameters and variables it declares (5.3.2).
+    fn block(&mut self, block: &ast::Block) -> StmtKind {
+        self.bindings.push(HashMap::new());
+        for declaration in &block.declarations {
+            match declaration {
+                ast::BlockItem::Parameter(decl) => self.parameters(decl),
+                ast::BlockItem::Variable(decl) => self.variables(decl),
+            }
+        }
+        let statements = block
+            .statements
+            .iter()
+            .map(|stmt| self.statement(stmt))
+            .collect();
+        self.bindings.pop();
+        StmtKind::Block(statements)
+    }
+
+    /// An assignment to a variable (Accellera Verilog-AMS LRM, 5.7).
+    fn assignment(&mut self, target: &Ident, value: &ast::Expr) -> StmtKind {
+        let variable = match self.lookup(&target.name) {
+            Some(Binding::Var(id)) => Some(id),
+            Some(Binding::Param(_)) => {
+                self.error(
+                    Kind::InvalidAssignment,
+                    target.span,
+                    format!(
+                        "`{}` is a parameter and cannot be assigned to: only a variable can",
+                        target.name
+                    ),
+                );
+                None
+            }
+            Some(Binding::Node(_)) => {
+                self.error(
+                    Kind::InvalidAssignment,
+                    target.span,
+                    format!(
+                        "`{}` is a net and cannot be assigned to: only a variable can",
+                        target.name
+                    ),
+                );
+                None
+            }
+            Some(Binding::Branch(_)) => {
+                self.error(
+                    Kind::InvalidAssignment,
+                    target.span,
+                    format!(
+                        "`{}` is a branch and cannot be assigned to: only a variable can",
+                        target.name
+                    ),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    Kind::Undeclared,
+                    target.span,
+                    format!("`{}` is not a declared variable", target.name),
+                );
+                None
+            }
+        };
+        let value = self.expr(value);
+        let Some(variable) = variable else {
+            return StmtKind::Invalid;
+        };
+        let ty = self.module.vars[variable.0].ty;
+        StmtKind::Assignment {
+            target: variable,
+            value: convert(ty, value),
+        }
+    }
+
+    /// A contribution to a branch (Accellera Verilog-AMS LRM, 5.6.1).
+    fn contribution(&mut self, contribution: &ast::Contribution, span: Span) -> StmtKind {
+        if self.in_initial {
+            self.error(
+                Kind::InvalidContext,
+                span,
+                "a contribution shall not stand in an `analog initial` block",
+            );
+            return StmtKind::Invalid;
+        }
+        let target = self.access(
+            &contribution.target.function,
+            &contribution.target.branch,
+            contribution.target.span,
+        );
+        let value = convert(Type::Real, self.expr(&contribution.value));
+        let Some(target) = target else {
+            return StmtKind::Invalid;
+        };
+        StmtKind::Contribution { target, value }
+    }
+
+    fn conditional_statement(&mut self, conditional: &ast::IfStmt) -> StmtKind {
+        let arms = conditional
+            .arms
+            .iter()
+            .map(|arm| IfArm {
+                condition: self.expr(&arm.condition),
+                statement: self.statement(&arm.statement),
+            })
+            .collect();
+        let otherwise = conditional
+            .otherwise
+            .as_ref()
+            .map(|stmt| Box::new(self.statement(stmt)));
+        StmtKind::If { arms, otherwise }
+    }
+
+    /// A case statement (Accellera Verilog-AMS LRM, 5.8.3). `casex` and
+    /// `casez` compare bits, so they take integers alone; a real value
+    /// compares with no integer expression, as rounding it would change
+    /// what it is compared with.
+    fn case_statement(&mut self, case: &ast::CaseStmt) -> StmtKind {
+        let selector = self.expr(&case.selector);
+        let bits = case.kind != CaseKind::Case;
+        if bits && selector.ty == Type::Real && !selector.is_invalid() {
+            self.error(
+                Kind::TypeMismatch,
+                selector.span,
+                format!(
+                    "the expression a `{}` compares with shall be an integer, found a real",
+                    case.kind.as_str()
+                ),
+            );
+        }
+        let items = case
+            .items
+            .iter()
+            .map(|item| match item {
+                ast::CaseItem::Labels { labels, statement } => CaseItem::Labels {
+                    labels: labels
+                        .iter()
+                        .map(|label| {
+                            let label = self.expr(label);
+                            if label.is_invalid() || selector.is_invalid() {
+                                return label;
+                            }
+                            if (bits || selector.ty == Type::Integer) && label.ty == Type::Real {
+                                self.error(
+                                    Kind::TypeMismatch,
+                                    label.span,
+                                    format!(
+                                        "a value a `{}` compares with shall be an integer, found a real",
+                                        case.kind.as_str()
+                                    ),
+                                );
+                                return Expr::invalid(label.span);
+                            }
+                            // An integer value compares with a real
+                            // expression as a real: that loses nothing.
+                            convert(selector.ty, label)
+                        })
+                        .collect(),
+                    statement: self.statement(statement),
+                },
+                ast::CaseItem::Default(statement) => CaseItem::Default(self.statement(statement)),
+            })
+            .collect();
+        StmtKind::Case {
+            kind: case.kind,
+            selector,
+            items,
+        }
+    }
+
+    fn expr(&mut self, expr: &ast::Expr) -> Expr {
+        let span = expr.span;
+        match &expr.kind {
+            ast::ExprKind::Number(number) => Expr {
+                kind: ExprKind::Const(*number),
+                ty: number_type(*number),
+                span,
+            },
+            ast::ExprKind::Inf => Expr {
+                kind: ExprKind::Const(Number::Real(f64::INFINITY)),
+                ty: Type::Real,
+                span,
+            },
+            ast::ExprKind::Str(_) => {
+                self.error(
+                    Kind::TypeMismatch,
+                    span,
+                    "a string is not an operand of an analog expression",
+                );
+                Expr::invalid(span)
+            }
+            ast::ExprKind::Ident(name) => self.identifier(name),
+            ast::ExprKind::Unary { op, operand } => self.unary(*op, operand, span),
+            ast::ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, span),
+            ast::ExprKind::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => self.conditional(condition, then, otherwise, span),
+            ast::ExprKind::Call { callee, args } => self.call(callee, args, span),
+            ast::ExprKind::PortAccess(access) => self.port_access(access),
+            ast::ExprKind::Missing => Expr::invalid(span),
+        }
+    }
+
+    /// A name on its own: a parameter or a variable (Accellera Verilog-AMS
+    /// LRM, 3.4, 3.2), or a system function written without its empty
+    /// argument list, as `$vt` (clause 9).
+    fn identifier(&mut self, name: &Ident) -> Expr {
+        let span = name.span;
+        if name.name.starts_with('$') {
+            return self.system_name(name);
+        }
+        match self.lookup(&name.name) {
+            Some(Binding::Param(id)) => Expr {
+                kind: ExprKind::Param(id),
+                ty: self.module.params[id.0].ty,
+                span,
+            },
+            Some(Binding::Var(id)) => Expr {
+                kind: ExprKind::Var(id),
+                ty: self.module.vars[id.0].ty,
+                span,
+            },
+            Some(Binding::Node(_)) => {
+                self.error(
+                    Kind::TypeMismatch,
+                    span,
+                    format!(
+                        "`{0}` is a net and not a value: access it through an access function, as in `V({0})`",
+                        name.name
+                    ),
+                );
+                Expr::invalid(span)
+            }
+            Some(Binding::Branch(_)) => {
+                self.error(
+                    Kind::TypeMismatch,
+                    span,
+                    format!(
+                        "`{0}` is a branch and not a value: access it through an access function, as in `V({0})`",
+                        name.name
+                    ),
+                );
+                Expr::invalid(span)
+            }
+            None => {
+                if self.access_function(&name.name).is_empty() {
+                    self.error(
+                        Kind::Undeclared,
+                        span,
+                        format!("`{}` is not a declared parameter or variable", name.name),
+                    );
+                } else {
+                    self.error(
+                        Kind::TypeMismatch,
+                        span,
+                        format!(
+                            "`{}` is an access function: apply it to a branch, as in `V(a, b)`",
+                            name.name
+                        ),
+                    );
+                }
+                Expr::invalid(span)
+            }
+        }
+    }
+
+    fn system_name(&mut self, name: &Ident) -> Expr {
+        if name.name == "$vt" {
+            return Expr {
+                kind: ExprKind::Call {
+                    function: Function::Vt,
+                    args: Vec::new(),
+                },
+                ty: Type::Real,
+                span: name.span,
+            };
+        }
+        let message = if name.name == "$param_given" {
+            "`$param_given` takes the name of a parameter in parentheses, as in `$param_given(r)`"
+                .to_owned()
+        } else {
+            format!(
+                "`{}` is not a system function the stage reads: `$vt` and `$param_given` are",
+                name.name
+            )
+        };
+        self.error(Kind::InvalidCall, name.span, message);
+        Expr::invalid(name.span)
+    }
+
+    fn unary(&mut self, op: UnaryOp, operand: &ast::Expr, span: Span) -> Expr {
+        let operand = self.expr(operand);
+        if operand.is_invalid() {
+            return Expr::invalid(span);
+        }
+        let ty = match op {
+            UnaryOp::Plus | UnaryOp::Minus => operand.ty,
+            UnaryOp::LogicalNot => Type::Integer,
+            UnaryOp::BitNot
+            | UnaryOp::ReduceAnd
+            | UnaryOp::Nand
+            | UnaryOp::ReduceOr
+            | UnaryOp::Nor
+            | UnaryOp::ReduceXor
+            | UnaryOp::Xnor => {
+                if operand.ty == Type::Real {
+                    self.error(
+                        Kind::TypeMismatch,
+                        operand.span,
+                        format!(
+                            "the operand of the unary `{}` shall be an integer, found a real",
+                            unary_word(op)
+                        ),
+                    );
+                    return Expr::invalid(span);
+                }
+                Type::Integer
+            }
+        };
+        Expr {
+            kind: ExprKind::Unary {
+                op,
+                operand: Box::new(operand),
+            },
+            ty,
+            span,
+        }
+    }
+
+    fn binary(&mut self, op: BinaryOp, lhs: &ast::Expr, rhs: &ast::Expr, span: Span) -> Expr {
+        let lhs = self.expr(lhs);
+        let rhs = self.expr(rhs);
+        if lhs.is_invalid() || rhs.is_invalid() {
+            return Expr::invalid(span);
+        }
+        let (kind, ty) = match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
+                let ty = unify(lhs.ty, rhs.ty);
+                (
+                    ExprKind::Binary {
+                        op,
+                        lhs: Box::new(convert(ty, lhs)),
+                        rhs: Box::new(convert(ty, rhs)),
+                    },
+                    ty,
+                )
+            }
+            BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Eq
+            | BinaryOp::Ne => {
+                let operands = unify(lhs.ty, rhs.ty);
+                (
+                    ExprKind::Binary {
+                        op,
+                        lhs: Box::new(convert(operands, lhs)),
+                        rhs: Box::new(convert(operands, rhs)),
+                    },
+                    Type::Integer,
+                )
+            }
+            BinaryOp::LogAnd | BinaryOp::LogOr => (
+                ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                Type::Integer,
+            ),
+            BinaryOp::Rem
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::Ashl
+            | BinaryOp::Ashr
+            | BinaryOp::CaseEq
+            | BinaryOp::CaseNe
+            | BinaryOp::BitAnd
+            | BinaryOp::BitXor
+            | BinaryOp::BitXnor
+            | BinaryOp::BitOr => {
+                let real = if lhs.ty == Type::Real {
+                    Some(&lhs)
+                } else if rhs.ty == Type::Real {
+                    Some(&rhs)
+                } else {
+                    None
+                };
+                if let Some(real) = real {
+                    self.error(
+                        Kind::TypeMismatch,
+                        real.span,
+                        format!(
+                            "the operands of `{}` shall be integers, found a real",
+                            binary_word(op)
+                        ),
+                    );
+                    return Expr::invalid(span);
+                }
+                (
+                    ExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    Type::Integer,
+                )
+            }
+        };
+        Expr { kind, ty, span }
+    }
+
+    fn conditional(
+        &mut self,
+        condition: &ast::Expr,
+        then: &ast::Expr,
+        otherwise: &ast::Expr,
+        span: Span,
+    ) -> Expr {
+        let condition = self.expr(condition);
+        let then = self.expr(then);
+        let otherwise = self.expr(otherwise);
+        if condition.is_invalid() || then.is_invalid() || otherwise.is_invalid() {
+            return Expr::invalid(span);
+        }
+        let ty = unify(then.ty, otherwise.ty);
+        Expr {
+            kind: ExprKind::Conditional {
+                condition: Box::new(condition),
+                then: Box::new(convert(ty, then)),
+                otherwise: Box::new(convert(ty, otherwise)),
+            },
+            ty,
+            span,
+        }
+    }
+
+    fn call(&mut self, callee: &Ident, args: &[ast::Expr], span: Span) -> Expr {
+        if !self.access_function(&callee.name).is_empty() {
+            return self.access_call(callee, args, span);
+        }
+        let mut function = None;
+        let mut unread = None;
+        if let Some(keyword) = Keyword::lookup(&callee.name) {
+            if let Some(found) = MathFunction::from_keyword(keyword) {
+                function = Some(Function::Math(found));
+            } else if let Some(found) = AnalogOperator::from_keyword(keyword) {
+                function = Some(Function::Operator(found));
+            } else if unread_callee(keyword) {
+                unread = Some(keyword.as_str());
+            }
+        }
+        if function.is_none() && callee.name.starts_with('$') {
+            match callee.name.as_str() {
+                "$vt" => function = Some(Function::Vt),
+                "$param_given" => return self.param_given(args, span),
+                other => unread = Some(other),
+            }
+        }
+        if let Some(name) = unread {
+            self.error(
+                Kind::Unsupported,
+                span,
+                format!("the semantic stage does not lower a call of `{name}` yet"),
+            );
+            return Expr::invalid(span);
+        }
+        let Some(function) = function else {
+            let what = match self.lookup(&callee.name) {
+                Some(Binding::Param(_)) => "is a parameter",
+                Some(Binding::Var(_)) => "is a variable",
+                Some(Binding::Node(_)) => "is a net",
+                Some(Binding::Branch(_)) => "is a branch",
+                None => "is not a function of the language",
+            };
+            self.error(
+                Kind::InvalidCall,
+                callee.span,
+                format!(
+                    "`{}` {what}: the analog block calls an access function, a mathematical function, an analog operator or a system function",
+                    callee.name
+                ),
+            );
+            return Expr::invalid(span);
+        };
+        self.intrinsic(function, args, span)
+    }
+
+    /// Types the arguments of an intrinsic call and the call itself.
+    fn intrinsic(&mut self, function: Function, args: &[ast::Expr], span: Span) -> Expr {
+        let (least, most) = function.arity();
+        let name = function.as_str();
+        if args.len() < least || most.is_some_and(|most| args.len() > most) {
+            let expected = match most {
+                Some(most) if most == least => {
+                    format!("{least} argument{}", if least == 1 { "" } else { "s" })
+                }
+                Some(most) => format!("from {least} to {most} arguments"),
+                None => format!(
+                    "at least {least} argument{}",
+                    if least == 1 { "" } else { "s" }
+                ),
+            };
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!("`{name}` takes {expected}, found {}", args.len()),
+            );
+        }
+        let mut checked = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            let arg = self.expr(arg);
+            let arg = if arg.is_invalid() {
+                arg
+            } else {
+                match function.argument(index) {
+                    Argument::Real => convert(Type::Real, arg),
+                    Argument::Integer if arg.ty == Type::Real => {
+                        self.error(
+                            Kind::TypeMismatch,
+                            arg.span,
+                            format!(
+                                "argument {} of `{name}` shall be an integer, found a real",
+                                index + 1
+                            ),
+                        );
+                        Expr::invalid(arg.span)
+                    }
+                    Argument::Integer => arg,
+                    Argument::Probe if matches!(arg.kind, ExprKind::Probe(_)) => arg,
+                    Argument::Probe => {
+                        self.error(
+                            Kind::TypeMismatch,
+                            arg.span,
+                            format!(
+                                "argument {} of `{name}` shall be an access function applied to a branch, as in `V(a, b)`",
+                                index + 1
+                            ),
+                        );
+                        Expr::invalid(arg.span)
+                    }
+                }
+            };
+            checked.push(arg);
+        }
+        if checked.iter().any(Expr::is_invalid) {
+            return Expr::invalid(span);
+        }
+        Expr {
+            kind: ExprKind::Call {
+                function,
+                args: checked,
+            },
+            ty: Type::Real,
+            span,
+        }
+    }
+
+    /// `$param_given(p)`: whether `p` was given a value from outside the
+    /// module (Accellera Verilog-AMS LRM, clause 9).
+    fn param_given(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+        let [arg] = args else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$param_given` takes 1 argument, the name of a parameter, found {}",
+                    args.len()
+                ),
+            );
+            return Expr::invalid(span);
+        };
+        let ast::ExprKind::Ident(name) = &arg.kind else {
+            self.error(
+                Kind::TypeMismatch,
+                arg.span,
+                "`$param_given` takes the name of a parameter, as in `$param_given(r)`",
+            );
+            return Expr::invalid(span);
+        };
+        let param = match self.lookup(&name.name) {
+            Some(Binding::Param(id)) => Some(id),
+            Some(_) => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a parameter", name.name),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a declared parameter", name.name),
+                );
+                None
+            }
+        };
+        let Some(param) = param else {
+            return Expr::invalid(span);
+        };
+        Expr {
+            kind: ExprKind::Call {
+                function: Function::ParamGiven(param),
+                args: Vec::new(),
+            },
+            ty: Type::Integer,
+            span,
+        }
+    }
+
+    /// A call whose callee is an access function: the arguments name the
+    /// branch (Accellera Verilog-AMS LRM, A.8.2).
+    fn access_call(&mut self, callee: &Ident, args: &[ast::Expr], span: Span) -> Expr {
+        let mut names = Vec::with_capacity(args.len());
+        for arg in args {
+            match &arg.kind {
+                ast::ExprKind::Ident(name) => names.push(name.clone()),
+                _ => {
+                    self.error(
+                        Kind::TypeMismatch,
+                        arg.span,
+                        format!(
+                            "`{}` takes the name of a branch, or of one or two nets, as in `V(a, b)`",
+                            callee.name
+                        ),
+                    );
+                    return Expr::invalid(span);
+                }
+            }
+        }
+        let branch = match names.as_slice() {
+            [one] => ast::AccessBranch::One(one.clone()),
+            [from, to] => ast::AccessBranch::Nets {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            _ => {
+                self.error(
+                    Kind::InvalidCall,
+                    span,
+                    format!(
+                        "`{}` takes the name of a branch, or of one or two nets, found {} names",
+                        callee.name,
+                        names.len()
+                    ),
+                );
+                return Expr::invalid(span);
+            }
+        };
+        self.access(callee, &branch, span).map_or_else(
+            || Expr::invalid(span),
+            |probe| Expr {
+                kind: ExprKind::Probe(probe),
+                ty: Type::Real,
+                span,
+            },
+        )
+    }
+
+    fn port_access(&mut self, access: &ast::SignalAccess) -> Expr {
+        self.access(&access.function, &access.branch, access.span)
+            .map_or_else(
+                || Expr::invalid(access.span),
+                |probe| Expr {
+                    kind: ExprKind::Probe(probe),
+                    ty: Type::Real,
+                    span: access.span,
+                },
+            )
+    }
+
+    /// Resolves an access function applied to a branch (Accellera
+    /// Verilog-AMS LRM, 5.4.1, 5.5.1): the branch, the nature accessed,
+    /// the side it is bound to, and which way round the branch is written.
+    fn access(
+        &mut self,
+        function: &Ident,
+        branch: &ast::AccessBranch,
+        span: Span,
+    ) -> Option<Probe> {
+        if self.in_initial {
+            self.error(
+                Kind::InvalidContext,
+                span,
+                "an access function shall not be used in an `analog initial` block",
+            );
+            return None;
+        }
+        let natures: Vec<NatureId> = self.access_function(&function.name).to_vec();
+        if natures.is_empty() {
+            self.error(
+                Kind::Undeclared,
+                function.span,
+                format!(
+                    "`{}` is not the access function of a declared nature",
+                    function.name
+                ),
+            );
+            return None;
+        }
+        let (id, from, to) = self.branch_reference(branch, span)?;
+        let discipline = self.branch_discipline(from, to, span)?;
+        let bound = self.bound_side(discipline, &natures);
+        let Some((nature, side)) = bound else {
+            let accessed: Vec<&str> = natures
+                .iter()
+                .map(|id| self.natures[id.0].name.name.as_str())
+                .collect();
+            self.error(
+                Kind::DisciplineMismatch,
+                span,
+                format!(
+                    "`{}` is the access function of {}, which the discipline `{}` of the branch binds to neither its potential nor its flow",
+                    function.name,
+                    join(&accessed),
+                    self.disciplines[discipline.0].name.name
+                ),
+            );
+            return None;
+        };
+        let branch = &self.module.branches[id.0];
+        let orientation = if (branch.from, branch.to) == (from, to) {
+            Orientation::Forward
+        } else {
+            Orientation::Reverse
+        };
+        Some(Probe {
+            branch: id,
+            nature,
+            side,
+            orientation,
+            span,
+        })
+    }
+
+    /// The branch an access names, and the terminals in the order the
+    /// access writes them (Accellera Verilog-AMS LRM, 5.4.1, 5.4.3).
+    fn branch_reference(
+        &mut self,
+        branch: &ast::AccessBranch,
+        span: Span,
+    ) -> Option<(BranchId, Terminal, Terminal)> {
+        match branch {
+            ast::AccessBranch::One(name) => match self.lookup(&name.name) {
+                Some(Binding::Branch(id)) => {
+                    let branch = &self.module.branches[id.0];
+                    Some((id, branch.from, branch.to))
+                }
+                Some(Binding::Node(id)) => {
+                    let (from, to) = (Terminal::Node(id), Terminal::Ground);
+                    let branch = self.unnamed_branch(from, to, BranchKind::Unnamed, span);
+                    Some((branch, from, to))
+                }
+                Some(_) => {
+                    self.error(
+                        Kind::Undeclared,
+                        name.span,
+                        format!("`{}` is not a branch or a net", name.name),
+                    );
+                    None
+                }
+                None => {
+                    self.error(
+                        Kind::Undeclared,
+                        name.span,
+                        format!("`{}` is neither a declared branch nor a net", name.name),
+                    );
+                    None
+                }
+            },
+            ast::AccessBranch::Nets { from, to } => {
+                let from = self.net(from)?;
+                let to = self.net(to)?;
+                let (from, to) = (Terminal::Node(from), Terminal::Node(to));
+                let branch = self.unnamed_branch(from, to, BranchKind::Unnamed, span);
+                Some((branch, from, to))
+            }
+            ast::AccessBranch::Port(name) => {
+                let port = self.port(name)?;
+                let (from, to) = (Terminal::Node(port), Terminal::Ground);
+                let branch = self.unnamed_branch(from, to, BranchKind::Port, span);
+                Some((branch, from, to))
+            }
+        }
+    }
+
+    /// The unnamed branch between two terminals, created where it is first
+    /// accessed; a port branch is found by its port alone.
+    fn unnamed_branch(
+        &mut self,
+        from: Terminal,
+        to: Terminal,
+        kind: BranchKind,
+        span: Span,
+    ) -> BranchId {
+        let found = self.module.branches.iter().position(|branch| {
+            branch.kind == kind
+                && match kind {
+                    BranchKind::Port => branch.from == from,
+                    _ => {
+                        (branch.from, branch.to) == (from, to)
+                            || (branch.from, branch.to) == (to, from)
+                    }
+                }
+        });
+        if let Some(found) = found {
+            return BranchId(found);
+        }
+        self.module.branches.push(Branch {
+            name: None,
+            span,
+            kind,
+            from,
+            to,
+        });
+        BranchId(self.module.branches.len() - 1)
+    }
+
+    /// The discipline of the branch from `from` to `to`: the discipline of
+    /// its terminals, which shall have one each and the same (Accellera
+    /// Verilog-AMS LRM, 5.4.1).
+    fn branch_discipline(
+        &mut self,
+        from: Terminal,
+        to: Terminal,
+        span: Span,
+    ) -> Option<DisciplineId> {
+        let Terminal::Node(from) = from else {
+            return None;
+        };
+        let first = self.node_discipline(from)?;
+        if let Terminal::Node(to) = to {
+            let second = self.node_discipline(to)?;
+            if second != first {
+                let from = self.module.nodes[from.0].name.name.clone();
+                let to = self.module.nodes[to.0].name.name.clone();
+                let (first, second) = (
+                    self.disciplines[first.0].name.name.clone(),
+                    self.disciplines[second.0].name.name.clone(),
+                );
+                self.error(
+                    Kind::DisciplineMismatch,
+                    span,
+                    format!(
+                        "no branch runs between `{from}` and `{to}`: they have the disciplines `{first}` and `{second}`"
+                    ),
+                );
+                return None;
+            }
+        }
+        Some(first)
+    }
+
+    fn node_discipline(&mut self, id: NodeId) -> Option<DisciplineId> {
+        let (name, span) = {
+            let node = &self.module.nodes[id.0];
+            (node.name.name.clone(), node.name.span)
+        };
+        let Some(discipline) = self.module.nodes[id.0].discipline else {
+            self.without_discipline.push(id);
+            self.error(
+                Kind::DisciplineMismatch,
+                span,
+                format!("`{name}` has no discipline, so no access function applies to it"),
+            );
+            return None;
+        };
+        Some(discipline)
+    }
+
+    /// Which of `natures` the discipline binds, and to which side.
+    fn bound_side(
+        &self,
+        discipline: DisciplineId,
+        natures: &[NatureId],
+    ) -> Option<(NatureId, Side)> {
+        let discipline = &self.disciplines[discipline.0];
+        natures.iter().copied().find_map(|nature| {
+            if discipline.potential == Some(nature) {
+                Some((nature, Side::Potential))
+            } else if discipline.flow == Some(nature) {
+                Some((nature, Side::Flow))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// Converts `expr` to `to` when its type differs: an integer becomes a
+/// real, a real is rounded to the nearest integer (Accellera Verilog-AMS
+/// LRM, 4.2, 5.7). An invalid expression is returned as it is.
+fn convert(to: Type, expr: Expr) -> Expr {
+    if expr.ty == to || expr.is_invalid() {
+        return expr;
+    }
+    let span = expr.span;
+    Expr {
+        kind: ExprKind::Convert {
+            to,
+            operand: Box::new(expr),
+        },
+        ty: to,
+        span,
+    }
+}
+
+/// The type two operands of one type are converted to: real when either is.
+fn unify(lhs: Type, rhs: Type) -> Type {
+    if lhs == Type::Real || rhs == Type::Real {
+        Type::Real
+    } else {
+        Type::Integer
+    }
+}
+
+fn number_type(number: Number) -> Type {
+    match number {
+        Number::Int(_) => Type::Integer,
+        Number::Real(_) => Type::Real,
+    }
+}
+
+fn as_real(number: Number) -> f64 {
+    match number {
+        Number::Int(value) => value as f64,
+        Number::Real(value) => value,
+    }
+}
+
+fn within(value: f64, lo: f64, lo_inclusive: bool, hi: f64, hi_inclusive: bool) -> bool {
+    (value > lo || (lo_inclusive && value == lo)) && (value < hi || (hi_inclusive && value == hi))
+}
+
+/// The value of a constant expression of the HIR: `None` when it depends on
+/// something that is not known as the module is lowered (Accellera
+/// Verilog-AMS LRM, 4.2).
+fn evaluate(params: &[Param], expr: &Expr) -> Option<Number> {
+    match &expr.kind {
+        ExprKind::Const(number) => Some(*number),
+        ExprKind::Param(id) => params.get(id.0).and_then(|param| param.value),
+        ExprKind::Convert { to, operand } => {
+            let value = evaluate(params, operand)?;
+            Some(match (value, to) {
+                (Number::Int(value), Type::Real) => Number::Real(value as f64),
+                (Number::Real(value), Type::Integer) => Number::Int(value.round() as i64),
+                (value, _) => value,
+            })
+        }
+        ExprKind::Unary { op, operand } => eval_unary(*op, evaluate(params, operand)?),
+        ExprKind::Binary { op, lhs, rhs } => {
+            eval_binary(*op, evaluate(params, lhs)?, evaluate(params, rhs)?)
+        }
+        ExprKind::Conditional {
+            condition,
+            then,
+            otherwise,
+        } => {
+            let condition = as_real(evaluate(params, condition)?) != 0.0;
+            let chosen = if condition { then } else { otherwise };
+            evaluate(params, chosen)
+        }
+        ExprKind::Call {
+            function: Function::Math(function),
+            args,
+        } => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(as_real(evaluate(params, arg)?));
+            }
+            Some(Number::Real(function.apply(&values)))
+        }
+        _ => None,
+    }
+}
+
+fn eval_unary(op: UnaryOp, value: Number) -> Option<Number> {
+    use UnaryOp::*;
+    Some(match (op, value) {
+        (Plus, value) => value,
+        (Minus, Number::Int(value)) => Number::Int(value.checked_neg()?),
+        (Minus, Number::Real(value)) => Number::Real(-value),
+        (LogicalNot, value) => Number::Int((as_real(value) == 0.0) as i64),
+        (BitNot, Number::Int(value)) => Number::Int(!value),
+        _ => return None,
+    })
+}
+
+fn eval_binary(op: BinaryOp, lhs: Number, rhs: Number) -> Option<Number> {
+    use BinaryOp::*;
+    if let (Number::Int(a), Number::Int(b)) = (lhs, rhs) {
+        let shift = || u32::try_from(b).ok();
+        return Some(Number::Int(match op {
+            Add => a.checked_add(b)?,
+            Sub => a.checked_sub(b)?,
+            Mul => a.checked_mul(b)?,
+            Div => a.checked_div(b)?,
+            Rem => a.checked_rem(b)?,
+            Pow => a.checked_pow(u32::try_from(b).ok()?)?,
+            Lt => (a < b) as i64,
+            Le => (a <= b) as i64,
+            Gt => (a > b) as i64,
+            Ge => (a >= b) as i64,
+            Eq | CaseEq => (a == b) as i64,
+            Ne | CaseNe => (a != b) as i64,
+            Shl | Ashl => a.checked_shl(shift()?)?,
+            Shr | Ashr => a.checked_shr(shift()?)?,
+            BitAnd => a & b,
+            BitOr => a | b,
+            BitXor => a ^ b,
+            BitXnor => !(a ^ b),
+            LogAnd => (a != 0 && b != 0) as i64,
+            LogOr => (a != 0 || b != 0) as i64,
+        }));
+    }
+    let (a, b) = (as_real(lhs), as_real(rhs));
+    let flag = |holds: bool| f64::from(u8::from(holds));
+    Some(Number::Real(match op {
+        Add => a + b,
+        Sub => a - b,
+        Mul => a * b,
+        Div => a / b,
+        Pow => a.powf(b),
+        Lt => flag(a < b),
+        Le => flag(a <= b),
+        Gt => flag(a > b),
+        Ge => flag(a >= b),
+        Eq => flag(a == b),
+        Ne => flag(a != b),
+        LogAnd => flag(a != 0.0 && b != 0.0),
+        LogOr => flag(a != 0.0 || b != 0.0),
+        _ => return None,
+    }))
+}
+
+fn range_findings(params: &[Param], id: ParamId) -> Vec<Finding> {
+    let param = &params[id.0];
+    let name = param.name.name.as_str();
+    let mut findings = Vec::new();
+    for range in &param.ranges {
+        let (bounds, written, violated) = match range {
+            ValueRange::From(range) => (range, "lies outside its range", false),
+            ValueRange::Exclude(Exclusion::Range(range)) => {
+                (range, "lies in a range it excludes", true)
+            }
+            ValueRange::Exclude(Exclusion::Value(excluded)) => {
+                if excluded.is_invalid() {
+                    continue;
+                }
+                let (span, excluded) = (excluded.span, evaluate(params, excluded));
+                let Some(excluded) = excluded else {
+                    findings.push(Finding {
+                        kind: Kind::InvalidParameter,
+                        span,
+                        message: format!(
+                            "the value `{name}` excludes is not a constant expression"
+                        ),
+                    });
+                    continue;
+                };
+                let Some(value) = param.value else {
+                    continue;
+                };
+                if as_real(value) == as_real(excluded) {
+                    findings.push(Finding {
+                        kind: Kind::OutOfRange,
+                        span,
+                        message: format!(
+                            "the default {} of `{name}` is a value it excludes",
+                            show_number(value)
+                        ),
+                    });
+                }
+                continue;
+            }
+        };
+        let Some((lo, hi)) = bounds_of(params, bounds, name, &mut findings) else {
+            continue;
+        };
+        let Some(value) = param.value else {
+            continue;
+        };
+        let inside = within(
+            as_real(value),
+            lo,
+            bounds.lo.inclusive,
+            hi,
+            bounds.hi.inclusive,
+        );
+        if inside == violated {
+            findings.push(Finding {
+                kind: Kind::OutOfRange,
+                span: bounds.span,
+                message: format!(
+                    "the default {} of `{name}` {written} {}",
+                    show_number(value),
+                    show_range(bounds, params)
+                ),
+            });
+        }
+    }
+    findings
+}
+
+/// The values of the two bounds of `range`, when both are constants and the
+/// lower one is not above the upper one (Accellera Verilog-AMS LRM, 3.4.2).
+fn bounds_of(
+    params: &[Param],
+    range: &Range,
+    name: &str,
+    findings: &mut Vec<Finding>,
+) -> Option<(f64, f64)> {
+    let lo = bound(params, &range.lo, name, "lower", findings);
+    let hi = bound(params, &range.hi, name, "upper", findings);
+    let (Some(lo), Some(hi)) = (lo, hi) else {
+        return None;
+    };
+    if lo > hi {
+        findings.push(Finding {
+            kind: Kind::InvalidParameter,
+            span: range.span,
+            message: format!("the lower bound of the range of `{name}` is above its upper bound"),
+        });
+        return None;
+    }
+    Some((lo, hi))
+}
+
+fn bound(
+    params: &[Param],
+    bound: &Bound,
+    name: &str,
+    which: &str,
+    findings: &mut Vec<Finding>,
+) -> Option<f64> {
+    if bound.value.is_invalid() {
+        return None;
+    }
+    match evaluate(params, &bound.value) {
+        Some(value) => Some(as_real(value)),
+        None => {
+            findings.push(Finding {
+                kind: Kind::InvalidParameter,
+                span: bound.value.span,
+                message: format!(
+                    "the {which} bound of the range of `{name}` is not a constant expression"
+                ),
+            });
+            None
+        }
+    }
+}
+
+fn show_number(number: Number) -> String {
+    match number {
+        Number::Int(value) => value.to_string(),
+        Number::Real(value) => value.to_string(),
+    }
+}
+
+/// A range as it is written, with its bounds evaluated: `[0:inf)`.
+fn show_range(range: &Range, params: &[Param]) -> String {
+    let show =
+        |bound: &Bound| evaluate(params, &bound.value).map_or_else(|| "_".to_owned(), show_number);
+    format!(
+        "{}{}:{}{}",
+        if range.lo.inclusive { "[" } else { "(" },
+        show(&range.lo),
+        show(&range.hi),
+        if range.hi.inclusive { "]" } else { ")" }
+    )
+}
+
+fn side_word(side: Side) -> &'static str {
+    match side {
+        Side::Potential => "potential",
+        Side::Flow => "flow",
+    }
+}
+
+fn binary_word(op: BinaryOp) -> &'static str {
+    use BinaryOp::*;
+    match op {
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Rem => "%",
+        Pow => "**",
+        Shl => "<<",
+        Shr => ">>",
+        Ashl => "<<<",
+        Ashr => ">>>",
+        Lt => "<",
+        Le => "<=",
+        Gt => ">",
+        Ge => ">=",
+        Eq => "==",
+        Ne => "!=",
+        CaseEq => "===",
+        CaseNe => "!==",
+        BitAnd => "&",
+        BitXor => "^",
+        BitXnor => "~^",
+        BitOr => "|",
+        LogAnd => "&&",
+        LogOr => "||",
+    }
+}
+
+fn unary_word(op: UnaryOp) -> &'static str {
+    use UnaryOp::*;
+    match op {
+        Plus => "+",
+        Minus => "-",
+        LogicalNot => "!",
+        BitNot => "~",
+        ReduceAnd => "&",
+        Nand => "~&",
+        ReduceOr => "|",
+        Nor => "~|",
+        ReduceXor => "^",
+        Xnor => "~^",
+    }
+}
+
+fn unsupported_name(what: ast::Unsupported) -> &'static str {
+    use ast::Unsupported::*;
+    match what {
+        Loop => "a loop",
+        EventControl => "an analog event control",
+        IndirectContribution => "an indirect contribution",
+        SystemTask => "a system task",
+        ArrayElement => "an access to an element of an array",
+        AnalogFunction => "an analog function declaration",
+    }
+}
+
+/// Whether the keyword names an analog operator the stage does not type:
+/// one that takes arrays of coefficients, a noise source, an analysis
+/// function, or the generic `potential` and `flow`.
+fn unread_callee(keyword: Keyword) -> bool {
+    use Keyword::*;
+    matches!(
+        keyword,
+        IdtMod
+            | LaplaceNd
+            | LaplaceNp
+            | LaplaceZd
+            | LaplaceZp
+            | ZiNd
+            | ZiNp
+            | ZiZd
+            | ZiZp
+            | Analysis
+            | AcStim
+            | WhiteNoise
+            | FlickerNoise
+            | NoiseTable
+            | NoiseTableLog
+            | Potential
+            | Flow
+    )
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn join(names: &[&str]) -> String {
+    match names {
+        [one] => format!("nature `{one}`"),
+        [first, second] => format!("natures `{first}` and `{second}`"),
+        _ => {
+            let (last, rest) = names.split_last().expect("at least one name");
+            let rest: Vec<String> = rest.iter().map(|name| format!("`{name}`")).collect();
+            format!("natures {} and `{last}`", rest.join(", "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preproc::{preprocess_source, Options as SourceOptions};
+    use crate::syntax;
+
+    /// A module with the parameter declarations `declarations`, lowered.
+    fn parameters(declarations: &str) -> Analyzed {
+        let text = format!(
+            concat!(
+                "`include \"disciplines.vams\"\n",
+                "module m(p);\n",
+                "  inout p;\n",
+                "  electrical p;\n",
+                "{}",
+                "endmodule\n",
+            ),
+            declarations
+        );
+        let out =
+            preprocess_source("test.va", &text, &SourceOptions::default()).expect("no include");
+        let parsed = syntax::parse(&out, &syntax::Options::default());
+        assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+        analyze(parsed.items(), &Options::default())
+    }
+
+    fn value(analyzed: &Analyzed, name: &str) -> Option<Number> {
+        let module = &analyzed.modules[0];
+        module[module.param(name).expect("the parameter")].value
+    }
+
+    fn kinds(analyzed: &Analyzed) -> Vec<Kind> {
+        analyzed.diagnostics().iter().map(|d| d.kind).collect()
+    }
+
+    #[test]
+    fn integer_arithmetic_stays_integral_and_real_arithmetic_does_not() {
+        let analyzed = parameters(concat!(
+            "  parameter real a = 7 / 2;\n",
+            "  parameter real b = 7.0 / 2;\n",
+            "  parameter integer c = -7 / 2;\n",
+            "  parameter integer d = 7 % 3;\n",
+            "  parameter integer e = 2 ** 10;\n",
+            "  parameter real f = 2.0 ** -1;\n",
+            "  parameter integer g = 1 << 4 >> 1;\n",
+            "  parameter integer h = ~0 & 255;\n",
+            "  parameter integer i = 1 | 6 ^ 5;\n",
+            "  parameter integer j = !0 + (1 < 2) + (2 == 2) + (3 != 3);\n",
+        ));
+        assert_eq!(kinds(&analyzed), []);
+        assert_eq!(
+            [
+                value(&analyzed, "a"),
+                value(&analyzed, "b"),
+                value(&analyzed, "c"),
+                value(&analyzed, "d"),
+                value(&analyzed, "e"),
+                value(&analyzed, "f"),
+                value(&analyzed, "g"),
+                value(&analyzed, "h"),
+                value(&analyzed, "i"),
+                value(&analyzed, "j"),
+            ],
+            [
+                Some(Number::Real(3.0)),
+                Some(Number::Real(3.5)),
+                Some(Number::Int(-3)),
+                Some(Number::Int(1)),
+                Some(Number::Int(1024)),
+                Some(Number::Real(0.5)),
+                Some(Number::Int(8)),
+                Some(Number::Int(255)),
+                // `^` binds tighter than `|`: 1 | (6 ^ 5).
+                Some(Number::Int(3)),
+                Some(Number::Int(3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_real_is_rounded_to_the_nearest_integer_for_an_integer_parameter() {
+        let analyzed = parameters(concat!(
+            "  parameter integer a = 2.4;\n",
+            "  parameter integer b = 2.5;\n",
+            "  parameter integer c = 3.5;\n",
+            "  parameter integer d = -2.5;\n",
+            "  parameter integer e = -2.4;\n",
+            "  parameter integer f = -(2.0 + 1.0);\n",
+            "  parameter real g = 3;\n",
+        ));
+        assert_eq!(kinds(&analyzed), []);
+        assert_eq!(
+            [
+                value(&analyzed, "a"),
+                value(&analyzed, "b"),
+                value(&analyzed, "c"),
+                value(&analyzed, "d"),
+                value(&analyzed, "e"),
+                value(&analyzed, "f"),
+                value(&analyzed, "g"),
+            ],
+            [
+                Some(Number::Int(2)),
+                Some(Number::Int(3)),
+                Some(Number::Int(4)),
+                Some(Number::Int(-3)),
+                Some(Number::Int(-2)),
+                Some(Number::Int(-3)),
+                Some(Number::Real(3.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mathematical_functions_evaluate_over_constants() {
+        let analyzed = parameters(concat!(
+            "  parameter real a = min(1, 2) + max(1, 2) + pow(2, 3) + hypot(3, 4);\n",
+            "  parameter real b = 4 * atan2(1, 1);\n",
+            "  parameter real c = ln(exp(1)) + log(100) + sqrt(16) + abs(-2);\n",
+            "  parameter real d = floor(2.7) + ceil(2.1) + ln1p(0) + expm1(0);\n",
+            "  parameter real e = (1 < 2) ? 1.5 : 2.5;\n",
+            "  parameter real f = (1 > 2) ? 1.5 : 2.5;\n",
+            "  parameter real g = hypot(3, 4) from [5:5];\n",
+        ));
+        assert_eq!(kinds(&analyzed), []);
+        let close = |name: &str, expected: f64| {
+            let Some(Number::Real(found)) = value(&analyzed, name) else {
+                panic!("{name} is a real")
+            };
+            assert!(
+                (found - expected).abs() < 1e-12,
+                "{name}: {found} vs {expected}"
+            );
+        };
+        close("a", 16.0);
+        close("b", std::f64::consts::PI);
+        close("c", 1.0 + 2.0 + 4.0 + 2.0);
+        close("d", 5.0);
+        close("e", 1.5);
+        close("f", 2.5);
+        assert_eq!(value(&analyzed, "g"), Some(Number::Real(5.0)));
+    }
+
+    #[test]
+    fn what_the_stage_cannot_evaluate_is_not_a_constant() {
+        // An overflow, a division by zero, and a negative integer exponent.
+        let analyzed = parameters(concat!(
+            "  parameter integer a = 3037000500 * 3037000500;\n",
+            "  parameter integer b = 1 / 0;\n",
+            "  parameter integer c = 1 % 0;\n",
+            "  parameter integer d = 2 ** -1;\n",
+            "  parameter integer e = 1 << 64;\n",
+        ));
+        assert_eq!(
+            kinds(&analyzed),
+            [Kind::InvalidParameter; 5],
+            "{}",
+            analyzed
+                .diagnostics()
+                .iter()
+                .map(|d| d.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        for name in ["a", "b", "c", "d", "e"] {
+            assert_eq!(value(&analyzed, name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_within_a_range_by_the_inclusiveness_of_its_ends() {
+        let inf = f64::INFINITY;
+        assert!(within(0.0, 0.0, true, inf, false));
+        assert!(!within(0.0, 0.0, false, inf, false));
+        assert!(within(1.0, 0.0, true, 1.0, true));
+        assert!(!within(1.0, 0.0, true, 1.0, false));
+        assert!(within(0.5, 0.0, false, 1.0, false));
+        assert!(!within(0.0, 0.0, false, 1.0, false));
+        assert!(!within(f64::NAN, 0.0, true, inf, false));
+        assert!(within(3.0, 3.0, true, 3.0, true));
+    }
+
+    #[test]
+    fn names_are_joined_for_a_message() {
+        assert_eq!(join(&["A"]), "nature `A`");
+        assert_eq!(join(&["A", "B"]), "natures `A` and `B`");
+        assert_eq!(join(&["A", "B", "C"]), "natures `A`, `B` and `C`");
+    }
+
+    #[test]
+    fn every_intrinsic_has_the_arity_it_is_given_by() {
+        for keyword in [
+            Keyword::Ln,
+            Keyword::Ln1p,
+            Keyword::Log,
+            Keyword::Exp,
+            Keyword::Expm1,
+            Keyword::Sqrt,
+            Keyword::Abs,
+            Keyword::Floor,
+            Keyword::Ceil,
+            Keyword::Sin,
+            Keyword::Cos,
+            Keyword::Tan,
+            Keyword::Asin,
+            Keyword::Acos,
+            Keyword::Atan,
+            Keyword::Sinh,
+            Keyword::Cosh,
+            Keyword::Tanh,
+            Keyword::Asinh,
+            Keyword::Acosh,
+            Keyword::Atanh,
+        ] {
+            let function = Function::Math(MathFunction::from_keyword(keyword).expect("a function"));
+            assert_eq!(function.as_str(), keyword.as_str());
+            assert_eq!(function.arity(), (1, Some(1)));
+        }
+        for keyword in [
+            Keyword::Min,
+            Keyword::Max,
+            Keyword::Pow,
+            Keyword::Atan2,
+            Keyword::Hypot,
+        ] {
+            let function = Function::Math(MathFunction::from_keyword(keyword).expect("a function"));
+            assert_eq!(function.as_str(), keyword.as_str());
+            assert_eq!(function.arity(), (2, Some(2)));
+        }
+        for keyword in [
+            Keyword::Ddt,
+            Keyword::Ddx,
+            Keyword::Idt,
+            Keyword::AbsDelay,
+            Keyword::Transition,
+            Keyword::Slew,
+            Keyword::LastCrossing,
+            Keyword::Limexp,
+        ] {
+            let function =
+                Function::Operator(AnalogOperator::from_keyword(keyword).expect("an operator"));
+            assert_eq!(function.as_str(), keyword.as_str());
+            let (least, Some(most)) = function.arity() else {
+                panic!("a bounded arity")
+            };
+            assert!(least >= 1 && most >= least);
+            for index in 0..most {
+                assert!(
+                    !matches!(function.argument(index), Argument::Probe) || keyword == Keyword::Ddx
+                );
+            }
+        }
+        assert_eq!(Function::Vt.arity(), (0, Some(1)));
+        assert_eq!(Function::Vt.as_str(), "$vt");
+        assert_eq!(Function::ParamGiven(ParamId(0)).as_str(), "$param_given");
+    }
+
+    #[test]
+    fn a_text_without_a_module_lowers_to_nothing() {
+        let text = "`include \"disciplines.vams\"\n";
+        let out =
+            preprocess_source("test.va", text, &SourceOptions::default()).expect("no include");
+        let parsed = syntax::parse(&out, &syntax::Options::default());
+        let analyzed = analyze(parsed.items(), &Options::default());
+        assert!(!analyzed.has_errors());
+        assert!(analyzed.modules().is_empty());
+        assert_eq!(analyzed.natures().len(), 6);
+        assert_eq!(analyzed.disciplines().len(), 4);
+        assert_eq!(analyzed.natures()[0].name.name, "Charge");
+        assert_eq!(analyzed.disciplines()[0].name.name, "electrical");
+        let charge = analyzed.nature("Charge").expect("Charge");
+        assert_eq!(analyzed[charge].ddt_nature, analyzed.nature("Current"));
+        assert_eq!(analyzed[charge].idt_nature, None);
+        let voltage = analyzed.nature("Voltage").expect("Voltage");
+        assert_eq!(
+            analyzed[voltage].access.as_ref().map(|a| a.name.as_str()),
+            Some("V")
+        );
+        assert_eq!(analyzed[voltage].idt_nature, analyzed.nature("Flux"));
+    }
+}
