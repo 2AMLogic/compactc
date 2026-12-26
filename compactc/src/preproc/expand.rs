@@ -420,6 +420,8 @@ pub(super) struct Pass<'o> {
     pub(super) exhausted: bool,
     /// An `include waiting for the first nontrivia token of its operand.
     include_operand: Option<Span>,
+    /// Where the output resumed after the last file such an operand named.
+    include_resume: usize,
 }
 
 /// A file the pass is in, and what it is known as for cycle detection.
@@ -451,6 +453,7 @@ impl<'o> Pass<'o> {
             definition_bytes: 0,
             exhausted: false,
             include_operand: None,
+            include_resume: 0,
         }
     }
 
@@ -605,6 +608,7 @@ impl<'o> Pass<'o> {
             if let Some((name, _)) = filename {
                 self.include_file(name, span);
             }
+            self.include_resume = self.output.text.len();
             self.invocation = invocation;
             let Some((_, tail)) = filename else { return };
             if !self.active() {
@@ -716,19 +720,33 @@ impl<'o> Pass<'o> {
                     self.emit(fragment, fragment.range_of(directive.span()));
                 }
                 _ => {
-                    let outermost = self.include_operand.is_none()
-                        && (self.frames.is_empty() || fragment.whole_file);
-                    let start = self.output.text.len();
-                    let nested_calls = self.macro_calls.len();
+                    let outermost = self.frames.is_empty() || fragment.whole_file;
+                    let names_file = self.include_operand.is_some();
+                    let mut start = self.output.text.len();
+                    let mut nested_calls = self.macro_calls.len();
                     let depth = self.inputs.len();
                     self.expand_named(directive.name, directive.keyword, fragment);
                     self.walk_inputs(depth);
                     let end = self.output.text.len();
+                    if names_file && self.include_operand.is_none() {
+                        // The use supplied a file name. It covers only what
+                        // follows the file, whose own uses keep their places.
+                        start = self.include_resume;
+                        nested_calls += self.macro_calls[nested_calls..]
+                            .partition_point(|use_| use_.output.start < start);
+                    }
                     if outermost && start < end {
                         // The outermost call also covers any file it included.
                         self.macro_calls.truncate(nested_calls);
-                        // An alias may have consumed parentheses from this cursor.
-                        let close = self.inputs.last().unwrap().start();
+                        // An alias may have consumed parentheses from this
+                        // file. An `include operand reads them from the cursor
+                        // below the one its use was given.
+                        let close = self
+                            .inputs
+                            .iter()
+                            .filter(|cursor| cursor.base == fragment.base)
+                            .map(Fragment::start)
+                            .fold(directive.keyword.hi, Ord::max);
                         self.macro_calls.push(Expansion {
                             output: start..end,
                             call: Span::new(directive.keyword.lo, close),

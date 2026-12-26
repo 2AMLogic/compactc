@@ -261,7 +261,30 @@ pub(super) fn include_operand(bytes: &[u8], from: usize) -> (usize, usize) {
             return (from, include_macro_end(bytes, end));
         }
     }
-    (from, line_end(bytes, quote))
+    (from, malformed_include_end(bytes, quote))
+}
+
+/// A malformed `include, or one whose file name follows a comment or comes
+/// from a formal, takes the rest of its line. It stops short of a conditional
+/// directive, which has to be followed in an inactive branch too.
+fn malformed_include_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && line_break(bytes, i) == 0 {
+        if let Some(end) = non_code_at(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            if let Some((lo, hi)) = macro_name(bytes, i + 1) {
+                let name = &bytes[lo..hi];
+                let conditionals: [&[u8]; 5] = [b"ifdef", b"ifndef", b"elsif", b"else", b"endif"];
+                if lo == i + 1 && conditionals.contains(&name) {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    i
 }
 
 /// A macro supplying a filename can have a parenthesized argument list.
@@ -348,12 +371,19 @@ impl<'a> Scanner<'a> {
 
     /// Where the macro name of an `ifdef, `ifndef, `elsif or `undef whose
     /// keyword ends at `from` is: an identifier that follows the keyword on
-    /// its line, after optional spaces or tabs. Without one, the operand is
-    /// empty.
+    /// its line, after optional spaces, tabs, block comments and line
+    /// continuations. Without one, the operand is empty.
     fn name_operand(&self, from: usize) -> (usize, usize) {
         let mut i = from;
-        while matches!(self.bytes.get(i), Some(b' ' | b'\t')) {
-            i += 1;
+        loop {
+            i = match self.bytes.get(i) {
+                Some(b' ' | b'\t') => i + 1,
+                Some(b'/') if self.bytes.get(i + 1) == Some(&b'*') => block_comment(self.bytes, i),
+                Some(b'\\') if line_break(self.bytes, i + 1) > 0 => {
+                    i + 1 + line_break(self.bytes, i + 1)
+                }
+                _ => break,
+            };
         }
         macro_name(self.bytes, i).unwrap_or((from, from))
     }

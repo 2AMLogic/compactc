@@ -1395,3 +1395,57 @@ fn an_undefined_macro_in_the_text_of_one_is_reported_at_the_use() {
         })
     );
 }
+#[test]
+fn a_skipped_include_leaves_the_conditionals_after_it_on_its_line() {
+    for source in [
+        "`define GAIN 2\n`ifdef HAS_HEADER\n`include /* optional */ \"missing.vh\" `else\n`undef GAIN\n`define GAIN 7\n`endif\nmodule m; parameter integer p=`GAIN; endmodule\n",
+        "`define PICK(f) `ifdef HAS_HEADER `include f `else parameter integer p=7; `endif\nmodule m; `PICK(\"missing.vh\") endmodule\n",
+        "`define FILE(x) x\n`define PICK(f) `ifdef HAS_HEADER `include `FILE(f) `else parameter integer p=7; `endif\nmodule m; `PICK(\"missing.vh\") endmodule\n",
+        "`ifdef HAS_HEADER\n`include /* a\n `endif */ \"missing.vh\" `else\nmodule m; parameter integer p=7; endmodule\n`endif\n",
+    ] {
+        let out = preprocess_source("skip.va", source, &Options::default())
+            .unwrap_or_else(|failure| panic!("{source}: {failure}"));
+        let squeezed: String = out.text().split_whitespace().collect();
+        assert!(squeezed.contains("p=7;"), "{source}: {squeezed}");
+    }
+}
+
+#[test]
+fn a_directive_reads_its_macro_name_past_a_block_comment() {
+    for body in [
+        "`ifdef /* selector */ flag yes `else no `endif",
+        "`ifndef /* selector */ flag no `else yes `endif",
+        "`ifdef NEVER no `elsif /* selector */ flag yes `else no `endif",
+        "`undef /* selector */ flag `ifdef FAST no `else yes `endif",
+        "`ifdef \\\n flag yes `else no `endif",
+    ] {
+        let source = format!("`define FAST\n`define WHEN(flag) {body}\n`WHEN(FAST)\n");
+        let out = preprocess_source("name.va", &source, &Options::default())
+            .unwrap_or_else(|failure| panic!("{source}: {failure}"));
+        assert_eq!(out.text().trim(), "yes", "{source}");
+    }
+}
+
+#[test]
+fn text_after_a_macro_supplied_include_name_keeps_the_invocation_span() {
+    let dir = std::env::temp_dir().join(format!("compactc-include-tail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("empty.vh"), "// nothing\n").unwrap();
+    let source = "`define HEADER(a,b) \"empty.vh\" parameter integer gain=b+a;\nmodule m;\n`include `HEADER(2,7)\nendmodule\n";
+    let top = dir.join("top.va");
+    let out = preprocess_source(top.to_str().unwrap(), source, &Options::default());
+    std::fs::remove_dir_all(&dir).unwrap();
+    let out = out.unwrap_or_else(|failure| panic!("{failure}"));
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(param)] = &module.items[..] else {
+        panic!("expected a parameter")
+    };
+    assert_eq!(
+        out.source_map().snippet(param.params[0].default.span),
+        Some("`HEADER(2,7)")
+    );
+}
