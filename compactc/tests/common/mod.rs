@@ -5,58 +5,13 @@
 
 #![allow(dead_code)]
 
+mod scratch;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// A directory under the system temporary directory, removed when dropped.
-pub struct Scratch {
-    path: PathBuf,
-}
-
-impl Scratch {
-    /// A new, empty directory.
-    pub fn new(tag: &str) -> Self {
-        let temp = std::env::temp_dir();
-        for _ in 0..64 {
-            let path = temp.join(format!(
-                "compactc-{tag}-{}-{}",
-                std::process::id(),
-                SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Self { path },
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => panic!("cannot create a scratch directory: {err}"),
-            }
-        }
-        panic!("no free scratch directory name")
-    }
-
-    /// The directory.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Writes `text` to the file `name` under the directory, creating the
-    /// directories it needs, and returns the file's path.
-    pub fn write(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.path.join(name);
-        std::fs::create_dir_all(path.parent().expect("a parent directory"))
-            .expect("create a directory");
-        std::fs::write(&path, text).expect("write a file");
-        path
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+pub use scratch::Scratch;
 
 /// The crate directory: where the fixture and the ABI declarations live.
 pub fn crate_dir() -> PathBuf {
