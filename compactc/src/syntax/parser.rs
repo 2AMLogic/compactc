@@ -133,6 +133,26 @@ fn scalar_type(kind: TokenKind) -> Option<Type> {
     }
 }
 
+/// Reserved function and operator names that may start an analog primary
+/// (Accellera Verilog-AMS LRM, A.8.2, A.8.4). Event functions belong to
+/// the event-control grammar (A.6.5).
+fn is_analog_callee(keyword: Keyword) -> bool {
+    use Keyword::*;
+    matches!(
+        keyword,
+        // Mathematical functions
+        Ln | Ln1p | Log | Exp | Expm1 | Sqrt | Min | Max | Abs | Pow | Floor | Ceil
+            | Sin | Cos | Tan | Asin | Acos | Atan | Atan2 | Hypot | Sinh | Cosh | Tanh
+            | Asinh | Acosh | Atanh
+            // Filters and derivatives
+            | Ddt | Ddx | Idt | IdtMod | AbsDelay | Transition | Slew | LastCrossing
+            | Limexp | LaplaceZd | LaplaceZp | LaplaceNp | LaplaceNd | ZiZp | ZiZd | ZiNp | ZiNd
+            // Analysis, small-signal and branch access functions
+            | Analysis | AcStim | WhiteNoise | FlickerNoise | NoiseTable | NoiseTableLog
+            | Potential | Flow
+    )
+}
+
 /// Whether a keyword begins, or closes, a declaration: the parser skips up
 /// to one of them and no further.
 fn structures_declarations(keyword: Keyword) -> bool {
@@ -173,11 +193,18 @@ fn structures_declarations(keyword: Keyword) -> bool {
 /// construct they stand in: the parser stops at one without consuming it,
 /// and the construct that is open reports what it found.
 fn closes_statements(keyword: Keyword) -> bool {
+    matches!(keyword, Keyword::End | Keyword::Else | Keyword::Endcase) || ends_analog_item(keyword)
+}
+
+/// Boundaries outside the statement grammar. Even an incomplete analog
+/// function or compound statement must leave these for the enclosing parser.
+fn ends_analog_item(keyword: Keyword) -> bool {
     matches!(
         keyword,
-        Keyword::End
-            | Keyword::Else
-            | Keyword::Endcase
+        Keyword::Module
+            | Keyword::Macromodule
+            | Keyword::Nature
+            | Keyword::Discipline
             | Keyword::Endmodule
             | Keyword::Analog
             | Keyword::Endfunction
@@ -916,10 +943,14 @@ impl<'t> Parser<'t> {
             self.since(start),
             "the parser does not read an `analog function` declaration yet, and skips it",
         );
-        while !self.at_eof() && !self.at_closing_keyword() {
+        while !self.at_eof() && !matches!(self.kind(), TokenKind::Keyword(k) if ends_analog_item(k))
+        {
             self.bump();
         }
-        self.eat_keyword(Keyword::Endfunction);
+        self.expect_keyword(
+            Keyword::Endfunction,
+            "`endfunction` to close the analog function",
+        );
         ModuleItem::Unsupported {
             attributes,
             what: Unsupported::AnalogFunction,
@@ -932,6 +963,13 @@ impl<'t> Parser<'t> {
     /// before it. A statement that nests deeper than [`MAX_STATEMENT_DEPTH`]
     /// is reported where it starts and skipped.
     fn statement(&mut self) -> Stmt {
+        let attributes = self.attributes();
+        self.statement_with_attributes(attributes)
+    }
+
+    /// Dispatches an attributed analog statement (A.6.4). A block reads
+    /// attributes before it can tell a declaration from its first statement.
+    fn statement_with_attributes(&mut self, attributes: Vec<Attribute>) -> Stmt {
         if self.statement_depth == MAX_STATEMENT_DEPTH {
             let span = self.span();
             self.error(
@@ -945,23 +983,10 @@ impl<'t> Parser<'t> {
             return Stmt {
                 kind: StmtKind::Invalid,
                 span,
-                attributes: Vec::new(),
+                attributes,
             };
         }
         self.statement_depth += 1;
-        let statement = self.read_statement();
-        self.statement_depth -= 1;
-        statement
-    }
-
-    /// The `analog_statement` alternatives the parser reads (Accellera
-    /// Verilog-AMS LRM, A.6.4): a sequential block (5.3.1), a conditional
-    /// statement (5.8.1), a case statement (5.8.3), an assignment (5.7) and
-    /// a contribution (5.6.1). A loop (5.9), an event control (5.10) and a
-    /// system task (A.6.9) are reported and skipped. Anything else is not
-    /// a statement: it is reported and skipped as one.
-    fn read_statement(&mut self) -> Stmt {
-        let attributes = self.attributes();
         let start = self.pos;
         let kind = match self.kind() {
             TokenKind::Punct(Punct::Semi) => {
@@ -973,8 +998,15 @@ impl<'t> Parser<'t> {
             TokenKind::Keyword(Keyword::Case | Keyword::Casex | Keyword::Casez) => {
                 self.case_statement()
             }
-            TokenKind::Ident | TokenKind::Keyword(Keyword::Potential | Keyword::Flow) => {
-                self.lvalue_statement()
+            TokenKind::Ident | TokenKind::Keyword(Keyword::Potential | Keyword::Flow)
+                if self.peek_kind(1) == TokenKind::Punct(Punct::LParen) =>
+            {
+                let function = self.word("an access function");
+                self.contribution(function)
+            }
+            TokenKind::Ident => {
+                let target = self.ident("a variable");
+                self.assignment(target)
             }
             TokenKind::Keyword(
                 Keyword::For | Keyword::While | Keyword::Repeat | Keyword::Forever,
@@ -989,6 +1021,7 @@ impl<'t> Parser<'t> {
                 StmtKind::Invalid
             }
         };
+        self.statement_depth -= 1;
         Stmt {
             kind,
             span: self.since(start),
@@ -1021,16 +1054,26 @@ impl<'t> Parser<'t> {
             None
         };
         let mut declarations = Vec::new();
+        let mut statements = Vec::new();
         loop {
             let attributes = self.attributes();
             let item = match self.kind() {
-                TokenKind::Keyword(Keyword::Integer | Keyword::Real) => {
+                TokenKind::Keyword(Keyword::Integer | Keyword::Real) if statements.is_empty() => {
                     BlockItem::Variable(self.variable(attributes))
                 }
-                TokenKind::Keyword(Keyword::Parameter) => {
+                TokenKind::Keyword(Keyword::Parameter) if statements.is_empty() => {
                     BlockItem::Parameter(self.parameter(attributes, false))
                 }
-                _ => break,
+                _ if self.at_eof() || self.at_statements_end() => {
+                    if !attributes.is_empty() {
+                        self.expected("a statement after the attributes");
+                    }
+                    break;
+                }
+                _ => {
+                    statements.push(self.statement_with_attributes(attributes));
+                    continue;
+                }
             };
             if name.is_none() {
                 self.error(
@@ -1040,10 +1083,6 @@ impl<'t> Parser<'t> {
                 );
             }
             declarations.push(item);
-        }
-        let mut statements = Vec::new();
-        while !self.at_eof() && !self.at_statements_end() {
-            statements.push(self.statement());
         }
         self.expect_keyword(Keyword::End, "`end` to close the block");
         StmtKind::Block(Block {
@@ -1112,6 +1151,9 @@ impl<'t> Parser<'t> {
             &format!("`)` after the expression of the `{keyword}`"),
         );
         let mut items = Vec::new();
+        if self.at_keyword(Keyword::Endcase) {
+            self.expected("a case item before `endcase`");
+        }
         while !self.at_eof() && !self.at_statements_end() {
             if self.eat_keyword(Keyword::Default) {
                 self.eat_punct(Punct::Colon);
@@ -1144,17 +1186,6 @@ impl<'t> Parser<'t> {
             selector,
             items,
         })
-    }
-
-    /// A statement that begins with a name (Accellera Verilog-AMS LRM,
-    /// A.6.2, A.6.10): a contribution when an access function applied to a
-    /// branch follows (5.6.1), an assignment to a variable otherwise (5.7).
-    fn lvalue_statement(&mut self) -> StmtKind {
-        let name = self.word("a variable, or an access function");
-        if self.at_punct(Punct::LParen) {
-            return self.contribution(name);
-        }
-        self.assignment(name)
     }
 
     /// `analog_procedural_assignment ::= analog_variable_assignment ;`, a
@@ -1260,16 +1291,6 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// Whether a keyword that closes the statements the parser reads stands
-    /// here: `end`, `else`, `endcase`, the end of a declaration, or another
-    /// `analog` block.
-    fn at_closing_keyword(&self) -> bool {
-        match self.kind() {
-            TokenKind::Keyword(keyword) => closes_statements(keyword),
-            _ => false,
-        }
-    }
-
     /// Whether a keyword that ends the statements the parser reads stands
     /// here, a closing one or one that begins a declaration.
     fn at_statements_end(&self) -> bool {
@@ -1279,51 +1300,110 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// Skips a statement the parser cannot read, from where it stands: past
-    /// the parentheses, brackets and braces it opens, nested included, and
-    /// past a whole `begin ... end` block, up to the `;` that ends the
-    /// statement, which it consumes too. A keyword that closes the
-    /// statements being read, or begins or closes a declaration, ends the
-    /// skip; it is not consumed.
+    /// Skip one statement (A.6.3–A.6.8), including its controlled body.
+    /// Only an unmatched `if` in this statement can take a trailing `else`.
+    /// This path also handles the nesting limit, so it must stay iterative.
     fn skip_statement(&mut self) {
-        while !self.at_eof() {
+        let mut unmatched_ifs = 0usize;
+        loop {
             match self.kind() {
-                TokenKind::Punct(Punct::Semi) => {
+                TokenKind::Keyword(
+                    control @ (Keyword::If | Keyword::For | Keyword::While | Keyword::Repeat),
+                ) => {
                     self.bump();
-                    return;
+                    if control == Keyword::If {
+                        unmatched_ifs += 1;
+                    }
+                    if self.at_punct(Punct::LParen) {
+                        // A for header has two separators between its three clauses.
+                        let separators = if control == Keyword::For { 2 } else { 0 };
+                        self.skip_enclosed(Punct::RParen, separators);
+                    }
+                    continue;
                 }
-                TokenKind::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => {
-                    self.skip_enclosed()
+                TokenKind::Keyword(Keyword::Forever) => {
+                    self.bump();
+                    continue;
                 }
-                TokenKind::Keyword(Keyword::Begin) => {
-                    self.skip_enclosed_block();
-                    return;
+                TokenKind::Punct(Punct::At) => {
+                    self.skip_event_control();
+                    continue;
                 }
-                TokenKind::Keyword(keyword)
-                    if structures_declarations(keyword) || closes_statements(keyword) =>
-                {
-                    return
+                TokenKind::Punct(Punct::AttrOpen) => {
+                    self.attributes();
+                    continue;
+                }
+                TokenKind::Keyword(
+                    Keyword::Begin | Keyword::Case | Keyword::Casex | Keyword::Casez,
+                ) => {
+                    self.skip_compound_statement();
                 }
                 _ => {
-                    self.bump();
+                    // No simple analog statement contains an internal semicolon.
+                    self.synchronize(&[]);
+                    self.eat_punct(Punct::Semi);
                 }
+            }
+            if unmatched_ifs == 0 || !self.eat_keyword(Keyword::Else) {
+                return;
+            }
+            unmatched_ifs -= 1;
+        }
+    }
+
+    /// Skip the event control itself (A.6.5), leaving its statement. An
+    /// unparenthesized event is a hierarchical identifier (A.9.3).
+    fn skip_event_control(&mut self) {
+        self.bump();
+        if self.at_punct(Punct::LParen) {
+            self.skip_enclosed(Punct::RParen, 0);
+            return;
+        }
+        if self.token().text == "$root" {
+            self.bump();
+            if !self.eat_punct(Punct::Dot) {
+                return;
+            }
+        }
+        while self.kind() == TokenKind::Ident {
+            self.bump();
+            if self.at_punct(Punct::LBracket) {
+                self.skip_enclosed(Punct::RBracket, 0);
+            }
+            if !self.eat_punct(Punct::Dot) {
+                break;
             }
         }
     }
 
-    /// Skips the parentheses, brackets or braces that open at the current
-    /// token, with whatever they enclose, nested included.
-    fn skip_enclosed(&mut self) {
-        let mut open = 0usize;
-        while !self.at_eof() {
+    /// Skip a delimited expression in a control header, subscript, or
+    /// expression recovery (A.6.5, A.6.8, A.8). Leave its caller's delimiter in place.
+    /// Only a for header permits semicolons, and only at its outer level.
+    fn skip_enclosed(&mut self, close: Punct, mut separators: usize) {
+        self.bump();
+        let mut closers = vec![close];
+        while let Some(&expected) = closers.last() {
             match self.kind() {
-                TokenKind::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => open += 1,
-                TokenKind::Punct(Punct::RParen | Punct::RBracket | Punct::RBrace) => {
-                    open = open.saturating_sub(1);
-                    if open == 0 {
-                        self.bump();
-                        return;
-                    }
+                TokenKind::Punct(Punct::LParen) => closers.push(Punct::RParen),
+                TokenKind::Punct(Punct::LBracket) => closers.push(Punct::RBracket),
+                TokenKind::Punct(Punct::LBrace) => closers.push(Punct::RBrace),
+                TokenKind::Punct(punct) if punct == expected => {
+                    closers.pop();
+                }
+                TokenKind::Punct(Punct::Semi) if separators > 0 && closers.len() == 1 => {
+                    separators -= 1;
+                }
+                TokenKind::Punct(
+                    Punct::Semi
+                    | Punct::RParen
+                    | Punct::RBracket
+                    | Punct::RBrace
+                    | Punct::AttrClose,
+                )
+                | TokenKind::Eof => return,
+                TokenKind::Punct(Punct::Comma) if expected == Punct::RBracket => return,
+                TokenKind::Keyword(k) if structures_declarations(k) || closes_statements(k) => {
+                    return
                 }
                 _ => {}
             }
@@ -1331,25 +1411,33 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// Skips the block that opens at the current `begin`, the blocks nested
-    /// in it included, up to and including the `end` that closes it, or up
-    /// to a keyword that closes the statements being read, which is left.
-    fn skip_enclosed_block(&mut self) {
-        let mut open = 0usize;
-        while !self.at_eof() {
+    /// A skipped block or case owns its local declarations and the statements
+    /// of its nested blocks and case arms (A.6.3, A.6.7).
+    fn skip_compound_statement(&mut self) {
+        let mut closers = Vec::new();
+        loop {
             match self.kind() {
-                TokenKind::Keyword(Keyword::Begin) => open += 1,
-                TokenKind::Keyword(Keyword::End) => {
-                    open = open.saturating_sub(1);
-                    if open == 0 {
-                        self.bump();
+                TokenKind::Keyword(Keyword::Begin) => closers.push(Keyword::End),
+                TokenKind::Keyword(Keyword::Case | Keyword::Casex | Keyword::Casez) => {
+                    closers.push(Keyword::Endcase);
+                }
+                TokenKind::Keyword(close @ (Keyword::End | Keyword::Endcase)) => {
+                    if closers.pop() != Some(close) {
                         return;
                     }
                 }
-                TokenKind::Keyword(keyword) if closes_statements(keyword) => return,
+                TokenKind::Keyword(k) if ends_analog_item(k) => return,
+                TokenKind::Eof => return,
+                TokenKind::Punct(Punct::AttrOpen) => {
+                    self.attributes();
+                    continue;
+                }
                 _ => {}
             }
             self.bump();
+            if closers.is_empty() {
+                return;
+            }
         }
     }
 
@@ -1377,9 +1465,7 @@ impl<'t> Parser<'t> {
             let start = self.pos;
             let name = self.word("the name of an attribute");
             if name.name.is_empty() {
-                while !self.at_punct(Punct::AttrClose) && !self.at_eof() {
-                    self.bump();
-                }
+                self.synchronize(&[Punct::AttrClose]);
                 break;
             }
             let value = if self.eat_punct(Punct::Assign) {
@@ -1474,22 +1560,28 @@ impl<'t> Parser<'t> {
     /// ends it, to a keyword that begins or closes a declaration, or to the
     /// end of the text, none of which it consumes.
     fn skip_unfollowed_expression(&mut self) {
-        let mut open = 0usize;
         while !self.at_eof() {
             match self.kind() {
-                TokenKind::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => open += 1,
-                TokenKind::Punct(Punct::RParen | Punct::RBracket | Punct::RBrace) => {
-                    open = open.saturating_sub(1)
-                }
-                TokenKind::Punct(Punct::Semi | Punct::Comma) if open == 0 => return,
+                TokenKind::Punct(Punct::LParen) => self.skip_enclosed(Punct::RParen, 0),
+                TokenKind::Punct(Punct::LBracket) => self.skip_enclosed(Punct::RBracket, 0),
+                TokenKind::Punct(Punct::LBrace) => self.skip_enclosed(Punct::RBrace, 0),
+                TokenKind::Punct(
+                    Punct::Semi
+                    | Punct::Comma
+                    | Punct::RParen
+                    | Punct::RBracket
+                    | Punct::RBrace
+                    | Punct::AttrClose,
+                ) => return,
                 TokenKind::Keyword(keyword)
                     if structures_declarations(keyword) || closes_statements(keyword) =>
                 {
                     return
                 }
-                _ => {}
+                _ => {
+                    self.bump();
+                }
             }
-            self.bump();
         }
     }
 
@@ -1618,7 +1710,10 @@ impl<'t> Parser<'t> {
                 self.bump();
                 self.name_or_call(token)
             }
-            TokenKind::Keyword(_) if self.peek_kind(1) == TokenKind::Punct(Punct::LParen) => {
+            TokenKind::Keyword(keyword)
+                if is_analog_callee(keyword)
+                    && self.peek_kind(1) == TokenKind::Punct(Punct::LParen) =>
+            {
                 self.bump();
                 self.name_or_call(token)
             }
@@ -1661,7 +1756,7 @@ impl<'t> Parser<'t> {
                     "the parser does not read an element of an array yet, and skips it",
                 );
                 while self.at_punct(Punct::LBracket) {
-                    self.skip_enclosed();
+                    self.skip_enclosed(Punct::RBracket, 0);
                 }
                 return Expr::missing(self.since(start));
             }
@@ -4618,6 +4713,12 @@ mod tests {
             ),
             format!("{} x = 1;", "if (c) ".repeat(n)),
             format!(
+                "{} x = 1; {}",
+                "if (c) ".repeat(n),
+                "else x = 2; ".repeat(n / 2)
+            ),
+            format!("{} ; {}", "case (c) 1: ".repeat(n), "endcase ".repeat(n)),
+            format!(
                 "case (c) 1: {} x = 1; {} endcase",
                 "begin ".repeat(n),
                 "end ".repeat(n)
@@ -4729,6 +4830,202 @@ mod tests {
             (conditional.arms.len(), conditional.otherwise.is_none()),
             (10_001, true)
         );
+    }
+
+    #[test]
+    fn block_attributes_belong_to_the_following_declaration_or_statement() {
+        for prefix in ["", ": b (* local *) real x;"] {
+            let parsed = behavior(&format!(
+                "begin {prefix} (* first *) x=1; (* second *) x=2; end"
+            ));
+            let StmtKind::Block(block) = analog(&parsed).statement.kind else {
+                panic!("expected a block")
+            };
+            if !prefix.is_empty() {
+                let [BlockItem::Variable(decl)] = &block.declarations[..] else {
+                    panic!("expected one block variable")
+                };
+                assert_eq!(attribute_names(&decl.attributes), ["local"]);
+            }
+            let [first, second] = &block.statements[..] else {
+                panic!("expected two statements")
+            };
+            assert_eq!(attribute_names(&first.attributes), ["first"]);
+            assert_eq!(attribute_names(&second.attributes), ["second"]);
+            assert_eq!(parsed.snippet(first.span), "x=1;");
+        }
+    }
+
+    #[test]
+    fn skipped_controls_consume_one_complete_statement() {
+        for (control, kind) in [
+            ("while (b)", Unsupported::Loop),
+            ("for (i=0; i<n; i=i+1)", Unsupported::Loop),
+            ("@(cross(V(clk)))", Unsupported::EventControl),
+            ("@clock.rising", Unsupported::EventControl),
+            ("@$root.bank[2].tick", Unsupported::EventControl),
+        ] {
+            for body in [
+                "if (c) x=1; else x=2;",
+                "(* tag *) if (c) if (d) x=1; else x=2; else x=3;",
+                "case (c) 0: if (d) x=1; else x=2; default: begin x=3; end endcase",
+                "begin : nested real x; case (c) 0: ; endcase if (d) ; else ; end",
+                "repeat (2) @(tick) if (c) x=1; else x=2;",
+            ] {
+                let skipped = format!("{control} {body}");
+                let parsed = behavior(&format!("begin if (a) {skipped} else y=4; I(p) <+ 3; end"));
+                assert_eq!(parsed.kinds(), [Kind::Unsupported], "{skipped}");
+                let StmtKind::Block(block) = one_analog(&parsed).statement.kind else {
+                    panic!("expected a block")
+                };
+                let [outer, sibling] = &block.statements[..] else {
+                    panic!("expected the outer if and its sibling after {skipped}")
+                };
+                let StmtKind::If(outer) = &outer.kind else {
+                    panic!("expected if")
+                };
+                let then = &outer.arms[0].statement;
+                assert_eq!(then.kind, StmtKind::Unsupported(kind));
+                assert_eq!(parsed.snippet(then.span), skipped);
+                assert_eq!(
+                    stmt_shape(outer.otherwise.as_ref().expect("outer else")),
+                    stmt(assign("y", int(4)))
+                );
+                assert_eq!(stmt_shape(sibling), stmt(contribute("I", one("p"), int(3))));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unclosed_delimiter_preserves_the_next_statement_and_module() {
+        for broken in [
+            "x = arr[0;",
+            "$display(x;",
+            "x = arr[g(2);",
+            "$display({1, 2;",
+            "begin x = arr[0 end",
+            "while (b) (* +;",
+            "for (i=0; i<n; i=i+1;",
+        ] {
+            let parsed = parse(&format!(
+                "module m; analog begin {broken} I(p) <+ 3; end endmodule module next; endmodule"
+            ));
+            assert!(parsed.kinds().contains(&Kind::Unsupported), "{broken}");
+            let [Item::Module(first), Item::Module(second)] = parsed.items() else {
+                panic!("lost a module after {broken}")
+            };
+            assert_eq!(second.name.name, "next");
+            let [ModuleItem::Analog(analog)] = &first.items[..] else {
+                panic!("expected analog")
+            };
+            let StmtKind::Block(block) = &analog.statement.kind else {
+                panic!("expected a block")
+            };
+            let [malformed, sibling] = &block.statements[..] else {
+                panic!("lost sibling after {broken}")
+            };
+            assert_eq!(parsed.snippet(malformed.span), broken);
+            assert_eq!(stmt_shape(sibling), stmt(contribute("I", one("p"), int(3))));
+        }
+    }
+
+    #[test]
+    fn a_deep_expression_leaves_the_statement_delimiters_for_its_caller() {
+        let parsed = behavior(&format!(
+            "begin x = {}0; if ({}1) y=2; I(p) <+ 3; end",
+            "(".repeat(200),
+            "-".repeat(200)
+        ));
+        assert_eq!(parsed.kinds(), [Kind::NestingTooDeep; 2]);
+        assert_eq!(
+            statement_shapes(&parsed),
+            [
+                stmt(assign("x", expr(ExprKind::Missing))),
+                stmt(if_stmt(
+                    vec![arm(expr(ExprKind::Missing), assign("y", int(2)))],
+                    None
+                )),
+                stmt(contribute("I", one("p"), int(3))),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unsupported_function_owns_its_whole_body() {
+        for body in [
+            "begin f=a; end",
+            "if (a) f=a; else begin : b real tmp; tmp=1; f=tmp; end",
+            "case (a) 1: f=1; default: f=0; endcase",
+        ] {
+            let function = format!("analog function real f; input a; real a; {body} endfunction");
+            let parsed = parse(&format!("module m; {function} analog I(p) <+ 1; endmodule"));
+            assert_eq!(parsed.kinds(), [Kind::Unsupported], "{body}");
+            let [Item::Module(module)] = parsed.items() else {
+                panic!("expected one module")
+            };
+            let [ModuleItem::Unsupported {
+                what: Unsupported::AnalogFunction,
+                span,
+                ..
+            }, ModuleItem::Analog(next)] = &module.items[..]
+            else {
+                panic!("expected the function and the following contribution")
+            };
+            assert_eq!(parsed.snippet(*span), function);
+            assert_eq!(
+                stmt_shape(&next.statement),
+                stmt(contribute("I", one("p"), int(1)))
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_case_reports_its_missing_item_at_endcase() {
+        for keyword in ["case", "casex", "casez"] {
+            let parsed = behavior(&format!("begin {keyword} (x) endcase y=1; end"));
+            assert_eq!(parsed.kinds(), [Kind::UnexpectedToken]);
+            assert_eq!(parsed.anchors(), ["endcase"]);
+            let shapes = statement_shapes(&parsed);
+            let [case, next] = &shapes[..] else {
+                panic!("expected case and assignment")
+            };
+            assert!(matches!(&case.kind, StmtKind::Case(case) if case.items.is_empty()));
+            assert_eq!(next, &stmt(assign("y", int(1))));
+        }
+    }
+
+    #[test]
+    fn reserved_words_in_assignments_must_be_valid_callees() {
+        for (bad, anchor) in [
+            ("potential = 1;", "potential"),
+            ("flow[0] = 1;", "flow"),
+            ("x = if(a);", "if"),
+            ("x = cross(a);", "cross"),
+        ] {
+            let parsed = behavior(&format!("begin {bad} x = ddt(a) + potential(p); end"));
+            assert_eq!(parsed.kinds(), [Kind::UnexpectedToken], "{bad}");
+            assert_eq!(parsed.anchors(), [anchor]);
+            let shapes = statement_shapes(&parsed);
+            let [bad_stmt, good] = &shapes[..] else {
+                panic!("expected two statements")
+            };
+            if bad.starts_with("x =") {
+                assert_eq!(bad_stmt, &stmt(assign("x", expr(ExprKind::Missing))));
+            } else {
+                assert_eq!(bad_stmt.kind, StmtKind::Invalid);
+            }
+            assert_eq!(
+                good,
+                &stmt(assign(
+                    "x",
+                    bin(
+                        BinaryOp::Add,
+                        fcn("ddt", vec![id("a")]),
+                        fcn("potential", vec![id("p")])
+                    )
+                ))
+            );
+        }
     }
 
     #[test]
