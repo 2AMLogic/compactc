@@ -126,8 +126,10 @@
 //! assert_eq!(out.text(), "\n\nparameter real w = ((W_MIN + 1e-6) * (W_MIN + 1e-6));\n");
 //! ```
 //!
-//! A macro may use another macro. A macro whose text leads back to the macro
-//! being expanded is reported as recursive. An argument keeps the scope in
+//! A macro may use another macro. A use that leads back to a definition
+//! already being expanded is reported as recursive. If an intervening
+//! directive replaces that definition, the next use expands the new one.
+//! An argument keeps the scope in
 //! which it was written, so nested calls such as `` `ID(`ID(3)) `` are finite
 //! even inside another macro. A chain that nests deeper
 //! than [`MAX_MACRO_DEPTH`] levels is reported too. Macro calls and visits to
@@ -176,7 +178,8 @@
 //!
 //! A macro can supply the quoted file name of an `include`. The pass skips
 //! leading comments and whitespace, reads one string token after expansion
-//! and preserves the text that follows it after the included file.
+//! and preserves the text that follows it after the included file. A compiler
+//! directive encountered while reading the filename is a malformed operand.
 //!
 //! # File names
 //!
@@ -210,7 +213,9 @@
 //! `` `F `` and not the line of its `define`, and the outermost use when
 //! macros are nested. What goes wrong in an argument of a use is reported
 //! where it is written in the argument, which says which macro it is an
-//! argument of. Every diagnostic has a span of a real file.
+//! argument of. Reserved macro names and compiler directives in filename
+//! operands are diagnosed at their spelling, with the invocation location
+//! when expansion produced them. Every diagnostic has a span of a real file.
 //!
 //! # Later stages
 //!

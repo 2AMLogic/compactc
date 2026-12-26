@@ -1624,3 +1624,160 @@ fn a_declaration_begun_in_a_header_has_an_ordered_span_in_the_includer() {
         assert!(text.ends_with("endmodule"), "{text:?}");
     }
 }
+
+#[test]
+fn include_operands_reject_compiler_directives_before_they_take_effect() {
+    let temp = Scratch::new("include-directive-operand");
+    temp.write("empty.vh", "");
+    for (operand, spelling) in [
+        ("`undef FAST \"empty.vh\"", "`undef"),
+        ("`WRAP(\"empty.vh\")", "`undef"),
+        ("`APPLY(undef) FAST \"empty.vh\"", "undef"),
+        ("`include \"empty.vh\"", "`include"),
+        ("`timescale \"empty.vh\"", "`timescale"),
+    ] {
+        let path = temp.write(
+            "model.va",
+            &format!(
+                "`define FAST\n\
+                 `define WRAP(file) `undef FAST file\n\
+                 `define APPLY(op) `op\n\
+                 `include {operand}\n\
+                 `ifndef FAST\n`include \"wrong-branch.vh\"\n`endif\n"
+            ),
+        );
+        let failure = preprocess(&path, &Options::default()).expect_err(operand);
+        let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+            panic!("expected one diagnostic for {operand}: {failure}");
+        };
+        assert_eq!(diagnostic.kind, Kind::MalformedInclude);
+        assert_eq!(
+            failure.source_map().snippet(diagnostic.span.unwrap()),
+            Some(spelling)
+        );
+        assert_eq!(failure.source_map().files().len(), 1);
+    }
+}
+
+#[test]
+fn a_macro_can_use_its_new_definition_after_an_include() {
+    let temp = Scratch::new("include-redefines-macro");
+    let root = temp.write(
+        "model.va",
+        concat!(
+            "`define LOAD(file) `include file\n",
+            "`define GAIN `LOAD(\"redefine.vh\") `GAIN\n",
+            "module m; parameter integer gain=`GAIN; endmodule\n",
+        ),
+    );
+    for header in ["`define GAIN 7\n", "`undef GAIN\n`define GAIN 7\n"] {
+        let spelling = temp.write("redefine.vh", header);
+        let out = preprocess(&root, &Options::default()).unwrap();
+        let parsed = syntax::parse(&out, &syntax::Options::default());
+        assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("expected a module");
+        };
+        let [ModuleItem::Parameter(param)] = &module.items[..] else {
+            panic!("expected a parameter");
+        };
+        let gain = &param.params[0].default;
+        assert_eq!(gain.kind, ExprKind::Number(Number::Int(7)));
+        let map = out.source_map();
+        let loc = map.lookup(gain.span.lo).unwrap();
+        assert_eq!(map.file(loc.file).name(), shown(&spelling));
+    }
+}
+
+#[test]
+fn an_include_generated_by_a_macro_keeps_the_headers_diagnostic_locations() {
+    let temp = Scratch::new("include-generated-by-macro");
+    let header = temp.write(
+        "params.vh",
+        "`define ID(x) x\nparameter real gain=`ID(2)q;\n",
+    );
+    for include in ["`include \"params.vh\"", "`LOAD(\"params.vh\")"] {
+        let root = temp.write(
+            "model.va",
+            &format!("`define LOAD(file) `include file\nmodule m;\n{include}\nendmodule\n"),
+        );
+        let out = preprocess(&root, &Options::default()).unwrap();
+        let parsed = syntax::parse(&out, &syntax::Options::default());
+        let malformed = parsed
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.kind == Kind::MalformedNumber)
+            .expect("malformed literal");
+        let span = malformed.span.unwrap();
+        let map = out.source_map();
+        let loc = map.lookup(span.lo).unwrap();
+        assert_eq!(map.file(loc.file).name(), shown(&header));
+        assert_eq!((loc.line, loc.column), (2, 21));
+        assert_eq!(map.snippet(span), Some("`ID(2)q"));
+        assert!(parsed
+            .render(&out)
+            .contains(&format!("included from {}:3:1", shown(&root))));
+    }
+}
+
+#[test]
+fn macro_output_on_both_sides_of_inclusions_keeps_its_call_span() {
+    let temp = Scratch::new("include-between-macro-output");
+    let header = temp.write("params.vh", "parameter real gain=`ID(2)q;\n");
+    let root = temp.write(
+        "model.va",
+        concat!(
+            "`define ID(x) x\n",
+            "`define PARTS(file) parameter real before=`ID(3)q; \\\n",
+            "    `include file `include file parameter real after=`ID(4)q;\n",
+            "module m;\n`PARTS(\"params.vh\")\nendmodule\n",
+        ),
+    );
+    let out = preprocess(&root, &Options::default()).unwrap();
+    let lexed = syntax::lex(&out, &syntax::Options::default());
+    let map = out.source_map();
+    let sites: Vec<_> = lexed
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.kind, Kind::MalformedNumber);
+            let span = diagnostic.span.unwrap();
+            let loc = map.lookup(span.lo).unwrap();
+            (map.file(loc.file).name(), map.snippet(span).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            (shown(&root).as_str(), "`PARTS(\"params.vh\")"),
+            (shown(&header).as_str(), "`ID(2)q"),
+            (shown(&header).as_str(), "`ID(2)q"),
+            (shown(&root).as_str(), "`PARTS(\"params.vh\")"),
+        ]
+    );
+}
+
+#[test]
+fn a_generated_reserved_definition_names_its_spelling_and_invocation() {
+    let temp = Scratch::new("generated-reserved-name");
+    let defs = temp.write("controls.vh", "`define INSTALL `define __VAMS_TEST__ 7\n");
+    let root = temp.write(
+        "model.va",
+        "`include \"controls.vh\"\nmodule m;\n  `INSTALL\nendmodule\n",
+    );
+    let failure = preprocess(&root, &Options::default()).unwrap_err();
+    let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("expected one diagnostic: {failure}");
+    };
+    assert_eq!(diagnostic.kind, Kind::MalformedDefine);
+    let span = diagnostic.span.unwrap();
+    let map = failure.source_map();
+    assert_eq!(map.snippet(span), Some("__VAMS_TEST__"));
+    let loc = map.lookup(span.lo).unwrap();
+    assert_eq!(map.file(loc.file).name(), shown(&defs));
+    let rendered = failure.to_string();
+    assert!(
+        rendered.contains(&format!("{}:3:3", shown(&root))),
+        "{rendered}"
+    );
+}

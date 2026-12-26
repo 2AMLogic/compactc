@@ -11,7 +11,7 @@
 //! A macro can use another macro. The uses are expanded when the text they
 //! stand in is reached, and only there: a use in a branch that a conditional
 //! directive leaves out is never expanded, and a macro is expanded as it is
-//! defined at that moment. A macro whose text leads back to itself is
+//! defined at that moment. A definition whose text leads back to itself is
 //! reported, and so is a chain that nests deeper than [`MAX_MACRO_DEPTH`] or
 //! grows past the bounds of [`Options`](super::Options).
 //!
@@ -60,6 +60,12 @@ impl Conditional {
             _ => None,
         }
     }
+}
+
+pub(super) fn is_compiler_directive(name: &str) -> bool {
+    matches!(name, "include" | "define" | "undef")
+        || Conditional::of(name).is_some()
+        || STANDING.contains(&name)
 }
 
 /// One `ifdef or `ifndef of a file that is still open, and which of its
@@ -296,11 +302,7 @@ impl Pass<'_> {
         let written = &text[name..name_end];
         // VAMS-2023 10.4–10.5 reserves the implementation prefix. A
         // compiler directive cannot be introduced as a user macro either.
-        if written.starts_with("__VAMS_")
-            || Conditional::of(written).is_some()
-            || matches!(written, "include" | "define" | "undef")
-            || STANDING.contains(&written)
-        {
+        if written.starts_with("__VAMS_") || is_compiler_directive(written) {
             self.spelling_error(
                 Kind::MalformedDefine,
                 at(name..name_end),
@@ -330,7 +332,7 @@ impl Pass<'_> {
         };
         let body = body_range(bytes, after);
         let body = operand.part(operand.range.start + body.start..operand.range.start + body.end);
-        Arc::make_mut(&mut self.macros).insert(written.into(), Macro { params, body });
+        Arc::make_mut(&mut self.macros).insert(written.into(), Arc::new(Macro { params, body }));
     }
 
     fn apply_undef(&mut self, keyword: Span, name: &str) {
@@ -430,6 +432,12 @@ impl Pass<'_> {
             let word = spelling.remaining();
             let keyword = found.keyword;
             let directive = if escaped { "" } else { word };
+            if self.reject_include_directive(directive, || {
+                spelling.spelling_span(spelling.range.clone())
+            }) {
+                self.inputs.truncate(depth);
+                return;
+            }
             if !self.control(directive, keyword, keyword) && self.active() {
                 match directive {
                     word if STANDING.contains(&word) => {
@@ -529,7 +537,7 @@ impl Pass<'_> {
             }
             arguments = actuals;
         }
-        self.expand(&defined, name, parent, arguments, invocation);
+        self.expand(defined, name, parent, arguments, invocation);
     }
 
     /// Expands one use of the macro `defined`: walks its text with the
@@ -537,14 +545,16 @@ impl Pass<'_> {
     /// expansion neither recurses nor outgrows the bounds.
     fn expand(
         &mut self,
-        defined: &Macro,
+        defined: Arc<Macro>,
         name: &str,
         parent: Option<Arc<Frame>>,
         arguments: Vec<Argument>,
         invocation: Span,
     ) {
         if self.frames.len() >= MAX_MACRO_DEPTH {
-            let outermost = ancestors(parent.as_deref()).last().unwrap_or(name);
+            let outermost = ancestors(parent.as_deref())
+                .last()
+                .map_or(name, |frame| frame.name.as_ref());
             self.error(
                 Kind::MacroDepthExceeded,
                 invocation,
@@ -557,7 +567,7 @@ impl Pass<'_> {
         if !self.charge_expansion(invocation, name) {
             return;
         }
-        if ancestors(parent.as_deref()).any(|active| active == name) {
+        if ancestors(parent.as_deref()).any(|frame| Arc::ptr_eq(&frame.definition, &defined)) {
             self.error(
                 Kind::RecursiveMacro,
                 invocation,
@@ -581,15 +591,15 @@ impl Pass<'_> {
             );
             return;
         }
+        let mut body = defined.body.clone();
         let env = Arc::new(Frame {
             name: name.into(),
             parent,
-            params: defined.params.clone(),
+            definition: defined,
             arguments,
             depth,
         });
         self.frames.push(env.clone());
-        let mut body = defined.body.clone();
         body.env = Some(env);
         let outer = self.invocation;
         if self.invocation.is_none() {
@@ -655,7 +665,7 @@ impl Pass<'_> {
         let bytes = &fragment.text.as_bytes()[..range.end];
         let mut i = range.start;
         let mut copied = i;
-        while i < range.end && !self.stopped() {
+        while i < range.end && self.can_walk() {
             if bytes[i] == b'\\' {
                 let continued = line_break(bytes, i + 1);
                 if continued > 0 {
@@ -684,6 +694,9 @@ impl Pass<'_> {
                     if self.active() {
                         self.emit(fragment, copied..name_start);
                     }
+                    if !self.can_walk() {
+                        return;
+                    }
                     // An argument can open or close a branch. Rescan it
                     // even while inactive so its conditionals can take effect.
                     self.inputs.last_mut().unwrap().range.start = end;
@@ -699,7 +712,7 @@ impl Pass<'_> {
             }
             i = end;
         }
-        if copied < range.end && self.active() {
+        if copied < range.end && self.active() && self.can_walk() {
             self.emit(fragment, copied..range.end);
         }
         let cursor = self.inputs.last_mut().unwrap();
@@ -722,8 +735,8 @@ impl Pass<'_> {
 
 /// Follow the bodies containing a use, skipping calls that merely
 /// substitute the argument in which it was written.
-fn ancestors(env: Option<&Frame>) -> impl Iterator<Item = &str> {
-    std::iter::successors(env, |frame| frame.parent.as_deref()).map(|frame| frame.name.as_ref())
+fn ancestors(env: Option<&Frame>) -> impl Iterator<Item = &Frame> {
+    std::iter::successors(env, |frame| frame.parent.as_deref())
 }
 
 /// Split the list starting at the opening parenthesis in `inputs[open]`.
