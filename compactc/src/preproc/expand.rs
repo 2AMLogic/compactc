@@ -445,6 +445,8 @@ pub(super) struct Pass<'o> {
     /// The use in source text that began the expansion under way, where what
     /// goes wrong inside it is reported.
     pub(super) invocation: Option<Span>,
+    /// The latest use written outside every macro body.
+    pub(super) outermost_use: Option<Span>,
     /// Macro calls and argument substitutions charged to the pass.
     pub(super) expansions: usize,
     /// Whether the pass has given up writing, the output being too large.
@@ -488,6 +490,7 @@ impl<'o> Pass<'o> {
             frames: Vec::new(),
             argument_of: None,
             invocation: None,
+            outermost_use: None,
             expansions: 0,
             overflowed: false,
             spelling_bytes: 0,
@@ -787,12 +790,62 @@ impl<'o> Pass<'o> {
             self.walk_inputs(depth);
             return;
         };
+        let literal = actual.is_none() && spelling.remaining() == directive.name;
+        self.run_directive(spelling, escaped, literal, directive.keyword, fragment);
+        self.walk_inputs(depth);
+    }
+
+    /// A separator can join a grave accent that ends one run to a name in
+    /// the next, as in ``a``b`` with `` ` `` for `a`. Rescan the two as one
+    /// use or directive. What goes wrong is reported at the outermost use.
+    pub(super) fn joined_directive(&mut self, fragment: &Fragment, grave: Range<usize>) {
+        let Some(separator) = self.separator_index() else {
+            return;
+        };
+        let parent = self.inputs[separator].env.clone();
+        let keyword = fragment.spelling_span(grave);
+        let depth = self.inputs.len();
+        let invocation = std::mem::replace(&mut self.invocation, self.outermost_use);
+        let argument_of = self.argument_of.take();
+        let name = self.take_name(0).and_then(|(name, escaped)| {
+            if escaped {
+                Some((name, true))
+            } else {
+                Some((self.join_name(name, true)?, false))
+            }
+        });
+        if let Some((mut spelling, escaped)) = name {
+            spelling.env = parent;
+            self.run_directive(spelling, escaped, false, keyword, fragment);
+        } else if self.active() && !self.stopped() {
+            self.error(
+                Kind::MalformedMacroUse,
+                keyword,
+                "expected a macro name after joining a grave accent",
+            );
+        }
+        self.walk_inputs(depth);
+        self.invocation = invocation;
+        self.argument_of = argument_of;
+    }
+
+    /// Classifies and runs the directive or macro use called `spelling`,
+    /// whose grave accent is at `at`. `literal` says that both are written
+    /// together in `fragment`.
+    fn run_directive(
+        &mut self,
+        spelling: Fragment,
+        escaped: bool,
+        literal: bool,
+        at: Span,
+        fragment: &Fragment,
+    ) {
+        let depth = self.inputs.len();
         let name = spelling.remaining();
         let keyword = if escaped { "" } else { name };
-        let literal = actual.is_none() && name == directive.name;
         if self.reject_include_directive(keyword, || {
             if literal {
-                fragment.spelling_span(fragment.range_of(directive.keyword))
+                fragment.spelling_span(fragment.range_of(at))
             } else {
                 spelling.spelling_span(spelling.range.clone())
             }
@@ -803,17 +856,17 @@ impl<'o> Pass<'o> {
         // Keep the contiguous include spelling for diagnostics. The operand
         // itself is consumed from the stream and may span several pieces.
         let include_span = if literal && keyword == "include" && self.active() {
-            let from = fragment.range_of(directive.keyword).end;
+            let from = fragment.range_of(at).end;
             let (_, end) =
                 scan::include_operand(&fragment.text.as_bytes()[..fragment.range.end], from);
-            fragment.spelling_span(fragment.range_of(directive.keyword).start..end)
+            fragment.spelling_span(fragment.range_of(at).start..end)
         } else {
-            directive.keyword
+            at
         };
         let mut outermost = false;
-        if !self.control(keyword, directive.keyword, include_span) && self.active() {
+        if !self.control(keyword, at, include_span) && self.active() {
             if STANDING.contains(&keyword) {
-                let tick = fragment.range_of(directive.keyword).start;
+                let tick = fragment.range_of(at).start;
                 self.emit(fragment, tick..tick + 1);
                 self.emit(&spelling, spelling.range.clone());
             } else {
@@ -821,11 +874,11 @@ impl<'o> Pass<'o> {
                 if outermost {
                     self.call_output = Some(CallOutput {
                         start: self.output.text.len(),
-                        span: directive.keyword,
+                        span: at,
                         segments: Vec::new(),
                     });
                 }
-                self.expand_named(name, directive.keyword, fragment, spelling.env.clone());
+                self.expand_named(name, at, fragment, spelling.env.clone());
             }
         }
         self.walk_inputs(depth);

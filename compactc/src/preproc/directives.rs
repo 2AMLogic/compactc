@@ -373,7 +373,7 @@ impl Pass<'_> {
     /// Each separator joins within its own piece. Continue into a caller only
     /// at another separator, so adjacent caller text is not taken as a suffix.
     /// In a macro use, an already defined left operand expands first.
-    fn join_name(&mut self, mut name: Fragment, macro_use: bool) -> Option<Fragment> {
+    pub(super) fn join_name(&mut self, mut name: Fragment, macro_use: bool) -> Option<Fragment> {
         while let Some(floor) = self.separator_index() {
             if macro_use && self.macros.contains_key(name.remaining()) {
                 break;
@@ -398,14 +398,14 @@ impl Pass<'_> {
         Some(name)
     }
 
-    fn separator_index(&self) -> Option<usize> {
+    pub(super) fn separator_index(&self) -> Option<usize> {
         self.inputs
             .iter()
             .rposition(|p| !p.range.is_empty())
             .filter(|&i| self.inputs[i].starts_with_separator())
     }
 
-    fn take_name(&mut self, floor: usize) -> Option<(Fragment, bool)> {
+    pub(super) fn take_name(&mut self, floor: usize) -> Option<(Fragment, bool)> {
         let index = loop {
             let i = self.next_token(floor, skip_inline_trivia)?;
             if !self.inputs[i].starts_with_separator() {
@@ -638,6 +638,9 @@ impl Pass<'_> {
             );
             return;
         }
+        if self.frames.is_empty() {
+            self.outermost_use = Some(invocation);
+        }
         let mut body = defined.body.clone();
         let env = Arc::new(Frame {
             name: name.into(),
@@ -741,6 +744,22 @@ impl Pass<'_> {
                 i = comment_continuation(bytes, end).unwrap_or(end);
                 copied = i;
                 continue;
+            }
+            let rest = &bytes[i + 1..];
+            if bytes[i] == b'`' && (rest.is_empty() || rest.starts_with(b"``")) {
+                // The cursor is past this run unless the separator is in it.
+                self.inputs.last_mut().unwrap().range.start = i + 1;
+                if self.separator_index().is_some() {
+                    if self.active() {
+                        self.emit(fragment, copied..i);
+                    }
+                    let depth = self.inputs.len();
+                    self.joined_directive(fragment, i..i + 1);
+                    i = self.inputs[depth - 1].range.start.max(i + 1);
+                    copied = i;
+                    continue;
+                }
+                self.inputs.last_mut().unwrap().range.start = range.end;
             }
             let (end, name_start) = macro_text_token(bytes, i);
             if let Some(name_start) = name_start {
@@ -852,12 +871,12 @@ fn read_arguments(
     None
 }
 
-/// Trim only the outer whitespace. A line break ending a comment and the
-/// first space ending an escaped identifier belong to their preceding token.
+/// Trim the outer whitespace and comments, so that a separator joins the
+/// tokens themselves. The first space ending an escaped identifier belongs
+/// to that token.
 fn trim_argument(mut pieces: Argument) -> Argument {
     for p in &mut pieces {
-        let text = &p.text[p.range.clone()];
-        p.range.start = p.range.end - text.trim_start().len();
+        p.range.start = skip_trivia(&p.text.as_bytes()[..p.range.end], p.range.start);
         if !p.range.is_empty() {
             break;
         }
@@ -873,29 +892,26 @@ fn trim_argument(mut pieces: Argument) -> Argument {
     pieces
 }
 
-/// Keep the terminator of a line comment or escaped identifier, since
-/// the next byte after substitution can belong to the caller.
+/// Where the last token of `text` ends. Keep the terminator of an escaped
+/// identifier, since the next byte after substitution can belong to the
+/// caller.
 fn argument_end(text: &str) -> usize {
-    let trimmed = text.trim_end().len();
-    if trimmed == text.len() {
-        return trimmed;
-    }
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < trimmed {
-        let next = non_code_at(bytes, i).unwrap_or(i + 1);
-        if next >= trimmed {
-            if bytes[i..].starts_with(b"//") {
-                return next + line_break(bytes, next);
-            }
-            if bytes[i] == b'\\' && next < bytes.len() {
-                return next + line_break(bytes, next).max(1);
-            }
-            return next;
+    let (mut i, mut end) = (0, 0);
+    while i < bytes.len() {
+        let after = skip_trivia(bytes, i);
+        if after > i {
+            i = after;
+            continue;
         }
-        i = next;
+        i = non_code_at(bytes, i).unwrap_or(i + 1);
+        end = i;
+        if bytes[after] == b'\\' && i < bytes.len() {
+            end = i + line_break(bytes, i).max(1);
+            i = end;
+        }
     }
-    trimmed
+    end
 }
 
 /// The formal parameters of a macro whose parameter list opens at `open`,
@@ -1106,6 +1122,40 @@ mod tests {
     }
 
     #[test]
+    fn comments_at_the_edges_of_an_argument_are_not_part_of_a_joined_name() {
+        let out = output(concat!(
+            "`define FAST_DC\n",
+            "`define CHOOSE(s) `ifdef FAST_``s 8 `else 2 `endif\n",
+            "`define CAT(a,b) a``b\n",
+            "`CHOOSE(DC) `CHOOSE(/*corner*/ DC) `CHOOSE(DC // corner\n)\n",
+            "`CAT(ga/*nominal*/,in) `CAT(ga // nominal\n, /*a*/ /*b*/ in /*c*/)\n",
+        ));
+        assert_eq!(words(&out), ["8", "8", "8", "gain", "gain"]);
+        assert_eq!(line_column(&out, "in"), (6, 20));
+    }
+
+    #[test]
+    fn a_use_formed_by_a_join_is_expanded_or_reported_at_the_invocation() {
+        let defines = concat!(
+            "`define GAIN 7\n",
+            "`define GLUE(a,b) a``b\n",
+            "`define TRI(a,b,c) a``b``c\n",
+        );
+        let out = output(&format!(
+            "{defines}p=`GLUE(`,GAIN); `TRI(`,GA,IN) `GLUE(x`,GAIN)\n"
+        ));
+        assert_eq!(words(&out), ["p=7;", "7", "x7"]);
+        let out = output(&format!("{defines}`GLUE(`,ifdef) NOPE a `else b `endif\n"));
+        assert_eq!(words(&out), ["b"]);
+
+        let failure = failing(&format!("{defines}p=`GLUE(`,MISSING);\n"));
+        assert_eq!(kinds(&failure), [Kind::UndefinedMacro]);
+        assert_eq!(snippets(&failure), ["`GLUE(`,MISSING)"]);
+        let failure = failing(&format!("{defines}`GLUE(`,)\n"));
+        assert_eq!(kinds(&failure), [Kind::MalformedMacroUse]);
+    }
+
+    #[test]
     fn macro_quotes_and_literal_separators_keep_their_spelling() {
         let replacement = r#"`"port`\`"port``dc`" "port``dc" /* port``dc */ \port``dc "#;
         let source = format!("`define DESCRIBE(port) {replacement}\n`DESCRIBE(a)\n");
@@ -1126,7 +1176,7 @@ mod tests {
         ));
         assert_eq!(
             out.text(),
-            "\n\nx = /* , */ 1;\ny = \"a,b\";\nz = \\a,b 1;\nw = `\"a, b`\";\nv = 1 + 2;\n"
+            "\n\nx = 1;\ny = \"a,b\";\nz = \\a,b 1;\nw = `\"a, b`\";\nv = 1 + 2;\n"
         );
     }
 

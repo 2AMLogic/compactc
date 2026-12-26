@@ -1813,3 +1813,35 @@ fn a_generated_reserved_definition_names_its_spelling_and_invocation() {
         "{rendered}"
     );
 }
+
+#[test]
+fn joins_past_argument_comments_and_into_macro_uses_parse_as_written() {
+    let source = "`define FAST_DC\n\
+                  `define GAIN 7\n\
+                  `define CHOOSE(s) `ifdef FAST_``s 8 `else 2 `endif\n\
+                  `define CAT(a,b) a``b\n\
+                  module m;\n\
+                  parameter real plain=`CHOOSE(DC), annotated=`CHOOSE(/*corner*/ DC);\n\
+                  parameter real p=`CAT(`,GAIN), `CAT(ga/*nominal*/,in)=3;\n\
+                  endmodule\n";
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(first), ModuleItem::Parameter(second)] = &module.items[..] else {
+        panic!("expected both parameter declarations")
+    };
+    let values: Vec<_> = first
+        .params
+        .iter()
+        .chain(&second.params)
+        .map(|param| param.default.kind.clone())
+        .collect();
+    assert_eq!(
+        values,
+        [8, 8, 7, 3].map(|value| ExprKind::Number(Number::Int(value)))
+    );
+    assert!(out.text().contains(" gain=3;"), "{}", out.text());
+}

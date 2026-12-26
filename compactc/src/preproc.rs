@@ -91,6 +91,9 @@
 //! even when a macro of that name exists. In a conditional or `undef`
 //! operand, a join collects identifier characters. A separate grave-accented
 //! macro use ends that name.
+//! Whitespace and comments around an actual argument are not part of it. A
+//! grave accent joined to a following name, as in ```a``b``` with `` ` `` for
+//! `a`, is rescanned as a use of that macro or as that directive.
 //!
 //! Macro stringification is unsupported. A macro-quoted string delimited by
 //! `` `" `` passes through verbatim, including formal parameter names and
