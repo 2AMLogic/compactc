@@ -3,7 +3,7 @@
 // The model takes its range from limits.vams, declares its parameter through
 // macros of its own, and widens the range when WIDE is defined before the
 // model is included. Written from scratch for the compactc tests. It
-// declares and computes nothing else: the parser reads declarations alone.
+// declares and computes nothing else: it is a fixture of the declarations.
 
 `include "disciplines.vams"
 `include "limits.vams"

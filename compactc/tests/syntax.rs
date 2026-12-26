@@ -1,6 +1,7 @@
 //! `compactc::syntax` through its public interface: the tokens and the
 //! source they are located in, the declarations of the bundled nature and
-//! discipline header, and what is reported of malformed text.
+//! discipline header, the analog behavior of the model fixtures, and what is
+//! reported of malformed text.
 //!
 //! The directives inside the bundled header are not interpreted until macros
 //! and conditionals are processed, so the header is parsed from a form of it
@@ -10,11 +11,12 @@ mod common;
 
 use common::{shown, Scratch, Sequence};
 use compactc::preproc::{
-    bundled_header, expand_includes, expand_includes_source, Options as SourceOptions,
+    bundled_header, expand_includes, expand_includes_source, preprocess, preprocess_source,
+    Options as SourceOptions,
 };
 use compactc::syntax::{
-    self, BytePos, DisciplineItem, ExprKind, Item, Kind, ModuleItem, NatureDecl, Number, Side,
-    TokenKind, ValueRange,
+    self, AccessBranch, AnalogBlock, BinaryOp, BytePos, CaseItem, DisciplineItem, ExprKind, Item,
+    Kind, ModuleItem, NatureDecl, Number, Side, Stmt, StmtKind, TokenKind, ValueRange,
 };
 
 const MODEL: &str = concat!(
@@ -891,6 +893,34 @@ fn arbitrary_text_neither_panics_nor_yields_an_unspanned_diagnostic() {
         "end",
         "begin",
         "analog",
+        "analog initial",
+        "if",
+        "else",
+        "case",
+        "casex",
+        "endcase",
+        "default",
+        "for",
+        "while",
+        "repeat",
+        "forever",
+        "@",
+        "ddt(",
+        "limexp(",
+        "exp(",
+        "$vt",
+        "$param_given",
+        "<+",
+        ":",
+        "<",
+        ">",
+        "[",
+        "]",
+        "V(",
+        "I(<p>)",
+        "x = 1;",
+        "function",
+        "endfunction",
     ];
     let mut sequence = Sequence(0x9e37_79b9_7f4a_7c15);
     let (mut clean, mut failed, mut items) = (0, 0, 0);
@@ -953,4 +983,541 @@ fn arbitrary_text_neither_panics_nor_yields_an_unspanned_diagnostic() {
         clean > 1000 && failed > 1000,
         "{clean} clean, {failed} failed, {items} items"
     );
+}
+
+/// The model `name`, read from `text`: the output of the preprocessor, and
+/// what the parser makes of it. These are the two stages a file passes.
+fn read_model(name: &str, text: &str) -> (compactc::preproc::Preprocessed, syntax::Parsed) {
+    let out = preprocess_source(name, text, &SourceOptions::default())
+        .expect("the preprocessor succeeds");
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    (out, parsed)
+}
+
+/// The analog blocks of the last module of a parse, the one a fixture
+/// defines after the standard header.
+fn analog_blocks(parsed: &syntax::Parsed) -> Vec<&AnalogBlock> {
+    let [.., Item::Module(module)] = parsed.items() else {
+        panic!("a module comes last: {} items", parsed.items().len())
+    };
+    module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::Analog(block) => Some(block),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The statements of an analog block and of everything it nests, in the
+/// order they are written.
+fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
+    out.push(statement);
+    match &statement.kind {
+        StmtKind::Block(block) => block.statements.iter().for_each(|s| statements(s, out)),
+        StmtKind::If(conditional) => {
+            conditional
+                .arms
+                .iter()
+                .for_each(|arm| statements(&arm.statement, out));
+            if let Some(otherwise) = &conditional.otherwise {
+                statements(otherwise, out);
+            }
+        }
+        StmtKind::Case(case) => case.items.iter().for_each(|item| match item {
+            CaseItem::Labels { statement, .. } | CaseItem::Default(statement) => {
+                statements(statement, out)
+            }
+        }),
+        StmtKind::Null | StmtKind::Invalid | StmtKind::Unsupported(_) => {}
+        StmtKind::Assignment(_) | StmtKind::Contribution(_) => {}
+    }
+}
+
+/// The names of the functions an expression calls, in order.
+fn calls_in<'a>(expr: &'a compactc::syntax::Expr, out: &mut Vec<&'a str>) {
+    match &expr.kind {
+        ExprKind::Unary { operand, .. } => calls_in(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            calls_in(lhs, out);
+            calls_in(rhs, out);
+        }
+        ExprKind::Conditional {
+            condition,
+            then,
+            otherwise,
+        } => {
+            calls_in(condition, out);
+            calls_in(then, out);
+            calls_in(otherwise, out);
+        }
+        ExprKind::Call { callee, args } => {
+            out.push(callee.name.as_str());
+            args.iter().for_each(|arg| calls_in(arg, out));
+        }
+        ExprKind::PortAccess(_)
+        | ExprKind::Number(_)
+        | ExprKind::Str(_)
+        | ExprKind::Ident(_)
+        | ExprKind::Inf
+        | ExprKind::Missing => {}
+    }
+}
+
+fn branch(branch: &AccessBranch) -> String {
+    match branch {
+        AccessBranch::One(name) => format!("One({})", name.name),
+        AccessBranch::Nets { from, to } => format!("Nets({}, {})", from.name, to.name),
+        AccessBranch::Port(port) => format!("Port({})", port.name),
+    }
+}
+
+/// One line per statement of an analog block: what it is and, for the ones
+/// that write, where it writes.
+fn outline(analog: &AnalogBlock) -> Vec<String> {
+    let mut found = Vec::new();
+    statements(&analog.statement, &mut found);
+    found
+        .iter()
+        .map(|statement| match &statement.kind {
+            StmtKind::Null => ";".to_owned(),
+            StmtKind::Invalid => "invalid".to_owned(),
+            StmtKind::Unsupported(what) => format!("unsupported {what:?}"),
+            StmtKind::Block(block) => format!(
+                "block {}",
+                block.name.as_ref().map_or("-", |name| name.name.as_str())
+            ),
+            StmtKind::Assignment(assignment) => format!("{} =", assignment.target.name),
+            StmtKind::Contribution(contribution) => format!(
+                "{}({}) <+",
+                contribution.target.function.name,
+                branch(&contribution.target.branch)
+            ),
+            StmtKind::If(conditional) => format!(
+                "if {} {}",
+                conditional.arms.len(),
+                usize::from(conditional.otherwise.is_some())
+            ),
+            StmtKind::Case(case) => format!("{} {}", case.kind.as_str(), case.items.len()),
+        })
+        .collect()
+}
+
+const RESISTOR: &str = include_str!("fixtures/analog/resistor.va");
+const PARALLEL_RC: &str = include_str!("fixtures/analog/parallel_rc.va");
+const DIODE: &str = include_str!("fixtures/analog/diode.va");
+const VCCS: &str = include_str!("fixtures/analog/vccs.va");
+
+#[test]
+fn the_analog_fixtures_preprocess_and_parse_with_no_diagnostic() {
+    let fixtures: [(&str, &str, &[&str]); 4] = [
+        ("resistor.va", RESISTOR, &["V(One(ab)) <+"]),
+        (
+            "parallel_rc.va",
+            PARALLEL_RC,
+            &[
+                "block network",
+                "v =",
+                "I(Nets(p, n)) <+",
+                "I(Nets(p, n)) <+",
+            ],
+        ),
+        (
+            "diode.va",
+            DIODE,
+            &[
+                "block -",
+                "vd =",
+                "id =",
+                "if 1 1",
+                "block -",
+                "qd =",
+                "block -",
+                "qd =",
+                "I(One(junction)) <+",
+                "I(One(capacitance)) <+",
+            ],
+        ),
+        (
+            "vccs.va",
+            VCCS,
+            &[
+                "block -",
+                "vc =",
+                "case 4",
+                "out =",
+                "out =",
+                "out =",
+                "out =",
+                "I(Nets(p, n)) <+",
+            ],
+        ),
+    ];
+    for (file, text, expected) in fixtures {
+        let (out, parsed) = read_model(file, text);
+        assert!(!parsed.has_errors(), "{file}: {}", parsed.render(&out));
+        // The standard header is interpreted: no directive is left, and the
+        // model comes after its natures and disciplines.
+        assert!(!out.text().contains('`'), "{file}");
+        assert_eq!(parsed.items().len(), 11, "{file}");
+        let blocks = analog_blocks(&parsed);
+        let [analog] = &blocks[..] else {
+            panic!("{file}: one analog block, found {}", blocks.len())
+        };
+        assert!(!analog.initial, "{file}");
+        assert!(analog.attributes.is_empty(), "{file}");
+        assert_eq!(outline(analog), expected, "{file}");
+
+        // Every statement is written in the model file, at a real place.
+        let map = out.source_map();
+        let mut found = Vec::new();
+        statements(&analog.statement, &mut found);
+        for statement in found {
+            let loc = map.lookup(statement.span.lo).expect("located");
+            assert_eq!(map.file(loc.file).name(), file, "{file}: {statement:?}");
+            assert!(
+                map.snippet(statement.span).is_some(),
+                "{file}: {statement:?}"
+            );
+        }
+        let loc = map.lookup(analog.span.lo).expect("located");
+        assert_eq!(map.file(loc.file).name(), file);
+        assert!(map
+            .snippet(analog.span)
+            .expect("in one file")
+            .starts_with("analog"));
+    }
+
+    // The resistor, statement by statement.
+    let (out, parsed) = read_model("resistor.va", RESISTOR);
+    let [analog] = analog_blocks(&parsed)[..] else {
+        panic!("one analog block")
+    };
+    let StmtKind::Contribution(contribution) = &analog.statement.kind else {
+        panic!("a contribution: {:?}", analog.statement)
+    };
+    assert_eq!(contribution.target.function.name, "V");
+    assert!(matches!(&contribution.target.branch, AccessBranch::One(name) if name.name == "ab"));
+    let ExprKind::Binary { op, lhs, rhs } = &contribution.value.kind else {
+        panic!("a product: {:?}", contribution.value)
+    };
+    assert_eq!(*op, BinaryOp::Mul);
+    assert!(matches!(&lhs.kind, ExprKind::Ident(name) if name.name == "r"));
+    assert!(
+        matches!(&rhs.kind, ExprKind::Call { callee, args } if callee.name == "I"
+            && matches!(&args[..], [arg] if matches!(&arg.kind, ExprKind::Ident(name) if name.name == "ab"))),
+        "{rhs:?}"
+    );
+    let map = out.source_map();
+    let loc = map.lookup(analog.span.lo).expect("located");
+    assert_eq!(
+        (map.file(loc.file).name(), map.snippet(analog.span)),
+        ("resistor.va", Some("analog V(ab) <+ r * I(ab);"))
+    );
+    assert_eq!((loc.line, loc.column), (17, 3));
+    assert_eq!(
+        (
+            map.snippet(contribution.target.span),
+            map.snippet(contribution.target.function.span),
+            map.snippet(lhs.span),
+            map.snippet(rhs.span)
+        ),
+        (Some("V(ab)"), Some("V"), Some("r"), Some("I(ab)"))
+    );
+    let [Item::Module(module)] = &parsed.items()[10..] else {
+        panic!("the model comes after the header")
+    };
+    assert_eq!(module.name.name, "resistor");
+    assert_eq!(
+        map.snippet(module.span),
+        Some(
+            "module resistor(p, n);\n  inout p, n;\n  electrical p, n;\n  branch (p, n) ab;\n  \
+             parameter real r = 1k from (0:inf);\n\n  analog V(ab) <+ r * I(ab);\nendmodule"
+        )
+    );
+
+    // The same file from disk, through `preprocess`.
+    let path = common::crate_dir().join("tests/fixtures/analog/resistor.va");
+    let from_disk = preprocess(&path, &SourceOptions::default()).expect("no diagnostic");
+    let parsed = syntax::parse(&from_disk, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&from_disk));
+    assert_eq!(analog_blocks(&parsed).len(), 1);
+}
+
+#[test]
+fn the_parallel_rc_fixture_reads_a_named_block_and_two_contributions_to_one_branch() {
+    let (out, parsed) = read_model("parallel_rc.va", PARALLEL_RC);
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [analog] = analog_blocks(&parsed)[..] else {
+        panic!("one analog block")
+    };
+    let StmtKind::Block(block) = &analog.statement.kind else {
+        panic!("a block")
+    };
+    assert_eq!(
+        block.name.as_ref().map(|name| name.name.as_str()),
+        Some("network")
+    );
+    let [compactc::syntax::BlockItem::Variable(reals)] = &block.declarations[..] else {
+        panic!("one declaration: {:?}", block.declarations)
+    };
+    assert_eq!(
+        (
+            reals.ty.as_str(),
+            reals.vars.len(),
+            reals.vars[0].name.name.as_str()
+        ),
+        ("real", 1, "v")
+    );
+    let [compactc::syntax::StmtKind::Assignment(voltage), conductance, capacitance] =
+        &block.statements.iter().map(|s| &s.kind).collect::<Vec<_>>()[..]
+    else {
+        panic!("three statements: {:?}", block.statements)
+    };
+    assert!(matches!(&voltage.value.kind, ExprKind::Call { callee, .. } if callee.name == "V"));
+    let map = out.source_map();
+    for (statement, expression, calls) in [
+        (conductance, "v / r", vec![]),
+        (capacitance, "c * ddt(v)", vec!["ddt"]),
+    ] {
+        let StmtKind::Contribution(contribution) = statement else {
+            panic!("a contribution: {statement:?}")
+        };
+        assert_eq!(
+            (
+                contribution.target.function.name.as_str(),
+                map.snippet(contribution.target.span),
+                map.snippet(contribution.value.span),
+            ),
+            ("I", Some("I(p, n)"), Some(expression))
+        );
+        let mut found = Vec::new();
+        calls_in(&contribution.value, &mut found);
+        assert_eq!(found, calls);
+    }
+}
+
+#[test]
+fn the_diode_fixture_reads_its_conditional_statement_and_its_functions() {
+    let (out, parsed) = read_model("diode.va", DIODE);
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [analog] = analog_blocks(&parsed)[..] else {
+        panic!("one analog block")
+    };
+    let StmtKind::Block(block) = &analog.statement.kind else {
+        panic!("a block")
+    };
+    assert!(block.name.is_none() && block.declarations.is_empty());
+
+    // The current is a limited exponential of the branch voltage over
+    // n times the thermal voltage.
+    let StmtKind::Assignment(current) = &block.statements[1].kind else {
+        panic!("the current: {:?}", block.statements[1])
+    };
+    assert_eq!(current.target.name, "id");
+    // is * (limexp(vd / (n * $vt)) - 1.0)
+    let ExprKind::Binary {
+        op: BinaryOp::Mul,
+        rhs,
+        ..
+    } = &current.value.kind
+    else {
+        panic!("a product: {:?}", current.value)
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Sub,
+        lhs,
+        ..
+    } = &rhs.kind
+    else {
+        panic!("a difference: {rhs:?}")
+    };
+    let ExprKind::Call { callee, args } = &lhs.kind else {
+        panic!("a call: {lhs:?}")
+    };
+    assert_eq!((callee.name.as_str(), args.len()), ("limexp", 1));
+    let mut found = Vec::new();
+    calls_in(&current.value, &mut found);
+    assert_eq!(found, ["limexp"]);
+    let map = out.source_map();
+    assert_eq!(map.snippet(args[0].span), Some("vd / (n * $vt)"));
+
+    // The charge: a conditional statement whose two branches are blocks.
+    let StmtKind::If(conditional) = &block.statements[2].kind else {
+        panic!("the conditional statement: {:?}", block.statements[2])
+    };
+    assert_eq!(conditional.arms.len(), 1);
+    assert_eq!(
+        map.snippet(conditional.arms[0].condition.span),
+        Some("vd < phi")
+    );
+    let StmtKind::Block(depleted) = &conditional.arms[0].statement.kind else {
+        panic!("a block")
+    };
+    let StmtKind::Block(flat) = &conditional.otherwise.as_ref().expect("else").kind else {
+        panic!("a block")
+    };
+    let [compactc::syntax::StmtKind::Assignment(low)] = &depleted
+        .statements
+        .iter()
+        .map(|s| &s.kind)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one assignment: {:?}", depleted.statements)
+    };
+    let [compactc::syntax::StmtKind::Assignment(high)] =
+        &flat.statements.iter().map(|s| &s.kind).collect::<Vec<_>>()[..]
+    else {
+        panic!("one assignment: {:?}", flat.statements)
+    };
+    for (assignment, calls) in [(&low.value, vec!["sqrt"]), (&high.value, vec![])] {
+        let mut found = Vec::new();
+        calls_in(assignment, &mut found);
+        assert_eq!(found, calls);
+    }
+    assert_eq!(
+        (
+            map.snippet(conditional.arms[0].statement.span),
+            map.snippet(conditional.otherwise.as_ref().expect("else").span),
+            map.snippet(block.statements[3].span),
+            map.snippet(block.statements[4].span),
+        ),
+        (
+            Some("begin\n      qd = tt * id + 2.0 * cjo * phi * (1.0 - sqrt(1.0 - vd / phi));\n    end"),
+            Some("begin\n      qd = tt * id + 2.0 * cjo * phi;\n    end"),
+            Some("I(junction) <+ id;"),
+            Some("I(capacitance) <+ ddt(qd);"),
+        )
+    );
+}
+
+#[test]
+fn the_vccs_fixture_reads_its_case_and_its_labels() {
+    let (out, parsed) = read_model("vccs.va", VCCS);
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [analog] = analog_blocks(&parsed)[..] else {
+        panic!("one analog block")
+    };
+    let StmtKind::Block(block) = &analog.statement.kind else {
+        panic!("a block")
+    };
+    let StmtKind::Case(case) = &block.statements[1].kind else {
+        panic!("the case statement: {:?}", block.statements[1])
+    };
+    assert_eq!(case.kind, compactc::syntax::CaseKind::Case);
+    let map = out.source_map();
+    assert_eq!(map.snippet(case.selector.span), Some("law"));
+    let [CaseItem::Labels {
+        labels,
+        statement: first,
+    }, CaseItem::Labels {
+        statement: second, ..
+    }, CaseItem::Labels {
+        statement: third, ..
+    }, CaseItem::Default(fallback)] = &case.items[..]
+    else {
+        panic!("four items: {:?}", case.items)
+    };
+    assert_eq!(labels.len(), 1);
+    assert_eq!(map.snippet(labels[0].span), Some("1"));
+    for (item, calls) in [
+        (first, vec![]),
+        (second, vec!["tanh"]),
+        (third, vec!["ln", "exp"]),
+        (fallback, vec!["hypot"]),
+    ] {
+        let StmtKind::Assignment(assignment) = &item.kind else {
+            panic!("an assignment: {item:?}")
+        };
+        assert_eq!(assignment.target.name, "out");
+        let mut found = Vec::new();
+        calls_in(&assignment.value, &mut found);
+        assert_eq!(found, calls);
+    }
+    let whole = map
+        .snippet(block.statements[1].span)
+        .expect("in one file")
+        .to_owned();
+    assert!(
+        whole.starts_with("case (law)") && whole.ends_with("endcase"),
+        "{whole}"
+    );
+}
+
+#[test]
+fn a_macro_writes_the_branches_of_the_stepped_source() {
+    // A file beside the fixtures includes the model, so that the model finds
+    // the header taps.vams next to it.
+    let dir = common::crate_dir().join("tests/fixtures/analog");
+    let top = dir.join("top.va");
+    let top = top.to_str().expect("the path is UTF-8");
+    for (defined, taps) in [("", 3), ("`define FOUR_TAPS\n", 4)] {
+        let (out, parsed) = read_model(top, &format!("{defined}`include \"stepped_source.va\"\n"));
+        assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+        assert!(!out.text().contains('`'));
+        let blocks = analog_blocks(&parsed);
+        let [analog] = &blocks[..] else {
+            panic!("one analog block, found {}", blocks.len())
+        };
+        let outline = outline(analog);
+        assert_eq!(outline.len(), taps + 2, "{outline:?}");
+        assert_eq!(outline[1], "vctl =");
+        for (k, line) in outline[2..].iter().enumerate() {
+            assert_eq!(*line, format!("I(Nets(out{}, n)) <+", k + 1));
+        }
+        let StmtKind::Block(block) = &analog.statement.kind else {
+            panic!("a block")
+        };
+        let map = out.source_map();
+        for (k, statement) in block.statements[1..].iter().enumerate() {
+            // What the macro writes: gm * (vctl - (k) * `STEP).
+            let StmtKind::Contribution(contribution) = &statement.kind else {
+                panic!("a contribution: {statement:?}")
+            };
+            let ExprKind::Binary { rhs, .. } = &contribution.value.kind else {
+                panic!("a product: {:?}", contribution.value)
+            };
+            let ExprKind::Binary { rhs: step, .. } = &rhs.kind else {
+                panic!("a difference: {rhs:?}")
+            };
+            let ExprKind::Binary { lhs: index, .. } = &step.kind else {
+                panic!("a product: {step:?}")
+            };
+            let placed = |expr: &compactc::syntax::Expr| {
+                let loc = map.lookup(expr.span.lo).expect("located");
+                (
+                    map.file(loc.file).name().to_owned(),
+                    map.snippet(expr.span).map(str::to_owned),
+                )
+            };
+            // The statement combines the text of the macro, its argument and
+            // the header: it is located where the model uses the macro.
+            let invocation = map.snippet(statement.span).map(str::to_owned);
+            assert_eq!(invocation, Some(format!("`TAP(out{}, {})", k + 1, k + 1)));
+            assert_eq!(
+                (placed(index), placed(step)),
+                (
+                    (shown(&dir.join("stepped_source.va")), invocation.clone()),
+                    (shown(&dir.join("stepped_source.va")), invocation),
+                )
+            );
+            let loc = map.lookup(statement.span.lo).expect("located");
+            assert_eq!(
+                map.file(loc.file).name(),
+                shown(&dir.join("stepped_source.va"))
+            );
+            // The three taps of the model, and the fourth behind `FOUR_TAPS`.
+            assert_eq!(loc.line, [28, 29, 30, 32][k], "tap {}", k + 1);
+        }
+        // The fourth tap needs a node, which the model declares only when
+        // the macro is defined.
+        let has_out4 = parsed.items().iter().any(|item| {
+            matches!(item, Item::Module(module) if module.items.iter().any(|item| matches!(
+                item,
+                ModuleItem::Node(nodes) if nodes.nodes.iter().any(|node| node.name.name == "out4")
+            )))
+        });
+        assert_eq!(has_out4, !defined.is_empty());
+    }
 }

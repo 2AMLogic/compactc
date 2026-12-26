@@ -46,17 +46,34 @@ emits a different OSDI version.
 macros and the conditional directives that select what reaches the output,
 and maps every byte of the result back to the file, line and column it came
 from. `compactc::syntax` takes that text from there: it cuts it into tokens
-and parses the declarations of natures, disciplines and modules, each keeping
-the source it was written in. What is parsed are attributes, ports, internal
-nodes, parameters with their ranges and exclusions, `integer` and `real`
-variables, and named branches; the analog behavior of a module is not parsed
-yet. Both stages are written from the published Accellera Verilog-AMS
-Language Reference Manual and cite its clauses.
+and parses the declarations of natures, disciplines and modules, with the
+analog block of each module, all keeping the source they were written in.
+What is parsed of the declarations are attributes, ports, internal nodes,
+parameters with their ranges and exclusions, `integer` and `real` variables,
+and named branches. What is parsed of the analog block are `analog` and
+`analog initial`, each with one statement or a `begin ... end` block; named
+and nested blocks, with the variables a named block declares; `if`, `else if`
+and `else`; `case` with `default`; assignments to variables; and
+contributions `I(a, b) <+ expr;` and `V(a, b) <+ expr;` to a named branch, to
+a net and the ground, or from one net to another. The expressions they hold
+take the operators, the mathematical functions, the analog operators such as
+`ddt` and `limexp`, and the system functions such as `$vt` and
+`$param_given`. Which name stands for a parameter, a variable, a branch or an
+access function is not decided at this stage. Loops, event controls, indirect
+contributions, system tasks, arrays and `analog function` declarations are
+reported as unsupported and kept in the tree. Both stages are written from
+the published Accellera Verilog-AMS Language Reference Manual and cite its
+clauses.
 
 `compactc::syntax::parse` returns the declarations and the diagnostics of one
-parse together: a malformed declaration is reported where it stands, and the
-parser goes on to read what follows it. A directive the preprocessor does not
-interpret, such as `timescale`, stays in the text and is reported there. The
-tests of the syntax stage feed it the include stage alone, and parse the
-nature and discipline header bundled with compactc from a form of it the test
-frees of directives itself.
+parse together: a malformed declaration or statement is reported where it
+stands, and the parser goes on to read what follows it. An expression that
+nests deeper than 128 levels, or holds more than 512 binary operators, and a
+statement that nests deeper than 128 levels, are reported and left unread,
+and nothing in the text makes a parse panic or loop. A directive the
+preprocessor does not interpret, such as `timescale`, stays in the text and
+is reported there. The tests of the syntax stage feed it the include stage
+alone, and parse the nature and discipline header bundled with compactc from
+a form of it the test frees of directives itself. The models under
+`tests/fixtures/analog`, written for these tests, pass through both stages
+with no diagnostic.

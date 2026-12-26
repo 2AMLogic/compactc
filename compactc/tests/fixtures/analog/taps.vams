@@ -1,0 +1,13 @@
+// compactc test fixture: the spacing of the taps of stepped_source.va.
+//
+// A header with an include guard that defines one macro, so that a model can
+// take the step between its output branches from a file it includes. Written
+// from scratch for the compactc tests.
+
+`ifndef TAPS_VAMS
+`define TAPS_VAMS
+
+// The voltage between two neighbouring taps, in volts.
+`define STEP 0.5
+
+`endif

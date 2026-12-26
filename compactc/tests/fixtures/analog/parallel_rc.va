@@ -1,0 +1,25 @@
+// compactc test fixture: a resistor and a capacitor in parallel.
+//
+// The conductance and the capacitance each contribute a current to the same
+// unnamed branch, and the two contributions add. The branch voltage is read
+// once into a variable declared in a named block. Written from scratch for
+// the compactc tests from the behaviour the Accellera Verilog-AMS Language
+// Reference Manual defines for sequential blocks (5.3) and contributions
+// (5.6).
+
+`include "disciplines.vams"
+
+module parallel_rc(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real r = 1k from (0:inf);
+  parameter real c = 1p from (0:inf);
+
+  analog begin : network
+    real v;
+
+    v = V(p, n);
+    I(p, n) <+ v / r;
+    I(p, n) <+ c * ddt(v);
+  end
+endmodule

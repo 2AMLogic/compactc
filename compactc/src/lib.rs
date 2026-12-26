@@ -5,8 +5,9 @@
 //! files, expands `include` directives, macros and conditional directives,
 //! and maps every byte of the result back to the file, line and column it
 //! came from, and [`syntax`], which cuts that text into tokens and reads the
-//! declarations of natures, disciplines and modules from it, each with the
-//! source it was written in.
+//! declarations of natures, disciplines and modules from it, with the analog
+//! block of each module: its statements, its contributions to branches and
+//! the expressions they hold, all with the source they were written in.
 //!
 //! Beside the stages, [`osdi`] holds the OSDI v0.3 binary interface and an
 //! in-process loader for device libraries compiled to it.

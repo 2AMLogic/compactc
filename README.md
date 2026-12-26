@@ -5,7 +5,8 @@ A from-scratch, MIT-licensed Rust compiler for Verilog-A semiconductor compact d
 **Status: early development; `compactc` does not compile models yet.** This
 repository holds the plan, the clean-room MIT licence boundary and its CI gate,
 the `include` stage of the preprocessor, the lexer and the parser for nature,
-discipline and module declarations (`compactc::syntax`), the OSDI v0.3 ABI
+discipline and module declarations and for the analog block of a module
+(`compactc::syntax`), the OSDI v0.3 ABI
 declarations with an in-process loader, and a black-box ngspice test harness
 ([`compactc-harness`](compactc-harness/README.md)).
 

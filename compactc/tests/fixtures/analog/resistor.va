@@ -1,0 +1,18 @@
+// compactc test fixture: a linear resistor.
+//
+// Ohm's law across a named branch, written as a contribution. The parser
+// reads a branch declaration, the probe of the same branch on the right, and
+// a parameter inside an analog expression. Written from scratch for the
+// compactc tests from the behaviour the Accellera Verilog-AMS Language
+// Reference Manual defines for contributions (5.6.1) and branches (3.12).
+
+`include "disciplines.vams"
+
+module resistor(p, n);
+  inout p, n;
+  electrical p, n;
+  branch (p, n) ab;
+  parameter real r = 1k from (0:inf);
+
+  analog V(ab) <+ r * I(ab);
+endmodule

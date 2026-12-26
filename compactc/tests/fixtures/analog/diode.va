@@ -1,0 +1,39 @@
+// compactc test fixture: a junction diode with a junction capacitance.
+//
+// The current is Shockley's equation, written with the limited exponential
+// so that it stays finite at a high forward bias (4.5.13). The stored charge
+// has a diffusion part, proportional to that current, and a depletion part
+// whose derivative is the junction capacitance cjo widened by the barrier; it
+// closes at the built-in potential phi and stays constant beyond it, which
+// an if statement decides. Two named branches take the conductive current and
+// the displacement current. The parser reads this file; its numbers are a
+// parse fixture and not a characterised device. Written from scratch for the
+// compactc tests.
+
+`include "disciplines.vams"
+`include "constants.vams"
+
+module diode(a, c);
+  inout a, c;
+  electrical a, c;
+  branch (a, c) junction, capacitance;
+  parameter real is = 1e-14 from (0:inf);
+  parameter real n = 1.0 from (0:inf);
+  parameter real cjo = 0.0 from [0:inf);
+  parameter real phi = 0.7 from (0:inf);
+  parameter real tt = 0.0 from [0:inf);
+
+  real vd, id, qd;
+
+  analog begin
+    vd = V(a, c);
+    id = is * (limexp(vd / (n * $vt)) - 1.0);
+    if (vd < phi) begin
+      qd = tt * id + 2.0 * cjo * phi * (1.0 - sqrt(1.0 - vd / phi));
+    end else begin
+      qd = tt * id + 2.0 * cjo * phi;
+    end
+    I(junction) <+ id;
+    I(capacitance) <+ ddt(qd);
+  end
+endmodule
