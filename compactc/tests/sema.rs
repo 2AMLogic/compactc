@@ -134,6 +134,7 @@ fn expressions<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         | ExprKind::Param(_)
         | ExprKind::Var(_)
         | ExprKind::Probe(_)
+        | ExprKind::Nature(_)
         | ExprKind::Invalid => {}
     }
 }
@@ -2164,12 +2165,12 @@ fn an_analog_initial_block_takes_no_contribution_and_no_access() {
 fn natures_disciplines_and_access_functions_resolve() {
     let text = concat!(
         "nature Charge;\n",
-        "  units = \"coul\";\n",
+        "  units = \"coul\"; abstol = 1e-14;\n",
         "  access = Q;\n",
         "  ddt_nature = Current;\n",
         "endnature\n",
         "nature Current;\n",
-        "  units = \"A\";\n",
+        "  units = \"A\"; abstol = 1e-12;\n",
         "  access = I;\n",
         "  idt_nature = Charge;\n",
         "endnature\n",
@@ -2184,7 +2185,7 @@ fn natures_disciplines_and_access_functions_resolve() {
         "enddiscipline\n",
         "discipline signal_flow;\n",
         "  flow Current;\n",
-        "  domain discrete;\n",
+        "  domain continuous;\n",
         "enddiscipline\n",
         "module m(a, b);\n",
         "  inout a, b;\n",
@@ -2268,7 +2269,7 @@ fn natures_disciplines_and_access_functions_resolve() {
             analyzed[signal_flow].flow,
             analyzed[signal_flow].domain
         ),
-        (None, Some(current), sema::Domain::Discrete)
+        (None, Some(current), sema::Domain::Continuous)
     );
     // The attributes as written stay for the stages after this one.
     assert_eq!(analyzed[mine].attributes.len(), 1);
@@ -2318,7 +2319,7 @@ fn natures_disciplines_and_access_functions_resolve() {
 fn what_is_wrong_with_a_nature_or_a_discipline_is_reported_at_its_name() {
     let text = concat!(
         "nature A;\n",
-        "  access = A1;\n",
+        "  access = A1; units = \"a\"; abstol = 1;\n",
         "endnature\n",
         "nature A;\n",
         "  access = A2;\n",
@@ -2336,7 +2337,7 @@ fn what_is_wrong_with_a_nature_or_a_discipline_is_reported_at_its_name() {
         "  access = E2;\n",
         "endnature\n",
         "nature F;\n",
-        "  access = 1;\n",
+        "  access = 1; units = \"f\"; abstol = 1;\n",
         "  ddt_nature = Nothere;\n",
         "endnature\n",
         "discipline g;\n",
@@ -2846,7 +2847,7 @@ fn a_diagnostic_in_an_included_file_names_that_file_and_its_line_and_column() {
         concat!(
             "// a nature whose derivative names no nature\n",
             "nature Speed;\n",
-            "  units = \"m/s\";\n",
+            "  units = \"m/s\"; abstol = 1;\n",
             "  access = Kmh;\n",
             "  ddt_nature = Acceleration;\n",
             "endnature\n",
@@ -3322,10 +3323,156 @@ fn branch_endpoints_access_kinds_and_accessors_are_checked() {
     let shadowed = module("", "V = V(p);").replace("  analog", "  real V;\n  analog");
     assert_eq!(one_diagnostic(&shadowed).0, Kind::InvalidCall);
     for declarations in [
-        "nature Other;\n  access = V;\nendnature\n",
+        "nature Other;\n  access = V; units = \"o\"; abstol = 1;\nendnature\n",
         "nature Other : Voltage;\n  access = W;\nendnature\n",
     ] {
         let (found, _, message) = one_diagnostic(&module(declarations, ";"));
         assert_eq!(found, Kind::Redeclared, "{declarations}: {message}");
+    }
+}
+
+/// A module over the bundled disciplines with nets `p` and `n`, `g` left to
+/// the body to declare.
+fn two_nets(items: &str) -> String {
+    format!(
+        "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n{items}\nendmodule\n"
+    )
+}
+
+/// The kinds of what is reported about `text`.
+fn reported(text: &str) -> Vec<Kind> {
+    kinds(&lower_any("m.va", text).2)
+}
+
+#[test]
+fn a_ground_declared_anywhere_makes_one_branch() {
+    for items in [
+        "electrical g; analog I(p, g) <+ 1.0; ground g; analog I(p) <+ 2.0;",
+        "electrical g; branch (p, g) b; ground g; analog begin I(b) <+ 1.0; end",
+        "ground p; analog I(n, p) <+ I(<p>);",
+    ] {
+        let (out, _, analyzed) = lower("m.va", &two_nets(items));
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let module = model(&analyzed);
+        let grounded = module
+            .branches
+            .iter()
+            .filter(|branch| branch.kind != sema::BranchKind::Port);
+        let ends: Vec<Terminal> = grounded.map(|branch| branch.to).collect();
+        assert_eq!(ends, [Terminal::Ground], "{items}");
+    }
+    for items in ["ground g; analog I(p, g) <+ 1.0;", "ground g;"] {
+        assert!(
+            reported(&two_nets(items)).contains(&Kind::DisciplineMismatch),
+            "{items}"
+        );
+    }
+}
+
+#[test]
+fn both_ends_of_a_branch_and_each_discipline_are_checked() {
+    let mixed = "voltage v; analog I(p, v) <+ 1.0;";
+    assert_eq!(reported(&two_nets(mixed)), [Kind::DisciplineMismatch]);
+    for discipline in [
+        "discipline bad; potential Voltage; flow Voltage; enddiscipline",
+        "discipline bad; domain discrete; potential Voltage; enddiscipline",
+    ] {
+        let text = format!("`include \"disciplines.vams\"\n{discipline}\n");
+        assert_eq!(reported(&text), [Kind::DisciplineMismatch], "{discipline}");
+    }
+    let units = "nature Kelvin : Voltage; units = \"K\"; endnature";
+    let text = format!("`include \"disciplines.vams\"\n{units}\n");
+    assert_eq!(reported(&text), [Kind::Redeclared]);
+    assert_eq!(
+        reported("nature Bare;\nendnature\n"),
+        [Kind::InvalidContext; 3]
+    );
+}
+
+#[test]
+fn a_branch_nothing_contributes_to_is_probed_one_way() {
+    let probed = "real x; analog x = V(p, n) * I(n, p);";
+    assert_eq!(reported(&two_nets(probed)), [Kind::InvalidContext]);
+    for source in [
+        "real x; analog begin x = V(p, n) * I(n, p); I(p, n) <+ x; end",
+        "real x; analog x = V(p, n) * I(n, p); analog V(p, n) <+ 0.0;",
+    ] {
+        assert_eq!(reported(&two_nets(source)), [], "{source}");
+    }
+}
+
+#[test]
+fn intrinsic_arguments_are_what_they_denote() {
+    let across = "real x; analog x = ddx(V(p, n), V(p, n));";
+    assert_eq!(reported(&two_nets(across)), [Kind::TypeMismatch]);
+    let fine = "analog I(p) <+ ddx(V(p), V(p)) + ddt(V(p), Voltage) + idt(V(p), 0, 0, Voltage);";
+    let (out, _, analyzed) = lower("m.va", &two_nets(fine));
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let voltage = analyzed.nature("Voltage").expect("Voltage");
+    let natures = all_expressions(model(&analyzed))
+        .iter()
+        .filter(|expr| expr.kind == ExprKind::Nature(voltage))
+        .count();
+    assert_eq!(natures, 2);
+    for condition in ["$param_given(k) ? k : 1", "abs($param_given(k))"] {
+        let items =
+            format!("parameter integer k = 1; real x; analog if ({condition}) x = ddt(1.0);");
+        assert_eq!(reported(&two_nets(&items)), [], "{condition}");
+    }
+}
+
+#[test]
+fn constant_math_outside_its_domain_is_reported() {
+    for default in [
+        "asin(2)",
+        "atanh(1)",
+        "pow(-1, 0.5)",
+        "min(sqrt(-1), 2)",
+        "(-1.0) ** 0.5",
+        "ln(0)",
+    ] {
+        let items = format!("parameter real q = {default};");
+        assert_eq!(
+            reported(&two_nets(&items)),
+            [Kind::InvalidParameter],
+            "{default}"
+        );
+    }
+    let inactive = "parameter real q = 0 ? sqrt(-1) : 1.0;";
+    assert_eq!(reported(&two_nets(inactive)), []);
+}
+
+#[test]
+fn reductions_and_arithmetic_shifts_stay_out_of_the_analog_block() {
+    for operator in ["&", "~&", "|", "~|", "^", "~^"] {
+        let items = format!("integer i; analog i = {operator}i;");
+        assert_eq!(
+            reported(&two_nets(&items)),
+            [Kind::InvalidContext],
+            "{operator}"
+        );
+        let outside = format!("parameter integer q = {operator}1 + 2;");
+        assert!(
+            !reported(&two_nets(&outside)).contains(&Kind::InvalidContext),
+            "{operator}"
+        );
+    }
+    for operator in ["<<<", ">>>"] {
+        let items = format!("integer i; analog i = i {operator} 1;");
+        assert_eq!(
+            reported(&two_nets(&items)),
+            [Kind::InvalidContext],
+            "{operator}"
+        );
+    }
+    for shift in ["1 << 32", "1 >> 33", "1 << -1"] {
+        let items = format!("parameter integer q = {shift};");
+        let (out, _, analyzed) = lower("m.va", &two_nets(&items));
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        assert_eq!(
+            param_value(model(&analyzed), "q").1,
+            Some(Number::Int(0)),
+            "{shift}"
+        );
     }
 }

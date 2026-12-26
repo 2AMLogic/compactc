@@ -109,6 +109,11 @@
 //! [`Kind::Unsupported`] where they stand. `casex` and `casez` compare bits,
 //! so what they compare shall be integers (5.8.3). An `analog initial` block
 //! holds no contribution, no access function and no analog operator (5.2.1).
+//! The unary reductions and the arithmetic shifts shall not stand in an
+//! analog block (4.2.10, 4.2.11). The second argument of `ddx` is one
+//! unknown (4.5.6), and the tolerance of `ddt` and `idt` may name a nature
+//! (4.5.3, 4.5.4). A constant function evaluated outside its domain is
+//! reported (4.3).
 //! The blocks of each kind of a module act as one, in the order they are
 //! written (5.2.1, 6.2). An analog operator other than `ddx` shall not stand
 //! under a condition that is not constant (4.5.15, 5.8). `abs`, `min` and
@@ -117,7 +122,9 @@
 //! An access function gives a real. It applies to a branch whose discipline
 //! binds its nature, as potential or as flow (5.5.1); an access function of
 //! a nature the discipline does not bind, on a net without a discipline or
-//! on nets of two disciplines, is reported.
+//! on nets of two disciplines, is reported. Both ends of a branch supply
+//! the side accessed, and a branch nothing contributes to is probed for its
+//! potential or for its flow, not both (5.4.2).
 //!
 //! # The HIR
 //!
@@ -141,7 +148,7 @@
 //!
 //! [`syntax::parse`]: crate::syntax::parse
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::ops::Index;
 
@@ -476,6 +483,9 @@ pub enum ExprKind {
         /// The arguments, in order.
         args: Vec<Expr>,
     },
+    /// A nature given where a tolerance is taken, as the last argument of
+    /// `ddt` and `idt` (Accellera Verilog-AMS LRM, 4.5.3, 4.5.4).
+    Nature(NatureId),
     /// A conversion the stage inserted: an integer where a real is taken,
     /// or a real rounded to the nearest integer where an integer is taken.
     Convert {
@@ -766,6 +776,21 @@ impl MathFunction {
             Self::Min | Self::Max | Self::Pow | Self::Atan2 | Self::Hypot
         )) + 1;
         (count, Some(count))
+    }
+
+    /// Whether the function is defined at `x`, and at `y` for one of two
+    /// arguments (Accellera Verilog-AMS LRM, Tables 4-14 and 4-15).
+    fn in_domain(self, x: f64, y: f64) -> bool {
+        match self {
+            Self::Ln | Self::Log => x > 0.0,
+            Self::Ln1p => x > -1.0,
+            Self::Sqrt => x >= 0.0,
+            Self::Asin | Self::Acos => x.abs() <= 1.0,
+            Self::Acosh => x >= 1.0,
+            Self::Atanh => x.abs() < 1.0,
+            Self::Pow => x > 0.0 || (x == 0.0 && y > 0.0) || (x < 0.0 && y.fract() == 0.0),
+            _ => true,
+        }
     }
 
     /// The value of the function at `args`, which have the arity of the
@@ -1101,6 +1126,9 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         bindings: vec![HashMap::new()],
         in_initial: false,
         conditional: false,
+        in_analog: false,
+        grounded: HashSet::new(),
+        usage: HashMap::new(),
         without_discipline: Vec::new(),
     };
     for item in items {
@@ -1115,6 +1143,9 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
     }
     for index in 0..analyzer.natures.len() {
         analyzer.resolve_nature(NatureId(index));
+    }
+    for index in 0..analyzer.disciplines.len() {
+        analyzer.check_discipline(DisciplineId(index));
     }
     analyzer.collect_access_functions();
     for item in items {
@@ -1157,6 +1188,14 @@ enum Binding {
     Param(ParamId),
 }
 
+/// Where a branch is probed, and whether anything contributes to it.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    potential: Option<Span>,
+    flow: Option<Span>,
+    source: bool,
+}
+
 /// One thing to report about a parameter, found once the parameter is in
 /// the HIR.
 struct Finding {
@@ -1192,6 +1231,13 @@ struct Analyzer {
     /// Whether what is being lowered runs under a condition that is not
     /// constant.
     conditional: bool,
+    /// Whether what is being lowered stands in an analog block.
+    in_analog: bool,
+    /// The names the module declares as the ground, known before any branch
+    /// is, wherever the declaration stands.
+    grounded: HashSet<String>,
+    /// How each branch of the module is used.
+    usage: HashMap<BranchId, Usage>,
     /// The terminals already reported to have no discipline, so that the
     /// end of the module does not report a port twice.
     without_discipline: Vec<NodeId>,
@@ -1331,6 +1377,36 @@ impl Analyzer {
         }
     }
 
+    /// The potential and the flow of a discipline are two natures, and a
+    /// discrete discipline has neither (Accellera Verilog-AMS LRM,
+    /// 3.6.2.1, 3.6.2.2). What cannot be bound is left unbound.
+    fn check_discipline(&mut self, id: DisciplineId) {
+        let discipline = &self.disciplines[id.0];
+        let name = discipline.name.name.clone();
+        let span = discipline.name.span;
+        let (potential, flow) = (discipline.potential, discipline.flow);
+        if discipline.domain == Domain::Discrete && (potential.is_some() || flow.is_some()) {
+            self.disciplines[id.0].potential = None;
+            self.disciplines[id.0].flow = None;
+            self.error(
+                Kind::DisciplineMismatch,
+                span,
+                format!("the discrete discipline `{name}` shall not bind a nature"),
+            );
+        } else if let (Some(potential), Some(flow)) = (potential, flow) {
+            if self.base_nature(potential) == self.base_nature(flow) {
+                self.disciplines[id.0].flow = None;
+                self.error(
+                    Kind::DisciplineMismatch,
+                    span,
+                    format!(
+                        "the discipline `{name}` binds one nature as its potential and its flow"
+                    ),
+                );
+            }
+        }
+    }
+
     /// The nature the parent of `id` names, when it is declared; nothing
     /// is reported.
     fn parent_target(&self, id: NatureId) -> Option<NatureId> {
@@ -1445,6 +1521,28 @@ impl Analyzer {
         self.natures[id.0].parent = parent;
         let (mut access, mut ddt_nature, mut idt_nature) = inherited;
 
+        if self.nature_parents[id.0].is_none() {
+            // A base nature says what it is (3.6.1.2).
+            let nature = &self.natures[id.0];
+            let span = nature.name.span;
+            let missing: Vec<&str> = ["abstol", "access", "units"]
+                .into_iter()
+                .filter(|wanted| {
+                    !nature
+                        .attributes
+                        .iter()
+                        .any(|attribute| attribute.name.name == *wanted)
+                })
+                .collect();
+            for wanted in missing {
+                self.error(
+                    Kind::InvalidContext,
+                    span,
+                    format!("the base nature `{name}` declares no `{wanted}`"),
+                );
+            }
+        }
+
         let count = self.natures[id.0].attributes.len();
         for index in 0..count {
             let (attribute, value) = {
@@ -1503,6 +1601,19 @@ impl Analyzer {
                         ddt_nature = nature;
                     } else {
                         idt_nature = nature;
+                    }
+                }
+                "units" if !broken => {
+                    let inherited = target.and_then(|target| self.units(target));
+                    let replaced = inherited.is_some_and(|units| {
+                        !matches!(&value.kind, ast::ExprKind::Str(own) if own == units)
+                    });
+                    if replaced {
+                        self.error(
+                            Kind::Redeclared,
+                            value.span,
+                            format!("the nature `{name}` cannot replace the units of the nature it is derived from"),
+                        );
                     }
                 }
                 _ => {}
@@ -1569,15 +1680,18 @@ impl Analyzer {
         id
     }
 
-    /// The units a nature declares, or takes from those it is derived from.
+    /// The units of a nature: those of the base nature it is derived from
+    /// (3.6.1.2).
     fn units(&self, id: NatureId) -> Option<&str> {
-        let own = self.natures[id.0].attributes.iter().find_map(|attribute| {
-            match (attribute.name.name.as_str(), &attribute.value.kind) {
-                ("units", ast::ExprKind::Str(units)) => Some(units.as_str()),
-                _ => None,
-            }
-        });
-        own.or_else(|| self.units(self.parent_nature(id)?))
+        self.natures[self.base_nature(id).0]
+            .attributes
+            .iter()
+            .find_map(
+                |attribute| match (attribute.name.name.as_str(), &attribute.value.kind) {
+                    ("units", ast::ExprKind::Str(units)) => Some(units.as_str()),
+                    _ => None,
+                },
+            )
     }
 
     /// Whether two disciplines may meet on one branch (Accellera
@@ -1656,6 +1770,20 @@ impl Analyzer {
         self.in_initial = false;
         self.conditional = false;
         self.without_discipline.clear();
+        self.in_analog = false;
+        self.usage.clear();
+        // Every ground declaration applies to the whole module (3.6.4), so
+        // that no branch is made before its ends are known.
+        self.grounded = decl
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ast::ModuleItem::Ground(ground) => Some(&ground.nodes),
+                _ => None,
+            })
+            .flatten()
+            .map(|name| name.name.clone())
+            .collect();
         for port in &decl.ports {
             let named = port.discipline.is_some();
             let discipline = port
@@ -1909,21 +2037,27 @@ impl Analyzer {
             let value = if default.is_invalid() {
                 None
             } else {
-                evaluate(&self.module.params, &default)
+                match evaluate(&self.module.params, &default) {
+                    Ok(value) => Some(value),
+                    Err(outside) => {
+                        let (span, message) = match outside {
+                            Some(span) => (span, OUTSIDE_DOMAIN.to_owned()),
+                            None => (
+                                default.span,
+                                format!(
+                                    "the default of the parameter `{}` is not a constant expression",
+                                    param.name.name
+                                ),
+                            ),
+                        };
+                        self.error(Kind::InvalidParameter, span, message);
+                        None
+                    }
+                }
             };
-            if !default.is_invalid() && value.is_none() {
-                self.error(
-                    Kind::InvalidParameter,
-                    default.span,
-                    format!(
-                        "the default of the parameter `{}` is not a constant expression",
-                        param.name.name
-                    ),
-                );
-            }
             if self.module.branches.len() > branches {
                 default = Expr::invalid(default.span);
-                self.module.branches.truncate(branches);
+                self.discard_branches(branches);
             }
             let ranges = param
                 .ranges
@@ -1963,7 +2097,7 @@ impl Analyzer {
         // A bound that accesses a branch is no constant: report it here, and
         // keep the branch it would have created out of the module.
         if self.module.branches.len() > branches {
-            self.module.branches.truncate(branches);
+            self.discard_branches(branches);
             let values = match &mut lowered {
                 ValueRange::From(range) | ValueRange::Exclude(Exclusion::Range(range)) => {
                     vec![&mut range.lo.value, &mut range.hi.value]
@@ -2058,9 +2192,10 @@ impl Analyzer {
     /// The end of a branch the net `id` is: the reference node when the net
     /// is declared as the ground (3.6.4).
     fn terminal(&self, id: NodeId) -> Terminal {
-        match self.module.nodes[id.0].kind {
-            NodeKind::Ground => Terminal::Ground,
-            _ => Terminal::Node(id),
+        if self.grounded.contains(&self.module.nodes[id.0].name.name) {
+            Terminal::Ground
+        } else {
+            Terminal::Node(id)
         }
     }
 
@@ -2157,8 +2292,10 @@ impl Analyzer {
 
     fn analog(&mut self, block: &ast::AnalogBlock) {
         self.in_initial = block.initial;
+        self.in_analog = true;
         let statement = self.statement(&block.statement);
         self.in_initial = false;
+        self.in_analog = false;
         self.module.analog.push(Analog {
             initial: block.initial,
             span: block.span,
@@ -2167,6 +2304,8 @@ impl Analyzer {
     }
 
     fn finish_module(&mut self) {
+        self.check_grounds();
+        self.check_branch_usage();
         let undisciplined: Vec<Ident> = self
             .module
             .nodes
@@ -2189,6 +2328,70 @@ impl Analyzer {
                 ),
             );
         }
+    }
+
+    /// A net declared as the ground has a continuous discipline (3.6.4).
+    fn check_grounds(&mut self) {
+        for index in 0..self.module.nodes.len() {
+            let node = &self.module.nodes[index];
+            if !self.grounded.contains(&node.name.name) {
+                continue;
+            }
+            let (name, span) = (node.name.name.clone(), node.name.span);
+            let message = match node.discipline {
+                None if !self.without_discipline.contains(&NodeId(index)) => {
+                    self.without_discipline.push(NodeId(index));
+                    format!("the ground `{name}` has no discipline, and it needs a continuous one")
+                }
+                Some(id) if self.disciplines[id.0].domain == Domain::Discrete => {
+                    format!("the ground `{name}` has a discrete discipline, and it needs a continuous one")
+                }
+                _ => continue,
+            };
+            self.error(Kind::DisciplineMismatch, span, message);
+        }
+    }
+
+    /// A branch nothing contributes to is a probe, of its potential or of
+    /// its flow and not of both (5.4.2.1); a source branch may be read
+    /// either way (5.4.2.2).
+    fn check_branch_usage(&mut self) {
+        let mut both: Vec<Span> = self
+            .usage
+            .values()
+            .filter(|usage| !usage.source)
+            .filter_map(|usage| match (usage.potential, usage.flow) {
+                (Some(potential), Some(flow)) => Some(if potential.lo > flow.lo {
+                    potential
+                } else {
+                    flow
+                }),
+                _ => None,
+            })
+            .collect();
+        both.sort_by_key(|span| span.lo);
+        for span in both {
+            self.error(
+                Kind::InvalidContext,
+                span,
+                "a branch nothing contributes to is a probe of its potential or of its flow, not of both",
+            );
+        }
+    }
+
+    fn probed(&mut self, probe: &Probe) {
+        let usage = self.usage.entry(probe.branch).or_default();
+        let slot = match probe.side {
+            Side::Potential => &mut usage.potential,
+            Side::Flow => &mut usage.flow,
+        };
+        slot.get_or_insert(probe.span);
+    }
+
+    /// Drops the branches made after the first `count`, and their uses.
+    fn discard_branches(&mut self, count: usize) {
+        self.module.branches.truncate(count);
+        self.usage.retain(|branch, _| branch.0 < count);
     }
 
     fn statement(&mut self, stmt: &ast::Stmt) -> Stmt {
@@ -2321,6 +2524,7 @@ impl Analyzer {
             );
             return StmtKind::Invalid;
         }
+        self.usage.entry(target.branch).or_default().source = true;
         StmtKind::Contribution { target, value }
     }
 
@@ -2559,6 +2763,18 @@ impl Analyzer {
         if operand.is_invalid() {
             return Expr::invalid(span);
         }
+        let reduction = matches!(
+            op,
+            UnaryOp::ReduceAnd
+                | UnaryOp::Nand
+                | UnaryOp::ReduceOr
+                | UnaryOp::Nor
+                | UnaryOp::ReduceXor
+                | UnaryOp::Xnor
+        );
+        if reduction && self.in_analog {
+            return self.not_analog(unary_word(op), span);
+        }
         let ty = match op {
             UnaryOp::Plus | UnaryOp::Minus => operand.ty,
             UnaryOp::LogicalNot => Type::Integer,
@@ -2593,11 +2809,23 @@ impl Analyzer {
         }
     }
 
+    fn not_analog(&mut self, operator: &str, span: Span) -> Expr {
+        self.error(
+            Kind::InvalidContext,
+            span,
+            format!("the operator `{operator}` shall not be used in an analog block"),
+        );
+        Expr::invalid(span)
+    }
+
     fn binary(&mut self, op: BinaryOp, lhs: &ast::Expr, rhs: &ast::Expr, span: Span) -> Expr {
         let lhs = self.expr(lhs);
         let rhs = self.expr(rhs);
         if lhs.is_invalid() || rhs.is_invalid() {
             return Expr::invalid(span);
+        }
+        if self.in_analog && matches!(op, BinaryOp::Ashl | BinaryOp::Ashr) {
+            return self.not_analog(binary_word(op), span);
         }
         let (kind, ty) = match op {
             BinaryOp::Add
@@ -2786,6 +3014,25 @@ impl Analyzer {
         }
         let mut checked = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
+            let tolerance = matches!(
+                (function, index),
+                (Function::Operator(AnalogOperator::Ddt), 1)
+                    | (Function::Operator(AnalogOperator::Idt), 3)
+            );
+            let nature = match &arg.kind {
+                ast::ExprKind::Ident(name) if tolerance && self.lookup(&name.name).is_none() => {
+                    self.nature_id(&name.name)
+                }
+                _ => None,
+            };
+            if let Some(nature) = nature {
+                checked.push(Expr {
+                    kind: ExprKind::Nature(nature),
+                    ty: Type::Real,
+                    span: arg.span,
+                });
+                continue;
+            }
             let arg = self.expr(arg);
             let arg = if arg.is_invalid() {
                 arg
@@ -2804,6 +3051,17 @@ impl Analyzer {
                         Expr::invalid(arg.span)
                     }
                     Argument::Integer => arg,
+                    Argument::Probe if self.across_two_unknowns(&arg) => {
+                        self.error(
+                            Kind::TypeMismatch,
+                            arg.span,
+                            format!(
+                                "argument {} of `{name}` shall be one unknown, the potential of a net or the flow of a branch, found a potential difference",
+                                index + 1
+                            ),
+                        );
+                        Expr::invalid(arg.span)
+                    }
                     Argument::Probe if matches!(arg.kind, ExprKind::Probe(_)) => arg,
                     Argument::Probe => {
                         self.error(
@@ -2860,6 +3118,20 @@ impl Analyzer {
             ty,
             span,
         }
+    }
+
+    /// Whether `expr` is the potential between two nets, neither of them
+    /// the ground.
+    fn across_two_unknowns(&self, expr: &Expr) -> bool {
+        let ExprKind::Probe(probe) = &expr.kind else {
+            return false;
+        };
+        let branch = &self.module.branches[probe.branch.0];
+        probe.side == Side::Potential
+            && matches!(
+                (branch.from, branch.to),
+                (Terminal::Node(_), Terminal::Node(_))
+            )
     }
 
     /// `$param_given(p)`: whether `p` was given a value from outside the
@@ -2955,26 +3227,27 @@ impl Analyzer {
                 return Expr::invalid(span);
             }
         };
-        self.access(callee, &branch, span).map_or_else(
-            || Expr::invalid(span),
-            |probe| Expr {
-                kind: ExprKind::Probe(probe),
-                ty: Type::Real,
-                span,
-            },
-        )
+        let Some(probe) = self.access(callee, &branch, span) else {
+            return Expr::invalid(span);
+        };
+        self.probed(&probe);
+        Expr {
+            kind: ExprKind::Probe(probe),
+            ty: Type::Real,
+            span,
+        }
     }
 
     fn port_access(&mut self, access: &ast::SignalAccess) -> Expr {
-        self.access(&access.function, &access.branch, access.span)
-            .map_or_else(
-                || Expr::invalid(access.span),
-                |probe| Expr {
-                    kind: ExprKind::Probe(probe),
-                    ty: Type::Real,
-                    span: access.span,
-                },
-            )
+        let Some(probe) = self.access(&access.function, &access.branch, access.span) else {
+            return Expr::invalid(access.span);
+        };
+        self.probed(&probe);
+        Expr {
+            kind: ExprKind::Probe(probe),
+            ty: Type::Real,
+            span: access.span,
+        }
     }
 
     /// Resolves an access function applied to a branch (Accellera
@@ -3019,10 +3292,28 @@ impl Analyzer {
         }
         let (id, from, to) = self.branch_reference(branch, span)?;
         let disciplines = self.branch_disciplines(from, to, span)?;
-        let bound = disciplines
+        // The discipline that binds the function says which side is
+        // accessed, and every end of the branch has to supply that side.
+        let side = disciplines
             .iter()
-            .find_map(|discipline| self.bound_side(*discipline, &natures));
-        let discipline = disciplines[0];
+            .find_map(|discipline| self.bound_side(*discipline, &natures))
+            .map(|(_, side)| side);
+        let supplies = |discipline: &DisciplineId| {
+            let discipline = &self.disciplines[discipline.0];
+            match side {
+                Some(Side::Potential) => discipline.potential.is_some(),
+                Some(Side::Flow) => discipline.flow.is_some(),
+                None => false,
+            }
+        };
+        let lacking = disciplines.iter().find(|discipline| !supplies(discipline));
+        let discipline = *lacking.unwrap_or(&disciplines[0]);
+        let bound = match lacking {
+            Some(_) => None,
+            None => disciplines
+                .iter()
+                .find_map(|discipline| self.bound_side(*discipline, &natures)),
+        };
         let Some((nature, side)) = bound else {
             let accessed: Vec<&str> = natures
                 .iter()
@@ -3302,24 +3593,39 @@ fn is_constant(expr: &Expr) -> bool {
 /// a constant expression, or one that also asks `$param_given`.
 fn is_static(expr: &Expr) -> bool {
     match &expr.kind {
+        ExprKind::Const(_) | ExprKind::Param(_) => true,
+        ExprKind::Convert { operand, .. } | ExprKind::Unary { operand, .. } => is_static(operand),
+        ExprKind::Binary { lhs, rhs, .. } => is_static(lhs) && is_static(rhs),
+        ExprKind::Conditional {
+            condition,
+            then,
+            otherwise,
+        } => is_static(condition) && is_static(then) && is_static(otherwise),
         ExprKind::Call {
             function: Function::ParamGiven(_),
             ..
         } => true,
-        ExprKind::Convert { operand, .. } | ExprKind::Unary { operand, .. } => is_static(operand),
-        ExprKind::Binary { lhs, rhs, .. } => is_static(lhs) && is_static(rhs),
-        _ => is_constant(expr),
+        ExprKind::Call {
+            function: Function::Math(_),
+            args,
+        } => args.iter().all(is_static),
+        _ => false,
     }
 }
 
 /// The value of a constant expression of the HIR: `None` when it is not a
 /// constant expression, or has no value.
-fn evaluate(params: &[Param], expr: &Expr) -> Option<Number> {
+/// `Err` holds where a function or a power was evaluated outside its
+/// domain, when that is why there is no value.
+fn evaluate(params: &[Param], expr: &Expr) -> Result<Number, Option<Span>> {
     if !is_constant(expr) {
-        return None;
+        return Err(None);
     }
-    fold(params, expr)
+    let mut outside = None;
+    fold(params, expr, &mut outside).ok_or(outside)
 }
+
+const OUTSIDE_DOMAIN: &str = "a constant function or power is evaluated outside its domain";
 
 /// An integer of the language, which is 32 bits wide (Accellera
 /// Verilog-AMS LRM, 3.2): `None` when `value` does not fit.
@@ -3329,12 +3635,12 @@ fn integer(value: i64) -> Option<Number> {
         .map(|value| Number::Int(value.into()))
 }
 
-fn fold(params: &[Param], expr: &Expr) -> Option<Number> {
+fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Span>) -> Option<Number> {
     match &expr.kind {
         ExprKind::Const(Number::Int(value)) => integer(*value),
         ExprKind::Const(number) => Some(*number),
         ExprKind::Param(id) => params.get(id.0).and_then(|param| param.value),
-        ExprKind::Convert { to, operand } => match (fold(params, operand)?, to) {
+        ExprKind::Convert { to, operand } => match (fold(params, operand, outside)?, to) {
             (Number::Int(value), Type::Real) => Some(Number::Real(value as f64)),
             (Number::Real(value), Type::Integer) if value.is_finite() => {
                 integer(value.round() as i64)
@@ -3345,16 +3651,26 @@ fn fold(params: &[Param], expr: &Expr) -> Option<Number> {
         ExprKind::Unary { op, operand } => match (op, &operand.kind) {
             // The one negative integer whose magnitude is not an integer.
             (UnaryOp::Minus, ExprKind::Const(Number::Int(value))) => integer(value.checked_neg()?),
-            _ => eval_unary(*op, fold(params, operand)?),
+            _ => eval_unary(*op, fold(params, operand, outside)?),
         },
         ExprKind::Binary { op, lhs, rhs } => {
-            let lhs = fold(params, lhs)?;
+            let lhs = fold(params, lhs, outside)?;
             // The logical operators stop at the operand that settles them
             // (4.2.3).
             match op {
                 BinaryOp::LogAnd if as_real(lhs) == 0.0 => Some(Number::Int(0)),
                 BinaryOp::LogOr if as_real(lhs) != 0.0 => Some(Number::Int(1)),
-                _ => eval_binary(*op, lhs, fold(params, rhs)?),
+                _ => {
+                    let rhs = fold(params, rhs, outside)?;
+                    let (x, y) = (as_real(lhs), as_real(rhs));
+                    // A negative power of an integer is not this rule's.
+                    let real = expr.ty == Type::Real;
+                    if *op == BinaryOp::Pow && real && !MathFunction::Pow.in_domain(x, y) {
+                        outside.get_or_insert(expr.span);
+                        return None;
+                    }
+                    eval_binary(*op, lhs, rhs)
+                }
             }
         }
         ExprKind::Conditional {
@@ -3362,8 +3678,8 @@ fn fold(params: &[Param], expr: &Expr) -> Option<Number> {
             then,
             otherwise,
         } => {
-            let condition = as_real(fold(params, condition)?) != 0.0;
-            fold(params, if condition { then } else { otherwise })
+            let condition = as_real(fold(params, condition, outside)?) != 0.0;
+            fold(params, if condition { then } else { otherwise }, outside)
         }
         ExprKind::Call {
             function: Function::Math(function),
@@ -3371,9 +3687,15 @@ fn fold(params: &[Param], expr: &Expr) -> Option<Number> {
         } => {
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
-                values.push(as_real(fold(params, arg)?));
+                values.push(as_real(fold(params, arg, outside)?));
             }
+            let x = *values.first()?;
+            let y = values.get(1).copied().unwrap_or(0.0);
             let value = function.apply(&values);
+            if !function.in_domain(x, y) || value.is_nan() {
+                outside.get_or_insert(expr.span);
+                return None;
+            }
             match expr.ty {
                 // `abs`, `min` and `max` of integers.
                 Type::Integer => integer(value as i64),
@@ -3400,7 +3722,9 @@ fn eval_binary(op: BinaryOp, lhs: Number, rhs: Number) -> Option<Number> {
     use BinaryOp::*;
     if let (Number::Int(a), Number::Int(b)) = (lhs, rhs) {
         let (a, b) = (i32::try_from(a).ok()?, i32::try_from(b).ok()?);
-        let shift = || u32::try_from(b).ok().filter(|count| *count < 32);
+        // The count of a shift is unsigned, and one past the width shifts
+        // every bit out (4.2.11).
+        let count = b as u32;
         let value: i32 = match op {
             Add => a.checked_add(b)?,
             Sub => a.checked_sub(b)?,
@@ -3414,11 +3738,11 @@ fn eval_binary(op: BinaryOp, lhs: Number, rhs: Number) -> Option<Number> {
             Ge => (a >= b).into(),
             Eq | CaseEq => (a == b).into(),
             Ne | CaseNe => (a != b).into(),
-            Shl | Ashl => ((a as u32) << shift()?) as i32,
+            Shl | Ashl => (a as u32).checked_shl(count).unwrap_or(0) as i32,
             // The logical shift fills with zeros, the arithmetic one with
             // the sign (4.2.11).
-            Shr => ((a as u32) >> shift()?) as i32,
-            Ashr => a >> shift()?,
+            Shr => (a as u32).checked_shr(count).unwrap_or(0) as i32,
+            Ashr => a >> count.min(31),
             BitAnd => a & b,
             BitOr => a | b,
             BitXor => a ^ b,
@@ -3465,15 +3789,21 @@ fn range_findings(params: &[Param], id: ParamId) -> Vec<Finding> {
                     continue;
                 }
                 let (span, excluded) = (excluded.span, evaluate(params, excluded));
-                let Some(excluded) = excluded else {
-                    findings.push(Finding {
-                        kind: Kind::InvalidParameter,
-                        span,
-                        message: format!(
-                            "the value `{name}` excludes is not a constant expression"
-                        ),
-                    });
-                    continue;
+                let excluded = match excluded {
+                    Ok(excluded) => excluded,
+                    Err(outside) => {
+                        findings.push(Finding {
+                            kind: Kind::InvalidParameter,
+                            span: outside.unwrap_or(span),
+                            message: match outside {
+                                Some(_) => OUTSIDE_DOMAIN.to_owned(),
+                                None => format!(
+                                    "the value `{name}` excludes is not a constant expression"
+                                ),
+                            },
+                        });
+                        continue;
+                    }
                 };
                 let Some(value) = param.value else {
                     continue;
@@ -3583,14 +3913,17 @@ fn bound(
         return None;
     }
     match evaluate(params, &bound.value) {
-        Some(value) => Some(as_real(value)),
-        None => {
+        Ok(value) => Some(as_real(value)),
+        Err(outside) => {
             findings.push(Finding {
                 kind: Kind::InvalidParameter,
-                span: bound.value.span,
-                message: format!(
-                    "the {which} bound of the range of `{name}` is not a constant expression"
-                ),
+                span: outside.unwrap_or(bound.value.span),
+                message: match outside {
+                    Some(_) => OUTSIDE_DOMAIN.to_owned(),
+                    None => format!(
+                        "the {which} bound of the range of `{name}` is not a constant expression"
+                    ),
+                },
             });
             None
         }
@@ -3607,7 +3940,7 @@ fn show_number(number: Number) -> String {
 /// A range as it is written, with its bounds evaluated: `[0:inf)`.
 fn show_range(range: &Range, params: &[Param]) -> String {
     let show =
-        |bound: &Bound| evaluate(params, &bound.value).map_or_else(|| "_".to_owned(), show_number);
+        |bound: &Bound| evaluate(params, &bound.value).map_or_else(|_| "_".to_owned(), show_number);
     format!(
         "{}{}:{}{}",
         if range.lo.inclusive { "[" } else { "(" },
@@ -3873,11 +4206,10 @@ mod tests {
             "  parameter integer b = 1 / 0;\n",
             "  parameter integer c = 1 % 0;\n",
             "  parameter integer d = 2 ** -1;\n",
-            "  parameter integer e = 1 << 64;\n",
         ));
         assert_eq!(
             kinds(&analyzed),
-            [Kind::InvalidParameter; 5],
+            [Kind::InvalidParameter; 4],
             "{}",
             analyzed
                 .diagnostics()
@@ -3886,7 +4218,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        for name in ["a", "b", "c", "d", "e"] {
+        for name in ["a", "b", "c", "d"] {
             assert_eq!(value(&analyzed, name), None, "{name}");
         }
     }
