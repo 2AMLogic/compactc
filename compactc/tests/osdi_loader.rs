@@ -3,17 +3,13 @@
 
 mod common;
 
-use std::cell::RefCell;
-use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use common::Scratch;
 use compactc::osdi::{
-    access_flag, calc, init_error, jacobian_entry, log, param, AccessFn, Descriptor,
-    DescriptorProblem, EvalFn, Library, LoadError, LoadJacobianAlphaFn, LoadJacobianResistFn,
-    LoadResidualFn, LoadSpiceRhsDcFn, LoadSpiceRhsTranFn, OsdiInitInfo, OsdiNodePair, OsdiSimInfo,
-    OsdiSimParas, SetupInstanceFn, SetupModelFn, Version, NO_OFFSET,
+    eval_ret, init_error, jacobian_entry, log, param, DescriptorProblem, Device, EvalError,
+    Finding, Library, LoadError, OsdiNodePair, Part, SetupError, Tolerance, Version, NO_OFFSET,
 };
 
 /// The probe's nodes, as indices into its `nodes` list.
@@ -24,10 +20,7 @@ const MID: usize = 2;
 /// The probe's parameters and operating point variable, as indices into its
 /// `param_opvar` list.
 const RS: u32 = 0;
-const GM: u32 = 1;
-const BETA: u32 = 2;
 const C: u32 = 3;
-const CJ: u32 = 4;
 const ID: u32 = 5;
 
 /// The row and column of each of the probe's Jacobian entries.
@@ -40,27 +33,6 @@ const ENTRY: [(usize, usize); 7] = [
     (N, MID),
     (N, N),
 ];
-
-extern "C" {
-    fn free(pointer: *mut c_void);
-}
-
-thread_local! {
-    static MESSAGES: RefCell<Vec<(String, u32)>> = const { RefCell::new(Vec::new()) };
-}
-
-unsafe extern "C" fn record(_handle: *mut c_void, message: *mut c_char, level: u32) {
-    // SAFETY: §4.1.1 gives a NUL-terminated message that the simulator owns.
-    unsafe {
-        let text = CStr::from_ptr(message).to_string_lossy().into_owned();
-        free(message.cast());
-        MESSAGES.with(|messages| messages.borrow_mut().push((text, level)));
-    }
-}
-
-fn messages() -> Vec<(String, u32)> {
-    MESSAGES.with(|messages| std::mem::take(&mut *messages.borrow_mut()))
-}
 
 fn fixture_source() -> PathBuf {
     common::crate_dir()
@@ -101,233 +73,6 @@ fn version_only(scratch: &Scratch, name: &str, major: u32, minor: u32) -> PathBu
     common::compile(scratch.path(), name, &source, &[])
 }
 
-/// Zeroed, 8-byte aligned memory of `size` bytes, as a simulator allocates
-/// device data (§3).
-fn zeroed(size: u32) -> Vec<u64> {
-    vec![0; (size as usize).div_ceil(8)]
-}
-
-/// The model and instance data of one probe, and the routine addresses of its
-/// descriptor.
-struct Device {
-    access: AccessFn,
-    setup_model: SetupModelFn,
-    setup_instance: SetupInstanceFn,
-    eval: EvalFn,
-    load_residual_resist: LoadResidualFn,
-    load_residual_react: LoadResidualFn,
-    load_spice_rhs_dc: LoadSpiceRhsDcFn,
-    load_spice_rhs_tran: LoadSpiceRhsTranFn,
-    load_jacobian_resist: LoadJacobianResistFn,
-    load_jacobian_react: LoadJacobianAlphaFn,
-    load_jacobian_tran: LoadJacobianAlphaFn,
-    model: Vec<u64>,
-    instance: Vec<u64>,
-}
-
-impl Device {
-    /// Allocates the data of one probe and takes its descriptor's routines.
-    fn new(descriptor: &Descriptor<'_>) -> Self {
-        let raw = descriptor.raw();
-        assert!(raw.load_noise.is_some());
-        assert!(raw.load_limit_rhs_resist.is_some());
-        assert!(raw.load_limit_rhs_react.is_some());
-        Self {
-            access: raw.access.unwrap(),
-            setup_model: raw.setup_model.unwrap(),
-            setup_instance: raw.setup_instance.unwrap(),
-            eval: raw.eval.unwrap(),
-            load_residual_resist: raw.load_residual_resist.unwrap(),
-            load_residual_react: raw.load_residual_react.unwrap(),
-            load_spice_rhs_dc: raw.load_spice_rhs_dc.unwrap(),
-            load_spice_rhs_tran: raw.load_spice_rhs_tran.unwrap(),
-            load_jacobian_resist: raw.load_jacobian_resist.unwrap(),
-            load_jacobian_react: raw.load_jacobian_react.unwrap(),
-            load_jacobian_tran: raw.load_jacobian_tran.unwrap(),
-            model: zeroed(raw.model_size),
-            instance: zeroed(raw.instance_size),
-        }
-    }
-
-    fn model(&mut self) -> *mut c_void {
-        self.model.as_mut_ptr().cast()
-    }
-
-    fn instance(&mut self) -> *mut c_void {
-        self.instance.as_mut_ptr().cast()
-    }
-
-    /// The instance data at `offset` bytes, cast to `T`.
-    fn at<T>(&mut self, offset: u32) -> *mut T {
-        assert!(offset != NO_OFFSET);
-        // SAFETY: the descriptor's offsets lie inside the instance data, which
-        // the loader checked.
-        unsafe {
-            self.instance
-                .as_mut_ptr()
-                .cast::<u8>()
-                .add(offset as usize)
-                .cast()
-        }
-    }
-
-    /// Writes `value` into the model's value of parameter `id` (§3.1).
-    fn set_model(&mut self, id: u32, value: f64) {
-        // SAFETY: §3.1 gives `access` the model data and returns the value's address.
-        let pointer =
-            unsafe { (self.access)(std::ptr::null_mut(), self.model(), id, access_flag::SET) };
-        // SAFETY: the pointer addresses the parameter's value in the model data.
-        unsafe { pointer.cast::<f64>().write(value) };
-    }
-
-    /// Writes `value` into the instance's value of parameter `id` (§3.1,
-    /// `ACCESS_FLAG_INSTANCE`).
-    fn set_instance(&mut self, id: u32, value: f64) {
-        // SAFETY: as for `set_model`, with the instance data.
-        let pointer = unsafe {
-            (self.access)(
-                self.instance(),
-                self.model(),
-                id,
-                access_flag::SET | access_flag::INSTANCE,
-            )
-        };
-        // SAFETY: the pointer addresses the parameter's value in the instance data.
-        unsafe { pointer.cast::<f64>().write(value) };
-    }
-
-    /// Reads the instance's value of parameter or operating point variable
-    /// `id` (§3.1).
-    fn get(&mut self, id: u32) -> f64 {
-        // SAFETY: as for `set_model`.
-        let pointer =
-            unsafe { (self.access)(self.instance(), self.model(), id, access_flag::READ) };
-        assert!(!pointer.is_null(), "access returned null for id {id}");
-        // SAFETY: the pointer addresses the parameter's value.
-        unsafe { pointer.cast::<f64>().read() }
-    }
-
-    /// Reads the model's value of parameter `id` (§3.1).
-    fn get_model(&mut self, id: u32) -> f64 {
-        // SAFETY: as for `set_model`.
-        let pointer =
-            unsafe { (self.access)(std::ptr::null_mut(), self.model(), id, access_flag::READ) };
-        assert!(!pointer.is_null(), "access returned null for id {id}");
-        // SAFETY: the pointer addresses the parameter's value.
-        unsafe { pointer.cast::<f64>().read() }
-    }
-
-    /// Reads the instance's `rs`, an instance parameter (§3.1).
-    fn get_instance(&mut self, id: u32) -> f64 {
-        // SAFETY: as for `set_instance`, reading.
-        let pointer =
-            unsafe { (self.access)(self.instance(), self.model(), id, access_flag::INSTANCE) };
-        assert!(!pointer.is_null(), "access returned null for id {id}");
-        // SAFETY: the pointer addresses the parameter's value.
-        unsafe { pointer.cast::<f64>().read() }
-    }
-
-    /// Runs `setup_model` and `setup_instance` and returns what they reported.
-    fn setup(&mut self, temperature: f64, terminals: u32) -> (OsdiInitInfo, OsdiInitInfo) {
-        let mut sim_params = OsdiSimParas {
-            names: std::ptr::null_mut(),
-            vals: std::ptr::null_mut(),
-            names_str: std::ptr::null_mut(),
-            vals_str: std::ptr::null_mut(),
-        };
-        let mut model = init_info();
-        let mut instance = init_info();
-        // SAFETY: §3.2 and §3.3 give the arguments their types.
-        unsafe {
-            (self.setup_model)(
-                std::ptr::null_mut(),
-                self.model(),
-                &mut sim_params,
-                &mut model,
-            );
-            (self.setup_instance)(
-                std::ptr::null_mut(),
-                self.instance(),
-                self.model(),
-                temperature,
-                terminals,
-                &mut sim_params,
-                &mut instance,
-            );
-        }
-        (model, instance)
-    }
-
-    /// Gives the simulator's node mapping and matrix entries to the instance,
-    /// as §2.3 requires before `eval` (§5.1.16, §5.1.17, §5.5.2).
-    fn connect(
-        &mut self,
-        descriptor: &Descriptor<'_>,
-        mapping: [u32; 3],
-        matrix: &mut [f64; 7],
-        reactive: &mut [f64; 7],
-    ) {
-        let raw = descriptor.raw();
-        // SAFETY: the arrays the offsets address lie inside the instance data
-        // and hold one entry per node or Jacobian entry (§5.1.16, §5.1.17).
-        unsafe {
-            for (slot, index) in mapping.into_iter().enumerate() {
-                self.at::<u32>(raw.node_mapping_offset)
-                    .add(slot)
-                    .write(index);
-            }
-            for (index, entry) in descriptor.jacobian_entries().iter().enumerate() {
-                self.at::<*mut f64>(raw.jacobian_ptr_resist_offset)
-                    .add(index)
-                    .write(&mut matrix[index]);
-                if entry.react_ptr_off != NO_OFFSET {
-                    self.at::<*mut f64>(entry.react_ptr_off)
-                        .write(&mut reactive[index]);
-                }
-            }
-        }
-    }
-
-    /// Runs `eval` on the solution `solution` and returns its flags.
-    fn evaluate(&mut self, solution: &mut [f64]) -> u32 {
-        let mut info = OsdiSimInfo {
-            paras: OsdiSimParas {
-                names: std::ptr::null_mut(),
-                vals: std::ptr::null_mut(),
-                names_str: std::ptr::null_mut(),
-                vals_str: std::ptr::null_mut(),
-            },
-            abstime: 0.0,
-            prev_solve: solution.as_mut_ptr(),
-            prev_state: std::ptr::null_mut(),
-            next_state: std::ptr::null_mut(),
-            flags: calc::RESIST_RESIDUAL
-                | calc::REACT_RESIDUAL
-                | calc::RESIST_JACOBIAN
-                | calc::REACT_JACOBIAN
-                | calc::OP,
-        };
-        // SAFETY: §3.4 gives `info` its type, and `connect` stored the mapping.
-        unsafe {
-            (self.eval)(
-                std::ptr::null_mut(),
-                self.instance(),
-                self.model(),
-                &mut info,
-            )
-        }
-    }
-}
-
-/// An `OsdiInitInfo` as a simulator hands it to a setup routine.
-fn init_info() -> OsdiInitInfo {
-    OsdiInitInfo {
-        flags: 0,
-        num_errors: 0,
-        errors: std::ptr::null_mut(),
-    }
-}
-
 /// The probe's residuals, Jacobian entries and operating point variable at the
 /// node voltages `v` (p, n, mid), from the equations in the fixture's
 /// documentation.
@@ -352,7 +97,7 @@ fn values(rs: f64, gm: f64, beta: f64, c: f64, cj: f64, v: [f64; 3]) -> Values {
     let charge = c * branch + cj * branch * branch;
     let capacitance = c + 2.0 * cj * branch;
     Values {
-        resist: [-series, current, series - current],
+        resist: [series, -current, current - series],
         react: [0.0, -charge, charge],
         jacobian_resist: [
             series_slope,
@@ -392,15 +137,6 @@ fn close(actual: f64, expected: f64, what: &str) {
     );
 }
 
-/// A solution vector that holds `voltages` at the indices of `mapping`.
-fn solution(mapping: [u32; 3], voltages: [f64; 3]) -> Vec<f64> {
-    let mut solution = vec![0.0; mapping.iter().copied().max().unwrap() as usize + 1];
-    for node in [P, N, MID] {
-        solution[mapping[node] as usize] = voltages[node];
-    }
-    solution
-}
-
 #[test]
 fn the_fixture_loads_with_its_version_and_metadata() {
     let library = Library::open(fixture()).unwrap();
@@ -430,6 +166,9 @@ fn the_fixture_loads_with_its_version_and_metadata() {
     assert_eq!(raw.num_instance_params, 1);
     assert_eq!(raw.num_opvars, 1);
     assert_eq!(raw.num_states, 0);
+    assert!(raw.load_noise.is_some());
+    assert!(raw.load_limit_rhs_resist.is_some());
+    assert!(raw.load_limit_rhs_react.is_some());
     assert!(raw.model_size > 0);
     assert!(raw.instance_size > raw.model_size);
     assert!(raw.noise_sources.is_null());
@@ -525,39 +264,24 @@ fn the_fixture_loads_with_its_version_and_metadata() {
 #[test]
 fn the_setup_routines_initialise_the_model_and_the_instance() {
     let library = Library::open(fixture()).unwrap();
-    assert!(library.set_log_callback(record));
     let descriptor = library.descriptor(0).unwrap();
-    let mut device = Device::new(&descriptor);
-    device.set_model(RS, 250.0);
-    device.set_model(CJ, 4e-7);
+    let mut device =
+        Device::setup(descriptor, 300.15, &[("rs", 250.0), ("cj", 4e-7)], &[]).unwrap();
 
-    let (model, instance) = device.setup(300.15, 2);
-
-    assert_eq!(model.flags, 0);
-    assert_eq!(model.num_errors, 0);
-    assert!(model.errors.is_null());
-    assert_eq!(instance.flags, 0);
-    assert_eq!(instance.num_errors, 0);
-    assert!(instance.errors.is_null());
-    close(device.get_model(GM), 1e-3, "default gm");
-    close(device.get_model(BETA), 0.0, "default beta");
-    close(device.get_model(C), 0.0, "default c");
-    close(device.get_model(CJ), 4e-7, "given cj");
-    close(device.get_model(RS), 250.0, "model rs");
-    // An instance parameter that the instance did not set is copied from the
-    // model (§3.3).
-    close(device.get_instance(RS), 250.0, "instance rs");
-    // SAFETY: the offsets address the instance data, which is still allocated.
-    unsafe {
-        assert!(!device.at::<bool>(descriptor.raw().collapsed_offset).read());
-        close(
-            device.at::<f64>(descriptor.raw().bound_step_offset).read(),
-            f64::from(u32::MAX),
-            "unbounded step",
-        );
-    }
+    close(device.model_parameter("gm").unwrap(), 1e-3, "default gm");
+    close(device.model_parameter("beta").unwrap(), 0.0, "default beta");
+    close(device.model_parameter("c").unwrap(), 0.0, "default c");
+    close(device.model_parameter("cj").unwrap(), 4e-7, "given cj");
+    close(device.model_parameter("rser").unwrap(), 250.0, "model rs");
+    // An unset instance parameter is copied from the model (§3.3).
+    close(
+        device.instance_parameter("rs").unwrap(),
+        250.0,
+        "instance rs",
+    );
+    assert_eq!(device.collapsed(), [false]);
     assert_eq!(
-        messages(),
+        device.messages(),
         [
             ("compactc_probe: setup_model".to_owned(), log::LVL_INFO),
             (
@@ -566,6 +290,21 @@ fn the_setup_routines_initialise_the_model_and_the_instance() {
             ),
         ]
     );
+}
+
+#[test]
+fn the_step_bound_belongs_to_the_evaluated_bias() {
+    let library = Library::open(fixture()).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (bias, expected) in [([1.0, 0.5], 1.5e-3), ([1.0, 1.0], 2e-3)] {
+        let point = device.evaluate(&bias).unwrap();
+        close(point.bound_step().unwrap(), expected, "step bound");
+        assert!(device
+            .check_jacobian(&bias, Tolerance::default())
+            .unwrap()
+            .passed());
+    }
 }
 
 #[test]
@@ -578,121 +317,102 @@ fn eval_residuals_jacobian_and_operating_point_match_the_closed_forms() {
     const CJ_VALUE: f64 = 4e-7;
     const RS_VALUE: f64 = 500.0;
     const VOLTAGES: [f64; 3] = [1.1, 0.2, 0.7];
-    const MAPPING: [u32; 3] = [5, 0, 9];
-
-    let mut device = Device::new(&descriptor);
-    device.set_model(GM, GM_VALUE);
-    device.set_model(BETA, BETA_VALUE);
-    device.set_model(C, C_VALUE);
-    device.set_model(CJ, CJ_VALUE);
-    device.set_instance(RS, RS_VALUE);
-    device.setup(300.15, 2);
-
-    let mut matrix = [0.0; 7];
-    let mut reactive = [0.0; 7];
-    device.connect(&descriptor, MAPPING, &mut matrix, &mut reactive);
-    let mut solution = solution(MAPPING, VOLTAGES);
-    assert_eq!(device.evaluate(&mut solution), 0);
-
+    let mut device = Device::setup(
+        descriptor,
+        300.15,
+        &[
+            ("gm", GM_VALUE),
+            ("beta", BETA_VALUE),
+            ("c", C_VALUE),
+            ("cj", CJ_VALUE),
+        ],
+        &[("rser", RS_VALUE)],
+    )
+    .unwrap();
+    let mut point = device.evaluate(&VOLTAGES).unwrap();
     let expected = values(RS_VALUE, GM_VALUE, BETA_VALUE, C_VALUE, CJ_VALUE, VOLTAGES);
-    for (index, node) in descriptor.nodes().enumerate() {
-        // SAFETY: the node's offsets address the instance data (§5.4.4, §5.4.5).
-        unsafe {
-            close(
-                device.at::<f64>(node.raw().resist_residual_off).read(),
-                expected.resist[index],
-                "resistive residual of node {index}",
-            );
-            if node.raw().react_residual_off != NO_OFFSET {
-                close(
-                    device.at::<f64>(node.raw().react_residual_off).read(),
-                    expected.react[index],
-                    "charge on node {index}",
-                );
-            }
-        }
+    for (index, value) in point.stored_residuals().iter().enumerate() {
+        close(
+            value.resistive,
+            expected.resist[index],
+            "resistive residual",
+        );
+        close(value.reactive, expected.react[index], "charge");
     }
-    close(device.get(ID), expected.id, "operating point variable id");
+    close(
+        point.opvar("id").unwrap(),
+        expected.id,
+        "operating point variable id",
+    );
 
-    for (load, residual) in [
-        (device.load_residual_resist, expected.resist),
-        (device.load_residual_react, expected.react),
-    ] {
-        let mut rhs = vec![0.0; 12];
-        rhs[1] = 7.0;
-        // SAFETY: §3.6 and §3.7 give the arguments their types.
-        unsafe { load(device.instance(), device.model(), rhs.as_mut_ptr()) };
+    let mut r = [0.0; 12];
+    let mut q = [0.0; 12];
+    r[5] = 7.0;
+    q[5] = 7.0;
+    for multiplier in [1.0, 2.0] {
+        point.load_residuals(&mut r, &mut q).unwrap();
         for node in [P, N, MID] {
             close(
-                rhs[MAPPING[node] as usize],
-                residual[node],
-                "loaded residual",
+                r[node],
+                multiplier * expected.resist[node],
+                "loaded current",
             );
+            close(q[node], multiplier * expected.react[node], "loaded charge");
         }
-        assert_eq!(rhs[1], 7.0, "the load adds to the right-hand side");
+        assert_eq!([r[5], q[5]], [7.0, 7.0], "unmapped slots");
     }
+    assert_eq!(
+        point.load_residuals(&mut r[..1], &mut q),
+        Err(EvalError::ShortDestination)
+    );
 
     let alpha = std::f64::consts::TAU * 1e3;
-    // SAFETY: §3.12-§3.14 give the arguments their types; `connect` stored the
-    // matrix entries.
-    unsafe {
-        (device.load_jacobian_resist)(device.instance(), device.model());
-        for index in 0..7 {
+    for scale in [0.0, alpha] {
+        let entries = point.jacobian_entries(scale).unwrap();
+        assert_eq!(entries.len(), ENTRY.len());
+        for (index, entry) in entries.iter().enumerate() {
             close(
-                matrix[index],
+                entry.resistive,
                 expected.jacobian_resist[index],
-                "resistive entry {index}",
-            );
-            assert_eq!(
-                reactive[index], 0.0,
-                "entry {index} before the reactive load"
-            );
-        }
-        (device.load_jacobian_react)(device.instance(), device.model(), alpha);
-        for index in 0..7 {
-            close(
-                matrix[index],
-                expected.jacobian_resist[index],
-                "resistive entry {index} after the reactive load",
+                "resistive entry",
             );
             close(
-                reactive[index],
-                alpha * expected.jacobian_react[index],
-                "reactive entry {index}",
+                entry.reactive,
+                scale * expected.jacobian_react[index],
+                "reactive entry",
             );
         }
-        matrix.fill(0.0);
-        (device.load_jacobian_tran)(device.instance(), device.model(), alpha);
-        for index in 0..7 {
-            close(
-                matrix[index],
-                expected.jacobian_resist[index] + alpha * expected.jacobian_react[index],
-                "transient entry {index}",
-            );
-        }
+    }
+    let transient = point.transient_jacobian(alpha).unwrap();
+    for (index, &entry) in transient.iter().enumerate() {
+        close(
+            entry,
+            expected.jacobian_resist[index] + alpha * expected.jacobian_react[index],
+            "transient entry",
+        );
     }
 }
 
 #[test]
 fn the_spice_rhs_loads_add_jacobian_times_solution_minus_residual() {
-    let library = Library::open(fixture()).unwrap();
+    let scratch = Scratch::new("rhs-flags");
+    let path = common::compile(
+        scratch.path(),
+        "rhs_flags",
+        &fixture_source(),
+        &["rhs_flags"],
+    );
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     const VOLTAGES: [f64; 3] = [0.9, -0.1, 0.6];
-    const MAPPING: [u32; 3] = [5, 0, 9];
-
-    let mut device = Device::new(&descriptor);
-    device.set_model(GM, 3e-3);
-    device.set_model(BETA, 2e-2);
-    device.set_model(C, 2e-6);
-    device.set_model(CJ, 1e-6);
-    device.set_instance(RS, 400.0);
-    device.setup(300.15, 2);
-    let mut matrix = [0.0; 7];
-    let mut reactive = [0.0; 7];
-    device.connect(&descriptor, MAPPING, &mut matrix, &mut reactive);
-    let mut solution = solution(MAPPING, VOLTAGES);
-    assert_eq!(device.evaluate(&mut solution), 0);
-
+    let mut device = Device::setup(
+        descriptor,
+        300.15,
+        &[("gm", 3e-3), ("beta", 2e-2), ("c", 2e-6), ("cj", 1e-6)],
+        &[("rs", 400.0)],
+    )
+    .unwrap();
+    let mut point = device.evaluate(&VOLTAGES).unwrap();
     let expected = values(400.0, 3e-3, 2e-2, 2e-6, 1e-6, VOLTAGES);
     let alpha = 5e6;
     let transient: [f64; 7] = std::array::from_fn(|index| {
@@ -701,32 +421,15 @@ fn the_spice_rhs_loads_add_jacobian_times_solution_minus_residual() {
     for (alpha, jacobian) in [(None, expected.jacobian_resist), (Some(alpha), transient)] {
         let mut rhs = vec![0.0; 12];
         rhs[3] = 4.0;
-        // SAFETY: §3.10 and §3.11 give the arguments their types.
-        unsafe {
-            match alpha {
-                None => (device.load_spice_rhs_dc)(
-                    device.instance(),
-                    device.model(),
-                    rhs.as_mut_ptr(),
-                    solution.as_ptr(),
-                ),
-                Some(alpha) => (device.load_spice_rhs_tran)(
-                    device.instance(),
-                    device.model(),
-                    rhs.as_mut_ptr(),
-                    solution.as_ptr(),
-                    alpha,
-                ),
-            }
-        }
+        point.load_spice_rhs(&mut rhs, alpha).unwrap();
         let dense = dense(jacobian);
         for row in [P, N, MID] {
             let product: f64 = (0..3)
                 .map(|column| dense[row][column] * VOLTAGES[column])
                 .sum();
             close(
-                rhs[MAPPING[row] as usize],
-                product + expected.resist[row],
+                rhs[row],
+                product - expected.resist[row],
                 "SPICE right-hand side of row {row}",
             );
         }
@@ -739,44 +442,38 @@ fn a_collapsed_instance_has_no_series_branch() {
     let library = Library::open(fixture()).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     const VOLTAGES: [f64; 3] = [1.0, 0.0, 1.0];
-    // A collapsed pair shares one circuit node, so p and mid map alike.
-    const MAPPING: [u32; 3] = [5, 0, 5];
-
-    let mut device = Device::new(&descriptor);
-    device.set_instance(RS, 0.0);
-    device.setup(300.15, 2);
-    // SAFETY: the offset addresses the instance data.
-    assert!(unsafe { device.at::<bool>(descriptor.raw().collapsed_offset).read() });
-
-    let mut matrix = [0.0; 7];
-    let mut reactive = [0.0; 7];
-    device.connect(&descriptor, MAPPING, &mut matrix, &mut reactive);
-    let mut solution = solution(MAPPING, VOLTAGES);
-    assert_eq!(device.evaluate(&mut solution), 0);
+    let mut device = Device::setup(descriptor, 300.15, &[("rs", 100.0)], &[("rs", 0.0)]).unwrap();
+    assert_eq!(device.collapsed(), [true]);
+    assert_eq!(device.unknowns(), [P, N]);
+    assert_eq!(device.index(MID), Some(P));
+    let mut point = device.evaluate(&VOLTAGES[..2]).unwrap();
 
     let expected = values(0.0, 1e-3, 0.0, 0.0, 0.0, VOLTAGES);
-    let nodes: Vec<_> = descriptor.nodes().collect();
-    // SAFETY: the node offsets address the instance data.
-    unsafe {
-        close(
-            device.at::<f64>(nodes[P].raw().resist_residual_off).read(),
-            0.0,
-            "no series current leaves p",
-        );
-        close(
-            device
-                .at::<f64>(nodes[MID].raw().resist_residual_off)
-                .read(),
-            expected.resist[MID],
-            "the current through the branch leaves mid",
-        );
-        (device.load_jacobian_resist)(device.instance(), device.model());
-    }
-    assert!(matrix[..3] == [0.0; 3], "no series entries: {:?}", matrix);
+    let stored = point.stored_residuals();
+    close(stored[P].resistive, 0.0, "no series current leaves p");
     close(
-        matrix[3],
+        stored[MID].resistive,
+        expected.resist[MID],
+        "the branch current leaves mid",
+    );
+    close(
+        point.residuals().unwrap()[P].resistive,
+        expected.resist[MID],
+        "combined current",
+    );
+    let entries = point.jacobian_entries(1.0).unwrap();
+    assert!(entries[..3].iter().all(|entry| entry.resistive == 0.0));
+    close(
+        entries[3].resistive,
         expected.jacobian_resist[3],
         "the conductance entry",
+    );
+    let matrix = point.jacobian().unwrap();
+    assert_eq!(matrix.len(), 4);
+    close(
+        matrix[&(P, P)].resistive,
+        expected.jacobian_resist[3],
+        "combined conductance",
     );
 }
 
@@ -785,28 +482,34 @@ fn out_of_bounds_parameters_are_reported() {
     let library = Library::open(fixture()).unwrap();
     let descriptor = library.descriptor(0).unwrap();
 
-    let mut device = Device::new(&descriptor);
-    device.set_model(C, -1e-6);
-    let (model, instance) = device.setup(300.15, 2);
-    // SAFETY: §5.7.3: `errors` addresses `num_errors` errors for the simulator to free.
-    unsafe {
-        assert_eq!(model.num_errors, 1);
-        assert_eq!((*model.errors).code, init_error::OUT_OF_BOUNDS);
-        assert_eq!((*model.errors).payload.parameter_id, C);
-        free(model.errors.cast());
-        assert_eq!(instance.num_errors, 0);
+    for (model, instance, stage, id) in [
+        (vec![("c", -1e-6)], vec![], "setup_model", C),
+        (vec![], vec![("rs", -1.0)], "setup_instance", RS),
+    ] {
+        assert_eq!(
+            Device::setup(descriptor, 300.15, &model, &instance).err(),
+            Some(EvalError::Setup {
+                stage,
+                flags: 0,
+                errors: vec![SetupError {
+                    code: init_error::OUT_OF_BOUNDS,
+                    parameter_id: Some(id)
+                }],
+            })
+        );
     }
-
-    let mut device = Device::new(&descriptor);
-    device.set_instance(RS, -1.0);
-    let (model, instance) = device.setup(300.15, 2);
-    // SAFETY: as above.
-    unsafe {
-        assert_eq!(model.num_errors, 0);
-        assert_eq!(instance.num_errors, 1);
-        assert_eq!((*instance.errors).code, init_error::OUT_OF_BOUNDS);
-        assert_eq!((*instance.errors).payload.parameter_id, RS);
-        free(instance.errors.cast());
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("unknown", 1.0)], &[]).err(),
+        Some(EvalError::UnknownParameter("unknown".into()))
+    );
+    for (model, instance, name) in [
+        (vec![("id", 0.0)], vec![], "id"),
+        (vec![], vec![("gm", 1.0)], "gm"),
+    ] {
+        assert_eq!(
+            Device::setup(descriptor, 300.15, &model, &instance).err(),
+            Some(EvalError::InvalidParameter(name.into()))
+        );
     }
 }
 
@@ -898,6 +601,10 @@ fn a_descriptor_that_leaves_optional_offsets_unused_loads() {
     let raw = descriptor.raw();
     assert_eq!(raw.bound_step_offset, NO_OFFSET);
     assert_eq!((raw.num_states, raw.state_idx_off), (0, NO_OFFSET));
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[0.5, 0.0]).unwrap();
+    close(point.residuals().unwrap()[P].resistive, 5e-4, "current");
+    assert_eq!(point.bound_step(), None);
 }
 
 #[test]
@@ -946,4 +653,337 @@ fn a_malformed_descriptor_is_rejected() {
         );
         assert!(std::error::Error::source(&err).is_none());
     }
+}
+
+#[test]
+fn an_external_v03_library_agrees_on_both_residual_signs() {
+    let Some(compiler) = std::env::var_os("OPENVAF_BIN") else {
+        eprintln!("skipping: set OPENVAF_BIN to an external OSDI v0.3 compiler");
+        return;
+    };
+    let scratch = Scratch::new("external");
+    let model = scratch.write(
+        "probe.va",
+        concat!(
+            include_str!("../include/disciplines.vams"),
+            r#"
+module compactc_rc(p,n);
+    inout p,n;
+    electrical p,n;
+    parameter integer scale = 1 from [1:10];
+    parameter real g = 1m from (0:inf);
+    parameter real c = 3u from [0:inf);
+    analog begin
+        I(p,n) <+ scale*g*V(p,n) + 1m*V(p,n)*V(p,n)*V(p,n);
+        I(p,n) <+ ddt(c*V(p,n) + 400n*V(p,n)*V(p,n));
+    end
+endmodule
+"#
+        ),
+    );
+    let path = scratch.path().join("probe.osdi");
+    let output = std::process::Command::new(compiler)
+        .arg("-o")
+        .arg(&path)
+        .arg(model)
+        .output()
+        .expect("run OPENVAF_BIN");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let library = match Library::open(path) {
+        Err(LoadError::UnsupportedVersion { found, .. }) => {
+            eprintln!("skipping: OPENVAF_BIN emitted OSDI {found}, need 0.3");
+            return;
+        }
+        result => result.unwrap(),
+    };
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("scale", 1.5)], &[]).err(),
+        Some(EvalError::InvalidParameter("scale".into()))
+    );
+    let mut device = Device::setup(descriptor, 300.15, &[("scale", 2.0)], &[]).unwrap();
+    assert_eq!(device.model_parameter("scale").unwrap(), 2.0);
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    let stored = point.stored_residuals();
+    let jacobian = point.jacobian().unwrap();
+    close(stored[P].resistive, 3e-3, "current");
+    close(stored[P].reactive, 3.4e-6, "charge");
+    close(jacobian[&(P, P)].resistive, 5e-3, "conductance");
+    close(jacobian[&(P, P)].reactive, 3.8e-6, "capacitance");
+    for bias in [[1.0, 0.0], [0.1, 0.5]] {
+        let report = device.check_jacobian(&bias, Default::default()).unwrap();
+        assert!(report.passed(), "{report:?}");
+    }
+}
+
+#[test]
+fn finite_differences_cover_both_parts_including_unlisted_pairs() {
+    let library = Library::open(fixture()).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    for rs in [500.0, 0.0] {
+        let mut device = Device::setup(
+            descriptor,
+            300.15,
+            &[("gm", 2e-3), ("beta", 1e-2), ("c", 3e-6), ("cj", 4e-7)],
+            &[("rser", rs)],
+        )
+        .unwrap();
+        let n = if rs == 0.0 { 2 } else { 3 };
+        assert_eq!(device.unknowns().len(), n);
+        for (bias, absolute) in [
+            ([1.1, 0.2, 0.7], Tolerance::default().absolute),
+            ([-0.6, 0.2, -0.7], Tolerance::default().absolute),
+            ([0.0; 3], Tolerance::default().absolute),
+            // On the high-current branch the default absolute tolerance
+            // is below the resolution of a perturbation of a zero stamp.
+            ([12.0, -3.0, 8.0], 1e-13),
+        ] {
+            let tolerance = Tolerance {
+                absolute,
+                ..Tolerance::default()
+            };
+            let report = device.check_jacobian(&bias[..n], tolerance).unwrap();
+            assert!(report.passed(), "{report:?}");
+            assert_eq!(report.checked, 2 * n * n);
+        }
+        if rs != 0.0 {
+            let report = device
+                .check_jacobian(&[12.0, -3.0, 8.0], Tolerance::default())
+                .unwrap();
+            assert!(
+                report.details.iter().any(|detail| detail.row == "n"
+                    && detail.column == "p"
+                    && detail.part == Part::Resistive
+                    && detail.finding == Finding::Inconclusive),
+                "{report:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn current_and_charge_can_share_an_output_slot() {
+    let scratch = Scratch::new("shared-output");
+    let path = common::compile(
+        scratch.path(),
+        "shared_output",
+        &fixture_source(),
+        &["shared_output"],
+    );
+    let library = Library::open(path).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let node = descriptor.nodes().nth(N).unwrap().raw();
+    assert_eq!(node.resist_residual_off, node.react_residual_off);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let bias = [1.0, 0.0];
+    let point = device.evaluate(&bias).unwrap();
+    let stored = point.stored_residuals();
+    close(stored[N].resistive, -1e-3, "stored current");
+    close(stored[N].reactive, -1e-3, "stored charge");
+    let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+    assert!(report.passed(), "{report:?}");
+}
+
+#[test]
+fn rounded_samples_cannot_clear_a_missing_stamp() {
+    let (_scratch, path) = malformed("rounded_derivative");
+    let library = Library::open(path).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[("rs", 500.0)]).unwrap();
+    let report = device
+        .check_jacobian(&[0.0; 3], Tolerance::default())
+        .unwrap();
+    assert!(!report.passed(), "{report:?}");
+    assert!(
+        report.details.iter().any(|detail| detail.row == "p"
+            && detail.column == "n"
+            && detail.part == Part::Resistive
+            && matches!(
+                detail.finding,
+                Finding::Inconclusive | Finding::MissingEntry
+            )),
+        "{report:?}"
+    );
+    let looser = Tolerance {
+        absolute: 1e-10,
+        ..Tolerance::default()
+    };
+    let report = device.check_jacobian(&[0.0; 3], looser).unwrap();
+    assert!(report.passed(), "{report:?}");
+}
+
+#[test]
+fn faulty_stamps_report_the_pair_values_and_bias() {
+    let bias = [1.1, 0.2, 0.7];
+    for (fault, part, row, column, finding, stamp, difference) in [
+        (
+            "sign",
+            Part::Reactive,
+            "mid",
+            "n",
+            Finding::Mismatch,
+            3e-6,
+            -3e-6,
+        ),
+        (
+            "missing",
+            Part::Resistive,
+            "n",
+            "n",
+            Finding::MissingEntry,
+            0.0,
+            1e-3,
+        ),
+        (
+            "swapped",
+            Part::Resistive,
+            "n",
+            "mid",
+            Finding::Mismatch,
+            -2e-3,
+            -1e-3,
+        ),
+    ] {
+        let (_scratch, path) = malformed(fault);
+        let library = Library::open(path).unwrap();
+        let descriptor = library.descriptor(0).unwrap();
+        let mut device =
+            Device::setup(descriptor, 300.15, &[("c", 3e-6)], &[("rs", 500.0)]).unwrap();
+        let report = device.check_jacobian(&bias, Default::default()).unwrap();
+        assert_eq!(report.bias, bias);
+        assert!(
+            !report.passed() && report.failures > 0,
+            "{fault}: {report:?}"
+        );
+        let entry = report
+            .details
+            .iter()
+            .find(|d| d.row == row && d.column == column && d.part == part)
+            .unwrap_or_else(|| panic!("{fault}: {report:?}"));
+        assert_eq!(entry.finding, finding);
+        close(entry.jacobian, stamp, fault);
+        assert!((entry.difference - difference).abs() <= entry.tolerance);
+        assert!((entry.difference - stamp).abs() > entry.tolerance);
+    }
+}
+
+#[test]
+fn matching_centered_slopes_at_a_kink_do_not_pass() {
+    let (_scratch, path) = malformed("kink");
+    let library = Library::open(path).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[("rs", 500.0)]).unwrap();
+    for vp in [0.0, 1e-7] {
+        let report = device
+            .check_jacobian(&[vp, 0.0, 0.0], Default::default())
+            .unwrap();
+        assert!(!report.passed());
+        assert!(
+            report.details.iter().any(|d| d.row == "p"
+                && d.column == "p"
+                && d.part == Part::Resistive
+                && d.finding == Finding::Inconclusive),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn collapsing_a_chain_to_the_reference_fixes_it_at_zero() {
+    let scratch = Scratch::new("ground");
+    let path = common::compile(scratch.path(), "ground", &fixture_source(), &["ground"]);
+    let library = Library::open(path).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device =
+        Device::setup(descriptor, 300.15, &[("c", 3e-6), ("beta", 2e-3)], &[]).unwrap();
+    assert_eq!(device.unknowns(), [N]);
+    assert_eq!((device.index(P), device.index(MID)), (None, None));
+    let mut point = device.evaluate(&[0.5]).unwrap();
+    let residual = point.residuals().unwrap();
+    assert_eq!(residual.len(), 1);
+    close(residual[0].resistive, 7.5e-4, "current to ground");
+    close(residual[0].reactive, 1.5e-6, "charge");
+    assert_eq!(point.jacobian().unwrap().len(), 1);
+    // n now occupies slot 0 and p and mid both occupy ground (slot 1).
+    // For a cubic current, Jx - I = 2 beta v^3.
+    let mut rhs = [0.0; 2];
+    point.load_spice_rhs(&mut rhs, None).unwrap();
+    close(rhs[0], 5e-4, "SPICE RHS at n");
+    close(rhs[1], -5e-4, "SPICE RHS at ground");
+    let report = device.check_jacobian(&[0.5], Default::default()).unwrap();
+    assert!(report.passed(), "{report:?}");
+}
+
+#[test]
+fn unsafe_layouts_and_unavailable_loads_return_errors() {
+    for fault in [
+        "residual",
+        "react_ptr",
+        "no_react_ptr",
+        "misaligned",
+        "overlap",
+        "output_overlaps_pointer",
+        "jac_node",
+        "collapse_node",
+        "states",
+        "null_load",
+        "eval_flags",
+    ] {
+        let (_scratch, path) = malformed(fault);
+        let library = Library::open(path).unwrap();
+        let descriptor = library.descriptor(0).unwrap();
+        let result = Device::setup(descriptor, 300.15, &[], &[])
+            .and_then(|mut d| d.check_jacobian(&[1.0, 0.0], Default::default()));
+        let err = result.unwrap_err();
+        match fault {
+            "jac_node" | "collapse_node" => assert_eq!(err, EvalError::InvalidNode(3)),
+            "states" => assert_eq!(err, EvalError::States(1)),
+            "eval_flags" => assert_eq!(err, EvalError::Evaluation(eval_ret::FATAL)),
+            "null_load" => assert_eq!(err, EvalError::MissingCallback("load_jacobian_react")),
+            _ => assert!(
+                matches!(err, EvalError::InvalidOffset(..)),
+                "{fault}: {err}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn invalid_samples_cannot_pass_the_check() {
+    let library = Library::open(fixture()).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for n in [1, 3] {
+        assert_eq!(
+            device.evaluate(&vec![0.0; n]).err(),
+            Some(EvalError::VoltageCount {
+                expected: 2,
+                actual: n
+            })
+        );
+    }
+    assert_eq!(
+        device.evaluate(&[f64::NAN, 0.0]).err(),
+        Some(EvalError::InvalidBias)
+    );
+    for relative in [f64::INFINITY, f64::NAN, -1.0] {
+        let tolerance = Tolerance {
+            absolute: 0.0,
+            relative,
+        };
+        assert_eq!(
+            device.check_jacobian(&[0.0, 0.0], tolerance).err(),
+            Some(EvalError::InvalidTolerance)
+        );
+    }
+    // Finite voltages can still overflow an intermediate in the library.
+    let mut device = Device::setup(descriptor, 300.15, &[("beta", 1.0)], &[]).unwrap();
+    let report = device
+        .check_jacobian(&[1e110, 0.0], Tolerance::default())
+        .unwrap();
+    assert!(!report.passed() && report.inconclusive > 0);
 }

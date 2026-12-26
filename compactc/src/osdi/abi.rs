@@ -506,8 +506,8 @@ pub struct OsdiDescriptor {
     pub num_instance_params: u32,
     /// The number of operating point variables (§5.1.14).
     pub num_opvars: u32,
-    /// `num_params + num_opvars` entries (§5.1.15). The [`param::KIND_*`]
-    /// flags of each entry say which it is; §5.1.15 lists the operating point
+    /// `num_params + num_opvars` entries (§5.1.15). The [`KIND_*` flags](param)
+    /// of each entry identify its scope. §5.1.15 lists the operating point
     /// variables first, while ngspice 42 and 47 read the instance parameters
     /// first, then the model parameters, then the operating point variables,
     /// with `num_params` counting both kinds of parameter (measured,

@@ -1,0 +1,772 @@
+//! Stateless device evaluation following OSDI v0.3 §§2.2–2.4.
+//!
+//! Like the loader, this requires a trusted library. We check the declared
+//! layout before use, but only the library can guarantee that its callbacks
+//! obey it, including the type and lifetime of the pointers returned by access.
+
+use std::alloc::Layout;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_void, CStr};
+use std::fmt;
+use std::mem::{size_of, MaybeUninit};
+use std::ptr::null_mut;
+
+use super::{
+    access_flag, calc, init_error, jacobian_entry, log, param, Descriptor, OsdiInitInfo,
+    OsdiSimInfo, OsdiSimParas, NO_OFFSET,
+};
+
+extern "C" {
+    fn free(ptr: *mut c_void);
+}
+
+/// A model or instance setup error (§§5.8–5.9).
+#[derive(Debug, PartialEq, Eq)]
+pub struct SetupError {
+    pub code: u32,
+    /// Index in the descriptor's parameter table for an out-of-bounds error.
+    pub parameter_id: Option<u32>,
+}
+
+/// Failure to set up or evaluate a device.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EvalError {
+    States(u32),
+    InvalidOffset(&'static str, u32),
+    InvalidNode(u32),
+    MissingCallback(&'static str),
+    UnknownParameter(String),
+    InvalidParameter(String),
+    Access(String),
+    Setup {
+        stage: &'static str,
+        flags: u32,
+        errors: Vec<SetupError>,
+    },
+    VoltageCount {
+        expected: usize,
+        actual: usize,
+    },
+    ShortDestination,
+    InvalidBias,
+    InvalidTolerance,
+    Evaluation(u32),
+}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::States(n) => write!(f, "device requires {n} unsupported state slots"),
+            Self::InvalidOffset(name, offset) => write!(f, "invalid {name} at byte {offset}"),
+            Self::InvalidNode(index) => write!(f, "node index {index} is out of range"),
+            Self::MissingCallback(name) => write!(f, "missing OSDI callback {name}"),
+            Self::UnknownParameter(name) => {
+                write!(f, "unknown parameter or operating point variable {name}")
+            }
+            Self::InvalidParameter(name) => write!(f, "wrong scope, type or value for {name}"),
+            Self::Access(name) => write!(f, "access returned null for {name}"),
+            Self::Setup {
+                stage,
+                flags,
+                errors,
+            } => write!(
+                f,
+                "{stage} returned flags {flags:#x} and {} errors",
+                errors.len()
+            ),
+            Self::VoltageCount { expected, actual } => {
+                write!(f, "expected {expected} voltages, got {actual}")
+            }
+            Self::ShortDestination => write!(f, "load destination omits a mapped slot"),
+            Self::InvalidBias => write!(f, "voltages must be finite"),
+            Self::InvalidTolerance => write!(f, "tolerances must be finite and nonnegative"),
+            Self::Evaluation(flags) => write!(f, "eval returned flags {flags:#x}"),
+        }
+    }
+}
+
+impl std::error::Error for EvalError {}
+
+/// Both components of a residual or Jacobian entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Values {
+    pub resistive: f64,
+    pub reactive: f64,
+}
+
+/// A model and one initialized instance. The descriptor borrows its library,
+/// keeping the callbacks mapped for the life of the device.
+pub struct Device<'lib> {
+    pub(super) descriptor: Descriptor<'lib>,
+    model: Vec<MaybeUninit<u128>>,
+    instance: Vec<MaybeUninit<u128>>,
+    collapsed: Vec<bool>,
+    // One slot per independent unknown, then one for the fixed reference.
+    mapping: Vec<usize>,
+    unknowns: Vec<usize>,
+    resist: Vec<f64>,
+    react: Vec<f64>,
+    messages: Messages,
+}
+
+/// A successful evaluation. Another evaluation needs exclusive access to the
+/// same device, so loads always refer to this solution.
+pub struct Evaluation<'a, 'lib> {
+    device: &'a mut Device<'lib>,
+    solution: Vec<f64>,
+}
+
+// §3 requires zero-filled, aligned storage. The callbacks may leave padding
+// uninitialized. Keep a non-null, distinct address even for a zero-size model.
+fn storage(bytes: u32) -> Vec<MaybeUninit<u128>> {
+    vec![MaybeUninit::zeroed(); (bytes as usize).div_ceil(size_of::<u128>()).max(1)]
+}
+
+// The §4.1.1 callback slot is shared by all opens of the library, including
+// raw callers with unrelated opaque handles. Only collect messages during
+// this thread's setup or eval. Never interpret a foreign handle as Rust data.
+type Messages = Vec<(String, u32)>;
+thread_local! {
+    static LOG: RefCell<Option<Messages>> = const { RefCell::new(None) };
+}
+
+fn with_log<T>(messages: &mut Messages, run: impl FnOnce() -> T) -> T {
+    let _guard = super::loader::LOG_SLOT.read().unwrap();
+    let previous = LOG.replace(Some(std::mem::take(messages)));
+    let result = run();
+    *messages = LOG.replace(previous).unwrap();
+    result
+}
+
+pub(super) unsafe extern "C" fn record(_handle: *mut c_void, msg: *mut c_char, level: u32) {
+    // SAFETY: §4.1 supplies a terminated string, allocated for the simulator
+    // unless formatting failed. Copy it before releasing the allocation.
+    unsafe {
+        LOG.with_borrow_mut(|log| {
+            if let Some(messages) = log {
+                if messages.len() < 64 {
+                    messages.push((CStr::from_ptr(msg).to_string_lossy().into_owned(), level));
+                }
+            }
+        });
+        if level & log::FMT_ERR == 0 {
+            free(msg.cast());
+        }
+    }
+}
+
+// §5.11 requires null-terminated name lists even when there are no parameters.
+fn empty_params(end: &mut *mut c_char) -> OsdiSimParas {
+    OsdiSimParas {
+        names: end,
+        vals: null_mut(),
+        names_str: end,
+        vals_str: null_mut(),
+    }
+}
+
+fn setup_result(stage: &'static str, result: OsdiInitInfo) -> Result<(), EvalError> {
+    let mut errors = Vec::new();
+    if !result.errors.is_null() {
+        // SAFETY: §5.7.3 transfers a calloc array of num_errors entries. Only
+        // OUT_OF_BOUNDS identifies the parameter_id union field (§§5.9, 6.8).
+        unsafe {
+            for error in std::slice::from_raw_parts(result.errors, result.num_errors as usize) {
+                errors.push(SetupError {
+                    code: error.code,
+                    parameter_id: match error.code {
+                        init_error::OUT_OF_BOUNDS => Some(error.payload.parameter_id),
+                        _ => None,
+                    },
+                });
+            }
+            free(result.errors.cast());
+        }
+    }
+    if result.flags != 0 || result.num_errors != 0 {
+        return Err(EvalError::Setup {
+            stage,
+            flags: result.flags,
+            errors,
+        });
+    }
+    Ok(())
+}
+
+// Supplement loader validation before any callbacks run. In particular no
+// simulator-written pointer may overlap a mapping index or an eval output.
+fn validate(descriptor: Descriptor<'_>) -> Result<(), EvalError> {
+    #[derive(Clone, Copy)]
+    enum Storage {
+        Exclusive(Layout),
+        OutputDouble,
+    }
+
+    let raw = descriptor.raw();
+    if raw.num_states != 0 {
+        return Err(EvalError::States(raw.num_states));
+    }
+    let mut regions = Vec::new();
+    let mut field = |name, offset: u32, count: u32, storage: Storage| {
+        if count == 0 {
+            return Ok(());
+        }
+        let (layout, shared) = match storage {
+            Storage::Exclusive(layout) => (layout, false),
+            Storage::OutputDouble => (Layout::new::<f64>(), true),
+        };
+        let end = u64::from(offset) + u64::from(count) * layout.size() as u64;
+        if !(offset as usize).is_multiple_of(layout.align()) || end > u64::from(raw.instance_size) {
+            return Err(EvalError::InvalidOffset(name, offset));
+        }
+        regions.push((offset, end as u32, name, shared));
+        Ok(())
+    };
+    let pointer = Storage::Exclusive(Layout::new::<*mut f64>());
+    field(
+        "node_mapping_offset",
+        raw.node_mapping_offset,
+        raw.num_nodes,
+        Storage::Exclusive(Layout::new::<u32>()),
+    )?;
+    field(
+        "collapsed_offset",
+        raw.collapsed_offset,
+        raw.num_collapsible,
+        Storage::Exclusive(Layout::new::<u8>()),
+    )?;
+    field(
+        "jacobian_ptr_resist_offset",
+        raw.jacobian_ptr_resist_offset,
+        raw.num_jacobian_entries,
+        pointer,
+    )?;
+    if raw.bound_step_offset != NO_OFFSET {
+        field(
+            "bound_step_offset",
+            raw.bound_step_offset,
+            1,
+            Storage::OutputDouble,
+        )?;
+    }
+    for node in descriptor.nodes() {
+        let node = node.raw();
+        for (name, offset) in [
+            ("resist_residual_off", node.resist_residual_off),
+            ("react_residual_off", node.react_residual_off),
+            ("resist_limit_rhs_off", node.resist_limit_rhs_off),
+            ("react_limit_rhs_off", node.react_limit_rhs_off),
+        ] {
+            if offset != NO_OFFSET {
+                field(name, offset, 1, Storage::OutputDouble)?;
+            }
+        }
+    }
+    let index = |i| {
+        if i < raw.num_nodes {
+            Ok(())
+        } else {
+            Err(EvalError::InvalidNode(i))
+        }
+    };
+    for pair in descriptor.collapsible() {
+        index(pair.node_1)?;
+        if pair.node_2 != u32::MAX {
+            index(pair.node_2)?;
+        }
+    }
+    for entry in descriptor.jacobian_entries() {
+        index(entry.nodes.node_1)?;
+        index(entry.nodes.node_2)?;
+        if entry.react_ptr_off != NO_OFFSET || entry.flags & jacobian_entry::REACT != 0 {
+            field("react_ptr_off", entry.react_ptr_off, 1, pointer)?;
+        }
+    }
+    regions.sort_unstable();
+    // A library may store identical eval outputs in the same double slot.
+    // Coalesce exact output aliases before checking all remaining overlaps.
+    regions.dedup_by(
+        |(a_start, a_end, _, a_shared), (b_start, b_end, _, b_shared)| {
+            *a_shared && *b_shared && a_start == b_start && a_end == b_end
+        },
+    );
+    for pair in regions.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(EvalError::InvalidOffset(pair[1].2, pair[1].0));
+        }
+    }
+    Ok(())
+}
+
+impl<'lib> Device<'lib> {
+    /// Initialize all terminals at `temperature` in kelvin. Supply model
+    /// defaults and instance overrides by name or alias (§§3.1–3.3). This
+    /// numeric interface accepts scalar reals and exact i32 values.
+    pub fn setup(
+        descriptor: Descriptor<'lib>,
+        temperature: f64,
+        model: &[(&str, f64)],
+        instance: &[(&str, f64)],
+    ) -> Result<Self, EvalError> {
+        validate(descriptor)?;
+        let raw = descriptor.raw();
+        let mut device = Device {
+            descriptor,
+            model: storage(raw.model_size),
+            instance: storage(raw.instance_size),
+            collapsed: Vec::new(),
+            mapping: Vec::new(),
+            unknowns: Vec::new(),
+            resist: vec![0.0; raw.num_jacobian_entries as usize],
+            react: vec![0.0; raw.num_jacobian_entries as usize],
+            messages: Vec::new(),
+        };
+        for (scope, values) in [(param::KIND_MODEL, model), (param::KIND_INST, instance)] {
+            for &(name, value) in values {
+                device.access(name, scope, Some(value))?;
+            }
+        }
+        let mut end = null_mut();
+        let mut params = empty_params(&mut end);
+        let empty = OsdiInitInfo {
+            flags: 0,
+            num_errors: 0,
+            errors: null_mut(),
+        };
+        let mut result = empty;
+        let inst = device.instance_ptr();
+        let model = device.model_ptr();
+        // SAFETY: §§3.2–3.3 receive the descriptor's zeroed, populated
+        // buffers, valid simulator parameters and fresh outputs.
+        // Only run instance setup after model setup has succeeded.
+        with_log(&mut device.messages, || unsafe {
+            raw.setup_model.unwrap()(null_mut(), model, &mut params, &mut result);
+            setup_result("setup_model", result)?;
+            result = empty;
+            raw.setup_instance.unwrap()(
+                null_mut(),
+                inst,
+                model,
+                temperature,
+                raw.num_terminals,
+                &mut params,
+                &mut result,
+            );
+            setup_result("setup_instance", result)
+        })?;
+        device.connect();
+        Ok(device)
+    }
+
+    fn model_ptr(&mut self) -> *mut c_void {
+        self.model.as_mut_ptr().cast()
+    }
+    fn instance_ptr(&mut self) -> *mut c_void {
+        self.instance.as_mut_ptr().cast()
+    }
+
+    fn access(&mut self, name: &str, scope: u32, value: Option<f64>) -> Result<f64, EvalError> {
+        let (id, entry) = self
+            .descriptor
+            .param_opvar()
+            .enumerate()
+            .find(|(_, entry)| entry.names().any(|alias| alias == Some(name)))
+            .ok_or_else(|| EvalError::UnknownParameter(name.into()))?;
+        let integer = entry.ty() == param::TY_INT;
+        let default = scope == param::KIND_MODEL && entry.kind() == param::KIND_INST;
+        if !(entry.kind() == scope || default)
+            || entry.array_len() != 0
+            || !(integer || entry.ty() == param::TY_REAL)
+            || value.is_some_and(|v| integer && f64::from(v as i32) != v)
+        {
+            return Err(EvalError::InvalidParameter(name.into()));
+        }
+        let mut flags = if value.is_some() {
+            access_flag::SET
+        } else {
+            access_flag::READ
+        };
+        if scope == param::KIND_INST {
+            flags |= access_flag::INSTANCE;
+        }
+        let inst = if scope == param::KIND_MODEL {
+            null_mut()
+        } else {
+            self.instance_ptr()
+        };
+        // SAFETY: §§3.1, 5.3, 6.2–6.3. The table index, scope, scalar type
+        // and intent match the requested storage. Opvars are read only after
+        // eval. A non-null result points at the selected scalar.
+        unsafe {
+            let ptr =
+                self.descriptor.raw().access.unwrap()(inst, self.model_ptr(), id as u32, flags);
+            if ptr.is_null() {
+                return Err(EvalError::Access(name.into()));
+            }
+            if let Some(value) = value {
+                if integer {
+                    ptr.cast::<i32>().write(value as i32);
+                } else {
+                    ptr.cast::<f64>().write(value);
+                }
+                Ok(value)
+            } else if integer {
+                Ok(f64::from(ptr.cast::<i32>().read()))
+            } else {
+                Ok(ptr.cast::<f64>().read())
+            }
+        }
+    }
+
+    /// Read a model parameter, including an instance parameter's default.
+    pub fn model_parameter(&mut self, name: &str) -> Result<f64, EvalError> {
+        self.access(name, param::KIND_MODEL, None)
+    }
+
+    /// Read an instance parameter, including a value inherited from the model.
+    pub fn instance_parameter(&mut self, name: &str) -> Result<f64, EvalError> {
+        self.access(name, param::KIND_INST, None)
+    }
+
+    /// Up to 64 log messages and levels, when using the default log callback.
+    pub fn messages(&self) -> &[(String, u32)] {
+        &self.messages
+    }
+
+    /// One flag per descriptor pair (§5.1.9).
+    pub fn collapsed(&self) -> &[bool] {
+        &self.collapsed
+    }
+
+    /// Descriptor indices of the independent unknowns, in voltage vector
+    /// order. Each collapsed group uses its first node. Ground is omitted.
+    pub fn unknowns(&self) -> &[usize] {
+        &self.unknowns
+    }
+
+    /// The effective voltage index, or `None` for a grounded or absent node.
+    pub fn index(&self, node: usize) -> Option<usize> {
+        self.mapping
+            .get(node)
+            .copied()
+            .filter(|&i| i < self.unknowns.len())
+    }
+
+    fn read_double(&self, offset: u32) -> f64 {
+        // SAFETY: validate checked these aligned double fields (§5.1.20,
+        // §§5.4.4–5.4.5) within the zero-initialized instance.
+        unsafe {
+            self.instance
+                .as_ptr()
+                .byte_add(offset as usize)
+                .cast::<f64>()
+                .read()
+        }
+    }
+
+    fn connect(&mut self) {
+        let raw = self.descriptor.raw();
+        let n = raw.num_nodes as usize;
+        let mut groups: Vec<_> = (0..=n).collect();
+        for (i, pair) in self.descriptor.collapsible().iter().enumerate() {
+            // SAFETY: §5.1.9, one validated byte per pair after setup.
+            let collapse = unsafe {
+                self.instance
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(raw.collapsed_offset as usize + i)
+                    .read()
+                    != 0
+            };
+            self.collapsed.push(collapse);
+            if collapse {
+                let first = groups[pair.node_1 as usize];
+                let second = groups[if pair.node_2 == u32::MAX {
+                    n
+                } else {
+                    pair.node_2 as usize
+                }];
+                for group in &mut groups {
+                    if *group == first {
+                        *group = second;
+                    }
+                }
+            }
+        }
+        let mut slots = vec![None; n + 1];
+        for (node, &group) in groups[..n].iter().enumerate() {
+            if group != groups[n] && slots[group].is_none() {
+                slots[group] = Some(self.unknowns.len());
+                self.unknowns.push(node);
+            }
+        }
+        self.mapping = groups[..n]
+            .iter()
+            .map(|&group| slots[group].unwrap_or(self.unknowns.len()))
+            .collect();
+        for (i, &slot) in self.mapping.iter().enumerate() {
+            // SAFETY: §5.1.16, one validated u32 per node. Slots fit u32
+            // since the number of unknowns cannot exceed num_nodes.
+            unsafe {
+                self.instance
+                    .as_mut_ptr()
+                    .byte_add(raw.node_mapping_offset as usize)
+                    .cast::<u32>()
+                    .add(i)
+                    .write(slot as u32);
+            }
+        }
+    }
+
+    /// Evaluate at the given bias, one voltage per [`Self::unknowns`] entry.
+    pub fn evaluate(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
+        if bias.len() != self.unknowns.len() {
+            return Err(EvalError::VoltageCount {
+                expected: self.unknowns.len(),
+                actual: bias.len(),
+            });
+        }
+        if !bias.iter().all(|v| v.is_finite()) {
+            return Err(EvalError::InvalidBias);
+        }
+        let mut solution = bias.to_vec();
+        solution.push(0.0); // global reference
+        let mut end = null_mut();
+        let mut info = OsdiSimInfo {
+            paras: empty_params(&mut end),
+            abstime: 0.0,
+            prev_solve: solution.as_mut_ptr(),
+            prev_state: null_mut(),
+            next_state: null_mut(),
+            flags: calc::RESIST_RESIDUAL
+                | calc::REACT_RESIDUAL
+                | calc::RESIST_JACOBIAN
+                | calc::REACT_JACOBIAN
+                // The SPICE RHS loads need these even when limiting is disabled.
+                | calc::RESIST_LIM_RHS
+                | calc::REACT_LIM_RHS
+                | calc::OP
+                | calc::ANALYSIS_DC
+                | calc::ANALYSIS_STATIC,
+        };
+        let inst = self.instance_ptr();
+        let model = self.model_ptr();
+        // SAFETY: §§3.4, 5.10. Setup initialized the buffers and mapping,
+        // including the reference slot. No states or limiting are enabled.
+        let flags = with_log(&mut self.messages, || unsafe {
+            self.descriptor.raw().eval.unwrap()(null_mut(), inst, model, &mut info)
+        });
+        if flags != 0 {
+            return Err(EvalError::Evaluation(flags));
+        }
+        Ok(Evaluation {
+            device: self,
+            solution,
+        })
+    }
+}
+
+impl Evaluation<'_, '_> {
+    /// Step bound in seconds at this bias (§5.1.20), absent for devices
+    /// without `$bound_step`.
+    pub fn bound_step(&self) -> Option<f64> {
+        let offset = self.device.descriptor.raw().bound_step_offset;
+        (offset != NO_OFFSET).then(|| self.device.read_double(offset))
+    }
+
+    /// Read a scalar operating point variable calculated by this eval.
+    pub fn opvar(&mut self, name: &str) -> Result<f64, EvalError> {
+        self.device.access(name, param::KIND_OPVAR, None)
+    }
+
+    /// Values at the node offsets before collapsing rows (§§5.4.4–5.4.5).
+    /// An absent component contributes zero.
+    pub fn stored_residuals(&self) -> Vec<Values> {
+        let read = |offset| {
+            if offset == NO_OFFSET {
+                0.0
+            } else {
+                self.device.read_double(offset)
+            }
+        };
+        self.device
+            .descriptor
+            .nodes()
+            .map(|node| Values {
+                resistive: read(node.raw().resist_residual_off),
+                reactive: read(node.raw().react_residual_off),
+            })
+            .collect()
+    }
+
+    /// Residuals assembled by the library, in independent unknown order.
+    pub fn residuals(&mut self) -> Result<Vec<Values>, EvalError> {
+        let mut r = vec![0.0; self.solution.len()];
+        let mut q = vec![0.0; self.solution.len()];
+        self.load_residuals(&mut r, &mut q)?;
+        r.pop(); // drop the fixed reference row in both parts
+        q.pop();
+        Ok(r.into_iter()
+            .zip(q)
+            .map(|(resistive, reactive)| Values {
+                resistive,
+                reactive,
+            })
+            .collect())
+    }
+
+    /// Add both residuals into existing vectors in independent unknown order,
+    /// with one additional slot at the end for ground.
+    pub fn load_residuals(&mut self, r: &mut [f64], q: &mut [f64]) -> Result<(), EvalError> {
+        if r.len() < self.solution.len() || q.len() < self.solution.len() {
+            return Err(EvalError::ShortDestination);
+        }
+        let raw = self.device.descriptor.raw();
+        let resist = raw
+            .load_residual_resist
+            .ok_or(EvalError::MissingCallback("load_residual_resist"))?;
+        let react = raw
+            .load_residual_react
+            .ok_or(EvalError::MissingCallback("load_residual_react"))?;
+        // SAFETY: §§3.6–3.7 add to initialized arrays covering all mapped
+        // slots including ground, after eval requested both residuals.
+        unsafe {
+            resist(
+                self.device.instance_ptr(),
+                self.device.model_ptr(),
+                r.as_mut_ptr(),
+            );
+            react(
+                self.device.instance_ptr(),
+                self.device.model_ptr(),
+                q.as_mut_ptr(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Add the SPICE right-hand side in independent unknown order followed
+    /// by ground. Supply `None` for DC or the transient integration factor.
+    pub fn load_spice_rhs(&mut self, rhs: &mut [f64], alpha: Option<f64>) -> Result<(), EvalError> {
+        if rhs.len() < self.solution.len() {
+            return Err(EvalError::ShortDestination);
+        }
+        let raw = self.device.descriptor.raw();
+        let inst = self.device.instance_ptr();
+        let model = self.device.model_ptr();
+        // SAFETY: §§3.10–3.11 receive the evaluated buffers (including
+        // both limit RHS terms), the matching solution and an initialized
+        // destination with all mapped slots.
+        unsafe {
+            match alpha {
+                None => raw
+                    .load_spice_rhs_dc
+                    .ok_or(EvalError::MissingCallback("load_spice_rhs_dc"))?(
+                    inst,
+                    model,
+                    rhs.as_mut_ptr(),
+                    self.solution.as_ptr(),
+                ),
+                Some(alpha) => raw
+                    .load_spice_rhs_tran
+                    .ok_or(EvalError::MissingCallback("load_spice_rhs_tran"))?(
+                    inst,
+                    model,
+                    rhs.as_mut_ptr(),
+                    self.solution.as_ptr(),
+                    alpha,
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    // Each callback adds through pointers in the instance. Reconnect the
+    // zeroed slots for each load, even when reloading at the same bias.
+    fn prepare_matrix(&mut self) {
+        let device = &mut self.device;
+        device.resist.fill(0.0);
+        device.react.fill(0.0);
+        let raw = device.descriptor.raw();
+        let base = device.instance.as_mut_ptr().cast::<u8>();
+        for (i, entry) in device.descriptor.jacobian_entries().iter().enumerate() {
+            // SAFETY: §§5.1.17, 5.5.2. validate checked pointer fields and
+            // alignment. Both matrices have one slot per entry and remain
+            // allocated and exclusively available through the load.
+            unsafe {
+                base.add(raw.jacobian_ptr_resist_offset as usize)
+                    .cast::<*mut f64>()
+                    .add(i)
+                    .write(device.resist.as_mut_ptr().add(i));
+                if entry.react_ptr_off != NO_OFFSET {
+                    base.add(entry.react_ptr_off as usize)
+                        .cast::<*mut f64>()
+                        .write(device.react.as_mut_ptr().add(i));
+                }
+            }
+        }
+    }
+
+    /// Entries in descriptor order, scaling the reactive part by `alpha`.
+    pub fn jacobian_entries(&mut self, alpha: f64) -> Result<Vec<Values>, EvalError> {
+        let raw = self.device.descriptor.raw();
+        let resist = raw
+            .load_jacobian_resist
+            .ok_or(EvalError::MissingCallback("load_jacobian_resist"))?;
+        let react = raw
+            .load_jacobian_react
+            .ok_or(EvalError::MissingCallback("load_jacobian_react"))?;
+        self.prepare_matrix();
+        // SAFETY: §§3.12–3.13 add to the two matrices just connected above.
+        unsafe {
+            resist(self.device.instance_ptr(), self.device.model_ptr());
+            react(self.device.instance_ptr(), self.device.model_ptr(), alpha);
+        }
+        Ok(self
+            .device
+            .resist
+            .iter()
+            .zip(&self.device.react)
+            .map(|(&resistive, &reactive)| Values {
+                resistive,
+                reactive,
+            })
+            .collect())
+    }
+
+    /// Combined transient entries in descriptor order (§3.14).
+    pub fn transient_jacobian(&mut self, alpha: f64) -> Result<&[f64], EvalError> {
+        let load = self
+            .device
+            .descriptor
+            .raw()
+            .load_jacobian_tran
+            .ok_or(EvalError::MissingCallback("load_jacobian_tran"))?;
+        self.prepare_matrix();
+        // SAFETY: §3.14 adds to the resistive slots just connected above.
+        unsafe {
+            load(self.device.instance_ptr(), self.device.model_ptr(), alpha);
+        }
+        Ok(&self.device.resist)
+    }
+
+    /// Sum entries by (row, column) in independent unknown order. Entries
+    /// touching ground drop out. Unlisted pairs have zero derivative.
+    pub fn jacobian(&mut self) -> Result<BTreeMap<(usize, usize), Values>, EvalError> {
+        let mut matrix = BTreeMap::new();
+        let values = self.jacobian_entries(1.0)?;
+        for (entry, value) in self.device.descriptor.jacobian_entries().iter().zip(values) {
+            let nodes = entry.nodes;
+            if let (Some(row), Some(col)) = (
+                self.device.index(nodes.node_1 as usize),
+                self.device.index(nodes.node_2 as usize),
+            ) {
+                let sum = matrix.entry((row, col)).or_insert(Values::default());
+                sum.resistive += value.resistive;
+                sum.reactive += value.reactive;
+            }
+        }
+        Ok(matrix)
+    }
+}

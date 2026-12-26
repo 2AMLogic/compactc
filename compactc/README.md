@@ -14,14 +14,31 @@ library compiled to that interface in-process; it applies the version rule
 before reading anything else and validates every descriptor before handing it
 out.
 
+For a trusted, stateless v0.3 device, `Device::setup` takes a descriptor,
+temperature in kelvin, and scalar numeric model and instance parameters
+by name or alias.
+Pass one voltage per `Device::unknowns()` entry to `evaluate`. A collapsed
+group shares one voltage and the global reference is fixed at zero.
+`Evaluation::residuals` and `Evaluation::jacobian` use that same order.
+`Evaluation::bound_step` reads the step bound for that bias, when present.
+`Device::check_jacobian` compares every pair, including absent entries,
+against finite differences at two step sizes. It retries at a larger scale
+when residual rounding obscures the tolerance. An inconclusive result,
+including unresolved rounding or disagreement between one-sided slopes,
+fails the check.
+
 The tests compile a synthetic device, `tests/fixtures/synthetic.rs`, from these
-same declarations with `rustc` and a C linker, drive it through every routine
-in-process (`tests/osdi_loader.rs`), and, when an `ngspice` binary is on
+same declarations with `rustc` and a C linker, evaluate it in-process
+(`tests/osdi_loader.rs`), and, when an `ngspice` binary is on
 `PATH` or named by `NGSPICE_BIN`, load it into that simulator with `pre_osdi`
 and compare operating point, AC and transient results with closed forms
-(`tests/ngspice_layout.rs`). ngspice is run as an external black box: the
-simulator is the oracle for the layouts and sign conventions the specification
-leaves open, and the test records which ones it accepted.
+(`tests/ngspice_layout.rs`). The SPICE right-hand side alone cannot establish
+the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
+`cargo test -p compactc --test osdi_loader an_external_v03 -- --nocapture`
+to check the stored current and charge, their positive voltage derivatives
+(OSDI §2.4), and the finite differences on an independent nonlinear RC.
+The test skips with a message when the variable is unset or the compiler
+emits a different OSDI version.
 
 ## Verilog-A front end
 
