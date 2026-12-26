@@ -44,8 +44,7 @@ pub enum Kind {
     /// A grave accent names a macro that is not defined, and is no compiler
     /// directive.
     UndefinedMacro,
-    /// A `define is not followed by a macro name, or its parameter list is
-    /// malformed.
+    /// A macro definition has a missing or reserved name or a malformed parameter list.
     MalformedDefine,
     /// A macro with parameters is used without a well-formed argument list,
     /// or with another number of arguments than it has parameters.
@@ -62,8 +61,8 @@ pub enum Kind {
     RecursiveMacro,
     /// Macro expansion nests deeper than the pass follows.
     MacroDepthExceeded,
-    /// A pass expands more macros than
-    /// [`Options::max_expansions`](super::Options::max_expansions) allows.
+    /// Macro calls and argument substitutions exceed
+    /// [`Options::max_expansions`](super::Options::max_expansions).
     ExpansionsExceeded,
     /// The preprocessed text would be longer than
     /// [`Options::max_output_bytes`](super::Options::max_output_bytes)

@@ -84,7 +84,8 @@
 //! there.
 //!
 //! `__VAMS_ENABLE__` is predefined with an empty replacement and survives
-//! `undef` (VAMS-2023, 10.4–10.5).
+//! `undef` (VAMS-2023, 10.4–10.5). Compiler directive names and names
+//! beginning with `__VAMS_` are reserved in macro definitions.
 //!
 //! A `define`, an `undef`, a conditional directive or an `include` that an
 //! expansion produces takes effect like one written in the file that uses the
@@ -93,8 +94,8 @@
 //! macro name it operates on. A generated `define` reads its name and formal
 //! list after substitution, then stores the substituted body with its source
 //! origins. When called, it binds its own parameters throughout that body.
-//! A `define` whose directive name is an argument cannot start in that
-//! argument and continue in the text after it.
+//! Directive operands can start in one argument and continue in the calling
+//! text. An uncontinued newline ends the logical line.
 //!
 //! A macro name may be an escaped identifier (2.8.1), whose backslash is not
 //! part of the name. An escaped name is never a compiler directive. The white
@@ -129,9 +130,9 @@
 //! being expanded is reported as recursive. An argument keeps the scope in
 //! which it was written, so nested calls such as `` `ID(`ID(3)) `` are finite
 //! even inside another macro. A chain that nests deeper
-//! than [`MAX_MACRO_DEPTH`] levels is reported too. The pass expands at most
-//! [`Options::max_expansions`] macro uses and writes at most
-//! [`Options::max_output_bytes`] bytes, so a chain of macros that doubles at
+//! than [`MAX_MACRO_DEPTH`] levels is reported too. Macro calls and visits to
+//! bound arguments share the [`Options::max_expansions`] limit. The pass
+//! writes at most [`Options::max_output_bytes`] bytes, so a chain that doubles at
 //! every level ends in a diagnostic and not in exhaustion.
 //!
 //! # Conditional directives
@@ -196,9 +197,9 @@
 //! name, and otherwise when their canonical paths are equal.
 //!
 //! Includes nest at most [`Options::max_include_depth`] deep, macro
-//! expansion nests at most [`MAX_MACRO_DEPTH`] deep, a pass expands at
-//! most [`Options::max_expansions`] macro uses and writes at most
-//! [`Options::max_output_bytes`] bytes, and it records at most
+//! expansion nests at most [`MAX_MACRO_DEPTH`] deep, and a pass makes at
+//! most [`Options::max_expansions`] calls and argument substitutions in total.
+//! It writes at most [`Options::max_output_bytes`] bytes and records at most
 //! [`Options::max_diagnostics`] diagnostics, counting the rest. Nothing in
 //! the source makes a pass panic or loop.
 //!

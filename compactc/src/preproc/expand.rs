@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::diag::{Diagnostic, Diagnostics, Kind};
-use super::directives::{Conditional, Open, VAMS_ENABLE};
+use super::directives::{Open, VAMS_ENABLE};
 use super::scan::{self, Directive, Item};
 use super::search::{self, FileKey, Options};
 use super::source::{BytePos, FileId, Loc, SourceMap, Span};
@@ -58,6 +58,10 @@ pub(super) struct Output {
 }
 
 impl Output {
+    pub(super) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
     fn append(&mut self, piece: &str, start: BytePos) {
         if self.open != Some(start) {
             self.anchors.push(Anchor {
@@ -293,12 +297,6 @@ impl Fragment {
         &self.text[self.range.clone()]
     }
 
-    pub(super) fn leading_ident(&self) -> Option<Range<usize>> {
-        let bytes = self.remaining().as_bytes();
-        scan::is_ident_start(*bytes.first()?)
-            .then(|| self.range.start..self.range.start + scan::ident_end(bytes, 0))
-    }
-
     pub(super) fn binding(&self, name: &str) -> Option<&Argument> {
         let frame = self.env.as_deref()?;
         frame
@@ -322,6 +320,16 @@ impl Fragment {
                 .iter()
                 .flat_map(move |anchors| mapped_runs(&self.text, anchors, range.clone())),
         )
+    }
+
+    /// The first contiguous source run of a token in a mapped fragment.
+    pub(super) fn spelling_span(&self, range: Range<usize>) -> Span {
+        if let Some((text, start)) = self.runs(range.clone()).next() {
+            Span::new(start, BytePos(start.0 + text.len()))
+        } else {
+            let at = BytePos(self.base.0 + range.start);
+            Span::new(at, at)
+        }
     }
 
     /// The closing offset of an argument list when it ends in file text.
@@ -410,12 +418,12 @@ pub(super) struct Pass<'o> {
     /// The use in source text that began the expansion under way, where what
     /// goes wrong inside it is reported.
     pub(super) invocation: Option<Span>,
-    /// How many macro uses the pass has expanded.
+    /// Macro calls and argument substitutions charged to the pass.
     pub(super) expansions: usize,
     /// Whether the pass has given up writing, the output being too large.
     overflowed: bool,
-    /// Bytes assembled for definitions that substitute arguments.
-    definition_bytes: usize,
+    /// Bytes assembled for definitions and names that substitute arguments.
+    spelling_bytes: usize,
     /// Whether the pass has given up expanding, there having been too many.
     pub(super) exhausted: bool,
     /// An `include waiting for the first nontrivia token of its operand.
@@ -450,7 +458,7 @@ impl<'o> Pass<'o> {
             invocation: None,
             expansions: 0,
             overflowed: false,
-            definition_bytes: 0,
+            spelling_bytes: 0,
             exhausted: false,
             include_operand: None,
             include_resume: 0,
@@ -564,9 +572,7 @@ impl<'o> Pass<'o> {
             let operands = if self.mode == Mode::Includes {
                 scan::Operands::All
             } else {
-                scan::Operands::Expansion {
-                    active: self.active(),
-                }
+                scan::Operands::Keywords
             };
             let cursor = self.inputs.last_mut().unwrap();
             let Some(item) = scan::next(
@@ -586,7 +592,8 @@ impl<'o> Pass<'o> {
                 Item::Text { .. } => {}
                 Item::Directive(directive) if self.mode == Mode::Includes => {
                     if directive.name == "include" && !directive.is_escaped() {
-                        self.include(directive, fragment);
+                        let operand = &fragment.text[fragment.range_of(directive.operand)];
+                        self.include_literal(operand, directive.span());
                     } else {
                         self.emit(fragment, range);
                     }
@@ -606,7 +613,7 @@ impl<'o> Pass<'o> {
     pub(super) fn emit(&mut self, fragment: &Fragment, mut range: Range<usize>) {
         if let Some(span) = self.include_operand {
             let text = &fragment.text[range.clone()];
-            let token = scan::skip_trivia(text.as_bytes(), 0);
+            let token = scan::skip_inline_trivia(text.as_bytes(), 0);
             if token == text.len() {
                 return;
             }
@@ -653,24 +660,24 @@ impl<'o> Pass<'o> {
         }
     }
 
-    /// Bound the total spelling assembled for substituted definitions.
-    pub(super) fn append_definition(
+    /// Bound the spelling assembled while substituting definitions and names.
+    pub(super) fn append_spelling(
         &mut self,
         output: &mut Output,
         fragment: &Fragment,
         range: Range<usize>,
     ) -> Option<()> {
         let limit = self.options.max_output_bytes;
-        if range.len() > limit - self.definition_bytes {
+        if range.len() > limit - self.spelling_bytes {
             self.overflowed = true;
             self.error(
                 Kind::OutputTooLarge,
                 Span::new(fragment.start(), fragment.start()),
-                format!("substituted macro definitions would pass {limit} bytes"),
+                format!("substituted macro text would pass {limit} bytes"),
             );
             return None;
         }
-        self.definition_bytes += range.len();
+        self.spelling_bytes += range.len();
         for (text, start) in fragment.runs(range) {
             output.append(text, start);
         }
@@ -705,12 +712,9 @@ impl<'o> Pass<'o> {
         self.overflowed || self.exhausted
     }
 
-    /// Handles one directive with the cursor just past its operand.
+    /// Handles one directive with the cursor just past its keyword.
     fn directive(&mut self, directive: Directive<'_>, fragment: &Fragment) {
-        if let Some(actual) = fragment.binding(directive.name).cloned() {
-            // A formal can itself be spelled like a directive. Its literal
-            // spelling cannot determine how much of the caller to consume.
-            self.inputs.last_mut().unwrap().range.start = fragment.range_of(directive.keyword).end;
+        if let Some(actual) = fragment.binding(directive.name) {
             self.substitute_name(directive, fragment, actual);
             return;
         }
@@ -719,14 +723,21 @@ impl<'o> Pass<'o> {
         } else {
             directive.name
         };
-        if let Some(kind) = Conditional::of(keyword) {
-            self.conditional(kind, directive, fragment);
-        } else if keyword == "define" {
-            self.read_definition(directive.keyword, self.inputs.len() - 1);
+        // Keep the contiguous include spelling for diagnostics. The operand
+        // itself is consumed from the stream and may span several pieces.
+        let include_span = if keyword == "include" && self.active() {
+            let from = fragment.range_of(directive.keyword).end;
+            let (_, end) =
+                scan::include_operand(&fragment.text.as_bytes()[..fragment.range.end], from);
+            fragment.spelling_span(fragment.range_of(directive.keyword).start..end)
+        } else {
+            directive.keyword
+        };
+        let depth = self.inputs.len();
+        if self.control(keyword, directive.keyword, include_span) {
+            self.walk_inputs(depth);
         } else if self.active() {
             match keyword {
-                "include" => self.include(directive, fragment),
-                "undef" => self.undef(directive, fragment),
                 word if STANDING.contains(&word) => {
                     self.emit(fragment, fragment.range_of(directive.span()));
                 }
@@ -768,21 +779,6 @@ impl<'o> Pass<'o> {
         }
     }
 
-    /// Expands the file one `include` directive of `fragment` names, or
-    /// records why it cannot.
-    fn include(&mut self, directive: Directive<'_>, fragment: &Fragment) {
-        let range = fragment.range_of(directive.operand);
-        let operand = &fragment.text[range.clone()];
-        let literal = operand.trim_start_matches([' ', '\t']);
-        if literal.starts_with('"') || literal.is_empty() || self.mode == Mode::Includes {
-            self.include_literal(literal, directive.span());
-            return;
-        }
-        // Read the operand again, as text a macro use can take arguments from.
-        self.inputs.last_mut().unwrap().range.start = range.start;
-        self.include_from_stream(directive.span());
-    }
-
     fn include_literal(&mut self, operand: &str, span: Span) {
         if let Some((name, _)) = self.quoted_name(operand, span) {
             self.include_file(name, span);
@@ -801,33 +797,32 @@ impl<'o> Pass<'o> {
             && self.diags.error_count() == errors
             && self.include_operand.is_some()
         {
-            let Some(index) = self.next_token(0) else {
+            let Some(index) = self.next_token(0, scan::skip_inline_trivia) else {
                 break;
             };
             let piece = self.inputs[index].clone();
-            let Some(item) = scan::next(piece.remaining(), piece.start(), scan::Operands::All)
+            let text = piece.remaining();
+            if text.starts_with('"') {
+                let (close, _) = scan::string(text.as_bytes(), 0);
+                let end = piece.range.start + close;
+                self.inputs[index].range.start = end;
+                self.emit(&piece, piece.range.start..end);
+                break;
+            }
+            if !text.starts_with('`') {
+                break;
+            }
+            let Some(Item::Directive(use_)) =
+                scan::next(text, piece.start(), scan::Operands::Keywords)
             else {
                 break;
             };
-            match item {
-                Item::Directive(use_) => {
-                    let end = piece.range_of(use_.keyword).end;
-                    self.inputs[index].range.start = end;
-                    let top = self.inputs.len();
-                    self.inputs.push(piece.part(end..end));
-                    self.directive(use_, &piece);
-                    self.walk_inputs(top);
-                }
-                Item::Text { .. } => {
-                    if piece.remaining().starts_with('"') {
-                        let (close, _) = scan::string(piece.remaining().as_bytes(), 0);
-                        let end = piece.range.start + close;
-                        self.inputs[index].range.start = end;
-                        self.emit(&piece, piece.range.start..end);
-                    }
-                    break;
-                }
-            }
+            let end = piece.range_of(use_.keyword).end;
+            self.inputs[index].range.start = end;
+            let top = self.inputs.len();
+            self.inputs.push(piece.part(end..end));
+            self.directive(use_, &piece);
+            self.walk_inputs(top);
         }
         if self.include_operand.is_some() && self.diags.error_count() == errors {
             self.error(
@@ -974,8 +969,12 @@ impl<'o> Pass<'o> {
     /// text invoked the macro, which is where the reader can do something.
     pub(super) fn error(&mut self, kind: Kind, span: Span, message: impl Into<String>) {
         let span = self.invocation.unwrap_or(span);
+        self.spelling_error(kind, span, message.into());
+    }
+
+    pub(super) fn spelling_error(&mut self, kind: Kind, span: Span, message: String) {
         self.diags
-            .push(Diagnostic::error(kind, Some(span), message.into()));
+            .push(Diagnostic::error(kind, Some(span), message));
     }
 
     fn finish(self) -> Result<Preprocessed, Failure> {

@@ -748,6 +748,34 @@ fn a_macro_name_uses_the_actual_argument_in_the_callers_scope() {
 }
 
 #[test]
+fn split_conditional_and_forwarded_escaped_name_select_the_same_parameter_value() {
+    let source = concat!(
+        "`define key 2\n`define FAST 7\n",
+        "`define READ(name) `name\n`define WRAP(key) `READ(\\key )\n",
+        "`define CONTROL(op,name) op name\n",
+        "module m;\n",
+        "parameter integer direct = `READ(\\FAST );\n",
+        "`CONTROL(`ifdef, FAST)\nparameter integer forwarded = `WRAP(FAST);\n",
+        "`else\nparameter integer forwarded = 2;\n`endif\nendmodule\n",
+    );
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(direct), ModuleItem::Parameter(forwarded)] = &module.items[..]
+    else {
+        panic!("expected both parameter declarations")
+    };
+    for parameter in [direct, forwarded] {
+        let default = &parameter.params[0].default;
+        assert_eq!(default.kind, ExprKind::Number(Number::Int(7)));
+        assert_eq!(out.source_map().snippet(default.span), Some("7"));
+    }
+}
+
+#[test]
 fn line_comments_in_arguments_end_before_the_caller_resumes() {
     for newline in ["\n", "\r\n"] {
         let source = format!("`define ID(x) x\nmodule m; parameter real k = `ID(2 // nominal{newline}  ) + 1\n; endmodule");

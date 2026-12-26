@@ -20,11 +20,10 @@ pub struct Options {
     /// The greatest number of diagnostics one pass records.
     pub max_diagnostics: usize,
     /// The maximum bytes of output and, separately, the cumulative bytes
-    /// assembled for generated macro definitions in one pass.
+    /// assembled for generated definitions and macro names in one pass.
     pub max_output_bytes: usize,
-    /// The greatest number of macro uses one preprocessing pass expands. A
-    /// chain of macros that is not recursive can still grow at every level,
-    /// so a pass that would expand more fails instead of running on.
+    /// The greatest number of macro calls and visits to bound arguments in
+    /// one pass, including substitutions during lookahead and in skipped text.
     pub max_expansions: usize,
 }
 

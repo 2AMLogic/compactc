@@ -83,12 +83,8 @@ pub fn scan<'a>(text: &'a str, base: BytePos) -> Vec<Item<'a>> {
 
 pub(super) enum Operands {
     All,
-    /// The expansion pass reads definitions itself and does not read an
-    /// include operand in an inactive branch. The rescan needs to see any
-    /// conditionals that follow the filename, including through formals.
-    Expansion {
-        active: bool,
-    },
+    /// The expansion pass reads operands from the substituted input stream.
+    Keywords,
 }
 
 /// Read one item so expansion can resume at the first byte left after a
@@ -241,18 +237,75 @@ pub(super) fn non_code_at(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// Return the token's end and the start of its name, after the backslash
+/// in an escaped identifier. A digit or dollar can start a larger token
+/// containing what looks like a formal.
+pub(super) fn macro_text_token(bytes: &[u8], start: usize) -> (usize, Option<usize>) {
+    if let Some((name, end)) = macro_name(bytes, start) {
+        return (end, Some(name));
+    }
+    if let Some(end) = non_code_at(bytes, start) {
+        return (end, None);
+    }
+    if bytes[start] == b'\'' {
+        if let Some(end) = based_number_end(bytes, start) {
+            return (end, None);
+        }
+    }
+    if is_ident_continue(bytes[start]) {
+        return (ident_end(bytes, start), None);
+    }
+    (start + 1, None)
+}
+
+/// Skip the base of a based literal and the digits attached to it
+/// (Accellera Verilog-AMS LRM, 2.6.1). Digits set apart from the base are a
+/// token of their own, which can name a formal parameter.
+fn based_number_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    let mut i = quote + 1;
+    if matches!(bytes.get(i), Some(b's' | b'S')) {
+        i += 1;
+    }
+    if !matches!(
+        bytes.get(i),
+        Some(b'b' | b'B' | b'd' | b'D' | b'h' | b'H' | b'o' | b'O')
+    ) {
+        return None;
+    }
+    i += 1;
+    while bytes
+        .get(i)
+        .is_some_and(|&byte| is_ident_continue(byte) || byte == b'?')
+    {
+        i += 1;
+    }
+    Some(i)
+}
+
 /// Whitespace, comments and continued line breaks between macro tokens.
 pub(super) fn skip_trivia(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        match bytes[i] {
-            byte if is_space(byte) => i += 1,
-            b'/' if bytes.get(i + 1) == Some(&b'/') => i = line_end(bytes, i),
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = block_comment(bytes, i).unwrap_or(bytes.len());
-            }
-            b'\\' if line_break(bytes, i + 1) != 0 => i += 1 + line_break(bytes, i + 1),
-            _ => break,
+    loop {
+        i = skip_inline_trivia(bytes, i);
+        let newline = line_break(bytes, i);
+        if newline == 0 {
+            return i;
         }
+        i += newline;
+    }
+}
+
+/// Trivia on a directive's logical line. An ordinary newline stays on the stream.
+pub(super) fn skip_inline_trivia(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && line_break(bytes, i) == 0 {
+        i = match bytes[i] {
+            byte if is_space(byte) => i + 1,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => line_end(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                block_comment(bytes, i).unwrap_or(bytes.len())
+            }
+            b'\\' if line_break(bytes, i + 1) > 0 => i + 1 + line_break(bytes, i + 1),
+            _ => break,
+        };
     }
     i
 }
@@ -336,28 +389,71 @@ fn include_macro_end(bytes: &[u8], name_end: usize) -> usize {
 /// first line break that no backslash precedes. An unterminated block comment
 /// returns the position of its opening delimiter as an error.
 pub(super) fn define_end(bytes: &[u8], from: usize) -> Result<usize, usize> {
+    match definition_chunk(bytes, from, |_| false) {
+        ChunkEnd::End(end) => Ok(end),
+        ChunkEnd::UnclosedComment(i) => Err(i),
+        ChunkEnd::Binding(_) => unreachable!("no bindings requested"),
+    }
+}
+
+/// A literal run ends at the logical line end, an invalid comment, or a
+/// formal whose actual must be read before continuing with this line.
+pub(super) enum ChunkEnd {
+    End(usize),
+    UnclosedComment(usize),
+    Binding(std::ops::Range<usize>),
+}
+
+/// Read the spelling following a substituted backslash. Whitespace ends the
+/// resulting identifier, including whitespace inside a substituted argument.
+pub(super) fn escaped_name_chunk(
+    bytes: &[u8],
+    from: usize,
+    is_bound: impl Fn(&std::ops::Range<usize>) -> bool,
+) -> ChunkEnd {
+    let mut i = from;
+    while i < bytes.len() && !is_space(bytes[i]) {
+        let (end, name) = macro_text_token(bytes, i);
+        if let Some(word) = name.map(|start| start..end).filter(&is_bound) {
+            return ChunkEnd::Binding(word);
+        }
+        if let Some(space) = bytes[i..end].iter().position(|&b| is_space(b)) {
+            return ChunkEnd::End(i + space);
+        }
+        i = end;
+    }
+    ChunkEnd::End(i)
+}
+
+pub(super) fn definition_chunk(
+    bytes: &[u8],
+    from: usize,
+    is_bound: impl Fn(&std::ops::Range<usize>) -> bool,
+) -> ChunkEnd {
     let mut i = from;
     while i < bytes.len() {
-        let break_len = line_break(bytes, i);
-        i = match bytes[i] {
-            b'\\' if line_break(bytes, i + 1) > 0 => i + 1,
-            // The whole name, which can hold what looks like a comment.
-            b'\\' => escaped_identifier(bytes, i),
-            _ if break_len > 0 && i > 0 && bytes[i - 1] == b'\\' => i + break_len,
-            _ if break_len > 0 => return Ok(i),
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                let end = line_end(bytes, i);
-                match comment_continuation(bytes, end) {
-                    Some(backslash) => backslash,
-                    None => return Ok(end),
-                }
+        let newline = line_break(bytes, i);
+        if newline > 0 {
+            if i == from || bytes[i - 1] != b'\\' {
+                break;
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => block_comment(bytes, i).ok_or(i)?,
-            b'"' => string(bytes, i).0,
-            _ => i + 1,
-        };
+            i += newline;
+        } else if bytes[i..].starts_with(b"/*") {
+            let Some(end) = block_comment(bytes, i) else {
+                return ChunkEnd::UnclosedComment(i);
+            };
+            i = end;
+        } else if bytes[i..].starts_with(b"//") {
+            i = line_end(bytes, i);
+        } else {
+            let (end, name) = macro_text_token(bytes, i);
+            if let Some(word) = name.map(|start| start..end).filter(&is_bound) {
+                return ChunkEnd::Binding(word);
+            }
+            i = end;
+        }
     }
-    Ok(bytes.len())
+    ChunkEnd::End(i)
 }
 
 impl<'a> Scanner<'a> {
@@ -389,19 +485,7 @@ impl<'a> Scanner<'a> {
     /// its line, after optional spaces, tabs, block comments and line
     /// continuations. Without one, the operand is empty.
     fn name_operand(&self, from: usize) -> (usize, usize) {
-        let mut i = from;
-        loop {
-            i = match self.bytes.get(i) {
-                Some(b' ' | b'\t') => i + 1,
-                Some(b'/') if self.bytes.get(i + 1) == Some(&b'*') => {
-                    block_comment(self.bytes, i).unwrap_or(self.bytes.len())
-                }
-                Some(b'\\') if line_break(self.bytes, i + 1) > 0 => {
-                    i + 1 + line_break(self.bytes, i + 1)
-                }
-                _ => break,
-            };
-        }
+        let i = skip_inline_trivia(self.bytes, from);
         macro_name(self.bytes, i).unwrap_or((from, from))
     }
 
@@ -412,10 +496,9 @@ impl<'a> Scanner<'a> {
         let name = &self.text[name_start..name_end];
         let keyword_name = if name_start == 1 { name } else { "" };
         let (operand_start, end) = match keyword_name {
-            "include" if !matches!(self.operands, Operands::Expansion { active: false }) => {
-                include_operand(self.bytes, name_end)
-            }
-            "define" if matches!(self.operands, Operands::All) => (
+            _ if matches!(self.operands, Operands::Keywords) => (name_end, name_end),
+            "include" => include_operand(self.bytes, name_end),
+            "define" => (
                 name_end,
                 define_end(self.bytes, name_end).unwrap_or(self.bytes.len()),
             ),
