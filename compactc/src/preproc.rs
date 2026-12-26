@@ -87,10 +87,11 @@
 //!
 //! A `define`, an `undef`, a conditional directive or an `include` that an
 //! expansion produces takes effect like one written in the file that uses the
-//! macro, so a macro can open a conditional that the file closes. Two forms
-//! are reported instead: a `define` in the text of a macro that uses that
-//! macro's formal parameters, and a `define`, `undef` or conditional whose own
-//! name is supplied by an argument.
+//! macro, so a macro can open a conditional that the file closes. Arguments
+//! are substituted first: a formal can supply the name of a directive or the
+//! macro name it operates on, and a `define` that an expansion produces keeps
+//! the arguments its text uses. A `define` whose directive name is an argument
+//! cannot start in that argument and continue in the text after it.
 //!
 //! A macro name may be an escaped identifier (2.8.1), whose backslash is not
 //! part of the name. An escaped name is never a compiler directive. The white
@@ -135,10 +136,10 @@
 //! `else` or `endif` when the macro they name is defined, or not defined,
 //! and leave it out otherwise; `elsif` tests another macro once no branch
 //! has been taken, and `else` takes what is left. The directives nest, and
-//! they nest within a file: each file closes the conditionals it opens, so a
-//! conditional left open at the end of a file, or an `else`, `elsif` or
-//! `endif` that has no `ifdef` or `ifndef` to belong to in the same file, is
-//! reported where it stands. The directives are followed in a branch that is
+//! they have effect across files (VAMS-2023, 10.1), so one file can open a
+//! conditional that another closes. A conditional left open when the root
+//! file ends, or an `else`, `elsif` or `endif` that has no `ifdef` or `ifndef`
+//! to belong to, is reported where it stands. The directives are followed in a branch that is
 //! left out too, so the state of a macro can change between two inclusions
 //! of one file and the second can take another branch. Nothing in a branch
 //! that is left out reaches the output, and no macro is expanded, defined or

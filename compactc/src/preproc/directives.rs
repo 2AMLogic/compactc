@@ -17,10 +17,10 @@
 //! reported, and so is a chain that nests deeper than [`MAX_MACRO_DEPTH`] or
 //! grows past the bounds of [`Options`](super::Options).
 //!
-//! Conditional directives nest within a file, and each file closes its own:
-//! a conditional left open in an `include` file, or an `else` that has no
-//! `ifdef` before it in the same file, is reported where it stands. A macro
-//! is defined from its `define` to the end of the pass, over every file.
+//! Compiler directives have effect across the files of a pass (VAMS-2023,
+//! 10.1): a macro is defined from its `define` to the end of the pass, and a
+//! conditional can be opened in one file and closed in another. One that is
+//! still open when the root file ends is reported where it was opened.
 //!
 //! A guard can protect a single include. On re-entry the same conditional
 //! walk selects the branches using the definitions in effect at that point.
@@ -31,8 +31,8 @@ use std::sync::Arc;
 use super::diag::Kind;
 use super::expand::{Argument, Fragment, Frame, Macro, Pass, MAX_MACRO_DEPTH, STANDING};
 use super::scan::{
-    comment_continuation, ident_end, is_ident_continue, is_ident_start, is_space, line_break,
-    macro_name, non_code_at, skip_trivia, Directive,
+    comment_continuation, define_end, ident_end, is_ident_continue, is_ident_start, is_space,
+    line_break, macro_name, non_code_at, skip_trivia, Directive,
 };
 use super::source::{BytePos, Span};
 
@@ -93,9 +93,19 @@ impl Pass<'_> {
         found: Directive<'_>,
         fragment: &Fragment,
     ) {
-        let keyword = found.keyword;
-        let name = self.named_operand(found, fragment);
-        let name = name.as_str();
+        let (name, depth) = self.named_operand(found, fragment);
+        self.apply_conditional(directive, found.name, found.keyword, &name);
+        // An argument can hold more than the name.
+        self.walk_inputs(depth);
+    }
+
+    fn apply_conditional(
+        &mut self,
+        directive: Conditional,
+        spelled: &str,
+        keyword: Span,
+        name: &str,
+    ) {
         match directive {
             Conditional::IfDef | Conditional::IfNotDef => {
                 let parent = self.active();
@@ -105,7 +115,7 @@ impl Pass<'_> {
                     self.error(
                         Kind::MalformedDirective,
                         keyword,
-                        format!("`{} is not followed by a macro name", found.name),
+                        format!("`{spelled} is not followed by a macro name"),
                     );
                 }
                 let opening = self.invocation.unwrap_or(keyword);
@@ -115,7 +125,7 @@ impl Pass<'_> {
                     active: parent && on,
                     else_seen: false,
                     opening,
-                    written: found.name.into(),
+                    written: spelled.into(),
                     name: name.into(),
                 });
             }
@@ -201,15 +211,26 @@ impl Pass<'_> {
             );
             return;
         };
-        // The text of a macro is a range of a file, so a `define that a macro
-        // produces cannot take that macro's arguments into its own text.
-        if self.uses_formal(fragment, operand.clone()) {
-            self.in_expansion(
-                found.keyword,
-                "a `define in the text of a macro cannot use its formal arguments".to_owned(),
-            );
-            return;
-        }
+        let written = &fragment.text[operand.start + name..operand.start + name_end];
+        let defined: Box<str> = match self.binding(fragment, written).cloned() {
+            None => written.into(),
+            Some(actual) => {
+                let depth = self.inputs.len();
+                self.inputs.extend(actual.into_iter().rev());
+                let supplied = self.take_name(depth);
+                let single = self.next_token(depth).is_none();
+                self.inputs.truncate(depth);
+                let Some(supplied) = supplied.filter(|_| single) else {
+                    self.error(
+                        Kind::MalformedDefine,
+                        found.keyword,
+                        "the argument naming the macro of a `define is not a single name",
+                    );
+                    return;
+                };
+                supplied.into()
+            }
+        };
         let (params, after) = if bytes.get(name_end) == Some(&b'(') {
             match parse_parameters(bytes, name_end) {
                 Ok(found) => (Some(found.0), found.1),
@@ -232,8 +253,24 @@ impl Pass<'_> {
             (None, name_end)
         };
         let body = body_range(bytes, after);
+        let body = operand.start + body.start..operand.start + body.end;
+        let captured = fragment
+            .env
+            .clone()
+            .filter(|_| self.uses_formal(fragment, body.clone()));
+        if captured
+            .as_ref()
+            .is_some_and(|frame| frame.depth >= MAX_MACRO_DEPTH)
+        {
+            self.error(
+                Kind::MacroDepthExceeded,
+                found.keyword,
+                format!("definitions capture arguments deeper than {MAX_MACRO_DEPTH} levels"),
+            );
+            return;
+        }
         Arc::make_mut(&mut self.macros).insert(
-            fragment.text[operand.start + name..operand.start + name_end].into(),
+            defined,
             Macro {
                 text: fragment.text.clone(),
                 base: fragment.base,
@@ -243,41 +280,65 @@ impl Pass<'_> {
                         .map(|range| operand.start + range.start..operand.start + range.end)
                         .collect()
                 }),
-                body: operand.start + body.start..operand.start + body.end,
+                body,
+                captured,
             },
         );
     }
 
     /// Removes the macro an `undef` directive names, when it is defined.
     pub(super) fn undef(&mut self, found: Directive<'_>, fragment: &Fragment) {
-        let name = self.named_operand(found, fragment);
+        let (name, depth) = self.named_operand(found, fragment);
+        self.apply_undef(found.keyword, &name);
+        self.walk_inputs(depth);
+    }
+
+    fn apply_undef(&mut self, keyword: Span, name: &str) {
         if name.is_empty() {
             self.error(
                 Kind::MalformedDirective,
-                found.keyword,
+                keyword,
                 "`undef is not followed by a macro name",
             );
             return;
         }
         if name != VAMS_ENABLE {
-            Arc::make_mut(&mut self.macros).remove(name.as_str());
+            Arc::make_mut(&mut self.macros).remove(name);
         }
     }
 
     /// The macro name an `ifdef, `ifndef, `elsif or `undef names, which is
-    /// the argument's when it names a formal parameter. Empty without one.
-    fn named_operand(&self, found: Directive<'_>, fragment: &Fragment) -> String {
+    /// the argument's when it names a formal parameter, and empty without
+    /// one. The rest of that argument is left on the stream, above the depth
+    /// returned, for the caller to walk once the directive has had effect.
+    fn named_operand(&mut self, found: Directive<'_>, fragment: &Fragment) -> (String, usize) {
         let written = &fragment.text[fragment.range_of(found.operand)];
-        let Some(actual) = self.binding(fragment, written) else {
-            return written.to_owned();
+        let depth = self.inputs.len();
+        let Some(actual) = self.binding(fragment, written).cloned() else {
+            return (written.to_owned(), depth);
         };
-        actual
-            .first()
-            .and_then(|piece| {
-                let text = piece.remaining();
-                macro_name(text.as_bytes(), 0).map(|(lo, hi)| text[lo..hi].to_owned())
-            })
-            .unwrap_or_default()
+        self.inputs.extend(actual.into_iter().rev());
+        (self.take_name(depth).unwrap_or_default(), depth)
+    }
+
+    /// Consume the macro name that comes next on the stream, after
+    /// substituting any formal that leads to it.
+    fn take_name(&mut self, floor: usize) -> Option<String> {
+        let index = self.next_token(floor)?;
+        let piece = &mut self.inputs[index];
+        let (lo, hi) = macro_name(piece.remaining().as_bytes(), 0)?;
+        let name = piece.remaining()[lo..hi].to_owned();
+        piece.range.start += hi;
+        Some(name)
+    }
+
+    /// Whether an argument begins with the name of a conditional directive.
+    pub(super) fn names_conditional(&mut self, actual: &Argument) -> bool {
+        let depth = self.inputs.len();
+        self.inputs.extend(actual.iter().rev().cloned());
+        let name = self.take_name(depth);
+        self.inputs.truncate(depth);
+        name.is_some_and(|name| Conditional::of(&name).is_some())
     }
 
     /// Whether an identifier in `range` is a formal parameter in scope.
@@ -300,13 +361,24 @@ impl Pass<'_> {
         false
     }
 
-    pub(super) fn binding(&self, fragment: &Fragment, name: &str) -> Option<&Argument> {
-        self.frames
-            .get(fragment.env?)?
+    pub(super) fn binding<'a>(&self, fragment: &'a Fragment, name: &str) -> Option<&'a Argument> {
+        fragment
+            .env
+            .as_deref()?
             .bindings
             .iter()
             .find(|(param, _)| &fragment.text[param.clone()] == name)
             .map(|(_, argument)| argument)
+    }
+
+    /// The topmost unread piece that holds more than trivia.
+    fn next_piece(&mut self, floor: usize) -> Option<usize> {
+        (floor..self.inputs.len()).rev().find(|&i| {
+            let piece = &mut self.inputs[i];
+            piece.range.start =
+                skip_trivia(&piece.text.as_bytes()[..piece.range.end], piece.range.start);
+            !piece.range.is_empty()
+        })
     }
 
     /// Find the next nontrivia token in the unread pieces. Substitute
@@ -314,12 +386,7 @@ impl Pass<'_> {
     /// parenthesis; each argument retains its own bindings when forwarded.
     pub(super) fn next_token(&mut self, floor: usize) -> Option<usize> {
         loop {
-            let index = (floor..self.inputs.len()).rev().find(|&i| {
-                let piece = &mut self.inputs[i];
-                piece.range.start =
-                    skip_trivia(&piece.text.as_bytes()[..piece.range.end], piece.range.start);
-                !piece.range.is_empty()
-            })?;
+            let index = self.next_piece(floor)?;
             let piece = &self.inputs[index];
             let Some(word) = piece.leading_ident() else {
                 return Some(index);
@@ -351,20 +418,29 @@ impl Pass<'_> {
             Some(piece.part(word))
         });
         if let Some(spelling) = name {
-            match spelling.remaining() {
-                "include" => self.include_at_cursor(found.keyword),
-                word if STANDING.contains(&word) => {
-                    let tick = fragment.range_of(found.keyword).start;
-                    self.emit(fragment, tick..tick + 1);
-                    self.emit(&spelling, spelling.range.clone());
+            let word = spelling.remaining();
+            let keyword = found.keyword;
+            if let Some(kind) = Conditional::of(word) {
+                // The operand follows on the stream, in the argument or
+                // after the formal.
+                let named = !matches!(kind, Conditional::Else | Conditional::Endif);
+                let operand = named.then(|| self.take_name(0)).flatten();
+                self.apply_conditional(kind, word, keyword, &operand.unwrap_or_default());
+            } else {
+                match word {
+                    "include" => self.include_at_cursor(keyword),
+                    "define" => self.define_at_cursor(keyword, depth),
+                    "undef" => {
+                        let name = self.take_name(0).unwrap_or_default();
+                        self.apply_undef(keyword, &name);
+                    }
+                    word if STANDING.contains(&word) => {
+                        let tick = fragment.range_of(keyword).start;
+                        self.emit(fragment, tick..tick + 1);
+                        self.emit(&spelling, spelling.range.clone());
+                    }
+                    word => self.expand_named(word, keyword, fragment),
                 }
-                word if matches!(word, "define" | "undef") || Conditional::of(word).is_some() => {
-                    self.in_expansion(
-                        found.keyword,
-                        format!("a `{word} directive cannot be produced by macro expansion"),
-                    )
-                }
-                word => self.expand_named(word, found.keyword, fragment),
             }
         } else {
             self.error(
@@ -374,6 +450,48 @@ impl Pass<'_> {
             );
         }
         self.walk_inputs(depth);
+    }
+
+    /// A `define whose directive name an argument supplies. Its operand is
+    /// read from the piece that holds it, up to the end of its line.
+    fn define_at_cursor(&mut self, keyword: Span, depth: usize) {
+        let Some(index) = self.next_piece(0) else {
+            self.error(
+                Kind::MalformedDefine,
+                keyword,
+                "`define is not followed by a macro name",
+            );
+            return;
+        };
+        // A definition cannot begin in the argument and end after it.
+        let split = index >= depth && {
+            let after = &self.inputs[depth - 1];
+            let rest = after.remaining().lines().next().unwrap_or_default();
+            !rest.trim().is_empty()
+        };
+        if split {
+            self.error(
+                Kind::MalformedDefine,
+                keyword,
+                "a `define cannot continue from an argument into the text after it",
+            );
+            return;
+        }
+        let piece = self.inputs[index].clone();
+        let end = define_end(&piece.text.as_bytes()[..piece.range.end], piece.range.start);
+        self.inputs[index].range.start = end;
+        let operand = Span::new(
+            BytePos(piece.base.0 + piece.range.start),
+            BytePos(piece.base.0 + end),
+        );
+        self.define(
+            Directive {
+                name: "define",
+                keyword,
+                operand,
+            },
+            &piece,
+        );
     }
 
     pub(super) fn expand_named(&mut self, name: &str, keyword: Span, fragment: &Fragment) {
@@ -425,7 +543,8 @@ impl Pass<'_> {
             }
             arguments = actuals;
         }
-        self.expand(&defined, name, fragment.env, arguments, invocation);
+        let parent = fragment.env.clone();
+        self.expand(&defined, name, parent, arguments, invocation);
     }
 
     /// Expands one use of the macro `defined`: walks its text with the
@@ -435,12 +554,12 @@ impl Pass<'_> {
         &mut self,
         defined: &Macro,
         name: &str,
-        parent: Option<usize>,
+        parent: Option<Arc<Frame>>,
         arguments: Vec<Argument>,
         invocation: Span,
     ) {
         if self.frames.len() >= MAX_MACRO_DEPTH {
-            let outermost = self.ancestors(parent).last().unwrap_or(name);
+            let outermost = ancestors(parent.as_deref()).last().unwrap_or(name);
             self.error(
                 Kind::MacroDepthExceeded,
                 invocation,
@@ -452,7 +571,7 @@ impl Pass<'_> {
         }
         if self.expansions >= self.options.max_expansions {
             if !self.stopped() {
-                let outermost = self.ancestors(parent).last().unwrap_or(name);
+                let outermost = ancestors(parent.as_deref()).last().unwrap_or(name);
                 self.error(
                     Kind::ExpansionsExceeded,
                     invocation,
@@ -465,7 +584,7 @@ impl Pass<'_> {
             self.exhausted = true;
             return;
         }
-        if self.ancestors(parent).any(|active| active == name) {
+        if ancestors(parent.as_deref()).any(|active| active == name) {
             self.error(
                 Kind::RecursiveMacro,
                 invocation,
@@ -474,12 +593,34 @@ impl Pass<'_> {
             return;
         }
         let params = defined.params.as_deref().unwrap_or_default();
-        let env = self.frames.len();
-        self.frames.push(Frame {
+        // The macro's own formals come first, so they shadow captured ones.
+        let mut bindings: Vec<_> = params.iter().cloned().zip(arguments).collect();
+        if let Some(captured) = &defined.captured {
+            bindings.extend(captured.bindings.iter().cloned());
+        }
+        let depth = 1 + bindings
+            .iter()
+            .flat_map(|(_, argument)| argument)
+            .filter_map(|piece| piece.env.as_ref())
+            .chain(&parent)
+            .map(|frame| frame.depth)
+            .max()
+            .unwrap_or(0);
+        if depth > MAX_MACRO_DEPTH {
+            self.error(
+                Kind::MacroDepthExceeded,
+                invocation,
+                format!("macro expansion nests deeper than {MAX_MACRO_DEPTH} levels in the expansion of `{name}"),
+            );
+            return;
+        }
+        let env = Arc::new(Frame {
             name: name.into(),
             parent,
-            bindings: params.iter().cloned().zip(arguments).collect(),
+            bindings,
+            depth,
         });
+        self.frames.push(env.clone());
         let body = Fragment {
             text: defined.text.clone(),
             base: defined.base,
@@ -570,23 +711,6 @@ impl Pass<'_> {
         cursor.range.start = cursor.range.start.max(range.end);
     }
 
-    /// Records that a directive stands in what a macro expands to, where it
-    /// has no meaning.
-    fn in_expansion(&mut self, keyword: Span, what: String) {
-        let inside = self.inside();
-        self.error(
-            Kind::DirectiveInExpansion,
-            keyword,
-            format!("{what}{inside}"),
-        );
-    }
-
-    /// Follow the bodies containing a use, skipping calls that merely
-    /// substitute the argument in which it was written.
-    fn ancestors(&self, env: Option<usize>) -> impl Iterator<Item = &str> {
-        std::iter::successors(env, |&i| self.frames[i].parent).map(|i| self.frames[i].name.as_ref())
-    }
-
     /// `, in the text of macro `M` or `, in an argument of macro `M`, when
     /// the pass is inside the expansion of one.
     fn inside(&self) -> String {
@@ -599,6 +723,12 @@ impl Pass<'_> {
                 format!(", in an argument of macro `{name}")
             })
     }
+}
+
+/// Follow the bodies containing a use, skipping calls that merely
+/// substitute the argument in which it was written.
+fn ancestors(env: Option<&Frame>) -> impl Iterator<Item = &str> {
+    std::iter::successors(env, |frame| frame.parent.as_deref()).map(|frame| frame.name.as_ref())
 }
 
 /// Split the list starting at the opening parenthesis in `inputs[open]`.
@@ -1565,26 +1695,26 @@ mod tests {
     }
 
     #[test]
-    fn conditionals_are_reported_that_do_not_close_in_their_own_file() {
+    fn a_conditional_can_be_opened_in_one_file_and_closed_in_another() {
         let temp = TempDir::new("cond-files");
-        temp.write("open.va", "`ifdef X\n");
-        temp.write("close.va", "`endif\n");
-        let top = temp.write("top.va", "`include \"open.va\"\n`include \"close.va\"\n");
-        let failure = preprocess(&top, &Options::default()).expect_err("unbalanced");
-        assert_eq!(
-            kinds(&failure),
-            [Kind::UnterminatedConditional, Kind::UnbalancedConditional]
-        );
-        let (open, close) = (
-            shown(&temp.path().join("open.va")),
-            shown(&temp.path().join("close.va")),
-        );
+        temp.write("open.va", "`ifdef USE_FAST\n");
+        for (defined, expected) in [("`define USE_FAST\n", "fast"), ("", "slow")] {
+            let top = temp.write(
+                "top.va",
+                &format!("{defined}`include \"open.va\"\nfast\n`else\nslow\n`endif\n"),
+            );
+            let out = preprocess(&top, &Options::default()).expect("balanced");
+            assert_eq!(out.text().trim(), expected);
+        }
+        let top = temp.write("top.va", "`include \"open.va\"\n");
+        let failure = preprocess(&top, &Options::default()).expect_err("unclosed");
+        assert_eq!(kinds(&failure), [Kind::UnterminatedConditional]);
         assert_eq!(
             failure.to_string(),
             format!(
-                "{open}:1:1: error: `ifdef X is never closed by `endif\n  included from {top}:1:1\n\
-                 {close}:1:1: error: `endif closes no `ifdef or `ifndef\n  included from {top}:2:1\n",
-                top = shown(&top)
+                "{}:1:1: error: `ifdef USE_FAST is never closed by `endif\n  included from {}:1:1\n",
+                shown(&temp.path().join("open.va")),
+                shown(&top)
             )
         );
     }
@@ -1940,11 +2070,90 @@ mod tests {
         assert_eq!(snippets(&failure), ["`C"]);
     }
 
+    fn words(out: &Preprocessed) -> Vec<&str> {
+        out.text().split_whitespace().collect()
+    }
+
     #[test]
-    fn a_produced_define_cannot_take_the_formals_of_its_macro() {
-        let failure = failing("`define MK(v) `define N v\n`MK(1)\n");
-        assert_eq!(kinds(&failure), [Kind::DirectiveInExpansion]);
-        assert_eq!(snippets(&failure), ["`MK(1)"]);
+    fn a_forwarded_argument_names_the_macro_of_a_conditional_and_of_undef() {
+        let out = output(concat!(
+            "`define USE_FAST\n",
+            "`define IF_ENABLED(key) `ifdef key\n",
+            "`define WRAP(option) `IF_ENABLED(option)\n",
+            "`WRAP(USE_FAST)\nfast\n`else\nslow\n`endif\n",
+        ));
+        assert_eq!(words(&out), ["fast"]);
+        // The rest of the argument is scanned once the directive has applied.
+        let out = output(concat!(
+            "`define USE_FAST\n",
+            "`define IF_ENABLED(key) `ifdef key\n",
+            "`IF_ENABLED(USE_FAST 2 +) 5 `endif\n",
+        ));
+        assert_eq!(words(&out), ["2", "+", "5"]);
+        let out = output(concat!(
+            "`define FLAG\n",
+            "`define DROP(key) `undef key\n",
+            "`define WRAP(option) `DROP(option)\n",
+            "`WRAP(FLAG)\n`ifdef FLAG\nkept\n`else\ngone\n`endif\n",
+        ));
+        assert_eq!(words(&out), ["gone"]);
+    }
+
+    #[test]
+    fn a_produced_define_takes_the_formals_of_its_macro() {
+        let out = output("`define SET_GAIN(v) `define GAIN v\n`SET_GAIN(7)\ngain = `GAIN;\n");
+        assert_eq!(words(&out), ["gain", "=", "7;"]);
+        // The produced macro's own formals shadow the captured ones.
+        let out = output(concat!(
+            "`define MK(v, w) `define F(v) v + w\n",
+            "`MK(1, 2)\n",
+            "`F(3)\n",
+        ));
+        assert_eq!(words(&out), ["3", "+", "2"]);
+        let out = output("`define SET(n) `define n 4\n`SET(N)\n`N\n");
+        assert_eq!(words(&out), ["4"]);
+    }
+
+    #[test]
+    fn a_directive_name_supplied_by_an_argument_takes_effect() {
+        let code = "`define CODE(op, key) `op key\n";
+        let out = output(&format!(
+            "{code}`define USE_FAST\n`CODE(ifdef, USE_FAST)\nfast\n`else\nslow\n`endif\n"
+        ));
+        assert_eq!(words(&out), ["fast"]);
+        let out = output(&format!(
+            "{code}`define X\n`CODE(undef, X)\n`ifdef X a `else b `endif\n"
+        ));
+        assert_eq!(words(&out), ["b"]);
+        let out = output("`define CODE(op) `op N 5\n`CODE(define)\n`N\n");
+        assert_eq!(words(&out), ["5"]);
+        // An `endif is followed in a branch that a macro body leaves out.
+        let out = output(concat!(
+            "`define SKIP(begin, end) `begin NEVER hidden `end shown\n",
+            "`SKIP(ifdef, endif)\n",
+        ));
+        assert_eq!(words(&out), ["shown"]);
+    }
+
+    #[test]
+    fn a_definition_reads_past_an_escaped_name_that_looks_like_a_comment() {
+        let out = output("`define \\gain/*fast 7\nmodule m; g = `\\gain/*fast ; endmodule\n");
+        assert_eq!(
+            words(&out),
+            ["module", "m;", "g", "=", "7", ";", "endmodule"]
+        );
+    }
+
+    #[test]
+    fn an_include_operand_takes_the_arguments_of_the_caller() {
+        let temp = TempDir::new("include-alias");
+        temp.write("values.vh", "loaded\n");
+        let top = temp.write(
+            "top.va",
+            "`define ID(x) x\n`define FILE(x) x\n`include `ID(`FILE)(\"values.vh\") // c\nafter\n",
+        );
+        let out = preprocess(&top, &Options::default()).expect("loads");
+        assert_eq!(words(&out), ["loaded", "//", "c", "after"]);
     }
 
     #[test]

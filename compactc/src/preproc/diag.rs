@@ -55,12 +55,8 @@ pub enum Kind {
     /// An `else, `elsif or `endif has no `ifdef or `ifndef to close, or an
     /// `else or `elsif follows an `else.
     UnbalancedConditional,
-    /// An `ifdef or `ifndef is never closed by an `endif` in its file.
+    /// An `ifdef or `ifndef is never closed by an `endif`.
     UnterminatedConditional,
-    /// An expansion produces a directive the pass cannot carry out: a `define
-    /// that uses its macro's formal parameters, or a `define, `undef or
-    /// conditional whose own name an argument supplies.
-    DirectiveInExpansion,
     /// A macro expands into text that uses the macro again, directly or
     /// through other macros.
     RecursiveMacro,

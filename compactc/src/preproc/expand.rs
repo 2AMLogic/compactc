@@ -248,8 +248,8 @@ pub(super) struct Fragment {
     /// The bytes of `text` the piece covers.
     pub(super) range: Range<usize>,
     /// The expansion whose body contains this piece, including any arguments
-    /// written there. An index into [`Pass::frames`].
-    pub(super) env: Option<usize>,
+    /// written there.
+    pub(super) env: Option<Arc<Frame>>,
     /// Whether the piece is a whole file.
     pub(super) whole_file: bool,
 }
@@ -298,13 +298,26 @@ pub(super) struct Macro {
     pub(super) params: Option<Vec<Range<usize>>>,
     /// The text of the macro, by its range in `text`.
     pub(super) body: Range<usize>,
+    /// The arguments of the macro that produced this definition, when its
+    /// text names that macro's formal parameters. Their ranges are in `text`.
+    pub(super) captured: Option<Arc<Frame>>,
 }
 
 /// Compare definitions independently of the source map position assigned to
 /// each inclusion of the same file.
 impl PartialEq for Macro {
     fn eq(&self, other: &Self) -> bool {
-        self.body == other.body && self.params == other.params && self.text == other.text
+        let captured = match (&self.captured, &other.captured) {
+            (None, None) => true,
+            // Arguments are not compared; the include depth limit still ends
+            // a file that keeps capturing new ones.
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        captured
+            && self.body == other.body
+            && self.params == other.params
+            && self.text == other.text
     }
 }
 
@@ -316,8 +329,10 @@ pub(super) type Argument = Vec<Fragment>;
 /// written, which can differ from the call that is currently using it.
 pub(super) struct Frame {
     pub(super) name: Box<str>,
-    pub(super) parent: Option<usize>,
+    pub(super) parent: Option<Arc<Frame>>,
     pub(super) bindings: Vec<(Range<usize>, Argument)>,
+    /// The longest chain of frames this one keeps alive, itself included.
+    pub(super) depth: usize,
 }
 
 pub(super) struct Pass<'o> {
@@ -333,13 +348,13 @@ pub(super) struct Pass<'o> {
     /// Unread pieces, next at the back. A replacement can read the caller's
     /// parentheses, even when another replacement lies between the two.
     pub(super) inputs: Vec<Fragment>,
-    /// The conditionals open in the file the pass is in, innermost last,
-    /// whether the file or the text of a macro it uses opened them.
+    /// The conditionals open in the pass, innermost last. One can be opened
+    /// in one file and closed in another.
     pub(super) conds: Vec<Open>,
     /// The macros defined so far.
     pub(super) macros: Arc<BTreeMap<Box<str>, Macro>>,
     /// One frame per active call, including object-like macros.
-    pub(super) frames: Vec<Frame>,
+    pub(super) frames: Vec<Arc<Frame>>,
     /// The macro whose argument, written in the source text, is being
     /// walked, when one is.
     pub(super) argument_of: Option<Box<str>>,
@@ -416,6 +431,7 @@ impl<'o> Pass<'o> {
                     base: start,
                     params: None,
                     body: 0..0,
+                    captured: None,
                 },
             );
         }
@@ -425,6 +441,15 @@ impl<'o> Pass<'o> {
             macros: self.macros.clone(),
         });
         self.walk_file(root);
+        if !self.stopped() {
+            for cond in std::mem::take(&mut self.conds) {
+                self.error(
+                    Kind::UnterminatedConditional,
+                    cond.opening,
+                    format!("`{} {} is never closed by `endif", cond.written, cond.name),
+                );
+            }
+        }
         self.finish()
     }
 
@@ -440,23 +465,12 @@ impl<'o> Pass<'o> {
         };
         let invocation = self.invocation.take();
         let argument_of = self.argument_of.take();
-        let conds = std::mem::take(&mut self.conds);
         self.walk_isolated(fragment);
-        if !self.stopped() {
-            for cond in std::mem::take(&mut self.conds) {
-                self.error(
-                    Kind::UnterminatedConditional,
-                    cond.opening,
-                    format!("`{} {} is never closed by `endif", cond.written, cond.name),
-                );
-            }
-        }
-        self.conds = conds;
         self.argument_of = argument_of;
         self.invocation = invocation;
     }
 
-    /// File and include-operand boundaries end the stream available to a call.
+    /// A file boundary ends the stream available to a call.
     fn walk_isolated(&mut self, fragment: Fragment) {
         let enclosing = std::mem::take(&mut self.inputs);
         self.walk(fragment);
@@ -588,10 +602,10 @@ impl<'o> Pass<'o> {
 
     /// Handles one directive with the cursor just past its operand.
     fn directive(&mut self, directive: Directive<'_>, fragment: &Fragment) {
-        let formal = self
-            .active()
-            .then(|| self.binding(fragment, directive.name));
-        if let Some(actual) = formal.flatten().cloned() {
+        let formal = self.binding(fragment, directive.name).cloned();
+        // In a branch left out, only a conditional directive still counts.
+        let formal = formal.filter(|actual| self.active() || self.names_conditional(actual));
+        if let Some(actual) = formal {
             // A formal can itself be spelled like a directive. Its literal
             // spelling cannot determine how much of the caller to consume.
             self.inputs.last_mut().unwrap().range.start = fragment.range_of(directive.keyword).end;
@@ -636,11 +650,22 @@ impl<'o> Pass<'o> {
     /// Expands the file one `include` directive of `fragment` names, or
     /// records why it cannot.
     fn include(&mut self, directive: Directive<'_>, fragment: &Fragment) {
-        self.include_operand(
-            fragment,
-            fragment.range_of(directive.operand),
-            directive.span(),
-        );
+        let range = fragment.range_of(directive.operand);
+        let operand = &fragment.text[range.clone()];
+        let literal = operand.trim_start_matches([' ', '\t']);
+        if literal.starts_with('"') || literal.is_empty() || self.mode == Mode::Includes {
+            self.include_literal(literal, directive.span());
+            return;
+        }
+        // Read the operand again, as text a macro use can take arguments from.
+        self.inputs.last_mut().unwrap().range.start = range.start;
+        self.include_from_stream(directive.span());
+    }
+
+    fn include_literal(&mut self, operand: &str, span: Span) {
+        if let Some((name, _)) = self.quoted_name(operand, span) {
+            self.include_file(name, span);
+        }
     }
 
     /// A substituted directive name can produce an include. Its operand
@@ -654,25 +679,69 @@ impl<'o> Pass<'o> {
             );
             return;
         };
-        let piece = self.inputs[index].clone();
+        let piece = &self.inputs[index];
+        let span = self.invocation.unwrap_or(keyword);
+        if !piece.remaining().starts_with('"') {
+            self.include_from_stream(span);
+            return;
+        }
+        let piece = piece.clone();
         let (start, end) =
             scan::include_operand(&piece.text.as_bytes()[..piece.range.end], piece.range.start);
         self.inputs[index].range.start = end;
-        self.include_operand(&piece, start..end, self.invocation.unwrap_or(keyword));
+        self.include_literal(&piece.text[start..end], span);
     }
 
-    fn include_operand(&mut self, fragment: &Fragment, range: Range<usize>, span: Span) {
-        let operand = &fragment.text[range.clone()];
-        let literal = operand.trim_start_matches([' ', '\t']);
-        if literal.starts_with('"') || self.mode == Mode::Includes {
-            if let Some((name, _)) = self.quoted_name(literal, span) {
-                self.include_file(name, span);
+    /// Expands the macro uses of an `include operand until they yield text,
+    /// which has to begin with the quoted file name. A use takes its
+    /// arguments from the same stream as a use anywhere else.
+    fn include_from_stream(&mut self, span: Span) {
+        let errors = self.diags.error_count();
+        let depth = self.inputs.len();
+        self.collectors.push(Output::default());
+        while !self.stopped()
+            && self.diags.error_count() == errors
+            && self
+                .collectors
+                .last()
+                .is_some_and(|c| c.text.trim().is_empty())
+        {
+            let Some(index) = self.next_token(0) else {
+                break;
+            };
+            let piece = self.inputs[index].clone();
+            let Some(item) = scan::next(piece.remaining(), piece.start()) else {
+                break;
+            };
+            match item {
+                Item::Directive(use_) => {
+                    let end = piece.range_of(use_.keyword).end;
+                    self.inputs[index].range.start = end;
+                    let top = self.inputs.len();
+                    self.inputs.push(piece.part(end..end));
+                    self.directive(use_, &piece);
+                    self.walk_inputs(top);
+                }
+                Item::Text { .. } => {
+                    if piece.remaining().starts_with('"') {
+                        let (close, _) = scan::string(piece.remaining().as_bytes(), 0);
+                        let end = piece.range.start + close;
+                        self.inputs[index].range.start = end;
+                        self.emit(&piece, piece.range.start..end);
+                    }
+                    break;
+                }
             }
-            return;
         }
-        let Some(expanded) = self.expand_operand(&fragment.part(range)) else {
-            return;
-        };
+        let expanded = self.collectors.pop().expect("the collector");
+        if self.diags.error_count() == errors {
+            self.include_collected(&expanded, span);
+        }
+        // What is left of an argument follows the file.
+        self.walk_inputs(depth);
+    }
+
+    fn include_collected(&mut self, expanded: &Output, span: Span) {
         let Some((name, tail)) = self.quoted_name(&expanded.text, span) else {
             return;
         };
@@ -680,6 +749,9 @@ impl<'o> Pass<'o> {
         // The macro itself may have supplied text after the filename.
         // Replay those runs after the included file with their original anchors.
         let start = expanded.text.len() - tail.len();
+        if !self.active() {
+            return;
+        }
         for (i, anchor) in expanded.anchors.iter().enumerate() {
             let end = expanded
                 .anchors
@@ -812,16 +884,6 @@ impl<'o> Pass<'o> {
                 chain.join(" -> ")
             ),
         );
-    }
-
-    /// The text `fragment` expands to, written into a collector instead of
-    /// the output. `None` when something in it is reported.
-    fn expand_operand(&mut self, fragment: &Fragment) -> Option<Output> {
-        let before = self.diags.error_count();
-        self.collectors.push(Output::default());
-        self.walk_isolated(fragment.clone());
-        let collected = self.collectors.pop()?;
-        (self.diags.error_count() == before).then_some(collected)
     }
 
     /// The directory of the file the pass is in, or `None` when that is a

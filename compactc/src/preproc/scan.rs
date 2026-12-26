@@ -295,6 +295,33 @@ fn include_macro_end(bytes: &[u8], name_end: usize) -> usize {
     line_end(bytes, open)
 }
 
+/// Where the operand of a `define` that is read from `from` ends: at the
+/// first line break that no backslash precedes.
+pub(super) fn define_end(bytes: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < bytes.len() {
+        let break_len = line_break(bytes, i);
+        i = match bytes[i] {
+            b'\\' if line_break(bytes, i + 1) > 0 => i + 1,
+            // The whole name, which can hold what looks like a comment.
+            b'\\' => escaped_identifier(bytes, i),
+            _ if break_len > 0 && i > 0 && bytes[i - 1] == b'\\' => i + break_len,
+            _ if break_len > 0 => return i,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let end = line_end(bytes, i);
+                match comment_continuation(bytes, end) {
+                    Some(backslash) => backslash,
+                    None => return end,
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => block_comment(bytes, i),
+            b'"' => string(bytes, i).0,
+            _ => i + 1,
+        };
+    }
+    bytes.len()
+}
+
 impl<'a> Scanner<'a> {
     fn first(&self) -> Option<Item<'a>> {
         let mut i = 0;
@@ -319,33 +346,6 @@ impl<'a> Scanner<'a> {
         BytePos(self.base.0 + i)
     }
 
-    /// Where the macro text of a `define` whose name ends at `from` ends: at
-    /// the first line break that no backslash precedes.
-    fn macro_text_end(&self, from: usize) -> usize {
-        let bytes = self.bytes;
-        let mut i = from;
-        while i < bytes.len() {
-            let break_len = line_break(bytes, i);
-            i = match bytes[i] {
-                b'\\' if line_break(bytes, i + 1) > 0 => i + 1,
-                b'\\' => i + 2,
-                _ if break_len > 0 && i > 0 && bytes[i - 1] == b'\\' => i + break_len,
-                _ if break_len > 0 => return i,
-                b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                    let end = line_end(bytes, i);
-                    match comment_continuation(bytes, end) {
-                        Some(backslash) => backslash,
-                        None => return end,
-                    }
-                }
-                b'/' if bytes.get(i + 1) == Some(&b'*') => block_comment(bytes, i),
-                b'"' => string(bytes, i).0,
-                _ => i + 1,
-            };
-        }
-        bytes.len()
-    }
-
     /// Where the macro name of an `ifdef, `ifndef, `elsif or `undef whose
     /// keyword ends at `from` is: an identifier that follows the keyword on
     /// its line, after optional spaces or tabs. Without one, the operand is
@@ -366,7 +366,7 @@ impl<'a> Scanner<'a> {
         let keyword_name = if name_start == 1 { name } else { "" };
         let (operand_start, end) = match keyword_name {
             "include" => include_operand(self.bytes, name_end),
-            "define" => (name_end, self.macro_text_end(name_end)),
+            "define" => (name_end, define_end(self.bytes, name_end)),
             "ifdef" | "ifndef" | "elsif" | "undef" => self.name_operand(name_end),
             _ => (name_end, name_end),
         };
