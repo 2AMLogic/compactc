@@ -1,5 +1,5 @@
-//! The declarations a parse finds, each keeping the source it was written
-//! in.
+//! The declarations and the analog statements a parse finds, each keeping
+//! the source it was written in.
 //!
 //! Every node holds a [`Span`]: the exact bytes of the source it was written
 //! in. A span lies in one file unless an expanded `include` runs through
@@ -96,6 +96,10 @@ pub enum ExprKind {
         /// The arguments, in order.
         args: Vec<Expr>,
     },
+    /// An access function applied to a port between angle brackets, as in
+    /// `I(<p>)`: the flow into the module through the port (Accellera
+    /// Verilog-AMS LRM, 5.4.3, A.8.2).
+    PortAccess(Box<SignalAccess>),
     /// The expression the parser expected and did not find.
     Missing,
 }
@@ -585,6 +589,239 @@ pub struct BranchDecl {
     pub span: Span,
 }
 
+/// The analog behavior of a module: `analog` followed by one statement
+/// (Accellera Verilog-AMS LRM, 5.2, A.6.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalogBlock {
+    /// The attributes written before `analog`.
+    pub attributes: Vec<Attribute>,
+    /// Whether `initial` follows `analog`: the block then runs once, to set
+    /// its variables up, and not at every point (5.2.1).
+    pub initial: bool,
+    /// The one statement of the block, a single statement or a sequential
+    /// block.
+    pub statement: Stmt,
+    /// From `analog` to the end of the statement.
+    pub span: Span,
+}
+
+/// One analog statement, with the exact span of the source it is written
+/// in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    /// What the statement is.
+    pub kind: StmtKind,
+    /// Where the statement is written: from its first keyword, or the name
+    /// it assigns to, to the semicolon that ends it or the `end`,
+    /// `endcase` or `else` that closes it.
+    pub span: Span,
+    /// The attributes written before the statement (Accellera Verilog-AMS
+    /// LRM, A.6.4).
+    pub attributes: Vec<Attribute>,
+}
+
+/// What a [`Stmt`] is: the statements of the analog block (Accellera
+/// Verilog-AMS LRM, A.6.4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StmtKind {
+    /// The null statement `;` (A.6.4, `analog_statement_or_null`).
+    Null,
+    /// A sequential block, `begin ... end` (5.3.1).
+    Block(Block),
+    /// An assignment to a variable, `x = expr;` (5.7).
+    Assignment(Assignment),
+    /// A contribution to a branch, `I(a, b) <+ expr;` (5.6.1).
+    Contribution(Contribution),
+    /// A conditional statement, `if`, its `else if`s and its `else`
+    /// (5.8.1).
+    If(IfStmt),
+    /// A case statement, `case ... endcase` (5.8.3).
+    Case(CaseStmt),
+    /// A construct of the language the parser does not read yet. It is
+    /// reported where it stands and kept in the tree.
+    Unsupported(Unsupported),
+    /// A statement the parser could not read. Its errors are reported, and
+    /// it is kept in the tree.
+    Invalid,
+}
+
+/// A sequential block, named or not (Accellera Verilog-AMS LRM, 5.3.1,
+/// A.6.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    /// The name after `begin :`, when the block has one.
+    pub name: Option<Ident>,
+    /// The parameters and variables declared after the name (A.2.8). The
+    /// LRM permits them in a named block alone (5.3.2); in a block without
+    /// a name they are reported and still read.
+    pub declarations: Vec<BlockItem>,
+    /// The statements, in the order they are written.
+    pub statements: Vec<Stmt>,
+}
+
+/// One declaration a sequential block holds (Accellera Verilog-AMS LRM,
+/// A.2.8).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockItem {
+    /// A `parameter` declaration.
+    Parameter(ParameterDecl),
+    /// A declaration of `integer` or `real` variables.
+    Variable(VarDecl),
+}
+
+impl BlockItem {
+    /// Where the declaration is written, from its keyword to its semicolon.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Parameter(declaration) => declaration.span,
+            Self::Variable(declaration) => declaration.span,
+        }
+    }
+}
+
+/// An assignment to a variable, `x = expr;` (Accellera Verilog-AMS LRM,
+/// 5.7, A.6.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Assignment {
+    /// The variable assigned to.
+    pub target: Ident,
+    /// The value assigned to it.
+    pub value: Expr,
+}
+
+/// A contribution to a branch, `I(a, b) <+ expr;` (Accellera Verilog-AMS
+/// LRM, 5.6.1, A.6.10).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Contribution {
+    /// The branch signal contributed to.
+    pub target: SignalAccess,
+    /// What is added to the signal.
+    pub value: Expr,
+}
+
+/// An access function applied to a branch (Accellera Verilog-AMS LRM,
+/// 5.5.1, A.8.2). On the left of a contribution it names the branch
+/// contributed to; `I(<p>)`, the flow into the module through a port
+/// (5.4.3), is a probe alone and stands only in an expression.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalAccess {
+    /// The access function: the `access` attribute of a nature, or
+    /// `potential` or `flow` (A.8.2).
+    pub function: Ident,
+    /// The branch it is applied to.
+    pub branch: AccessBranch,
+    /// From the function to the closing parenthesis.
+    pub span: Span,
+}
+
+/// The branch an access function is applied to (Accellera Verilog-AMS LRM,
+/// 5.4.1, A.8.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessBranch {
+    /// One name: a named branch or, when no branch of that name is
+    /// declared, a net or a port and the ground, as resolution finds.
+    One(Ident),
+    /// Two nets or ports: the unnamed branch from the first to the second.
+    Nets {
+        /// The net or port the branch starts from.
+        from: Ident,
+        /// The net or port it ends at.
+        to: Ident,
+    },
+    /// A port between angle brackets: the flow into the module through it
+    /// (5.4.3).
+    Port(Ident),
+}
+
+/// A conditional statement: each `if` or `else if` with its condition and
+/// its statement, then the `else` when there is one (Accellera Verilog-AMS
+/// LRM, 5.8.1, A.6.6). An `else if` is another arm of the same statement,
+/// and an `else` belongs to the nearest `if` that lacks one (5.8.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IfStmt {
+    /// The `if` first, then each `else if`, in the order they are written.
+    pub arms: Vec<IfArm>,
+    /// The statement after `else`, when there is one.
+    pub otherwise: Option<Box<Stmt>>,
+}
+
+/// One `if` or `else if` of an [`IfStmt`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct IfArm {
+    /// The condition.
+    pub condition: Expr,
+    /// The statement that runs when the condition holds.
+    pub statement: Stmt,
+}
+
+/// A case statement (Accellera Verilog-AMS LRM, 5.8.3, A.6.7).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaseStmt {
+    /// The keyword that opens it.
+    pub kind: CaseKind,
+    /// The expression the labels are compared with.
+    pub selector: Expr,
+    /// The items, in the order they are written.
+    pub items: Vec<CaseItem>,
+}
+
+/// The keyword that opens a case statement (Accellera Verilog-AMS LRM,
+/// A.6.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CaseKind {
+    /// `case`
+    Case,
+    /// `casex`
+    Casex,
+    /// `casez`
+    Casez,
+}
+
+impl CaseKind {
+    /// The keyword the case statement opens with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Case => "case",
+            Self::Casex => "casex",
+            Self::Casez => "casez",
+        }
+    }
+}
+
+/// One item of a [`CaseStmt`] (Accellera Verilog-AMS LRM, A.6.7).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaseItem {
+    /// `expr { , expr } : statement`: the statement runs when the selector
+    /// equals one of the expressions.
+    Labels {
+        /// The expressions, in the order they are written.
+        labels: Vec<Expr>,
+        /// The statement.
+        statement: Stmt,
+    },
+    /// `default [ : ] statement`.
+    Default(Stmt),
+}
+
+/// A construct of the analog language the parser does not read yet. It is
+/// reported where it stands and kept in the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unsupported {
+    /// A looping statement, `for`, `while`, `repeat` or `forever`
+    /// (Accellera Verilog-AMS LRM, 5.9, A.6.8).
+    Loop,
+    /// An analog event control, `@(...)` (5.10, A.6.5).
+    EventControl,
+    /// An indirect contribution, `V(out): V(in) == 0;` (5.6.7, A.6.10).
+    IndirectContribution,
+    /// A system task enable, such as `$strobe(...);` (A.6.9).
+    SystemTask,
+    /// An element of an array, assigned or read (A.8.5).
+    ArrayElement,
+    /// An `analog function` declaration (4.7.1, A.2.6).
+    AnalogFunction,
+}
+
 /// One declaration inside a module.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModuleItem {
@@ -601,6 +838,18 @@ pub enum ModuleItem {
     Variable(VarDecl),
     /// A declaration of named branches (3.12).
     Branch(BranchDecl),
+    /// The analog behavior of the module (5.2).
+    Analog(AnalogBlock),
+    /// A construct of the analog language the parser does not read yet. It
+    /// is reported where it stands and kept in the tree.
+    Unsupported {
+        /// The attributes written before the construct.
+        attributes: Vec<Attribute>,
+        /// What the construct is.
+        what: Unsupported,
+        /// From the first keyword of the construct to the last.
+        span: Span,
+    },
 }
 
 /// A `module` declaration (Accellera Verilog-AMS LRM, 6.2).

@@ -1,0 +1,35 @@
+// compactc test fixture: a source with several output branches that macros write.
+//
+// Each output branch feeds a scaled copy of the control voltage, offset by a
+// multiple of the step the header taps.vams defines. A macro writes every
+// branch from its node and its index, so the branches differ through their
+// arguments alone. A file that defines FOUR_TAPS before it includes this one
+// gets a fourth branch. Written from scratch for the compactc tests from the
+// behaviour the Accellera Verilog-AMS Language Reference Manual defines for
+// contributions (5.6.1).
+
+`include "disciplines.vams"
+`include "taps.vams"
+
+`define TAP(node, k) I(node, n) <+ gm * (vctl - (k) * `STEP);
+
+module stepped_source(out1, out2, out3, ctl, n);
+  inout out1, out2, out3, ctl, n;
+  electrical out1, out2, out3, ctl, n;
+`ifdef FOUR_TAPS
+  electrical out4;
+`endif
+  parameter real gm = 1m from (0:inf);
+
+  real vctl;
+
+  analog begin
+    vctl = V(ctl, n);
+    `TAP(out1, 1)
+    `TAP(out2, 2)
+    `TAP(out3, 3)
+`ifdef FOUR_TAPS
+    `TAP(out4, 4)
+`endif
+  end
+endmodule

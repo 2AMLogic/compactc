@@ -1,12 +1,16 @@
-//! Tokens and declarations: the second stage of the front end.
+//! Tokens, declarations and analog statements: the second stage of the
+//! front end.
 //!
 //! [`parse`] reads the text the preprocessor hands on and returns the
-//! declarations it finds, each with the source it was written in. [`lex`]
-//! stops before that, at the tokens.
+//! declarations it finds, each with the analog behavior of its module, all
+//! with the source they were written in. [`lex`] stops before that, at the
+//! tokens.
 //!
 //! ```
 //! use compactc::preproc::{expand_includes_source, Options};
-//! use compactc::syntax::{self, ExprKind, Item, ModuleItem, Number};
+//! use compactc::syntax::{
+//!     self, AccessBranch, ExprKind, Item, ModuleItem, Number, StmtKind,
+//! };
 //!
 //! let out = expand_includes_source(
 //!     "resistor.va",
@@ -15,6 +19,7 @@
 //!         "  inout p, n;\n",
 //!         "  electrical p, n;\n",
 //!         "  parameter real r = 1k from (0:inf);\n",
+//!         "  analog V(p, n) <+ r * I(p, n);\n",
 //!         "endmodule\n",
 //!     ),
 //!     &Options::default(),
@@ -28,12 +33,23 @@
 //! let ports: Vec<&str> = module.ports.iter().map(|port| port.name.name.as_str()).collect();
 //! assert_eq!(ports, ["p", "n"]);
 //!
-//! let [.., ModuleItem::Parameter(parameters)] = &module.items[..] else {
-//!     panic!("the parameter")
+//! let [.., ModuleItem::Parameter(parameters), ModuleItem::Analog(analog)] = &module.items[..]
+//! else {
+//!     panic!("the parameter and the analog block")
 //! };
 //! let [parameter] = &parameters.params[..] else { panic!("one parameter") };
 //! assert_eq!(parameter.name.name, "r");
 //! assert_eq!(parameter.default.kind, ExprKind::Number(Number::Real(1000.0)));
+//!
+//! let StmtKind::Contribution(contribution) = &analog.statement.kind else {
+//!     panic!("one contribution")
+//! };
+//! assert_eq!(contribution.target.function.name, "V");
+//! let AccessBranch::Nets { from, to } = &contribution.target.branch else {
+//!     panic!("the branch from one net to the other")
+//! };
+//! assert_eq!((from.name.as_str(), to.name.as_str()), ("p", "n"));
+//! assert!(matches!(&contribution.value.kind, ExprKind::Binary { .. }));
 //! ```
 //!
 //! # What is parsed
@@ -47,7 +63,8 @@
 //!   (2.5), numbers in decimal, exponent and scaled notation and based
 //!   numbers (2.6), strings (2.7), simple, escaped and system names and
 //!   keywords (2.8), and the `(*` and `*)` of attributes (2.9).
-//! - **Attributes** `(* name = value *)` before a declaration (2.9).
+//! - **Attributes** `(* name = value *)` before a declaration or a
+//!   statement (2.9).
 //! - **Natures**, with their parent and their attributes (3.6.1).
 //! - **Disciplines**, with their nature bindings, domain, overridden
 //!   attributes and attributes of their own (3.6.2).
@@ -56,9 +73,24 @@
 //!   (3.6.3), grounds (3.6.4), parameters with their ranges and exclusions
 //!   (3.4), `integer` and `real` variables (3.2) and named branches
 //!   (3.12).
-//! - **Expressions** as far as those declarations hold them: the literals,
-//!   names, calls and operators of 4.2. The analog behavior of a module,
-//!   its statements and contributions, is parsed by a later stage.
+//! - **Analog blocks** (5.2): `analog` and `analog initial`, each with one
+//!   statement or a `begin ... end` block; blocks named and nested, with
+//!   the `integer`, `real` and `parameter` declarations a named block holds
+//!   (5.3.1, A.2.8); `if`, `else if` and `else` (5.8.1); `case` with its
+//!   labels and its `default` (5.8.3); assignments to variables (5.7); the
+//!   null statement; and contributions `I(a, b) <+ expr;` and `V(a, b) <+
+//!   expr;` to a named branch, to a net and the ground, or from one net to
+//!   another (5.6.1). `I(<p>)`, the flow through a port, is read in an
+//!   expression alone (5.4.3).
+//! - **Expressions** as far as those hold them: the literals, names, calls
+//!   and operators of 4.2, the mathematical functions of 4.3, the analog
+//!   operators of 4.5 such as `ddt` and `limexp`, and the system functions
+//!   of clause 9 such as `$vt` and `$param_given`. Which name stands for a
+//!   parameter, a variable, an access function or a branch is not decided
+//!   here.
+//! - **Not read, but reported and kept in the tree**: loops (5.9), event
+//!   controls (5.10), indirect contributions (5.6.7), system tasks, elements
+//!   of arrays, and `analog function` declarations (4.7.1).
 //!
 //! # Source
 //!
@@ -75,14 +107,16 @@
 //!
 //! A malformed token and a token out of place are reported where they stand,
 //! as an error with a [`Kind`], and the parser goes on to read what follows
-//! a declaration it cannot read. One parse records at most
-//! [`Options::max_diagnostics`] of them and counts the rest. The render
-//! [`Parsed::render`] writes names the file, line and column of each, with
-//! the chain of `include` directives that led there.
+//! a declaration or a statement it cannot read. A construct the parser does
+//! not read is reported as [`Kind::Unsupported`] and kept in the tree. One
+//! parse records at most [`Options::max_diagnostics`] of them and counts
+//! the rest. The render [`Parsed::render`] writes names the file, line and
+//! column of each, with the chain of `include` directives that led there.
 //!
 //! Nothing in the text makes a lex or a parse panic or loop. An expression
 //! that nests deeper than 128 levels, or holds more than 512 binary
-//! operators, is reported and left unread.
+//! operators, and a statement that nests deeper than 128 levels, are
+//! reported and left unread.
 
 use crate::preproc::Preprocessed;
 
@@ -95,10 +129,12 @@ pub use crate::preproc::{
     BytePos, Diagnostic, Diagnostics, FileId, Kind, Loc, Severity, SourceFile, SourceMap, Span,
 };
 pub use ast::{
-    Attribute, BinaryOp, Bound, BranchDecl, BranchTerminals, Declarator, Direction, DisciplineDecl,
-    DisciplineItem, Domain, Exclusion, Expr, ExprKind, GroundDecl, Ident, Item, ModuleDecl,
-    ModuleItem, NatureAttribute, NatureDecl, NatureParent, NodeDecl, Parameter, ParameterDecl,
-    Port, PortDecl, Range, Side, Type, UnaryOp, ValueRange, VarDecl,
+    AccessBranch, AnalogBlock, Assignment, Attribute, BinaryOp, Block, BlockItem, Bound,
+    BranchDecl, BranchTerminals, CaseItem, CaseKind, CaseStmt, Contribution, Declarator, Direction,
+    DisciplineDecl, DisciplineItem, Domain, Exclusion, Expr, ExprKind, GroundDecl, Ident, IfArm,
+    IfStmt, Item, ModuleDecl, ModuleItem, NatureAttribute, NatureDecl, NatureParent, NodeDecl,
+    Parameter, ParameterDecl, Port, PortDecl, Range, Side, SignalAccess, Stmt, StmtKind, Type,
+    UnaryOp, Unsupported, ValueRange, VarDecl,
 };
 pub use token::{Keyword, Number, Punct, Token, TokenKind};
 
@@ -185,8 +221,8 @@ pub fn lex<'a>(source: &'a Preprocessed, options: &Options) -> Lexed<'a> {
     Lexed { tokens, diags }
 }
 
-/// Parses the declarations of the text of `source`, the output of the
-/// preprocessor, and records what is wrong.
+/// Parses the declarations and the analog blocks of the text of `source`,
+/// the output of the preprocessor, and records what is wrong.
 pub fn parse(source: &Preprocessed, options: &Options) -> Parsed {
     let mut diags = Diagnostics::with_limit(options.max_diagnostics);
     let tokens = lexer::lexemes(source, &mut diags);

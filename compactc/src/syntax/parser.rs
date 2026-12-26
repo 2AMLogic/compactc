@@ -1,23 +1,29 @@
-//! Recursive-descent parsing of the declarations of a source text.
+//! Recursive-descent parsing of the declarations and the analog behavior of
+//! a source text.
 //!
 //! The parser reads one declaration after another, top to bottom, by the
 //! productions of the Accellera Verilog-AMS LRM each function cites. It
-//! reads what is in scope of this stage: natures and disciplines, and the
-//! declarations of a module, with the constant expressions they hold. The
-//! analog behavior of a module, which is not parsed yet, is reported where
-//! it starts.
+//! reads what is in scope of this stage: natures and disciplines, the
+//! declarations of a module with the constant expressions they hold, and the
+//! analog block of the module: its statements, the blocks and conditions
+//! that nest them, and the contributions and expressions they hold. Which
+//! name stands for what, and of what type it is, is for the stage that
+//! resolves them.
 //!
 //! # What is wrong
 //!
 //! A token other than the one a production needs is reported where it
 //! stands, as `expected ..., found ...`. The parser then goes on with what
-//! it can still read: it skips to the end of the declaration it is in, or
-//! past a declaration it cannot read at all, and reports each of them at
-//! most once. Nothing it reads makes it panic or loop: every step either
-//! consumes a token or ends a construct. An expression is not followed when
-//! it nests deeper than [`MAX_DEPTH`] or holds more than [`MAX_OPERATORS`]
-//! binary operators, which together bound both the recursion of the parser
-//! and the height of the tree it builds.
+//! it can still read: it skips to the end of the declaration or the
+//! statement it is in, or past one it cannot read at all, and reports each
+//! of them once. A construct of the analog language it does not read, such
+//! as a loop, is reported as [`Kind::Unsupported`] where it starts, skipped
+//! whole, and kept in the tree. Nothing it reads makes it panic or loop:
+//! every step either consumes a token or ends a construct. An expression is
+//! not followed when it nests deeper than [`MAX_DEPTH`] or holds more than
+//! [`MAX_OPERATORS`] binary operators, and a statement that nests deeper
+//! than [`MAX_STATEMENT_DEPTH`] is not read; together these bound both the
+//! recursion of the parser and the height of the tree it builds.
 
 use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 
@@ -33,6 +39,12 @@ const MAX_DEPTH: u32 = 128;
 /// builds a tree as high as it is long, which recursion over the tree, its
 /// drop included, has to survive.
 const MAX_OPERATORS: u32 = 512;
+
+/// How deep statements may nest before the parser stops reading them, as
+/// [`MAX_DEPTH`] bounds expressions: a block, an `if` or a `case` inside
+/// another counts a level. An `else if` is part of the `if` it continues
+/// and counts none.
+const MAX_STATEMENT_DEPTH: u32 = 128;
 
 /// Parses `tokens`, which end with the end of the text, and records what is
 /// wrong in `diags`. Returns the declarations, as much of each as it could
@@ -50,6 +62,7 @@ pub(super) fn parse(
         depth: 0,
         operators: 0,
         overflow: false,
+        statement_depth: 0,
     }
     .source_text()
 }
@@ -120,6 +133,26 @@ fn scalar_type(kind: TokenKind) -> Option<Type> {
     }
 }
 
+/// Reserved function and operator names that may start an analog primary
+/// (Accellera Verilog-AMS LRM, A.8.2, A.8.4). Event functions belong to
+/// the event-control grammar (A.6.5).
+fn is_analog_callee(keyword: Keyword) -> bool {
+    use Keyword::*;
+    matches!(
+        keyword,
+        // Mathematical functions
+        Ln | Ln1p | Log | Exp | Expm1 | Sqrt | Min | Max | Abs | Pow | Floor | Ceil
+            | Sin | Cos | Tan | Asin | Acos | Atan | Atan2 | Hypot | Sinh | Cosh | Tanh
+            | Asinh | Acosh | Atanh
+            // Filters and derivatives
+            | Ddt | Ddx | Idt | IdtMod | AbsDelay | Transition | Slew | LastCrossing
+            | Limexp | LaplaceZd | LaplaceZp | LaplaceNp | LaplaceNd | ZiZp | ZiZd | ZiNp | ZiNd
+            // Analysis, small-signal and branch access functions
+            | Analysis | AcStim | WhiteNoise | FlickerNoise | NoiseTable | NoiseTableLog
+            | Potential | Flow
+    )
+}
+
 /// Whether a keyword begins, or closes, a declaration: the parser skips up
 /// to one of them and no further.
 fn structures_declarations(keyword: Keyword) -> bool {
@@ -156,6 +189,42 @@ fn structures_declarations(keyword: Keyword) -> bool {
     )
 }
 
+/// Whether a keyword closes the statements the parser reads, or ends the
+/// construct they stand in: the parser stops at one without consuming it,
+/// and the construct that is open reports what it found.
+fn closes_statements(keyword: Keyword) -> bool {
+    matches!(keyword, Keyword::End | Keyword::Else | Keyword::Endcase) || ends_analog_item(keyword)
+}
+
+/// Boundaries outside the statement grammar. Even an incomplete analog
+/// function or compound statement must leave these for the enclosing parser.
+fn ends_analog_item(keyword: Keyword) -> bool {
+    matches!(
+        keyword,
+        Keyword::Module
+            | Keyword::Macromodule
+            | Keyword::Nature
+            | Keyword::Discipline
+            | Keyword::Endmodule
+            | Keyword::Analog
+            | Keyword::Endfunction
+            | Keyword::Endtask
+            | Keyword::Endgenerate
+            | Keyword::Endnature
+            | Keyword::Enddiscipline
+            | Keyword::Endprimitive
+    )
+}
+
+/// Whether a keyword ends the statements of a block or of a case: one that
+/// closes them, or one that begins or closes a declaration, which no
+/// statement starts with and up to which a statement left unread is
+/// skipped. `begin` begins a statement, a block. At such a keyword the
+/// parser stops asking for statements, so it never asks twice at one token.
+fn ends_statements(keyword: Keyword) -> bool {
+    closes_statements(keyword) || (structures_declarations(keyword) && keyword != Keyword::Begin)
+}
+
 struct Parser<'t> {
     source: &'t Preprocessed,
     tokens: &'t [Lexeme<'t>],
@@ -167,6 +236,8 @@ struct Parser<'t> {
     /// Set when an expression nests too deep, until the parser has left
     /// that expression: the errors of the levels it leaves are not reported.
     overflow: bool,
+    /// The statements the parser is inside.
+    statement_depth: u32,
 }
 
 impl<'t> Parser<'t> {
@@ -508,6 +579,14 @@ impl<'t> Parser<'t> {
                 TokenKind::Keyword(Keyword::Ground) => {
                     Some(ModuleItem::Ground(self.ground(attributes)))
                 }
+                TokenKind::Keyword(Keyword::Analog)
+                    if self.peek_kind(1) == TokenKind::Keyword(Keyword::Function) =>
+                {
+                    Some(self.analog_function(attributes))
+                }
+                TokenKind::Keyword(Keyword::Analog) => {
+                    Some(ModuleItem::Analog(self.analog(attributes)))
+                }
                 TokenKind::Ident if self.peek_kind(1) == TokenKind::Ident => {
                     Some(ModuleItem::Node(self.node_decl(attributes)))
                 }
@@ -834,6 +913,534 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// `analog_construct ::= analog analog_statement | analog initial
+    /// analog_function_statement` (Accellera Verilog-AMS LRM, 5.2, A.6.2).
+    /// The statement is read the same way in both; that an `analog initial`
+    /// block holds no contribution and no access function (5.2.1) is for
+    /// resolution to check.
+    fn analog(&mut self, attributes: Vec<Attribute>) -> AnalogBlock {
+        let start = self.pos;
+        self.bump();
+        let initial = self.eat_keyword(Keyword::Initial);
+        let statement = self.statement();
+        AnalogBlock {
+            attributes,
+            initial,
+            statement,
+            span: self.since(start),
+        }
+    }
+
+    /// An `analog function` declaration (Accellera Verilog-AMS LRM, 4.7.1,
+    /// A.2.6), which the parser does not read: it is reported where it
+    /// starts and skipped up to its `endfunction`.
+    fn analog_function(&mut self, attributes: Vec<Attribute>) -> ModuleItem {
+        let start = self.pos;
+        self.bump();
+        self.bump();
+        self.error(
+            Kind::Unsupported,
+            self.since(start),
+            "the parser does not read an `analog function` declaration yet, and skips it",
+        );
+        while !self.at_eof() && !matches!(self.kind(), TokenKind::Keyword(k) if ends_analog_item(k))
+        {
+            self.bump();
+        }
+        self.expect_keyword(
+            Keyword::Endfunction,
+            "`endfunction` to close the analog function",
+        );
+        ModuleItem::Unsupported {
+            attributes,
+            what: Unsupported::AnalogFunction,
+            span: self.since(start),
+        }
+    }
+
+    /// An `analog_statement_or_null`: an `analog_statement`, or `;`
+    /// (Accellera Verilog-AMS LRM, 5.2, A.6.4), with the attributes written
+    /// before it. A statement that nests deeper than [`MAX_STATEMENT_DEPTH`]
+    /// is reported where it starts and skipped.
+    fn statement(&mut self) -> Stmt {
+        let attributes = self.attributes();
+        self.statement_with_attributes(attributes)
+    }
+
+    /// Dispatches an attributed analog statement (A.6.4). A block reads
+    /// attributes before it can tell a declaration from its first statement.
+    fn statement_with_attributes(&mut self, attributes: Vec<Attribute>) -> Stmt {
+        if self.statement_depth == MAX_STATEMENT_DEPTH {
+            let span = self.span();
+            self.error(
+                Kind::NestingTooDeep,
+                span,
+                format!(
+                    "the statements nest more than {MAX_STATEMENT_DEPTH} levels deep, deeper than the parser follows"
+                ),
+            );
+            self.skip_statement();
+            return Stmt {
+                kind: StmtKind::Invalid,
+                span,
+                attributes,
+            };
+        }
+        self.statement_depth += 1;
+        let start = self.pos;
+        let kind = match self.kind() {
+            TokenKind::Punct(Punct::Semi) => {
+                self.bump();
+                StmtKind::Null
+            }
+            TokenKind::Keyword(Keyword::Begin) => self.seq_block(),
+            TokenKind::Keyword(Keyword::If) => self.conditional(),
+            TokenKind::Keyword(Keyword::Case | Keyword::Casex | Keyword::Casez) => {
+                self.case_statement()
+            }
+            TokenKind::Ident | TokenKind::Keyword(Keyword::Potential | Keyword::Flow)
+                if self.peek_kind(1) == TokenKind::Punct(Punct::LParen) =>
+            {
+                let function = self.word("an access function");
+                self.contribution(function)
+            }
+            TokenKind::Ident => {
+                let target = self.ident("a variable");
+                self.assignment(target)
+            }
+            TokenKind::Keyword(
+                Keyword::For | Keyword::While | Keyword::Repeat | Keyword::Forever,
+            ) => self.unsupported(Unsupported::Loop, "a loop"),
+            TokenKind::Punct(Punct::At) => {
+                self.unsupported(Unsupported::EventControl, "an analog event control")
+            }
+            TokenKind::SystemName => self.unsupported(Unsupported::SystemTask, "a system task"),
+            _ => {
+                self.expected("an analog statement");
+                self.skip_statement();
+                StmtKind::Invalid
+            }
+        };
+        self.statement_depth -= 1;
+        Stmt {
+            kind,
+            span: self.since(start),
+            attributes,
+        }
+    }
+
+    /// Reads none of a construct the parser does not support: it is reported
+    /// where it starts, skipped whole, and kept in the tree.
+    fn unsupported(&mut self, what: Unsupported, construct: &str) -> StmtKind {
+        self.error(
+            Kind::Unsupported,
+            self.span(),
+            format!("the parser does not read {construct} yet, and skips it"),
+        );
+        self.skip_statement();
+        StmtKind::Unsupported(what)
+    }
+
+    /// `begin [ : analog_block_identifier { analog_block_item_declaration }
+    /// ] { analog_statement } end` (Accellera Verilog-AMS LRM, 5.3.1,
+    /// A.6.3). The `analog_block_item_declaration` (A.2.8) are the
+    /// `parameter`, `integer` and `real` declarations of a named block
+    /// (5.3.2); in a block without a name they are reported and still read.
+    fn seq_block(&mut self) -> StmtKind {
+        self.bump();
+        let name = if self.eat_punct(Punct::Colon) {
+            Some(self.ident("a block name after `:`"))
+        } else {
+            None
+        };
+        let mut declarations = Vec::new();
+        let mut statements = Vec::new();
+        loop {
+            let attributes = self.attributes();
+            let item = match self.kind() {
+                TokenKind::Keyword(Keyword::Integer | Keyword::Real) if statements.is_empty() => {
+                    BlockItem::Variable(self.variable(attributes))
+                }
+                TokenKind::Keyword(Keyword::Parameter) if statements.is_empty() => {
+                    BlockItem::Parameter(self.parameter(attributes, false))
+                }
+                _ if self.at_eof() || self.at_statements_end() => {
+                    if !attributes.is_empty() {
+                        self.expected("a statement after the attributes");
+                    }
+                    break;
+                }
+                _ => {
+                    statements.push(self.statement_with_attributes(attributes));
+                    continue;
+                }
+            };
+            if name.is_none() {
+                self.error(
+                    Kind::UnexpectedToken,
+                    item.span(),
+                    "a block declares a parameter or a variable only when it is named, as in `begin : name`",
+                );
+            }
+            declarations.push(item);
+        }
+        self.expect_keyword(Keyword::End, "`end` to close the block");
+        StmtKind::Block(Block {
+            name,
+            declarations,
+            statements,
+        })
+    }
+
+    /// `if ( analog_expression ) analog_statement_or_null { else if (
+    /// analog_expression ) analog_statement_or_null } [ else
+    /// analog_statement_or_null ]` (Accellera Verilog-AMS LRM, 5.8.1,
+    /// A.6.6). An `else` belongs to the nearest `if` that lacks one
+    /// (5.8.2): an `if` written inside another takes the `else` itself.
+    fn conditional(&mut self) -> StmtKind {
+        self.bump();
+        let mut arms = Vec::new();
+        let mut otherwise = None;
+        let mut open = self.expect_punct(Punct::LParen, "`(` after `if`");
+        while open {
+            let condition = self.expr("a condition");
+            self.close_parenthesized(&condition, "`)` after the condition");
+            let statement = self.statement();
+            arms.push(IfArm {
+                condition,
+                statement,
+            });
+            if !self.eat_keyword(Keyword::Else) {
+                break;
+            }
+            if !self.eat_keyword(Keyword::If) {
+                otherwise = Some(Box::new(self.statement()));
+                break;
+            }
+            open = self.expect_punct(Punct::LParen, "`(` after `else if`");
+            if !open {
+                self.skip_statement();
+            }
+        }
+        if arms.is_empty() {
+            StmtKind::Invalid
+        } else {
+            StmtKind::If(IfStmt { arms, otherwise })
+        }
+    }
+
+    /// `case ( analog_expression ) analog_case_item { analog_case_item }
+    /// endcase`, and the same for `casex` and `casez` (Accellera
+    /// Verilog-AMS LRM, 5.8.3, A.6.7). An item is `analog_expression { ,
+    /// analog_expression } : analog_statement_or_null` or `default [ : ]
+    /// analog_statement_or_null`.
+    fn case_statement(&mut self) -> StmtKind {
+        let kind = match self.bump().kind {
+            TokenKind::Keyword(Keyword::Casex) => CaseKind::Casex,
+            TokenKind::Keyword(Keyword::Casez) => CaseKind::Casez,
+            _ => CaseKind::Case,
+        };
+        let keyword = kind.as_str();
+        if !self.expect_punct(Punct::LParen, &format!("`(` after `{keyword}`")) {
+            self.skip_statement();
+            return StmtKind::Invalid;
+        }
+        let selector = self.expr("the expression a label of the case is compared with");
+        self.close_parenthesized(
+            &selector,
+            &format!("`)` after the expression of the `{keyword}`"),
+        );
+        let mut items = Vec::new();
+        if self.at_keyword(Keyword::Endcase) {
+            self.expected("a case item before `endcase`");
+        }
+        while !self.at_eof() && !self.at_statements_end() {
+            if self.eat_keyword(Keyword::Default) {
+                self.eat_punct(Punct::Colon);
+                items.push(CaseItem::Default(self.statement()));
+                continue;
+            }
+            let mut labels = Vec::new();
+            let mut missing = false;
+            loop {
+                let label = self.expr("a value the case compares with, or `default`");
+                missing |= label.is_missing();
+                labels.push(label);
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+            if missing {
+                self.eat_punct(Punct::Colon);
+            } else {
+                self.expect_punct(Punct::Colon, "`:` after the values of the case item");
+            }
+            items.push(CaseItem::Labels {
+                labels,
+                statement: self.statement(),
+            });
+        }
+        self.expect_keyword(Keyword::Endcase, "`endcase` to close the case statement");
+        StmtKind::Case(CaseStmt {
+            kind,
+            selector,
+            items,
+        })
+    }
+
+    /// `analog_procedural_assignment ::= analog_variable_assignment ;`, a
+    /// scalar one being `variable_identifier = analog_expression ;`
+    /// (Accellera Verilog-AMS LRM, 5.7, A.6.2).
+    fn assignment(&mut self, target: Ident) -> StmtKind {
+        if self.at_punct(Punct::LBracket) {
+            return self.unsupported(
+                Unsupported::ArrayElement,
+                "the assignment to an element of an array",
+            );
+        }
+        if !self.expect_punct(Punct::Assign, "`=` and a value after the variable") {
+            self.skip_statement();
+            return StmtKind::Invalid;
+        }
+        let value = self.expr("a value for the variable");
+        self.end_statement(&value, "`;` after the assignment");
+        StmtKind::Assignment(Assignment { target, value })
+    }
+
+    /// `contribution_statement ::= branch_lvalue <+ analog_expression ;`,
+    /// the `branch_lvalue` being a `branch_probe_function_call`:
+    /// `nature_access_function ( branch_reference )` or
+    /// `nature_access_function ( analog_net_reference [ , analog_net_reference
+    /// ] )` (Accellera Verilog-AMS LRM, 5.6.1, A.6.10, A.8.2). A port
+    /// probe `I(<p>)` is no `branch_lvalue`: it cannot be contributed to
+    /// (5.4.3).
+    fn contribution(&mut self, function: Ident) -> StmtKind {
+        let open = self.pos - 1;
+        self.bump();
+        if self.at_punct(Punct::Lt) {
+            self.error(
+                Kind::UnexpectedToken,
+                self.span(),
+                "expected the name of a branch, or of a net, found `<`: the flow through a port is a probe alone and cannot be contributed to",
+            );
+            self.skip_statement();
+            return StmtKind::Invalid;
+        }
+        let first = self.ident("the name of a branch, or of a net");
+        let branch = if self.eat_punct(Punct::Comma) {
+            AccessBranch::Nets {
+                from: first,
+                to: self.ident("the name of a second net, or port"),
+            }
+        } else {
+            AccessBranch::One(first)
+        };
+        if !self.expect_punct(Punct::RParen, "`)` after the branch") {
+            self.skip_statement();
+            return StmtKind::Invalid;
+        }
+        let span = self.since(open);
+        if self.eat_punct(Punct::Colon) {
+            // An `indirect_contribution_statement` (5.6.7, A.6.10).
+            self.error(
+                Kind::Unsupported,
+                span,
+                "the parser does not read an indirect contribution yet, and skips it",
+            );
+            self.skip_statement();
+            return StmtKind::Unsupported(Unsupported::IndirectContribution);
+        }
+        let target = SignalAccess {
+            function,
+            branch,
+            span,
+        };
+        if !self.expect_punct(
+            Punct::Contribution,
+            "`<+` and a value after the branch of the contribution",
+        ) {
+            self.skip_statement();
+            return StmtKind::Invalid;
+        }
+        let value = self.expr("the value contributed to the branch");
+        self.end_statement(&value, "`;` after the contribution");
+        StmtKind::Contribution(Contribution { target, value })
+    }
+
+    /// Reads the `)` that closes the parenthesized expression of an `if` or
+    /// of a `case`, once `expr` is read. When the expression is missing,
+    /// what stands in its place is skipped up to it without another report.
+    fn close_parenthesized(&mut self, expr: &Expr, what: &str) {
+        if expr.is_missing() {
+            self.synchronize(&[Punct::RParen]);
+            self.eat_punct(Punct::RParen);
+        } else {
+            self.expect_punct(Punct::RParen, what);
+        }
+    }
+
+    /// Reads the `;` that ends a statement, once its expression `expr` is
+    /// read. When the expression is missing, what stands in its place is
+    /// skipped up to the `;` without another report.
+    fn end_statement(&mut self, expr: &Expr, what: &str) {
+        if expr.is_missing() {
+            self.synchronize(&[]);
+            self.eat_punct(Punct::Semi);
+        } else {
+            self.expect_punct(Punct::Semi, what);
+        }
+    }
+
+    /// Whether a keyword that ends the statements the parser reads stands
+    /// here, a closing one or one that begins a declaration.
+    fn at_statements_end(&self) -> bool {
+        match self.kind() {
+            TokenKind::Keyword(keyword) => ends_statements(keyword),
+            _ => false,
+        }
+    }
+
+    /// Skip one statement (A.6.3–A.6.8), including its controlled body.
+    /// Only an unmatched `if` in this statement can take a trailing `else`.
+    /// This path also handles the nesting limit, so it must stay iterative.
+    fn skip_statement(&mut self) {
+        let mut unmatched_ifs = 0usize;
+        loop {
+            match self.kind() {
+                TokenKind::Keyword(
+                    control @ (Keyword::If | Keyword::For | Keyword::While | Keyword::Repeat),
+                ) => {
+                    self.bump();
+                    if control == Keyword::If {
+                        unmatched_ifs += 1;
+                    }
+                    if self.at_punct(Punct::LParen) {
+                        // A for header has two separators between its three clauses.
+                        let separators = if control == Keyword::For { 2 } else { 0 };
+                        self.skip_enclosed(Punct::RParen, separators);
+                    }
+                    continue;
+                }
+                TokenKind::Keyword(Keyword::Forever) => {
+                    self.bump();
+                    continue;
+                }
+                TokenKind::Punct(Punct::At) => {
+                    self.skip_event_control();
+                    continue;
+                }
+                TokenKind::Punct(Punct::AttrOpen) => {
+                    self.attributes();
+                    continue;
+                }
+                TokenKind::Keyword(
+                    Keyword::Begin | Keyword::Case | Keyword::Casex | Keyword::Casez,
+                ) => {
+                    self.skip_compound_statement();
+                }
+                _ => {
+                    // No simple analog statement contains an internal semicolon.
+                    self.synchronize(&[]);
+                    self.eat_punct(Punct::Semi);
+                }
+            }
+            if unmatched_ifs == 0 || !self.eat_keyword(Keyword::Else) {
+                return;
+            }
+            unmatched_ifs -= 1;
+        }
+    }
+
+    /// Skip the event control itself (A.6.5), leaving its statement. An
+    /// unparenthesized event is a hierarchical identifier (A.9.3).
+    fn skip_event_control(&mut self) {
+        self.bump();
+        if self.at_punct(Punct::LParen) {
+            self.skip_enclosed(Punct::RParen, 0);
+            return;
+        }
+        if self.token().text == "$root" {
+            self.bump();
+            if !self.eat_punct(Punct::Dot) {
+                return;
+            }
+        }
+        while self.kind() == TokenKind::Ident {
+            self.bump();
+            if self.at_punct(Punct::LBracket) {
+                self.skip_enclosed(Punct::RBracket, 0);
+            }
+            if !self.eat_punct(Punct::Dot) {
+                break;
+            }
+        }
+    }
+
+    /// Skip a delimited expression in a control header, subscript, or
+    /// expression recovery (A.6.5, A.6.8, A.8). Leave its caller's delimiter in place.
+    /// Only a for header permits semicolons, and only at its outer level.
+    fn skip_enclosed(&mut self, close: Punct, mut separators: usize) {
+        self.bump();
+        let mut closers = vec![close];
+        while let Some(&expected) = closers.last() {
+            match self.kind() {
+                TokenKind::Punct(Punct::LParen) => closers.push(Punct::RParen),
+                TokenKind::Punct(Punct::LBracket) => closers.push(Punct::RBracket),
+                TokenKind::Punct(Punct::LBrace) => closers.push(Punct::RBrace),
+                TokenKind::Punct(punct) if punct == expected => {
+                    closers.pop();
+                }
+                TokenKind::Punct(Punct::Semi) if separators > 0 && closers.len() == 1 => {
+                    separators -= 1;
+                }
+                TokenKind::Punct(
+                    Punct::Semi
+                    | Punct::RParen
+                    | Punct::RBracket
+                    | Punct::RBrace
+                    | Punct::AttrClose,
+                )
+                | TokenKind::Eof => return,
+                TokenKind::Punct(Punct::Comma) if expected == Punct::RBracket => return,
+                TokenKind::Keyword(k) if structures_declarations(k) || closes_statements(k) => {
+                    return
+                }
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    /// A skipped block or case owns its local declarations and the statements
+    /// of its nested blocks and case arms (A.6.3, A.6.7).
+    fn skip_compound_statement(&mut self) {
+        let mut closers = Vec::new();
+        loop {
+            match self.kind() {
+                TokenKind::Keyword(Keyword::Begin) => closers.push(Keyword::End),
+                TokenKind::Keyword(Keyword::Case | Keyword::Casex | Keyword::Casez) => {
+                    closers.push(Keyword::Endcase);
+                }
+                TokenKind::Keyword(close @ (Keyword::End | Keyword::Endcase)) => {
+                    if closers.pop() != Some(close) {
+                        return;
+                    }
+                }
+                TokenKind::Keyword(k) if ends_analog_item(k) => return,
+                TokenKind::Eof => return,
+                TokenKind::Punct(Punct::AttrOpen) => {
+                    self.attributes();
+                    continue;
+                }
+                _ => {}
+            }
+            self.bump();
+            if closers.is_empty() {
+                return;
+            }
+        }
+    }
+
     /// The `{ attribute_instance }` before a declaration (Accellera
     /// Verilog-AMS LRM, 2.9.1), flattened in the order they are written.
     fn attributes(&mut self) -> Vec<Attribute> {
@@ -858,9 +1465,7 @@ impl<'t> Parser<'t> {
             let start = self.pos;
             let name = self.word("the name of an attribute");
             if name.name.is_empty() {
-                while !self.at_punct(Punct::AttrClose) && !self.at_eof() {
-                    self.bump();
-                }
+                self.synchronize(&[Punct::AttrClose]);
                 break;
             }
             let value = if self.eat_punct(Punct::Assign) {
@@ -955,18 +1560,28 @@ impl<'t> Parser<'t> {
     /// ends it, to a keyword that begins or closes a declaration, or to the
     /// end of the text, none of which it consumes.
     fn skip_unfollowed_expression(&mut self) {
-        let mut open = 0usize;
         while !self.at_eof() {
             match self.kind() {
-                TokenKind::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => open += 1,
-                TokenKind::Punct(Punct::RParen | Punct::RBracket | Punct::RBrace) => {
-                    open = open.saturating_sub(1)
+                TokenKind::Punct(Punct::LParen) => self.skip_enclosed(Punct::RParen, 0),
+                TokenKind::Punct(Punct::LBracket) => self.skip_enclosed(Punct::RBracket, 0),
+                TokenKind::Punct(Punct::LBrace) => self.skip_enclosed(Punct::RBrace, 0),
+                TokenKind::Punct(
+                    Punct::Semi
+                    | Punct::Comma
+                    | Punct::RParen
+                    | Punct::RBracket
+                    | Punct::RBrace
+                    | Punct::AttrClose,
+                ) => return,
+                TokenKind::Keyword(keyword)
+                    if structures_declarations(keyword) || closes_statements(keyword) =>
+                {
+                    return
                 }
-                TokenKind::Punct(Punct::Semi | Punct::Comma) if open == 0 => return,
-                TokenKind::Keyword(keyword) if structures_declarations(keyword) => return,
-                _ => {}
+                _ => {
+                    self.bump();
+                }
             }
-            self.bump();
         }
     }
 
@@ -1095,7 +1710,10 @@ impl<'t> Parser<'t> {
                 self.bump();
                 self.name_or_call(token)
             }
-            TokenKind::Keyword(_) if self.peek_kind(1) == TokenKind::Punct(Punct::LParen) => {
+            TokenKind::Keyword(keyword)
+                if is_analog_callee(keyword)
+                    && self.peek_kind(1) == TokenKind::Punct(Punct::LParen) =>
+            {
                 self.bump();
                 self.name_or_call(token)
             }
@@ -1119,22 +1737,56 @@ impl<'t> Parser<'t> {
     }
 
     /// A name on its own, or the call of the function it names, whose
-    /// arguments are separated by commas.
+    /// arguments are separated by commas, or an access function applied to a
+    /// port between angle brackets, as in `I(<p>)` (Accellera Verilog-AMS
+    /// LRM, 5.4.3, A.8.2). An element of an array, `x[i]`, is not read: it
+    /// is reported, and the element is left out of the expression.
     fn name_or_call(&mut self, name: Token<'t>) -> Expr {
         let name = Ident {
             name: name.text.to_owned(),
             span: name.span,
         };
+        let span = name.span;
+        let start = self.pos - 1;
         if !self.at_punct(Punct::LParen) {
+            if self.at_punct(Punct::LBracket) {
+                self.error(
+                    Kind::Unsupported,
+                    self.span(),
+                    "the parser does not read an element of an array yet, and skips it",
+                );
+                while self.at_punct(Punct::LBracket) {
+                    self.skip_enclosed(Punct::RBracket, 0);
+                }
+                return Expr::missing(self.since(start));
+            }
             return Expr {
-                span: name.span,
+                span,
                 kind: ExprKind::Ident(name),
             };
         }
-        let span = name.span;
-        let start = self.pos - 1;
         self.nested(|parser| {
             parser.bump();
+            if parser.at_punct(Punct::Lt) {
+                // A `port_probe_function_call` (A.8.2).
+                parser.bump();
+                let port = parser.ident("a port name after `<`");
+                if port.name.is_empty() {
+                    parser.eat_punct(Punct::Gt);
+                } else {
+                    parser.expect_punct(Punct::Gt, "`>` after the port name");
+                }
+                parser.expect_punct(Punct::RParen, "`)` after the port of the access");
+                let whole = parser.since(start);
+                return Expr {
+                    kind: ExprKind::PortAccess(Box::new(SignalAccess {
+                        function: name,
+                        branch: AccessBranch::Port(port),
+                        span: whole,
+                    })),
+                    span: whole,
+                };
+            }
             let mut args = Vec::new();
             if !parser.at_punct(Punct::RParen) {
                 loop {
@@ -1335,7 +1987,11 @@ impl<'t> Parser<'t> {
             match self.kind() {
                 TokenKind::Punct(Punct::Semi) => return,
                 TokenKind::Punct(punct) if stops.contains(&punct) => return,
-                TokenKind::Keyword(keyword) if structures_declarations(keyword) => return,
+                TokenKind::Keyword(keyword)
+                    if structures_declarations(keyword) || closes_statements(keyword) =>
+                {
+                    return
+                }
                 _ => {
                     self.bump();
                 }
@@ -1536,6 +2192,7 @@ mod tests {
                 callee: ident(&callee.name),
                 args: args.iter().map(shape).collect(),
             },
+            ExprKind::PortAccess(access) => ExprKind::PortAccess(Box::new(access_shape(access))),
         };
         expr(kind)
     }
@@ -1553,6 +2210,7 @@ mod tests {
                 otherwise,
             } => holds_missing(condition) || holds_missing(then) || holds_missing(otherwise),
             ExprKind::Call { args, .. } => args.iter().any(holds_missing),
+            ExprKind::PortAccess(_) => false,
             _ => false,
         }
     }
@@ -1654,6 +2312,302 @@ mod tests {
             lo: bound(shape(&range.lo.value), range.lo.inclusive),
             hi: bound(shape(&range.hi.value), range.hi.inclusive),
             span: zero(),
+        }
+    }
+
+    /// The signal access without the spans of its nodes.
+    fn access_shape(access: &SignalAccess) -> SignalAccess {
+        SignalAccess {
+            function: ident(&access.function.name),
+            branch: match &access.branch {
+                AccessBranch::One(name) => AccessBranch::One(ident(&name.name)),
+                AccessBranch::Nets { from, to } => AccessBranch::Nets {
+                    from: ident(&from.name),
+                    to: ident(&to.name),
+                },
+                AccessBranch::Port(port) => AccessBranch::Port(ident(&port.name)),
+            },
+            span: zero(),
+        }
+    }
+
+    /// The statement without the spans of its nodes, to compare it with one
+    /// written in a test.
+    fn stmt_shape(statement: &Stmt) -> Stmt {
+        let kind = match &statement.kind {
+            StmtKind::Null | StmtKind::Invalid => statement.kind.clone(),
+            StmtKind::Unsupported(what) => StmtKind::Unsupported(*what),
+            StmtKind::Block(block) => StmtKind::Block(Block {
+                name: block.name.as_ref().map(|name| ident(&name.name)),
+                declarations: block
+                    .declarations
+                    .iter()
+                    .map(|item| match item {
+                        BlockItem::Parameter(declaration) => BlockItem::Parameter(ParameterDecl {
+                            attributes: Vec::new(),
+                            ty: declaration.ty,
+                            params: declaration
+                                .params
+                                .iter()
+                                .map(|parameter| Parameter {
+                                    name: ident(&parameter.name.name),
+                                    default: shape(&parameter.default),
+                                    ranges: shapes(&parameter.ranges),
+                                    span: zero(),
+                                })
+                                .collect(),
+                            span: zero(),
+                        }),
+                        BlockItem::Variable(declaration) => BlockItem::Variable(VarDecl {
+                            attributes: Vec::new(),
+                            ty: declaration.ty,
+                            vars: declaration
+                                .vars
+                                .iter()
+                                .map(|variable| Declarator {
+                                    name: ident(&variable.name.name),
+                                    initial: variable.initial.as_ref().map(shape),
+                                    span: zero(),
+                                })
+                                .collect(),
+                            span: zero(),
+                        }),
+                    })
+                    .collect(),
+                statements: block.statements.iter().map(stmt_shape).collect(),
+            }),
+            StmtKind::Assignment(assignment) => StmtKind::Assignment(Assignment {
+                target: ident(&assignment.target.name),
+                value: shape(&assignment.value),
+            }),
+            StmtKind::Contribution(contribution) => StmtKind::Contribution(Contribution {
+                target: access_shape(&contribution.target),
+                value: shape(&contribution.value),
+            }),
+            StmtKind::If(conditional) => StmtKind::If(IfStmt {
+                arms: conditional
+                    .arms
+                    .iter()
+                    .map(|arm| IfArm {
+                        condition: shape(&arm.condition),
+                        statement: stmt_shape(&arm.statement),
+                    })
+                    .collect(),
+                otherwise: conditional
+                    .otherwise
+                    .as_ref()
+                    .map(|statement| Box::new(stmt_shape(statement))),
+            }),
+            StmtKind::Case(case) => StmtKind::Case(CaseStmt {
+                kind: case.kind,
+                selector: shape(&case.selector),
+                items: case
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        CaseItem::Labels { labels, statement } => CaseItem::Labels {
+                            labels: labels.iter().map(shape).collect(),
+                            statement: stmt_shape(statement),
+                        },
+                        CaseItem::Default(statement) => CaseItem::Default(stmt_shape(statement)),
+                    })
+                    .collect(),
+            }),
+        };
+        Stmt {
+            kind,
+            span: zero(),
+            attributes: statement
+                .attributes
+                .iter()
+                .map(|attribute| Attribute {
+                    name: ident(&attribute.name.name),
+                    value: attribute.value.as_ref().map(shape),
+                    span: zero(),
+                })
+                .collect(),
+        }
+    }
+
+    fn stmt(kind: StmtKind) -> Stmt {
+        Stmt {
+            kind,
+            span: zero(),
+            attributes: Vec::new(),
+        }
+    }
+
+    fn id(name: &str) -> Expr {
+        expr(ExprKind::Ident(ident(name)))
+    }
+
+    fn bin(op: BinaryOp, lhs: Expr, rhs: Expr) -> Expr {
+        expr(ExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        })
+    }
+
+    fn un(op: UnaryOp, operand: Expr) -> Expr {
+        expr(ExprKind::Unary {
+            op,
+            operand: Box::new(operand),
+        })
+    }
+
+    fn fcn(name: &str, args: Vec<Expr>) -> Expr {
+        expr(ExprKind::Call {
+            callee: ident(name),
+            args,
+        })
+    }
+
+    fn choice(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
+        expr(ExprKind::Conditional {
+            condition: Box::new(condition),
+            then: Box::new(then),
+            otherwise: Box::new(otherwise),
+        })
+    }
+
+    /// The flow through a port, `I(<p>)`, as an expression without spans.
+    fn port(function: &str, name: &str) -> Expr {
+        expr(ExprKind::PortAccess(Box::new(SignalAccess {
+            function: ident(function),
+            branch: AccessBranch::Port(ident(name)),
+            span: zero(),
+        })))
+    }
+
+    fn assign(target: &str, value: Expr) -> StmtKind {
+        StmtKind::Assignment(Assignment {
+            target: ident(target),
+            value,
+        })
+    }
+
+    fn contribute(function: &str, branch: AccessBranch, value: Expr) -> StmtKind {
+        StmtKind::Contribution(Contribution {
+            target: SignalAccess {
+                function: ident(function),
+                branch,
+                span: zero(),
+            },
+            value,
+        })
+    }
+
+    fn nets(from: &str, to: &str) -> AccessBranch {
+        AccessBranch::Nets {
+            from: ident(from),
+            to: ident(to),
+        }
+    }
+
+    fn one(name: &str) -> AccessBranch {
+        AccessBranch::One(ident(name))
+    }
+
+    fn seq_block(
+        name: Option<&str>,
+        declarations: Vec<BlockItem>,
+        statements: Vec<StmtKind>,
+    ) -> StmtKind {
+        StmtKind::Block(Block {
+            name: name.map(ident),
+            declarations,
+            statements: statements.into_iter().map(stmt).collect(),
+        })
+    }
+
+    fn declared(ty: Type, names: &[(&str, Option<Expr>)]) -> BlockItem {
+        BlockItem::Variable(VarDecl {
+            attributes: Vec::new(),
+            ty,
+            vars: names
+                .iter()
+                .map(|(name, initial)| Declarator {
+                    name: ident(name),
+                    initial: initial.clone(),
+                    span: zero(),
+                })
+                .collect(),
+            span: zero(),
+        })
+    }
+
+    fn arm(condition: Expr, statement: StmtKind) -> IfArm {
+        IfArm {
+            condition,
+            statement: stmt(statement),
+        }
+    }
+
+    fn if_stmt(arms: Vec<IfArm>, otherwise: Option<StmtKind>) -> StmtKind {
+        StmtKind::If(IfStmt {
+            arms,
+            otherwise: otherwise.map(|statement| Box::new(stmt(statement))),
+        })
+    }
+
+    fn labels(values: Vec<Expr>, statement: StmtKind) -> CaseItem {
+        CaseItem::Labels {
+            labels: values,
+            statement: stmt(statement),
+        }
+    }
+
+    /// A parse of a module that holds nothing but the analog behavior
+    /// written in `body`, which follows `analog`.
+    fn behavior(body: &str) -> Parsed {
+        parse(&format!("module m;\n  analog {body}\nendmodule\n"))
+    }
+
+    /// The analog blocks of the one module of `parsed`, whatever its
+    /// diagnostics.
+    fn analogs(parsed: &Parsed) -> Vec<AnalogBlock> {
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("one module: {:?}", parsed.items())
+        };
+        module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ModuleItem::Analog(block) => Some(block.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The one analog block of a parse, which holds no diagnostic.
+    /// The one analog block of the one module of `parsed`.
+    fn one_analog(parsed: &Parsed) -> AnalogBlock {
+        let [analog] = &analogs(parsed)[..] else {
+            panic!("one analog block")
+        };
+        analog.clone()
+    }
+
+    /// The one analog block of a parse, which holds no diagnostic.
+    fn analog(parsed: &Parsed) -> AnalogBlock {
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        one_analog(parsed)
+    }
+
+    /// The statements of the one block of a parse, without spans.
+    fn statement_shapes(parsed: &Parsed) -> Vec<Stmt> {
+        let StmtKind::Block(block) = one_analog(parsed).statement.kind else {
+            panic!("a block")
+        };
+        block.statements.iter().map(stmt_shape).collect()
+    }
+
+    fn value_of(statement: &Stmt) -> &Expr {
+        match &statement.kind {
+            StmtKind::Assignment(assignment) => &assignment.value,
+            StmtKind::Contribution(contribution) => &contribution.value,
+            kind => panic!("neither an assignment nor a contribution: {kind:?}"),
         }
     }
 
@@ -1912,6 +2866,7 @@ mod tests {
                     )
                 }
                 ModuleItem::Branch(declaration) => format!("branch {}", declaration.names.len()),
+                other => panic!("a declaration: {other:?}"),
             })
             .collect();
         assert_eq!(
@@ -2536,14 +3491,6 @@ mod tests {
                 vec!["expected `(` and the terminals of the branch after `branch`, found identifier `a`"],
             ),
             (
-                "module m;\n  analog begin\n    I(p) <+ 1;\n  end\nendmodule",
-                vec![
-                    "expected a declaration, found `analog`",
-                    "expected a declaration, found `begin`",
-                    "expected a declaration, found `end`",
-                ],
-            ),
-            (
                 "nature n;\n  units \"V\";\nendnature",
                 vec!["expected `=` and a value after the name of the nature attribute, found a string"],
             ),
@@ -2869,5 +3816,1341 @@ mod tests {
                 root.display()
             )
         );
+    }
+
+    #[test]
+    fn an_analog_block_keeps_its_statements() {
+        let source = concat!(
+            "module m(p, n, ctl);\n",
+            "  inout p, n, ctl;\n",
+            "  electrical p, n, ctl;\n",
+            "  branch (p, n) ab;\n",
+            "  parameter real r = 1k;\n",
+            "  real x, y;\n",
+            "  (* note = \"the behavior\" *)\n",
+            "  analog begin : behavior\n",
+            "    real v, i;\n",
+            "    integer count;\n",
+            "    parameter real limit = 1.0;\n",
+            "    v = V(p, n);\n",
+            "    (* counted = 1 *) count = 0;\n",
+            "    i = I(ab);\n",
+            "    I(p, n) <+ v / r + ddt(i);\n",
+            "    if (v > limit) begin : high\n",
+            "      real peak;\n",
+            "      peak = v;\n",
+            "      count = count + 1;\n",
+            "    end else if (v < -limit) x = -1;\n",
+            "    else y = 1;\n",
+            "    case (count)\n",
+            "      0, 1: V(ab) <+ 0;\n",
+            "      default: ;\n",
+            "    endcase\n",
+            "  end\n",
+            "  analog initial x = 0;\n",
+            "  analog V(n) <+ x;\n",
+            "endmodule\n",
+        );
+        let parsed = parse(source);
+        let module = parsed.module();
+        let [ModuleItem::Port(_), ModuleItem::Node(_), ModuleItem::Branch(_), ModuleItem::Parameter(_), ModuleItem::Variable(_), ModuleItem::Analog(behavior), ModuleItem::Analog(initial), ModuleItem::Analog(single)] =
+            &module.items[..]
+        else {
+            panic!("the items of the module: {:?}", module.items)
+        };
+
+        assert_eq!(attribute_names(&behavior.attributes), ["note"]);
+        assert!(!behavior.initial);
+        let from = source.find("analog begin").expect("the block");
+        let to = source.find("\n  analog initial").expect("what follows");
+        assert_eq!(parsed.snippet(behavior.span), &source[from..to]);
+        let StmtKind::Block(block) = &behavior.statement.kind else {
+            panic!("a sequential block")
+        };
+        assert_eq!(
+            parsed.snippet(behavior.statement.span),
+            &source[from + "analog ".len()..to]
+        );
+
+        assert_eq!(name(block.name.as_ref().expect("named")), "behavior");
+        let [BlockItem::Variable(reals), BlockItem::Variable(integers), BlockItem::Parameter(limit)] =
+            &block.declarations[..]
+        else {
+            panic!("the declarations: {:?}", block.declarations)
+        };
+        assert_eq!(
+            (
+                reals.ty,
+                reals.vars.iter().map(|v| name(&v.name)).collect::<Vec<_>>(),
+                integers.ty,
+                integers
+                    .vars
+                    .iter()
+                    .map(|v| name(&v.name))
+                    .collect::<Vec<_>>(),
+                limit.ty,
+                limit
+                    .params
+                    .iter()
+                    .map(|p| name(&p.name))
+                    .collect::<Vec<_>>(),
+                shape(&limit.params[0].default),
+            ),
+            (
+                Type::Real,
+                vec!["v", "i"],
+                Type::Integer,
+                vec!["count"],
+                Type::Real,
+                vec!["limit"],
+                real(1.0)
+            )
+        );
+        assert_eq!(
+            (
+                parsed.snippet(reals.span),
+                parsed.snippet(integers.span),
+                parsed.snippet(limit.span)
+            ),
+            (
+                "real v, i;",
+                "integer count;",
+                "parameter real limit = 1.0;"
+            )
+        );
+
+        let shapes: Vec<Stmt> = block.statements.iter().map(stmt_shape).collect();
+        assert_eq!(
+            shapes,
+            vec![
+                stmt(assign("v", fcn("V", vec![id("p"), id("n")]))),
+                Stmt {
+                    kind: assign("count", int(0)),
+                    span: zero(),
+                    attributes: vec![Attribute {
+                        name: ident("counted"),
+                        value: Some(int(1)),
+                        span: zero(),
+                    }],
+                },
+                stmt(assign("i", fcn("I", vec![id("ab")]))),
+                stmt(contribute(
+                    "I",
+                    nets("p", "n"),
+                    bin(
+                        BinaryOp::Add,
+                        bin(BinaryOp::Div, id("v"), id("r")),
+                        fcn("ddt", vec![id("i")])
+                    )
+                )),
+                stmt(if_stmt(
+                    vec![
+                        // A named block nested in a named block declares a
+                        // variable of its own.
+                        arm(
+                            bin(BinaryOp::Gt, id("v"), id("limit")),
+                            seq_block(
+                                Some("high"),
+                                vec![declared(Type::Real, &[("peak", None)])],
+                                vec![
+                                    assign("peak", id("v")),
+                                    assign("count", bin(BinaryOp::Add, id("count"), int(1))),
+                                ]
+                            )
+                        ),
+                        arm(
+                            bin(BinaryOp::Lt, id("v"), minus(id("limit"))),
+                            assign("x", minus(int(1)))
+                        ),
+                    ],
+                    Some(assign("y", int(1)))
+                )),
+                stmt(StmtKind::Case(CaseStmt {
+                    kind: CaseKind::Case,
+                    selector: id("count"),
+                    items: vec![
+                        labels(vec![int(0), int(1)], contribute("V", one("ab"), int(0))),
+                        CaseItem::Default(stmt(StmtKind::Null)),
+                    ],
+                })),
+            ]
+        );
+        assert_eq!(
+            block
+                .statements
+                .iter()
+                .map(|statement| parsed.snippet(statement.span))
+                .collect::<Vec<_>>(),
+            [
+                "v = V(p, n);",
+                "count = 0;",
+                "i = I(ab);",
+                "I(p, n) <+ v / r + ddt(i);",
+                "if (v > limit) begin : high\n      real peak;\n      peak = v;\n      count = count + 1;\n    end else if (v < -limit) x = -1;\n    else y = 1;",
+                "case (count)\n      0, 1: V(ab) <+ 0;\n      default: ;\n    endcase",
+            ]
+        );
+        let StmtKind::Contribution(contribution) = &block.statements[3].kind else {
+            panic!("a contribution")
+        };
+        assert_eq!(
+            (
+                parsed.snippet(contribution.target.span),
+                parsed.snippet(contribution.target.function.span),
+                name(&contribution.target.function),
+            ),
+            ("I(p, n)", "I", "I")
+        );
+        match &contribution.target.branch {
+            AccessBranch::Nets { from, to } => {
+                assert_eq!(
+                    (name(from), name(to), parsed.snippet(from.span)),
+                    ("p", "n", "p")
+                );
+            }
+            other => panic!("a branch from one net to another: {other:?}"),
+        }
+        let StmtKind::If(conditional) = &block.statements[4].kind else {
+            panic!("a conditional statement")
+        };
+        assert_eq!(
+            (
+                parsed.snippet(conditional.arms[1].condition.span),
+                parsed.snippet(conditional.arms[1].statement.span),
+                parsed.snippet(conditional.otherwise.as_ref().expect("else").span),
+            ),
+            ("v < -limit", "x = -1;", "y = 1;")
+        );
+        let StmtKind::Block(high) = &conditional.arms[0].statement.kind else {
+            panic!("a named block inside the block")
+        };
+        assert_eq!(
+            (
+                name(high.name.as_ref().expect("named")),
+                parsed.snippet(high.declarations[0].span()),
+                parsed.snippet(high.statements[0].span),
+            ),
+            ("high", "real peak;", "peak = v;")
+        );
+        let StmtKind::Case(case) = &block.statements[5].kind else {
+            panic!("a case statement")
+        };
+        assert_eq!(parsed.snippet(case.selector.span), "count");
+        let [CaseItem::Labels { labels, statement }, CaseItem::Default(_)] = &case.items[..] else {
+            panic!("two items: {:?}", case.items)
+        };
+        assert_eq!(
+            (
+                labels
+                    .iter()
+                    .map(|l| parsed.snippet(l.span))
+                    .collect::<Vec<_>>(),
+                parsed.snippet(statement.span)
+            ),
+            (vec!["0", "1"], "V(ab) <+ 0;")
+        );
+
+        assert!(initial.initial);
+        assert!(initial.attributes.is_empty());
+        assert_eq!(
+            (stmt_shape(&initial.statement), parsed.snippet(initial.span)),
+            (stmt(assign("x", int(0))), "analog initial x = 0;")
+        );
+        assert!(!single.initial);
+        assert_eq!(
+            (
+                stmt_shape(&single.statement),
+                parsed.snippet(single.span),
+                parsed.snippet(single.statement.span)
+            ),
+            (
+                stmt(contribute("V", one("n"), id("x"))),
+                "analog V(n) <+ x;",
+                "V(n) <+ x;"
+            )
+        );
+        match &single.statement.kind {
+            StmtKind::Contribution(contribution) => {
+                match &contribution.target.branch {
+                    AccessBranch::One(net) => assert_eq!(name(net), "n"),
+                    other => panic!("a net and the ground: {other:?}"),
+                }
+                assert_eq!(parsed.snippet(contribution.target.span), "V(n)");
+            }
+            other => panic!("a contribution: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dangling_else_binds_to_the_nearest_if() {
+        let parsed = behavior(
+            "begin\n  \
+             if (a) if (b) x = 1; else y = 2;\n  \
+             if (a) begin if (b) x = 1; end else y = 2;\n\
+             end",
+        );
+        let shapes = statement_shapes(&parsed);
+        assert_eq!(
+            shapes,
+            vec![
+                stmt(if_stmt(
+                    vec![arm(
+                        id("a"),
+                        if_stmt(
+                            vec![arm(id("b"), assign("x", int(1)))],
+                            Some(assign("y", int(2)))
+                        )
+                    )],
+                    None
+                )),
+                stmt(if_stmt(
+                    vec![arm(
+                        id("a"),
+                        seq_block(
+                            None,
+                            vec![],
+                            vec![if_stmt(vec![arm(id("b"), assign("x", int(1)))], None)]
+                        )
+                    )],
+                    Some(assign("y", int(2)))
+                )),
+            ]
+        );
+        let analog = one_analog(&parsed);
+        let StmtKind::Block(block) = &analog.statement.kind else {
+            panic!("a block")
+        };
+        let [bare, braced] = &block.statements[..] else {
+            panic!("two conditional statements")
+        };
+        let StmtKind::If(bare_if) = &bare.kind else {
+            panic!("an `if`")
+        };
+        let StmtKind::If(braced_if) = &braced.kind else {
+            panic!("an `if`")
+        };
+        assert!(bare_if.otherwise.is_none());
+        assert_eq!(
+            (
+                parsed.snippet(bare.span),
+                parsed.snippet(bare_if.arms[0].statement.span),
+                parsed.snippet(braced.span),
+                parsed.snippet(braced_if.arms[0].statement.span),
+                parsed.snippet(braced_if.otherwise.as_ref().expect("else").span),
+            ),
+            (
+                "if (a) if (b) x = 1; else y = 2;",
+                "if (b) x = 1; else y = 2;",
+                "if (a) begin if (b) x = 1; end else y = 2;",
+                "begin if (b) x = 1; end",
+                "y = 2;",
+            )
+        );
+    }
+
+    #[test]
+    fn expressions_in_analog_statements_follow_the_precedence_of_the_lrm() {
+        use BinaryOp::*;
+        let cases: Vec<(&str, Expr)> = vec![
+            (
+                "x = a + b * c;",
+                bin(Add, id("a"), bin(Mul, id("b"), id("c"))),
+            ),
+            (
+                "x = (a + b) * c;",
+                bin(Mul, bin(Add, id("a"), id("b")), id("c")),
+            ),
+            (
+                "x = a - b - c;",
+                bin(Sub, bin(Sub, id("a"), id("b")), id("c")),
+            ),
+            (
+                // As in a parameter, the power operator binds left to right.
+                "x = 2 ** 3 ** 2;",
+                bin(Pow, bin(Pow, int(2), int(3)), int(2)),
+            ),
+            (
+                "x = a || b && c | d ^ e & f == g < h << i + j * k ** l;",
+                bin(
+                    LogOr,
+                    id("a"),
+                    bin(
+                        LogAnd,
+                        id("b"),
+                        bin(
+                            BitOr,
+                            id("c"),
+                            bin(
+                                BitXor,
+                                id("d"),
+                                bin(
+                                    BitAnd,
+                                    id("e"),
+                                    bin(
+                                        Eq,
+                                        id("f"),
+                                        bin(
+                                            Lt,
+                                            id("g"),
+                                            bin(
+                                                Shl,
+                                                id("h"),
+                                                bin(
+                                                    Add,
+                                                    id("i"),
+                                                    bin(Mul, id("j"), bin(Pow, id("k"), id("l"))),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            (
+                "x = a ? 1 : b ? 2 : 3;",
+                choice(id("a"), int(1), choice(id("b"), int(2), int(3))),
+            ),
+            (
+                "x = -a * +b;",
+                bin(Mul, minus(id("a")), un(UnaryOp::Plus, id("b"))),
+            ),
+            // The lexer reads `~&` as the nand operator, the longest match.
+            (
+                "x = !~&a;",
+                un(UnaryOp::LogicalNot, un(UnaryOp::Nand, id("a"))),
+            ),
+            ("x = - -a;", minus(minus(id("a")))),
+            (
+                "x = sqrt(2) + exp(1) * $vt;",
+                bin(
+                    Add,
+                    fcn("sqrt", vec![int(2)]),
+                    bin(Mul, fcn("exp", vec![int(1)]), id("$vt")),
+                ),
+            ),
+            (
+                "x = -ln(P_K / P_Q);",
+                minus(fcn("ln", vec![bin(Div, id("P_K"), id("P_Q"))])),
+            ),
+            (
+                "x = pow(a, 2) - hypot(a, b);",
+                bin(
+                    Sub,
+                    fcn("pow", vec![id("a"), int(2)]),
+                    fcn("hypot", vec![id("a"), id("b")]),
+                ),
+            ),
+            (
+                "x = tanh(a) + limexp(a) + $temperature;",
+                bin(
+                    Add,
+                    bin(
+                        Add,
+                        fcn("tanh", vec![id("a")]),
+                        fcn("limexp", vec![id("a")]),
+                    ),
+                    id("$temperature"),
+                ),
+            ),
+            (
+                "x = $vt(t) + $param_given(r);",
+                bin(
+                    Add,
+                    fcn("$vt", vec![id("t")]),
+                    fcn("$param_given", vec![id("r")]),
+                ),
+            ),
+            (
+                "I(p, n) <+ ddt(V(p, n)) + $param_given(c);",
+                bin(
+                    Add,
+                    fcn("ddt", vec![fcn("V", vec![id("p"), id("n")])]),
+                    fcn("$param_given", vec![id("c")]),
+                ),
+            ),
+            ("V(p, n) <+ a ? b : c;", choice(id("a"), id("b"), id("c"))),
+        ];
+        for (text, expected) in &cases {
+            let parsed = behavior(text);
+            let analog = analog(&parsed);
+            assert_eq!(shape(value_of(&analog.statement)), *expected, "{text}");
+            let statement = text.strip_suffix(';').expect("the semicolon");
+            let value = statement
+                .split_once(" <+ ")
+                .or_else(|| statement.split_once(" = "))
+                .map(|(_, value)| value)
+                .expect("the value");
+            assert_eq!(
+                parsed.snippet(value_of(&analog.statement).span),
+                value,
+                "{text}"
+            );
+            assert_eq!(parsed.snippet(analog.statement.span), *text, "{text}");
+        }
+
+        // The same operators in the condition of a statement, and in the
+        // parameter the statements read.
+        let parsed = parse(concat!(
+            "module m;\n",
+            "  parameter real p = 1 + 2 * 3, q = -(1 + 2);\n",
+            "  analog if (a + b * c > -p ? q : !r) x = 1;\n",
+            "endmodule\n",
+        ));
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        let module = parsed.module();
+        let [.., q] = parameters(&module)[..] else {
+            panic!("two parameters")
+        };
+        assert_eq!(shape(&q.default), minus(bin(BinaryOp::Add, int(1), int(2))));
+        let analog = one_analog(&parsed);
+        let StmtKind::If(conditional) = &analog.statement.kind else {
+            panic!("a conditional statement")
+        };
+        assert_eq!(
+            shape(&conditional.arms[0].condition),
+            choice(
+                bin(
+                    Gt,
+                    bin(Add, id("a"), bin(Mul, id("b"), id("c"))),
+                    minus(id("p"))
+                ),
+                id("q"),
+                un(UnaryOp::LogicalNot, id("r"))
+            )
+        );
+        assert_eq!(
+            parsed.snippet(conditional.arms[0].condition.span),
+            "a + b * c > -p ? q : !r"
+        );
+    }
+
+    #[test]
+    fn a_port_access_is_read_in_an_expression_alone() {
+        let parsed = behavior(
+            "begin\n  \
+             if (I(<p>) > 0) x = 1;\n  \
+             y = potential(<p>) + flow(<p>);\n  \
+             potential(p) <+ flow(p) * r;\n  \
+             I(<p>) <+ 1;\n\
+             end",
+        );
+        assert_eq!(
+            parsed.messages(),
+            ["expected the name of a branch, or of a net, found `<`: the flow through a port is a probe alone and cannot be contributed to"]
+        );
+        assert_eq!(parsed.anchors(), ["<"]);
+        assert_eq!(
+            statement_shapes(&parsed),
+            vec![
+                stmt(if_stmt(
+                    vec![arm(
+                        bin(BinaryOp::Gt, port("I", "p"), int(0)),
+                        assign("x", int(1))
+                    )],
+                    None
+                )),
+                stmt(assign(
+                    "y",
+                    bin(BinaryOp::Add, port("potential", "p"), port("flow", "p"))
+                )),
+                stmt(contribute(
+                    "potential",
+                    one("p"),
+                    bin(BinaryOp::Mul, fcn("flow", vec![id("p")]), id("r"))
+                )),
+                stmt(StmtKind::Invalid),
+            ]
+        );
+        let analog = one_analog(&parsed);
+        let StmtKind::Block(block) = &analog.statement.kind else {
+            panic!("a block")
+        };
+        let [StmtKind::If(conditional), StmtKind::Assignment(read), StmtKind::Contribution(source), _] =
+            &block.statements.iter().map(|s| &s.kind).collect::<Vec<_>>()[..]
+        else {
+            panic!("four statements")
+        };
+        let source_span = block.statements[2].span;
+        let ExprKind::Binary { lhs, .. } = &conditional.arms[0].condition.kind else {
+            panic!("a comparison")
+        };
+        let ExprKind::PortAccess(access) = &lhs.kind else {
+            panic!("a port access: {lhs:?}")
+        };
+        assert_eq!(
+            (
+                parsed.snippet(lhs.span),
+                parsed.snippet(access.function.span),
+                name(&access.function),
+            ),
+            ("I(<p>)", "I", "I")
+        );
+        match &access.branch {
+            AccessBranch::Port(name_) => assert_eq!(parsed.snippet(name_.span), "p"),
+            other => panic!("a port: {other:?}"),
+        }
+        let ExprKind::Binary { lhs, rhs, .. } = &read.value.kind else {
+            panic!("a sum")
+        };
+        for (expr, function) in [(lhs, "potential"), (rhs, "flow")] {
+            let ExprKind::PortAccess(access) = &expr.kind else {
+                panic!("a port access: {expr:?}")
+            };
+            let expected = format!("{function}(<p>)");
+            assert_eq!(
+                (name(&access.function), parsed.snippet(expr.span)),
+                (function, expected.as_str())
+            );
+        }
+        assert_eq!(
+            (
+                parsed.snippet(source.target.span),
+                name(&source.target.function),
+                parsed.snippet(source_span)
+            ),
+            ("potential(p)", "potential", "potential(p) <+ flow(p) * r;")
+        );
+    }
+
+    #[test]
+    fn a_statement_error_is_anchored_to_its_line_and_column() {
+        let source = "module m;\n  analog begin\n    I(p, n) <+ ;\n    x = ;\n  end\nendmodule\n";
+        let parsed = parse(source);
+        assert_eq!(
+            parsed.messages(),
+            [
+                "expected the value contributed to the branch, found `;`",
+                "expected a value for the variable, found `;`"
+            ]
+        );
+        assert_eq!(parsed.kinds(), [Kind::UnexpectedToken; 2]);
+        assert_eq!(parsed.anchors(), [";", ";"]);
+        assert_eq!(parsed.places(), [(3, 16), (4, 9)]);
+        // What could be read of each statement is kept.
+        assert_eq!(
+            statement_shapes(&parsed),
+            vec![
+                stmt(contribute("I", nets("p", "n"), expr(ExprKind::Missing))),
+                stmt(assign("x", expr(ExprKind::Missing))),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_malformed_statement_is_reported_once_and_where_it_is() {
+        let cases: &[(&str, Vec<&str>)] = &[
+            (
+                "analog",
+                vec!["expected an analog statement, found `endmodule`"],
+            ),
+            (
+                "analog begin",
+                vec!["expected `end` to close the block, found `endmodule`"],
+            ),
+            (
+                "analog begin x = 1",
+                vec![
+                    "expected `;` after the assignment, found `endmodule`",
+                    "expected `end` to close the block, found `endmodule`",
+                ],
+            ),
+            (
+                "analog begin x = ; y = 2; end",
+                vec!["expected a value for the variable, found `;`"],
+            ),
+            (
+                "analog begin I(p, n) <+ ; V(q) <+ 1; end",
+                vec!["expected the value contributed to the branch, found `;`"],
+            ),
+            (
+                "analog begin x 1; end",
+                vec!["expected `=` and a value after the variable, found number `1`"],
+            ),
+            (
+                "analog begin V(a) = 1; end",
+                vec!["expected `<+` and a value after the branch of the contribution, found `=`"],
+            ),
+            (
+                "analog begin V(a.b) <+ 1; end",
+                vec!["expected `)` after the branch, found `.`"],
+            ),
+            (
+                "analog begin V(a, ) <+ 1; end",
+                vec!["expected the name of a second net, or port, found `)`"],
+            ),
+            (
+                "analog begin I(<p>) <+ 1; end",
+                vec!["expected the name of a branch, or of a net, found `<`: the flow through a port is a probe alone and cannot be contributed to"],
+            ),
+            (
+                "analog x = I(<);",
+                vec!["expected a port name after `<`, found `)`"],
+            ),
+            (
+                "analog x = I(<p);",
+                vec!["expected `>` after the port name, found `)`"],
+            ),
+            (
+                "analog begin if x = 1; y = 2; end",
+                vec!["expected `(` after `if`, found identifier `x`"],
+            ),
+            (
+                "analog begin if (x y = 1; end",
+                vec!["expected `)` after the condition, found identifier `y`"],
+            ),
+            (
+                "analog begin if (x) else y = 2; end",
+                vec!["expected an analog statement, found `else`"],
+            ),
+            (
+                "analog begin if (x) y = 1; else if z = 2; end",
+                vec!["expected `(` after `else if`, found identifier `z`"],
+            ),
+            (
+                "analog begin if () x = 1; end",
+                vec!["expected a condition, found `)`"],
+            ),
+            (
+                "analog begin case end",
+                vec!["expected `(` after `case`, found `end`"],
+            ),
+            (
+                "analog begin casex (x) 1: x = 1;",
+                vec![
+                    "expected `endcase` to close the case statement, found `endmodule`",
+                    "expected `end` to close the block, found `endmodule`",
+                ],
+            ),
+            (
+                "analog begin case (x) 1 y = 2; endcase end",
+                vec!["expected `:` after the values of the case item, found identifier `y`"],
+            ),
+            (
+                "analog begin case (x) : y = 1; endcase end",
+                vec!["expected a value the case compares with, or `default`, found `:`"],
+            ),
+            (
+                "analog begin case (x) 1: ;",
+                vec![
+                    "expected `endcase` to close the case statement, found `endmodule`",
+                    "expected `end` to close the block, found `endmodule`",
+                ],
+            ),
+            (
+                "analog begin x = 1",
+                vec![
+                    "expected `;` after the assignment, found `endmodule`",
+                    "expected `end` to close the block, found `endmodule`",
+                ],
+            ),
+            (
+                "analog begin real v; v = 1; end",
+                vec!["a block declares a parameter or a variable only when it is named, as in `begin : name`"],
+            ),
+            (
+                "analog begin + ; end",
+                vec!["expected an analog statement, found `+`"],
+            ),
+            (
+                "analog begin endcase end",
+                vec![
+                    "expected `end` to close the block, found `endcase`",
+                    "expected a declaration, found `endcase`",
+                    "expected a declaration, found `end`",
+                ],
+            ),
+            (
+                "analog begin case (x)",
+                vec![
+                    "expected `endcase` to close the case statement, found `endmodule`",
+                    "expected `end` to close the block, found `endmodule`",
+                ],
+            ),
+        ];
+        for (body, messages) in cases {
+            let parsed = parse(&format!("module m;\n  {body}\nendmodule\n"));
+            assert_eq!(parsed.messages(), *messages, "{body}");
+            assert!(
+                parsed
+                    .diagnostics()
+                    .iter()
+                    .all(|diagnostic| diagnostic.severity == Severity::Error),
+                "{body}"
+            );
+            assert_eq!(parsed.anchors().len(), parsed.diagnostics().len(), "{body}");
+            let map = parsed.source.source_map();
+            for diagnostic in parsed.diagnostics().iter() {
+                assert!(
+                    map.lookup(diagnostic.span.expect("a span").lo).is_some(),
+                    "{body}: {diagnostic}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_statement_cut_short_by_a_declaration_never_makes_the_parser_ask_twice() {
+        // A statement that cannot be read is skipped up to the `;` that
+        // ends it or to a keyword that begins a declaration, which it leaves.
+        // Where that keyword stands the statements of the block end too: the
+        // parser does not ask it for a statement again and again.
+        let cases: &[(&str, Vec<&str>)] = &[
+            (
+                "analog begin x real y; end",
+                vec![
+                    "expected `=` and a value after the variable, found `real`",
+                    "expected `end` to close the block, found `real`",
+                    "expected a declaration, found `end`",
+                ],
+            ),
+            (
+                "analog begin for real y; end",
+                vec![
+                    "the parser does not read a loop yet, and skips it",
+                    "expected `end` to close the block, found `real`",
+                    "expected a declaration, found `end`",
+                ],
+            ),
+            (
+                "analog begin case (x) integer i; endcase end",
+                vec![
+                    "expected `endcase` to close the case statement, found `integer`",
+                    "expected `end` to close the block, found `integer`",
+                    "expected a declaration, found `endcase`",
+                    "expected a declaration, found `end`",
+                ],
+            ),
+            (
+                "analog if (c) parameter real p = 1;",
+                vec!["expected an analog statement, found `parameter`"],
+            ),
+        ];
+        for (body, messages) in cases {
+            let parsed = parse(&format!("module m;\n  {body}\nendmodule\n"));
+            assert_eq!(parsed.messages(), *messages, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_parser_goes_on_after_a_statement_it_cannot_read() {
+        let source = concat!(
+            "module m;\n",
+            "  analog begin\n",
+            "    + x;\n",
+            "    I(p, n) <+ ;\n",
+            "    y = 2;\n",
+            "  end\n",
+            "  parameter real r = 1;\n",
+            "  analog V(q) <+ r;\n",
+            "endmodule\n",
+        );
+        let parsed = parse(source);
+        assert_eq!(
+            parsed.messages(),
+            [
+                "expected an analog statement, found `+`",
+                "expected the value contributed to the branch, found `;`",
+            ]
+        );
+        let blocks = analogs(&parsed);
+        let [first, second] = &blocks[..] else {
+            panic!("two analog blocks: {}", blocks.len())
+        };
+        let StmtKind::Block(block) = &first.statement.kind else {
+            panic!("a block")
+        };
+        let shapes: Vec<Stmt> = block.statements.iter().map(stmt_shape).collect();
+        assert_eq!(
+            shapes,
+            vec![
+                stmt(StmtKind::Invalid),
+                stmt(contribute("I", nets("p", "n"), expr(ExprKind::Missing))),
+                stmt(assign("y", int(2))),
+            ]
+        );
+        assert_eq!(
+            (
+                parsed.snippet(block.statements[0].span),
+                parsed.snippet(block.statements[1].span)
+            ),
+            ("+ x;", "I(p, n) <+ ;")
+        );
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("one module")
+        };
+        assert_eq!(
+            module
+                .items
+                .iter()
+                .map(|item| match item {
+                    ModuleItem::Analog(_) => "analog",
+                    ModuleItem::Parameter(declaration) => declaration.params[0].name.name.as_str(),
+                    other => panic!("unexpected item: {other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            ["analog", "r", "analog"]
+        );
+        assert_eq!(
+            stmt_shape(&second.statement),
+            stmt(contribute("V", one("q"), id("r")))
+        );
+    }
+
+    #[test]
+    fn statements_nesting_too_deep_are_reported_once_and_left() {
+        let deep = |body: String| {
+            format!("module m;\n  analog {body}\n  parameter real r = 1;\nendmodule\n")
+        };
+        let n = 5000;
+        let texts = [
+            format!(
+                "begin {} x = 1; {} end",
+                "begin ".repeat(n),
+                "end ".repeat(n)
+            ),
+            format!("{} x = 1;", "if (c) ".repeat(n)),
+            format!(
+                "{} x = 1; {}",
+                "if (c) ".repeat(n),
+                "else x = 2; ".repeat(n / 2)
+            ),
+            format!("{} ; {}", "case (c) 1: ".repeat(n), "endcase ".repeat(n)),
+            format!(
+                "case (c) 1: {} x = 1; {} endcase",
+                "begin ".repeat(n),
+                "end ".repeat(n)
+            ),
+        ];
+        for text in &texts {
+            let parsed = parse(&deep(text.clone()));
+            assert_eq!(
+                parsed.kinds(),
+                [Kind::NestingTooDeep],
+                "{}",
+                &text[..40.min(text.len())]
+            );
+            assert_eq!(
+                parsed.messages(),
+                ["the statements nest more than 128 levels deep, deeper than the parser follows"]
+            );
+            let [Item::Module(module)] = parsed.items() else {
+                panic!("one module")
+            };
+            let [.., ModuleItem::Parameter(parameters)] = &module.items[..] else {
+                panic!("the declaration after the analog block is read too")
+            };
+            assert_eq!(
+                (
+                    name(&parameters.params[0].name),
+                    shape(&parameters.params[0].default)
+                ),
+                ("r", int(1))
+            );
+            // Walking the deepest tree the parser builds does not overflow.
+            assert!(!format!("{:?}", module).is_empty());
+        }
+
+        // The deepest statements the parser still reads, each holding the
+        // deepest expression it still reads.
+        let nested = format!(
+            "begin {} x = 1; {} end",
+            "begin ".repeat(126),
+            "end ".repeat(126)
+        );
+        let deepest = format!(
+            "begin {} x = {}1{}; {} end",
+            "begin ".repeat(126),
+            "(".repeat(128),
+            ")".repeat(128),
+            "end ".repeat(126)
+        );
+        for text in [nested, deepest] {
+            let parsed = parse(&deep(text));
+            assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+            let analog = one_analog(&parsed);
+            let mut statement = &analog.statement;
+            let mut levels = 1;
+            while let StmtKind::Block(block) = &statement.kind {
+                let [inner] = &block.statements[..] else {
+                    panic!("one statement in each block")
+                };
+                statement = inner;
+                levels += 1;
+            }
+            assert_eq!(
+                (
+                    levels,
+                    shape(value_of(statement)),
+                    holds_missing(value_of(statement))
+                ),
+                (128, int(1), false)
+            );
+            assert!(!format!("{:?}", analog).is_empty());
+        }
+        // One level more, and the innermost statement is reported and left
+        // unread: an invalid statement stands where it was written.
+        let parsed = parse(&deep(format!(
+            "begin {} x = 1; {} end",
+            "begin ".repeat(127),
+            "end ".repeat(127)
+        )));
+        assert_eq!(parsed.kinds(), [Kind::NestingTooDeep]);
+        assert_eq!(parsed.anchors(), ["x"]);
+        let analog = one_analog(&parsed);
+        let mut statement = &analog.statement;
+        let mut levels = 1;
+        while let StmtKind::Block(block) = &statement.kind {
+            let [inner] = &block.statements[..] else {
+                panic!("one statement in each block")
+            };
+            statement = inner;
+            levels += 1;
+        }
+        assert_eq!(
+            (
+                levels,
+                matches!(statement.kind, StmtKind::Invalid),
+                parsed.snippet(statement.span)
+            ),
+            (129, true, "x")
+        );
+
+        // A ladder of `else if` is one statement, however long.
+        let ladder = format!("if (c) x = 1; {}", "else if (c) x = 1; ".repeat(10_000));
+        let parsed = parse(&deep(ladder));
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        let analog = one_analog(&parsed);
+        let StmtKind::If(conditional) = &analog.statement.kind else {
+            panic!("a conditional statement")
+        };
+        assert_eq!(
+            (conditional.arms.len(), conditional.otherwise.is_none()),
+            (10_001, true)
+        );
+    }
+
+    #[test]
+    fn block_attributes_belong_to_the_following_declaration_or_statement() {
+        for prefix in ["", ": b (* local *) real x;"] {
+            let parsed = behavior(&format!(
+                "begin {prefix} (* first *) x=1; (* second *) x=2; end"
+            ));
+            let StmtKind::Block(block) = analog(&parsed).statement.kind else {
+                panic!("expected a block")
+            };
+            if !prefix.is_empty() {
+                let [BlockItem::Variable(decl)] = &block.declarations[..] else {
+                    panic!("expected one block variable")
+                };
+                assert_eq!(attribute_names(&decl.attributes), ["local"]);
+            }
+            let [first, second] = &block.statements[..] else {
+                panic!("expected two statements")
+            };
+            assert_eq!(attribute_names(&first.attributes), ["first"]);
+            assert_eq!(attribute_names(&second.attributes), ["second"]);
+            assert_eq!(parsed.snippet(first.span), "x=1;");
+        }
+    }
+
+    #[test]
+    fn skipped_controls_consume_one_complete_statement() {
+        for (control, kind) in [
+            ("while (b)", Unsupported::Loop),
+            ("for (i=0; i<n; i=i+1)", Unsupported::Loop),
+            ("@(cross(V(clk)))", Unsupported::EventControl),
+            ("@clock.rising", Unsupported::EventControl),
+            ("@$root.bank[2].tick", Unsupported::EventControl),
+        ] {
+            for body in [
+                "if (c) x=1; else x=2;",
+                "(* tag *) if (c) if (d) x=1; else x=2; else x=3;",
+                "case (c) 0: if (d) x=1; else x=2; default: begin x=3; end endcase",
+                "begin : nested real x; case (c) 0: ; endcase if (d) ; else ; end",
+                "repeat (2) @(tick) if (c) x=1; else x=2;",
+            ] {
+                let skipped = format!("{control} {body}");
+                let parsed = behavior(&format!("begin if (a) {skipped} else y=4; I(p) <+ 3; end"));
+                assert_eq!(parsed.kinds(), [Kind::Unsupported], "{skipped}");
+                let StmtKind::Block(block) = one_analog(&parsed).statement.kind else {
+                    panic!("expected a block")
+                };
+                let [outer, sibling] = &block.statements[..] else {
+                    panic!("expected the outer if and its sibling after {skipped}")
+                };
+                let StmtKind::If(outer) = &outer.kind else {
+                    panic!("expected if")
+                };
+                let then = &outer.arms[0].statement;
+                assert_eq!(then.kind, StmtKind::Unsupported(kind));
+                assert_eq!(parsed.snippet(then.span), skipped);
+                assert_eq!(
+                    stmt_shape(outer.otherwise.as_ref().expect("outer else")),
+                    stmt(assign("y", int(4)))
+                );
+                assert_eq!(stmt_shape(sibling), stmt(contribute("I", one("p"), int(3))));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unclosed_delimiter_preserves_the_next_statement_and_module() {
+        for broken in [
+            "x = arr[0;",
+            "$display(x;",
+            "x = arr[g(2);",
+            "$display({1, 2;",
+            "begin x = arr[0 end",
+            "while (b) (* +;",
+            "for (i=0; i<n; i=i+1;",
+        ] {
+            let parsed = parse(&format!(
+                "module m; analog begin {broken} I(p) <+ 3; end endmodule module next; endmodule"
+            ));
+            assert!(parsed.kinds().contains(&Kind::Unsupported), "{broken}");
+            let [Item::Module(first), Item::Module(second)] = parsed.items() else {
+                panic!("lost a module after {broken}")
+            };
+            assert_eq!(second.name.name, "next");
+            let [ModuleItem::Analog(analog)] = &first.items[..] else {
+                panic!("expected analog")
+            };
+            let StmtKind::Block(block) = &analog.statement.kind else {
+                panic!("expected a block")
+            };
+            let [malformed, sibling] = &block.statements[..] else {
+                panic!("lost sibling after {broken}")
+            };
+            assert_eq!(parsed.snippet(malformed.span), broken);
+            assert_eq!(stmt_shape(sibling), stmt(contribute("I", one("p"), int(3))));
+        }
+    }
+
+    #[test]
+    fn a_deep_expression_leaves_the_statement_delimiters_for_its_caller() {
+        let parsed = behavior(&format!(
+            "begin x = {}0; if ({}1) y=2; I(p) <+ 3; end",
+            "(".repeat(200),
+            "-".repeat(200)
+        ));
+        assert_eq!(parsed.kinds(), [Kind::NestingTooDeep; 2]);
+        assert_eq!(
+            statement_shapes(&parsed),
+            [
+                stmt(assign("x", expr(ExprKind::Missing))),
+                stmt(if_stmt(
+                    vec![arm(expr(ExprKind::Missing), assign("y", int(2)))],
+                    None
+                )),
+                stmt(contribute("I", one("p"), int(3))),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unsupported_function_owns_its_whole_body() {
+        for body in [
+            "begin f=a; end",
+            "if (a) f=a; else begin : b real tmp; tmp=1; f=tmp; end",
+            "case (a) 1: f=1; default: f=0; endcase",
+        ] {
+            let function = format!("analog function real f; input a; real a; {body} endfunction");
+            let parsed = parse(&format!("module m; {function} analog I(p) <+ 1; endmodule"));
+            assert_eq!(parsed.kinds(), [Kind::Unsupported], "{body}");
+            let [Item::Module(module)] = parsed.items() else {
+                panic!("expected one module")
+            };
+            let [ModuleItem::Unsupported {
+                what: Unsupported::AnalogFunction,
+                span,
+                ..
+            }, ModuleItem::Analog(next)] = &module.items[..]
+            else {
+                panic!("expected the function and the following contribution")
+            };
+            assert_eq!(parsed.snippet(*span), function);
+            assert_eq!(
+                stmt_shape(&next.statement),
+                stmt(contribute("I", one("p"), int(1)))
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_case_reports_its_missing_item_at_endcase() {
+        for keyword in ["case", "casex", "casez"] {
+            let parsed = behavior(&format!("begin {keyword} (x) endcase y=1; end"));
+            assert_eq!(parsed.kinds(), [Kind::UnexpectedToken]);
+            assert_eq!(parsed.anchors(), ["endcase"]);
+            let shapes = statement_shapes(&parsed);
+            let [case, next] = &shapes[..] else {
+                panic!("expected case and assignment")
+            };
+            assert!(matches!(&case.kind, StmtKind::Case(case) if case.items.is_empty()));
+            assert_eq!(next, &stmt(assign("y", int(1))));
+        }
+    }
+
+    #[test]
+    fn reserved_words_in_assignments_must_be_valid_callees() {
+        for (bad, anchor) in [
+            ("potential = 1;", "potential"),
+            ("flow[0] = 1;", "flow"),
+            ("x = if(a);", "if"),
+            ("x = cross(a);", "cross"),
+        ] {
+            let parsed = behavior(&format!("begin {bad} x = ddt(a) + potential(p); end"));
+            assert_eq!(parsed.kinds(), [Kind::UnexpectedToken], "{bad}");
+            assert_eq!(parsed.anchors(), [anchor]);
+            let shapes = statement_shapes(&parsed);
+            let [bad_stmt, good] = &shapes[..] else {
+                panic!("expected two statements")
+            };
+            if bad.starts_with("x =") {
+                assert_eq!(bad_stmt, &stmt(assign("x", expr(ExprKind::Missing))));
+            } else {
+                assert_eq!(bad_stmt.kind, StmtKind::Invalid);
+            }
+            assert_eq!(
+                good,
+                &stmt(assign(
+                    "x",
+                    bin(
+                        BinaryOp::Add,
+                        fcn("ddt", vec![id("a")]),
+                        fcn("potential", vec![id("p")])
+                    )
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_analog_constructs_are_reported_and_kept() {
+        let source = concat!(
+            "module m;\n",
+            "  analog begin\n",
+            "    for (i = 0; i < n; i = i + 1) begin x = x + 1; end\n",
+            "    while (x > 0) x = x - 1;\n",
+            "    repeat (3) x = 1;\n",
+            "    @(cross(V(clk) - vth, +1)) begin x = 0; end\n",
+            "    V(out): V(in) == 0;\n",
+            "    $strobe(\"x is %g\", x);\n",
+            "    x[0] = 1;\n",
+            "    y = x[0] + 1;\n",
+            "    V(p) <+ 1;\n",
+            "  end\n",
+            "endmodule\n",
+        );
+        let parsed = parse(source);
+        assert_eq!(parsed.kinds(), [Kind::Unsupported; 8]);
+        assert_eq!(
+            parsed.messages(),
+            [
+                "the parser does not read a loop yet, and skips it",
+                "the parser does not read a loop yet, and skips it",
+                "the parser does not read a loop yet, and skips it",
+                "the parser does not read an analog event control yet, and skips it",
+                "the parser does not read an indirect contribution yet, and skips it",
+                "the parser does not read a system task yet, and skips it",
+                "the parser does not read the assignment to an element of an array yet, and skips it",
+                "the parser does not read an element of an array yet, and skips it",
+            ]
+        );
+        assert_eq!(
+            parsed.anchors(),
+            ["for", "while", "repeat", "@", "V(out)", "$strobe", "[", "["]
+        );
+        assert_eq!(
+            parsed.places(),
+            [
+                (3, 5),
+                (4, 5),
+                (5, 5),
+                (6, 5),
+                (7, 5),
+                (8, 5),
+                (9, 6),
+                (10, 10)
+            ]
+        );
+        let shapes = statement_shapes(&parsed);
+        assert_eq!(
+            shapes,
+            vec![
+                stmt(StmtKind::Unsupported(Unsupported::Loop)),
+                stmt(StmtKind::Unsupported(Unsupported::Loop)),
+                stmt(StmtKind::Unsupported(Unsupported::Loop)),
+                stmt(StmtKind::Unsupported(Unsupported::EventControl)),
+                stmt(StmtKind::Unsupported(Unsupported::IndirectContribution)),
+                stmt(StmtKind::Unsupported(Unsupported::SystemTask)),
+                stmt(StmtKind::Unsupported(Unsupported::ArrayElement)),
+                stmt(assign(
+                    "y",
+                    bin(BinaryOp::Add, expr(ExprKind::Missing), int(1))
+                )),
+                stmt(contribute("V", one("p"), int(1))),
+            ]
+        );
+        let analog = one_analog(&parsed);
+        let StmtKind::Block(block) = &analog.statement.kind else {
+            panic!("a block")
+        };
+        assert_eq!(
+            block
+                .statements
+                .iter()
+                .map(|statement| parsed.snippet(statement.span))
+                .collect::<Vec<_>>(),
+            [
+                "for (i = 0; i < n; i = i + 1) begin x = x + 1; end",
+                "while (x > 0) x = x - 1;",
+                "repeat (3) x = 1;",
+                "@(cross(V(clk) - vth, +1)) begin x = 0; end",
+                "V(out): V(in) == 0;",
+                "$strobe(\"x is %g\", x);",
+                "x[0] = 1;",
+                "y = x[0] + 1;",
+                "V(p) <+ 1;",
+            ]
+        );
+
+        // An analog user-defined function (4.7.1) is a declaration: it is
+        // reported where it starts and skipped whole.
+        let source = concat!(
+            "module m;\n",
+            "  analog function real f(in real a);\n",
+            "    f = a * 2;\n",
+            "  endfunction\n",
+            "  parameter real r = 1;\n",
+            "endmodule\n",
+        );
+        let parsed = parse(source);
+        assert_eq!(parsed.kinds(), [Kind::Unsupported]);
+        assert_eq!(
+            (parsed.anchors(), parsed.places()),
+            (vec!["analog function"], vec![(2, 3)])
+        );
+        assert_eq!(
+            parsed.messages(),
+            ["the parser does not read an `analog function` declaration yet, and skips it"]
+        );
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("one module")
+        };
+        let [ModuleItem::Unsupported { what, span, .. }, ModuleItem::Parameter(parameters)] =
+            &module.items[..]
+        else {
+            panic!("the items of the module: {:?}", module.items)
+        };
+        assert_eq!(*what, Unsupported::AnalogFunction);
+        assert_eq!(
+            parsed.snippet(*span),
+            "analog function real f(in real a);\n    f = a * 2;\n  endfunction"
+        );
+        assert_eq!(name(&parameters.params[0].name), "r");
     }
 }
