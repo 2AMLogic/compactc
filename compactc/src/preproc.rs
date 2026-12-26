@@ -72,7 +72,10 @@
 //! arguments from the parentheses that follow its use, `` `F(x, (y, z))``:
 //! commas inside nested parentheses, brackets, braces, comments, strings and
 //! escaped identifiers stay in the argument. Each identifier token that
-//! matches a formal parameter gives way to its argument. The use of a macro
+//! matches a formal parameter gives way to its argument, including an
+//! identifier used as the name of another macro. Replacement text is
+//! rescanned with the remaining caller text, so an alias for a function-like
+//! macro can take its argument list from the caller. The use of a macro
 //! is expanded as the macro is defined at that moment, and only where the
 //! text it stands in is reached, so a macro used in a branch
 //! that a conditional directive leaves out is never expanded and never

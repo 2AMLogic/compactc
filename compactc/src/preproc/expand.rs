@@ -27,6 +27,7 @@ pub const MAX_MACRO_DEPTH: usize = 128;
 pub struct Preprocessed {
     text: String,
     anchors: Vec<Anchor>,
+    expansions: Vec<Expansion>,
     map: SourceMap,
 }
 
@@ -38,6 +39,14 @@ pub struct Preprocessed {
 struct Anchor {
     out: usize,
     src: BytePos,
+}
+
+/// Disjoint output ranges produced by outermost calls. The byte anchors
+/// give spelling locations within a call, even across different files.
+#[derive(Debug)]
+struct Expansion {
+    output: Range<usize>,
+    call: Span,
 }
 
 /// Mapped text, either the pass output or an expanded include operand.
@@ -95,26 +104,52 @@ impl Preprocessed {
     /// range leaves the text or crosses from one run of source into another,
     /// as the two sides of an expanded `include` or of a macro use do.
     pub fn span_of(&self, range: Range<usize>) -> Option<Span> {
-        if range.end > self.text.len() {
+        if range.start > range.end || range.end > self.text.len() {
             return None;
         }
         let next = self
             .anchors
             .partition_point(|anchor| anchor.out <= range.start);
-        let run_end = self
+        if self
             .anchors
             .get(next)
-            .map_or(self.text.len(), |anchor| anchor.out);
-        if range.end > run_end {
+            .is_some_and(|anchor| range.end > anchor.out)
+        {
             return None;
         }
-        let lo = self.origin(range.start)?;
-        let hi = if range.is_empty() {
-            lo
-        } else {
-            BytePos(self.origin(range.end - 1)?.0 + 1)
-        };
-        Some(Span::new(lo, hi))
+        let anchor = self.anchors.get(next.checked_sub(1)?)?;
+        let lo = BytePos(anchor.src.0 + (range.start - anchor.out));
+        Some(Span::new(lo, BytePos(lo.0 + range.len())))
+    }
+
+    fn call_at(&self, offset: usize) -> Option<Span> {
+        let i = self
+            .expansions
+            .partition_point(|use_| use_.output.end <= offset);
+        let expansion = self.expansions.get(i)?;
+        expansion.output.contains(&offset).then_some(expansion.call)
+    }
+
+    /// A syntax construct wholly within one source run keeps its spelling.
+    /// Across runs, project macro-produced endpoints to their invocation.
+    /// For an include splice, the lexer and parser retain both source ends.
+    pub(crate) fn syntax_span(&self, range: Range<usize>) -> Span {
+        if let Some(spelling) = self.span_of(range.clone()) {
+            return spelling;
+        }
+        let lo = self
+            .origin(range.start)
+            .expect("syntax start in the output");
+        let end = range.end - 1;
+        let last_spelling = self.origin(end).expect("syntax end in the output");
+        let hi = BytePos(last_spelling.0 + 1);
+        match (self.call_at(range.start), self.call_at(end)) {
+            (None, None) => Span::new(lo, hi),
+            (first, last) => self.map.cover(
+                first.unwrap_or(Span::new(lo, lo)),
+                last.unwrap_or(Span::new(last_spelling, hi)),
+            ),
+        }
     }
 }
 
@@ -221,6 +256,16 @@ pub(super) struct Fragment {
 }
 
 impl Fragment {
+    pub(super) fn remaining(&self) -> &str {
+        &self.text[self.range.clone()]
+    }
+
+    pub(super) fn leading_ident(&self) -> Option<Range<usize>> {
+        let bytes = self.remaining().as_bytes();
+        scan::is_ident_start(*bytes.first()?)
+            .then(|| self.range.start..self.range.start + scan::ident_end(bytes, 0))
+    }
+
     /// The byte of source the piece begins at.
     fn start(&self) -> BytePos {
         BytePos(self.base.0 + self.range.start)
@@ -232,18 +277,12 @@ impl Fragment {
         span.lo.0 - self.base.0..span.hi.0 - self.base.0
     }
 
-    /// The part of the piece that covers `range` of its file, of the same
-    /// kind, without the white space at either end.
+    /// A subrange with the same source location and argument bindings.
     pub(super) fn part(&self, range: Range<usize>) -> Self {
-        let text = &self.text[range.clone()];
-        let trimmed = text.trim_start();
-        let start = range.end - trimmed.len();
         Self {
-            text: self.text.clone(),
-            base: self.base,
-            range: start..start + trimmed.trim_end().len(),
-            env: self.env,
+            range,
             whole_file: false,
+            ..self.clone()
         }
     }
 }
@@ -270,12 +309,16 @@ impl PartialEq for Macro {
     }
 }
 
+/// The pieces of an actual argument, in reading order. A single argument
+/// can begin in replacement text and end in the caller.
+pub(super) type Argument = Vec<Fragment>;
+
 /// One active call. Its parent is the expansion in which the call was
 /// written, which can differ from the call that is currently using it.
 pub(super) struct Frame {
     pub(super) name: Box<str>,
     pub(super) parent: Option<usize>,
-    pub(super) bindings: Vec<(Range<usize>, Fragment)>,
+    pub(super) bindings: Vec<(Range<usize>, Argument)>,
 }
 
 pub(super) struct Pass<'o> {
@@ -284,9 +327,13 @@ pub(super) struct Pass<'o> {
     map: SourceMap,
     diags: Diagnostics,
     output: Output,
+    macro_calls: Vec<Expansion>,
     /// The files being expanded, the root first. The last is the one the
     /// pass is in.
     stack: Vec<ActiveFile>,
+    /// Unread pieces, next at the back. A replacement can read the caller's
+    /// parentheses, even when another replacement lies between the two.
+    pub(super) inputs: Vec<Fragment>,
     /// The macros defined so far.
     pub(super) macros: Arc<BTreeMap<Box<str>, Macro>>,
     /// One frame per active call, including object-like macros.
@@ -324,7 +371,9 @@ impl<'o> Pass<'o> {
             map: SourceMap::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
             output: Output::default(),
+            macro_calls: Vec::new(),
             stack: Vec::new(),
+            inputs: Vec::new(),
             macros: Arc::default(),
             frames: Vec::new(),
             argument_of: None,
@@ -388,37 +437,72 @@ impl<'o> Pass<'o> {
         };
         let invocation = self.invocation.take();
         let argument_of = self.argument_of.take();
-        self.walk(&fragment);
+        self.walk_isolated(fragment);
         self.argument_of = argument_of;
         self.invocation = invocation;
     }
 
-    /// Copies the piece `fragment`, replacing each directive it holds with
-    /// what the mode makes of it. Conditional directives nest within the
-    /// piece, so each file closes its own.
-    pub(super) fn walk(&mut self, fragment: &Fragment) {
-        let items = scan::scan(&fragment.text[fragment.range.clone()], fragment.start());
-        let mut conds = Vec::new();
-        let mut i = 0;
-        while i < items.len() && !self.stopped() {
-            match items[i] {
-                Item::Text { span } => {
-                    if Self::active(&conds) {
-                        self.emit_text(fragment, fragment.range_of(span));
-                    }
-                    i += 1;
+    /// File and include-operand boundaries end the stream available to a call.
+    fn walk_isolated(&mut self, fragment: Fragment) {
+        let enclosing = std::mem::take(&mut self.inputs);
+        self.walk(fragment);
+        self.inputs = enclosing;
+    }
+
+    pub(super) fn walk(&mut self, fragment: Fragment) {
+        let depth = self.inputs.len();
+        self.inputs.push(fragment);
+        self.walk_inputs(depth);
+    }
+
+    /// Walk the pieces just pushed. Argument parsing can advance any of
+    /// these cursors and their callers before control returns here.
+    pub(super) fn walk_inputs(&mut self, depth: usize) {
+        while self.inputs.len() > depth {
+            let fragment = self.inputs.last().unwrap().clone();
+            if !fragment.range.is_empty() && !self.stopped() {
+                // Errors in an actual written at the call site belong to
+                // that spelling, even when it supplies a nested macro use.
+                if fragment.env.is_none() && !fragment.whole_file && self.invocation.is_some() {
+                    let invocation = self.invocation.take();
+                    let argument_of = std::mem::replace(
+                        &mut self.argument_of,
+                        self.frames.last().map(|frame| frame.name.clone()),
+                    );
+                    self.walk_piece(&fragment);
+                    self.argument_of = argument_of;
+                    self.invocation = invocation;
+                } else {
+                    self.walk_piece(&fragment);
                 }
+            }
+            self.inputs.pop();
+        }
+    }
+
+    fn walk_piece(&mut self, fragment: &Fragment) {
+        let mut conds = Vec::new();
+        while !self.stopped() {
+            let cursor = self.inputs.last_mut().unwrap();
+            let Some(item) = scan::next(&fragment.text[cursor.range.clone()], cursor.start())
+            else {
+                break;
+            };
+            let range = fragment.range_of(item.span());
+            cursor.range.start = range.end;
+            match item {
+                Item::Text { .. } if Self::active(&conds) => {
+                    self.emit_text(fragment, range);
+                }
+                Item::Text { .. } => {}
                 Item::Directive(directive) if self.mode == Mode::Includes => {
                     if directive.name == "include" {
                         self.include(directive, fragment);
                     } else {
-                        self.emit(fragment, fragment.range_of(directive.span()));
+                        self.emit(fragment, range);
                     }
-                    i += 1;
                 }
-                Item::Directive(directive) => {
-                    i = self.directive(directive, fragment, &items, i, &mut conds)
-                }
+                Item::Directive(directive) => self.directive(directive, fragment, &mut conds),
             }
         }
         if self.stopped() {
@@ -499,49 +583,79 @@ impl<'o> Pass<'o> {
         self.overflowed || self.exhausted
     }
 
-    /// Handles one directive the pass interprets, and returns the index of
-    /// the item the walk goes on with.
+    /// Handles one directive with the cursor just past its operand.
     fn directive<'a>(
         &mut self,
         directive: Directive<'a>,
         fragment: &'a Fragment,
-        items: &[Item<'a>],
-        i: usize,
         conds: &mut Vec<Open<'a>>,
-    ) -> usize {
-        if let Some(directive_kind) = Conditional::of(directive.name) {
-            self.conditional(directive_kind, directive, fragment, conds);
-            return i + 1;
+    ) {
+        if let Some(actual) = self.binding(fragment, directive.name).cloned() {
+            // A formal can itself be spelled like a directive. Its literal
+            // spelling cannot determine how much of the caller to consume.
+            self.inputs.last_mut().unwrap().range.start = fragment.range_of(directive.keyword).end;
+            self.substitute_name(directive, fragment, actual);
+            return;
         }
-        if !Self::active(conds) {
-            return i + 1;
-        }
-        match directive.name {
-            "include" => {
-                self.include(directive, fragment);
-                i + 1
+        if let Some(kind) = Conditional::of(directive.name) {
+            self.conditional(kind, directive, fragment, conds);
+        } else if Self::active(conds) {
+            match directive.name {
+                "include" => self.include(directive, fragment),
+                "define" => self.define(directive, fragment),
+                "undef" => self.undef(directive, fragment),
+                name if STANDING.contains(&name) => {
+                    self.emit(fragment, fragment.range_of(directive.span()));
+                }
+                _ => {
+                    let outermost = self.frames.is_empty() && self.collectors.is_empty();
+                    let start = self.output.text.len();
+                    let depth = self.inputs.len();
+                    self.expand_named(directive.name, directive.keyword, fragment);
+                    self.walk_inputs(depth);
+                    let end = self.output.text.len();
+                    if outermost && start < end {
+                        // An alias may have consumed parentheses from this cursor.
+                        let close = self.inputs.last().unwrap().start();
+                        self.macro_calls.push(Expansion {
+                            output: start..end,
+                            call: Span::new(directive.keyword.lo, close),
+                        });
+                    }
+                }
             }
-            "define" => {
-                self.define(directive, fragment);
-                i + 1
-            }
-            "undef" => {
-                self.undef(directive, fragment);
-                i + 1
-            }
-            name if STANDING.contains(&name) => {
-                self.emit(fragment, fragment.range_of(directive.span()));
-                i + 1
-            }
-            name => self.expand_use(name, directive, fragment, items, i),
         }
     }
 
     /// Expands the file one `include` directive of `fragment` names, or
     /// records why it cannot.
     fn include(&mut self, directive: Directive<'_>, fragment: &Fragment) {
-        let span = directive.span();
-        let range = fragment.range_of(directive.operand);
+        self.include_operand(
+            fragment,
+            fragment.range_of(directive.operand),
+            directive.span(),
+        );
+    }
+
+    /// A substituted directive name can produce an include. Its operand
+    /// follows on the same stream used for function-like calls.
+    pub(super) fn include_at_cursor(&mut self, keyword: Span) {
+        let Some(index) = self.next_token(0) else {
+            self.error(
+                Kind::MalformedInclude,
+                keyword,
+                "`include is not followed by a quoted file name",
+            );
+            return;
+        };
+        let piece = self.inputs[index].clone();
+        let (start, end) =
+            scan::include_operand(&piece.text.as_bytes()[..piece.range.end], piece.range.start);
+        self.inputs[index].range.start = end;
+        self.include_operand(&piece, start..end, self.invocation.unwrap_or(keyword));
+    }
+
+    fn include_operand(&mut self, fragment: &Fragment, range: Range<usize>, span: Span) {
         let operand = &fragment.text[range.clone()];
         let literal = operand.trim_start_matches([' ', '\t']);
         if literal.starts_with('"') || self.mode == Mode::Includes {
@@ -697,7 +811,7 @@ impl<'o> Pass<'o> {
     fn expand_operand(&mut self, fragment: &Fragment) -> Option<Output> {
         let before = self.diags.error_count();
         self.collectors.push(Output::default());
-        self.walk(fragment);
+        self.walk_isolated(fragment.clone());
         let collected = self.collectors.pop()?;
         (self.diags.error_count() == before).then_some(collected)
     }
@@ -730,6 +844,7 @@ impl<'o> Pass<'o> {
             Ok(Preprocessed {
                 text: self.output.text,
                 anchors: self.output.anchors,
+                expansions: self.macro_calls,
                 map: self.map,
             })
         }
@@ -739,7 +854,7 @@ impl<'o> Pass<'o> {
 /// The compiler directives the LRM defines (Accellera VAMS-2023, 10.1)
 /// that the pass neither interprets nor treats as a macro: they stay
 /// in the text where they stand, for the parser to report.
-const STANDING: &[&str] = &[
+pub(super) const STANDING: &[&str] = &[
     "__FILE__",
     "__LINE__",
     "begin_keywords",

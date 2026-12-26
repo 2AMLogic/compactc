@@ -25,7 +25,7 @@
 
 use std::ops::Range;
 
-use crate::preproc::{BytePos, Diagnostic, Diagnostics, Kind, Preprocessed, Span};
+use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed};
 
 use super::token::{Keyword, Number, Punct, Token, TokenKind};
 
@@ -82,6 +82,21 @@ const OPERATORS: &[(&[u8], Punct)] = &[
 /// Lexes the text of `source`, records what is malformed in `diags`, and
 /// returns the tokens in order, the last of which is the end of the text.
 pub(super) fn lex<'a>(source: &'a Preprocessed, diags: &mut Diagnostics) -> Vec<Token<'a>> {
+    lexemes(source, diags)
+        .into_iter()
+        .map(|lexeme| lexeme.token)
+        .collect()
+}
+
+/// Keep output offsets until the parser has located composite constructs.
+/// A token's spelling span alone cannot identify which use of a macro
+/// produced it.
+pub(super) struct Lexeme<'a> {
+    pub token: Token<'a>,
+    pub output: Range<usize>,
+}
+
+pub(super) fn lexemes<'a>(source: &'a Preprocessed, diags: &mut Diagnostics) -> Vec<Lexeme<'a>> {
     Lexer {
         text: source.text(),
         source,
@@ -146,7 +161,7 @@ struct Lexer<'a, 'd> {
     text: &'a str,
     source: &'a Preprocessed,
     pos: usize,
-    tokens: Vec<Token<'a>>,
+    tokens: Vec<Lexeme<'a>>,
     diags: &'d mut Diagnostics,
     /// Where the attribute instance being lexed opened, while one is open.
     attribute: Option<usize>,
@@ -202,7 +217,7 @@ fn char_width(lead: u8) -> usize {
 }
 
 impl<'a, 'd> Lexer<'a, 'd> {
-    fn run(mut self) -> Vec<Token<'a>> {
+    fn run(mut self) -> Vec<Lexeme<'a>> {
         while let Some(byte) = self.byte_at(self.pos) {
             let start = self.pos;
             match byte {
@@ -244,12 +259,7 @@ impl<'a, 'd> Lexer<'a, 'd> {
                 "the attribute instance is never closed with `*)`",
             );
         }
-        let span = self.span(self.pos..self.pos);
-        self.tokens.push(Token {
-            kind: TokenKind::Eof,
-            text: "",
-            span,
-        });
+        self.push(TokenKind::Eof, self.pos);
         self.tokens
     }
 
@@ -267,32 +277,18 @@ impl<'a, 'd> Lexer<'a, 'd> {
         i
     }
 
-    /// The source byte the output byte at `offset` came from.
-    fn origin(&self, offset: usize) -> BytePos {
-        self.source.origin(offset).unwrap_or(BytePos(0))
-    }
-
-    /// The source the output bytes `range` came from. Its two ends are real
-    /// positions even when an expanded `include` runs through the range and
-    /// they lie in different files.
-    fn span(&self, range: Range<usize>) -> Span {
-        let lo = self.origin(range.start);
-        let hi = if range.is_empty() {
-            lo
-        } else {
-            BytePos(self.origin(range.end - 1).0 + 1)
-        };
-        Span::new(lo, hi)
-    }
-
-    /// Adds the token that stands in `start..self.pos`.
-    fn push(&mut self, kind: TokenKind, start: usize) {
-        let end = self.pos;
-        self.tokens.push(Token {
-            kind,
-            text: &self.text[start..end],
-            span: self.span(start..end),
+    /// Emit a token with both its spelling and its position in the lexer's input.
+    fn push_text(&mut self, kind: TokenKind, start: usize, text: &'a str) {
+        let output = start..self.pos;
+        let span = self.source.syntax_span(output.clone());
+        self.tokens.push(Lexeme {
+            token: Token { kind, text, span },
+            output,
         });
+    }
+
+    fn push(&mut self, kind: TokenKind, start: usize) {
+        self.push_text(kind, start, &self.text[start..self.pos]);
     }
 
     /// Adds the string whose opening quote is at `start`, which the lexer
@@ -301,15 +297,11 @@ impl<'a, 'd> Lexer<'a, 'd> {
     fn push_string(&mut self, start: usize, closed: bool) {
         let end = self.pos;
         let text_end = if closed { end - 1 } else { end };
-        self.tokens.push(Token {
-            kind: TokenKind::Str,
-            text: &self.text[start + 1..text_end],
-            span: self.span(start..end),
-        });
+        self.push_text(TokenKind::Str, start, &self.text[start + 1..text_end]);
     }
 
     fn problem(&mut self, kind: Kind, range: Range<usize>, message: impl Into<String>) {
-        let span = self.span(range.clone());
+        let span = self.source.syntax_span(range);
         self.diags
             .push(Diagnostic::error(kind, Some(span), message.into()));
     }
@@ -379,11 +371,7 @@ impl<'a, 'd> Lexer<'a, 'd> {
             return;
         }
         let end = self.pos;
-        self.tokens.push(Token {
-            kind: TokenKind::Ident,
-            text: &self.text[start + 1..end],
-            span: self.span(start..end),
-        });
+        self.push_text(TokenKind::Ident, start, &self.text[start + 1..end]);
     }
 
     /// The compiler directive whose grave accent is at `start`: it is
@@ -733,6 +721,7 @@ mod tests {
     use super::*;
     use crate::preproc::expand_includes_source;
     use crate::preproc::testutil::TempDir;
+    use crate::preproc::BytePos;
     use crate::preproc::{expand_includes, Options};
 
     fn preprocessed(text: &str) -> Preprocessed {

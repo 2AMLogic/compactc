@@ -724,6 +724,124 @@ fn parameter_macros_preserve_the_exponent_and_the_rest_of_the_declaration() {
 }
 
 #[test]
+fn a_macro_name_uses_the_actual_argument_in_the_callers_scope() {
+    let source = concat!(
+        "`define scale 0.1\n",
+        "`define MILLI 0.001\n",
+        "`define COEFF(scale) `scale\n",
+        "`define FORWARD(unit) `COEFF(unit)\n",
+        "module m; parameter real k = `FORWARD(MILLI); endmodule",
+    );
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(param)] = &module.items[..] else {
+        panic!("expected a parameter")
+    };
+    assert_eq!(
+        param.params[0].default.kind,
+        ExprKind::Number(Number::Real(0.001))
+    );
+}
+
+#[test]
+fn line_comments_in_arguments_end_before_the_caller_resumes() {
+    for newline in ["\n", "\r\n"] {
+        let source = format!("`define ID(x) x\nmodule m; parameter real k = `ID(2 // nominal{newline}  ) + 1\n; endmodule");
+        let out = preprocess_source("model.va", &source, &Options::default()).unwrap();
+        let parsed = syntax::parse(&out, &syntax::Options::default());
+        assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("expected a module")
+        };
+        let [ModuleItem::Parameter(param)] = &module.items[..] else {
+            panic!("expected a parameter")
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            lhs,
+            rhs,
+        } = &param.params[0].default.kind
+        else {
+            panic!("expected the addition to survive")
+        };
+        assert_eq!(out.source_map().snippet(lhs.span), Some("2"));
+        assert_eq!(out.source_map().snippet(rhs.span), Some("1"));
+    }
+}
+
+#[test]
+fn composite_macro_expressions_locate_the_call_and_each_operand() {
+    let temp = Scratch::new("macro-expression-spans");
+    temp.write(
+        "ops.vams",
+        "`define LEFT(x) x + 1\n`define RIGHT(x) 1 + x\n`define ALIAS `LEFT\n",
+    );
+    let path = temp.write(
+        "top.va",
+        concat!(
+            "`include \"ops.vams\"\nmodule m;\n",
+            "parameter real a = `LEFT(2);\n",
+            "parameter real b = `RIGHT(3);\n",
+            "parameter real c = `ALIAS(4);\nendmodule",
+        ),
+    );
+    let out = preprocess(&path, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    assert_eq!(module.items.len(), 3);
+    for (item, (call, left, right)) in module.items.iter().zip([
+        ("`LEFT(2)", "2", "1"),
+        ("`RIGHT(3)", "1", "3"),
+        ("`ALIAS(4)", "4", "1"),
+    ]) {
+        let ModuleItem::Parameter(param) = item else {
+            panic!("expected a parameter")
+        };
+        let expr = &param.params[0].default;
+        assert_eq!(out.source_map().snippet(expr.span), Some(call));
+        let ExprKind::Binary { lhs, rhs, .. } = &expr.kind else {
+            panic!("expected a sum")
+        };
+        assert_eq!(out.source_map().snippet(lhs.span), Some(left));
+        assert_eq!(out.source_map().snippet(rhs.span), Some(right));
+    }
+}
+
+#[test]
+fn an_expression_continues_from_an_included_macro_into_its_caller() {
+    let temp = Scratch::new("included-macro-expression");
+    temp.write("operand.va", "`define PLUS(v) v + 1\n`PLUS(2)");
+    let path = temp.write(
+        "model.va",
+        "module m; parameter real k = `include \"operand.va\" + 9; endmodule",
+    );
+    let out = preprocess(&path, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(param)] = &module.items[..] else {
+        panic!("expected a parameter")
+    };
+    let expr = &param.params[0].default;
+    let ExprKind::Binary { lhs, rhs, .. } = &expr.kind else {
+        panic!("expected a sum")
+    };
+    let map = out.source_map();
+    assert_eq!(map.snippet(expr.span), Some("`include \"operand.va\" + 9"));
+    assert_eq!(map.snippet(lhs.span), Some("`PLUS(2)"));
+    assert_eq!(map.snippet(rhs.span), Some("9"));
+}
+
+#[test]
 fn a_macro_parameterized_model_preprocesses_to_the_text_the_parser_reads() {
     let temp = Scratch::new("parameterized");
     let root = fixture(&temp, "model");

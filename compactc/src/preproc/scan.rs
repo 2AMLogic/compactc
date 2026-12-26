@@ -30,6 +30,15 @@ pub enum Item<'a> {
     Directive(Directive<'a>),
 }
 
+impl Item<'_> {
+    pub(super) fn span(&self) -> Span {
+        match self {
+            Self::Text { span } => *span,
+            Self::Directive(directive) => directive.span(),
+        }
+    }
+}
+
 /// A compiler directive: a grave accent, its name, and what the name takes
 /// with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,23 +66,30 @@ impl Directive<'_> {
 /// Splits `text`, which begins at `base` in its source map, into runs of
 /// ordinary source and directives.
 pub fn scan<'a>(text: &'a str, base: BytePos) -> Vec<Item<'a>> {
+    let mut offset = 0;
+    std::iter::from_fn(|| {
+        let item = next(&text[offset..], BytePos(base.0 + offset))?;
+        offset = item.span().hi.0 - base.0;
+        Some(item)
+    })
+    .collect()
+}
+
+/// Read one item so expansion can resume at the first byte left after a
+/// call, including when its arguments consumed text from another piece.
+pub(super) fn next(text: &str, base: BytePos) -> Option<Item<'_>> {
     Scanner {
         text,
         bytes: text.as_bytes(),
         base,
-        items: Vec::new(),
-        text_start: 0,
     }
-    .run()
+    .first()
 }
 
 struct Scanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
     base: BytePos,
-    items: Vec<Item<'a>>,
-    /// Where the run of ordinary source that is still open begins.
-    text_start: usize,
 }
 
 /// Whether `byte` may begin an identifier (Accellera Verilog-AMS LRM,
@@ -187,90 +203,93 @@ pub(super) fn non_code_at(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// Whitespace, comments and continued line breaks between macro tokens.
+pub(super) fn skip_trivia(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            byte if is_space(byte) => i += 1,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => i = line_end(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment(bytes, i),
+            b'\\' if line_break(bytes, i + 1) != 0 => i += 1 + line_break(bytes, i + 1),
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Where the file name of an `include` whose name ends at `from` is, and
+/// where the directive ends. A string or macro use leaves any following
+/// whitespace and comments in the surrounding text.
+pub(super) fn include_operand(bytes: &[u8], from: usize) -> (usize, usize) {
+    let mut quote = from;
+    while matches!(bytes.get(quote), Some(b' ' | b'\t')) {
+        quote += 1;
+    }
+    if bytes.get(quote) == Some(&b'"') {
+        let (close, closed) = string(bytes, quote);
+        if closed {
+            return (quote, close);
+        }
+    }
+    if bytes.get(quote) == Some(&b'`') && bytes.get(quote + 1).is_some_and(|&b| is_ident_start(b)) {
+        let end = ident_end(bytes, quote + 1);
+        return (from, include_macro_end(bytes, end));
+    }
+    (from, line_end(bytes, quote))
+}
+
+/// A macro supplying a filename can have a parenthesized argument list.
+/// Stop at its closing parenthesis, skipping quoted and commented text.
+fn include_macro_end(bytes: &[u8], name_end: usize) -> usize {
+    let mut i = skip_trivia(bytes, name_end);
+    if bytes.get(i) != Some(&b'(') {
+        return name_end;
+    }
+    let mut depth = 0;
+    while i < bytes.len() && line_break(bytes, i) == 0 {
+        if let Some(end) = non_code_at(bytes, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
 impl<'a> Scanner<'a> {
-    fn run(mut self) -> Vec<Item<'a>> {
+    fn first(&self) -> Option<Item<'a>> {
         let mut i = 0;
         while i < self.bytes.len() {
-            i = match non_code_at(self.bytes, i) {
-                Some(end) => end,
-                None if self.bytes[i] == b'`' => self.directive(i).unwrap_or(i + 1),
-                None => i + 1,
-            };
+            if let Some(end) = non_code_at(self.bytes, i) {
+                i = end;
+            } else if self.bytes[i] == b'`'
+                && self.bytes.get(i + 1).is_some_and(|&b| is_ident_start(b))
+            {
+                if i == 0 {
+                    return Some(Item::Directive(self.directive()));
+                }
+                break;
+            } else {
+                i += 1;
+            }
         }
-        self.flush(self.bytes.len());
-        self.items
+        (i > 0).then(|| Item::Text {
+            span: Span::new(self.base, self.pos(i)),
+        })
     }
 
     fn pos(&self, i: usize) -> BytePos {
         BytePos(self.base.0 + i)
-    }
-
-    /// Ends the run of ordinary source that is open at `end`.
-    fn flush(&mut self, end: usize) {
-        if end > self.text_start {
-            self.items.push(Item::Text {
-                span: Span::new(self.pos(self.text_start), self.pos(end)),
-            });
-        }
-        self.text_start = end;
-    }
-
-    /// Where the file name of an `include` whose name ends at `from` is, and
-    /// where the directive ends. A string or macro use leaves any following
-    /// whitespace and comments in the surrounding text.
-    fn include_operand(&self, from: usize) -> (usize, usize) {
-        let mut quote = from;
-        while matches!(self.bytes.get(quote), Some(b' ' | b'\t')) {
-            quote += 1;
-        }
-        if self.bytes.get(quote) == Some(&b'"') {
-            let (close, closed) = string(self.bytes, quote);
-            if closed {
-                return (quote, close);
-            }
-        }
-        if self.bytes.get(quote) == Some(&b'`')
-            && self
-                .bytes
-                .get(quote + 1)
-                .is_some_and(|&b| is_ident_start(b))
-        {
-            let end = ident_end(self.bytes, quote + 1);
-            return (from, self.include_macro_end(end));
-        }
-        (from, line_end(self.bytes, quote))
-    }
-
-    /// A macro supplying a filename can have a parenthesized argument list.
-    /// Stop at its closing parenthesis, skipping quoted and commented text.
-    fn include_macro_end(&self, name_end: usize) -> usize {
-        let bytes = self.bytes;
-        let mut i = name_end;
-        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b'(') {
-            return name_end;
-        }
-        let mut depth = 0;
-        while i < bytes.len() && line_break(bytes, i) == 0 {
-            if let Some(end) = non_code_at(bytes, i) {
-                i = end;
-                continue;
-            }
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return i + 1;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        i
     }
 
     /// Where the macro text of a `define` whose name ends at `from` ends: at
@@ -310,40 +329,22 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// The directive whose grave accent is at `i`, if a directive starts
-    /// there, and where it ends.
-    fn directive(&mut self, i: usize) -> Option<usize> {
-        let name_start = i + 1;
-        if !self
-            .bytes
-            .get(name_start)
-            .is_some_and(|byte| is_ident_start(*byte))
-        {
-            return None;
-        }
-        let mut name_end = name_start + 1;
-        while self
-            .bytes
-            .get(name_end)
-            .is_some_and(|byte| is_ident_continue(*byte))
-        {
-            name_end += 1;
-        }
-        let name = &self.text[name_start..name_end];
+    /// The grave accent and identifier at the start of this piece, plus
+    /// the operand that belongs to this directive.
+    fn directive(&self) -> Directive<'a> {
+        let name_end = ident_end(self.bytes, 1);
+        let name = &self.text[1..name_end];
         let (operand_start, end) = match name {
-            "include" => self.include_operand(name_end),
+            "include" => include_operand(self.bytes, name_end),
             "define" => (name_end, self.macro_text_end(name_end)),
             "ifdef" | "ifndef" | "elsif" | "undef" => self.name_operand(name_end),
             _ => (name_end, name_end),
         };
-        self.flush(i);
-        self.items.push(Item::Directive(Directive {
+        Directive {
             name,
-            keyword: Span::new(self.pos(i), self.pos(name_end)),
+            keyword: Span::new(self.base, self.pos(name_end)),
             operand: Span::new(self.pos(operand_start), self.pos(end)),
-        }));
-        self.text_start = end;
-        Some(end)
+        }
     }
 }
 

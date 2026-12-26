@@ -29,10 +29,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::diag::Kind;
-use super::expand::{Fragment, Frame, Macro, Pass, MAX_MACRO_DEPTH};
+use super::expand::{Argument, Fragment, Frame, Macro, Pass, MAX_MACRO_DEPTH, STANDING};
 use super::scan::{
-    ident_end, is_ident_continue, is_ident_start, is_space, line_break, non_code_at, Directive,
-    Item,
+    ident_end, is_ident_continue, is_ident_start, is_space, line_break, non_code_at, skip_trivia,
+    Directive,
 };
 use super::source::{BytePos, Span};
 
@@ -61,20 +61,6 @@ impl Conditional {
             _ => None,
         }
     }
-}
-
-/// One use of a macro with parameters, as the pass reads it from the text
-/// around it.
-struct Use {
-    /// Each argument, a piece of the text the use is in.
-    arguments: Vec<Fragment>,
-    /// The text that follows the closing parenthesis on the item that holds
-    /// it, which belongs to the text around the use.
-    tail: Option<Range<usize>>,
-    /// The use itself, from its grave accent to the closing parenthesis.
-    span: Span,
-    /// The index of the item the walk goes on with.
-    next: usize,
 }
 
 /// One `ifdef or `ifndef of a file that is still open, and which of its
@@ -298,166 +284,131 @@ impl Pass<'_> {
         }
     }
 
-    /// Expands the use of the macro `name`, the directive `found` at the
-    /// item `i`, and returns the index of the item the walk goes on with. A
-    /// macro with parameters takes its arguments from the text that follows
-    /// the use.
-    pub(super) fn expand_use<'a>(
+    pub(super) fn binding(&self, fragment: &Fragment, name: &str) -> Option<&Argument> {
+        self.frames
+            .get(fragment.env?)?
+            .bindings
+            .iter()
+            .find(|(param, _)| &fragment.text[param.clone()] == name)
+            .map(|(_, argument)| argument)
+    }
+
+    /// Find the next nontrivia token in the unread pieces. Substitute
+    /// leading formals before interpreting it as a name or an opening
+    /// parenthesis; each argument retains its own bindings when forwarded.
+    pub(super) fn next_token(&mut self, floor: usize) -> Option<usize> {
+        loop {
+            let index = (floor..self.inputs.len()).rev().find(|&i| {
+                let piece = &mut self.inputs[i];
+                piece.range.start =
+                    skip_trivia(&piece.text.as_bytes()[..piece.range.end], piece.range.start);
+                !piece.range.is_empty()
+            })?;
+            let piece = &self.inputs[index];
+            let Some(word) = piece.leading_ident() else {
+                return Some(index);
+            };
+            let end = word.end;
+            let Some(actual) = self.binding(piece, &piece.text[word]).cloned() else {
+                return Some(index);
+            };
+            self.inputs[index].range.start = end;
+            self.inputs.extend(actual.into_iter().rev());
+        }
+    }
+
+    /// A formal following a grave accent supplies the macro name. Leave
+    /// any remaining tokens from the actual on the stream for the rescan.
+    pub(super) fn substitute_name(
         &mut self,
-        name: &'a str,
-        found: Directive<'a>,
+        found: Directive<'_>,
         fragment: &Fragment,
-        items: &[Item<'a>],
-        i: usize,
-    ) -> usize {
+        actual: Argument,
+    ) {
+        let depth = self.inputs.len();
+        self.inputs.extend(actual.into_iter().rev());
+        let name = self.next_token(depth).and_then(|i| {
+            let piece = &mut self.inputs[i];
+            let word = piece.leading_ident()?;
+            piece.range.start = word.end;
+            Some(piece.part(word))
+        });
+        if let Some(spelling) = name {
+            match spelling.remaining() {
+                "include" => self.include_at_cursor(found.keyword),
+                word if STANDING.contains(&word) => {
+                    let tick = fragment.range_of(found.keyword).start;
+                    self.emit(fragment, tick..tick + 1);
+                    self.emit(&spelling, spelling.range.clone());
+                }
+                word if matches!(word, "define" | "undef") || Conditional::of(word).is_some() => {
+                    self.in_expansion(
+                        found.keyword,
+                        format!("a `{word} directive cannot be produced by macro expansion"),
+                    )
+                }
+                word => self.expand_named(word, found.keyword, fragment),
+            }
+        } else {
+            self.error(
+                Kind::MalformedMacroUse,
+                found.keyword,
+                "expected a macro name after substituting the argument",
+            );
+        }
+        self.walk_inputs(depth);
+    }
+
+    pub(super) fn expand_named(&mut self, name: &str, keyword: Span, fragment: &Fragment) {
         let Some(defined) = self.macros.get(name).cloned() else {
             let inside = self.inside();
             self.error(
                 Kind::UndefinedMacro,
-                found.keyword,
+                keyword,
                 format!("undefined macro `{name}{inside}"),
             );
-            return i + 1;
+            return;
         };
-        let Some(params) = &defined.params else {
-            self.expand(&defined, name, fragment.env, Vec::new(), found.keyword);
-            return i + 1;
-        };
-        let Some(Use {
-            arguments,
-            tail,
-            span: invocation,
-            next,
-        }) = self.arguments(found, fragment, items, i, params.len())
-        else {
-            return i + 1;
-        };
-        let (takes, given) = (params.len(), arguments.len());
-        if takes != given {
-            self.error(
-                Kind::MalformedMacroUse,
-                invocation,
-                match (takes, given) {
-                    (1, 1) => format!("macro `{name} takes 1 argument, but 1 is given"),
-                    (1, _) => format!("macro `{name} takes 1 argument, but {given} are given"),
-                    (_, 1) => format!("macro `{name} takes {takes} arguments, but 1 is given"),
-                    (_, _) => {
-                        format!("macro `{name} takes {takes} arguments, but {given} are given")
-                    }
-                },
-            );
-        } else {
-            self.expand(&defined, name, fragment.env, arguments, invocation);
-        }
-        if let Some(tail) = tail {
-            self.emit_text(fragment, tail);
-        }
-        next
-    }
-
-    /// The arguments of the use, at the item `i`, of a macro with `count`
-    /// parameters. `None` once a malformed use is reported.
-    fn arguments<'a>(
-        &mut self,
-        found: Directive<'a>,
-        fragment: &Fragment,
-        items: &[Item<'a>],
-        i: usize,
-        count: usize,
-    ) -> Option<Use> {
-        let name = found.name;
-        // The opening parenthesis: the first thing but white space after the
-        // macro name.
-        let mut opened = None;
-        for item in &items[i + 1..] {
-            let Item::Text { span } = *item else {
-                break;
-            };
-            let range = fragment.range_of(span);
-            let text = &fragment.text[range.clone()];
-            match text.bytes().position(|byte| !is_space(byte)) {
-                Some(k) if text.as_bytes()[k] == b'(' => {
-                    opened = Some(range.start + k + 1);
-                    break;
-                }
-                Some(_) => break,
-                None => continue,
-            }
-        }
-        let Some(from) = opened else {
-            self.error(
-                Kind::MalformedMacroUse,
-                found.keyword,
-                format!(
-                    "macro `{name} takes {count} {}, but is used without any",
-                    if count == 1 { "argument" } else { "arguments" }
-                ),
-            );
-            return None;
-        };
-        // The arguments: what lies between the parentheses, split at the
-        // commas outside nested groups, comments, strings and escaped names.
+        let mut invocation = keyword;
         let mut arguments = Vec::new();
-        let mut closers = vec![b')'];
-        let mut start = from;
-        let mut resume = from;
-        let mut closed = None;
-        'items: for (n, item) in items.iter().enumerate().skip(i + 1) {
-            match *item {
-                Item::Directive(inner) => resume = inner.span().hi.0 - fragment.base.0,
-                Item::Text { span } => {
-                    let range = fragment.range_of(span);
-                    let bytes = &fragment.text.as_bytes()[range.clone()];
-                    let mut k = resume.max(range.start) - range.start;
-                    while k < bytes.len() {
-                        if let Some(end) = non_code_at(bytes, k) {
-                            k = end;
-                            continue;
-                        }
-                        let at = range.start + k;
-                        match bytes[k] {
-                            b'(' => closers.push(b')'),
-                            b'[' => closers.push(b']'),
-                            b'{' => closers.push(b'}'),
-                            byte if closers.last() == Some(&byte) => {
-                                closers.pop();
-                                if closers.is_empty() {
-                                    closed = Some((n, at, range.end));
-                                    break 'items;
-                                }
-                            }
-                            b',' if closers.len() == 1 => {
-                                arguments.push(fragment.part(start..at));
-                                start = at + 1;
-                            }
-                            _ => {}
-                        }
-                        k += 1;
-                    }
-                    resume = range.end;
-                }
+        if let Some(params) = &defined.params {
+            let takes = params.len();
+            let unit = if takes == 1 { "argument" } else { "arguments" };
+            let open = self
+                .next_token(0)
+                .filter(|&i| self.inputs[i].remaining().starts_with('('));
+            let Some(open) = open else {
+                self.error(
+                    Kind::MalformedMacroUse,
+                    keyword,
+                    format!("macro `{name} takes {takes} {unit}, but is used without any"),
+                );
+                return;
+            };
+            let Some((actuals, close)) = read_arguments(&mut self.inputs, open, takes) else {
+                self.error(
+                    Kind::MalformedMacroUse,
+                    keyword,
+                    format!("the arguments of macro `{name} are not closed by a parenthesis"),
+                );
+                return;
+            };
+            if close >= keyword.hi && close.0 <= fragment.base.0 + fragment.range.end {
+                invocation.hi = close;
             }
+            let given = actuals.len();
+            if takes != given {
+                let verb = if given == 1 { "is" } else { "are" };
+                self.error(
+                    Kind::MalformedMacroUse,
+                    invocation,
+                    format!("macro `{name} takes {takes} {unit}, but {given} {verb} given"),
+                );
+                return;
+            }
+            arguments = actuals;
         }
-        let Some((n, close, end)) = closed else {
-            self.error(
-                Kind::MalformedMacroUse,
-                found.keyword,
-                format!("the arguments of macro `{name} are not closed by a parenthesis"),
-            );
-            return None;
-        };
-        // Nothing between the parentheses is one empty argument, unless the
-        // macro has no parameter at all.
-        let last = fragment.part(start..close);
-        if !(count == 0 && arguments.is_empty() && last.range.is_empty()) {
-            arguments.push(last);
-        }
-        Some(Use {
-            arguments,
-            tail: Some(close + 1..end).filter(|tail| !tail.is_empty()),
-            span: Span::new(found.keyword.lo, BytePos(fragment.base.0 + close + 1)),
-            next: n + 1,
-        })
+        self.expand(&defined, name, fragment.env, arguments, invocation);
     }
 
     /// Expands one use of the macro `defined`: walks its text with the
@@ -468,7 +419,7 @@ impl Pass<'_> {
         defined: &Macro,
         name: &str,
         parent: Option<usize>,
-        arguments: Vec<Fragment>,
+        arguments: Vec<Argument>,
         invocation: Span,
     ) {
         if self.frames.len() >= MAX_MACRO_DEPTH {
@@ -524,7 +475,7 @@ impl Pass<'_> {
         if self.invocation.is_none() {
             self.invocation = Some(invocation);
         }
-        self.walk(&body);
+        self.walk(body);
         self.invocation = outer;
         self.frames.pop();
     }
@@ -568,42 +519,26 @@ impl Pass<'_> {
                     continue;
                 }
                 let word = &fragment.text[i..end];
-                let argument = fragment.env.and_then(|env| {
-                    self.frames[env]
-                        .bindings
-                        .iter()
-                        .find(|(param, _)| &fragment.text[param.clone()] == word)
-                        .map(|(_, argument)| argument.clone())
-                });
-                if let Some(argument) = argument {
+                if let Some(argument) = self.binding(fragment, word).cloned() {
                     self.emit(fragment, copied..i);
-                    self.walk_argument(&argument);
-                    copied = end;
+                    self.inputs.last_mut().unwrap().range.start = end;
+                    let depth = self.inputs.len();
+                    self.inputs.extend(argument.into_iter().rev());
+                    self.walk_inputs(depth);
+                    i = self.inputs.last().unwrap().range.start;
+                    copied = i;
+                    continue;
                 }
                 i = end;
                 continue;
             }
             i += 1;
         }
-        self.emit(fragment, copied..range.end);
-    }
-
-    /// Walks an argument of a macro use. An argument written in the source
-    /// text is a use of its own: a macro that is being expanded around it
-    /// may be used in it again, and what goes wrong in it is reported there.
-    fn walk_argument(&mut self, argument: &Fragment) {
-        if argument.env.is_some() {
-            self.walk(argument);
-            return;
+        if copied < range.end {
+            self.emit(fragment, copied..range.end);
         }
-        let invocation = self.invocation.take();
-        let argument_of = std::mem::replace(
-            &mut self.argument_of,
-            self.frames.last().map(|frame| frame.name.clone()),
-        );
-        self.walk(argument);
-        self.argument_of = argument_of;
-        self.invocation = invocation;
+        let cursor = self.inputs.last_mut().unwrap();
+        cursor.range.start = cursor.range.start.max(range.end);
     }
 
     /// Records that a directive stands in what a macro expands to, where it
@@ -637,6 +572,113 @@ impl Pass<'_> {
     }
 }
 
+/// Split the list starting at the opening parenthesis in `inputs[open]`.
+fn read_arguments(
+    inputs: &mut [Fragment],
+    open: usize,
+    count: usize,
+) -> Option<(Vec<Argument>, BytePos)> {
+    let mut arguments = Vec::new();
+    let mut argument = Vec::new();
+    let mut closers = vec![b')'];
+    for index in (0..=open).rev() {
+        let piece = &inputs[index];
+        let bytes = &piece.text.as_bytes()[..piece.range.end];
+        let mut i = piece.range.start + usize::from(index == open);
+        let mut start = i;
+        while i < bytes.len() {
+            if let Some(end) = non_code_at(bytes, i) {
+                i = end;
+                continue;
+            }
+            match bytes[i] {
+                b'(' => closers.push(b')'),
+                b'[' => closers.push(b']'),
+                b'{' => closers.push(b'}'),
+                b',' if closers.len() == 1 => {
+                    argument.push(piece.part(start..i));
+                    arguments.push(trim_argument(std::mem::take(&mut argument)));
+                    start = i + 1;
+                }
+                byte if closers.last() == Some(&byte) => {
+                    closers.pop();
+                    if closers.is_empty() {
+                        argument.push(piece.part(start..i));
+                        let last = trim_argument(argument);
+                        if count != 0
+                            || !arguments.is_empty()
+                            || last.iter().any(|p| {
+                                skip_trivia(&p.text.as_bytes()[..p.range.end], p.range.start)
+                                    < p.range.end
+                            })
+                        {
+                            arguments.push(last);
+                        }
+                        let close = BytePos(piece.base.0 + i + 1);
+                        inputs[index].range.start = i + 1;
+                        for consumed in &mut inputs[index + 1..] {
+                            consumed.range.start = consumed.range.end;
+                        }
+                        return Some((arguments, close));
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if start < bytes.len() {
+            argument.push(piece.part(start..bytes.len()));
+        }
+    }
+    None
+}
+
+/// Trim only the outer whitespace. A line break ending a comment and the
+/// first space ending an escaped identifier belong to their preceding token.
+fn trim_argument(mut pieces: Argument) -> Argument {
+    for p in &mut pieces {
+        let text = &p.text[p.range.clone()];
+        p.range.start = p.range.end - text.trim_start().len();
+        if !p.range.is_empty() {
+            break;
+        }
+    }
+    for p in pieces.iter_mut().rev() {
+        let text = &p.text[p.range.clone()];
+        p.range.end = p.range.start + argument_end(text);
+        if !p.range.is_empty() {
+            break;
+        }
+    }
+    pieces.retain(|p| !p.range.is_empty());
+    pieces
+}
+
+/// Keep the terminator of a line comment or escaped identifier, since
+/// the next byte after substitution can belong to the caller.
+fn argument_end(text: &str) -> usize {
+    let trimmed = text.trim_end().len();
+    if trimmed == text.len() {
+        return trimmed;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < trimmed {
+        let next = non_code_at(bytes, i).unwrap_or(i + 1);
+        if next >= trimmed {
+            if bytes[i..].starts_with(b"//") {
+                return next + line_break(bytes, next);
+            }
+            if bytes[i] == b'\\' && next < bytes.len() {
+                return next + line_break(bytes, next).max(1);
+            }
+            return next;
+        }
+        i = next;
+    }
+    trimmed
+}
+
 /// Skip a based literal, including the optional space before its digits
 /// (Accellera Verilog-AMS LRM, 2.6.1).
 fn based_number_end(bytes: &[u8], quote: usize) -> Option<usize> {
@@ -664,9 +706,7 @@ fn parse_parameters(bytes: &[u8], open: usize) -> Result<(Vec<Range<usize>>, usi
     let mut params = Vec::new();
     let mut i = open + 1;
     loop {
-        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-            i += 1;
-        }
+        i = skip_trivia(bytes, i);
         if params.is_empty() && bytes.get(i) == Some(&b')') {
             return Ok((params, i + 1));
         }
@@ -676,9 +716,7 @@ fn parse_parameters(bytes: &[u8], open: usize) -> Result<(Vec<Range<usize>>, usi
             return Err(start);
         }
         params.push(start..i);
-        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-            i += 1;
-        }
+        i = skip_trivia(bytes, i);
         match bytes.get(i) {
             Some(b',') => i += 1,
             Some(b')') => return Ok((params, i + 1)),
@@ -891,6 +929,66 @@ mod tests {
     }
 
     #[test]
+    fn replacement_text_and_arguments_rescan_with_the_callers_remaining_text() {
+        let out = output(concat!(
+            "`define DOUBLE(x) (2*(x))\n",
+            "`define SCALE `DOUBLE\n",
+            "`define TWICE `SCALE\n",
+            "`define ID(x) x\n",
+            "a = `TWICE(3); b = `ID(`DOUBLE)(4);\n",
+        ));
+        assert!(out.text().ends_with("a = (2*(3)); b = (2*(4));\n"));
+        assert_eq!(line_column(&out, "3"), (5, 12));
+        assert_eq!(line_column(&out, "4"), (5, 33));
+    }
+
+    #[test]
+    fn a_formal_supplies_the_name_before_directive_classification() {
+        let out = output(concat!(
+            "`define VALUE 8\n",
+            "`define CALL(include) `include + 1\n",
+            "`define USE(name) `name\n",
+            "x = `CALL(VALUE);\n",
+            "`USE(default_nettype) wire\n",
+        ));
+        assert!(out.text().ends_with("x = 8 + 1;\n`default_nettype wire\n"));
+        let temp = TempDir::new("substituted-include");
+        temp.write("values.va", "values");
+        let path = temp.write(
+            "top.va",
+            "`define FILE(op, path) `op path\n`FILE(include, \"values.va\") // end\n",
+        );
+        let out = preprocess(&path, &Options::default()).unwrap();
+        assert_eq!(out.text(), "\nvalues // end\n");
+    }
+
+    #[test]
+    fn arguments_can_span_replacement_boundaries() {
+        let out = output(concat!(
+            "`define SUM(a, b) (a + b)\n",
+            "`define START `SUM(1, 2 +\n",
+            "`define APPLY(op, args) `op args\n",
+            "`define CALL(expr) `expr\n",
+            "x = `START 3); y = `APPLY(SUM, (4, 5)); z = `CALL(/* sum */ SUM(6, 7));\n",
+        ));
+        assert!(out
+            .text()
+            .ends_with("x = (1 + 2 + 3); y = (4 + 5); z = (6 + 7);\n"));
+        assert_eq!(line_column(&out, "1"), (2, 20));
+        assert_eq!(line_column(&out, "3"), (5, 12));
+    }
+
+    #[test]
+    fn macro_lists_accept_comments_and_continued_lines_as_whitespace() {
+        let out = output(concat!(
+            "`define WEIGHT(value /* v */, /* unit */ \\\r\n scale) (value * scale)\n",
+            "`define WRAP(v) `WEIGHT /* units */ \\\n (v, 2)\n",
+            "a = `WRAP(3);\n",
+        ));
+        assert!(out.text().ends_with("a = (3 * 2);\n"));
+    }
+
+    #[test]
     fn a_macro_is_expanded_as_it_is_defined_when_it_is_used() {
         let out = output(concat!(
             "`define N 1\n",
@@ -967,6 +1065,16 @@ mod tests {
             )]
         );
         assert_eq!(snippets(&failure), ["`L128"]);
+    }
+
+    #[test]
+    fn calls_nested_in_arguments_respect_the_macro_depth_limit() {
+        let nested = |n| format!("`define ID(x) x\n{}7{}", "`ID(".repeat(n), ")".repeat(n));
+        assert_eq!(output(&nested(MAX_MACRO_DEPTH)).text().trim(), "7");
+        assert_eq!(
+            kinds(&failing(&nested(MAX_MACRO_DEPTH + 1))),
+            [Kind::MacroDepthExceeded]
+        );
     }
 
     #[test]
