@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.184",
-  "loom_commit": "d759acccbdebca9bd104f922ae131cd5ab8a6949",
+  "loom_version": "0.20.186",
+  "loom_commit": "d419c21d04cd952c6e226c368319138c0657db32",
   "requires_daemon": "0.20.178",
   "install_date": "2026-12-19",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
@@ -983,7 +983,11 @@
     ".agents/skills/loom-curator/references/curator-dependencies.md",
     ".agents/skills/loom-curator/references/curator-finding-work.md",
     ".agents/skills/loom-guide/references/guide-documents-part2.md",
-    ".agents/skills/loom-guide/references/guide-documents-part6.md"
+    ".agents/skills/loom-guide/references/guide-documents-part6.md",
+    ".agents/skills/loom-doctor/references/resync-pr-upstream-defects.md",
+    ".agents/skills/loom-judge/references/resync-pr-upstream-defects.md",
+    ".loom/hooks/guard-background-subagents.sh",
+    ".loom/hooks/tests/test-guard-background-subagents.sh"
   ],
-  "last_resync": "2026-12-25"
+  "last_resync": "2026-12-26"
 }
