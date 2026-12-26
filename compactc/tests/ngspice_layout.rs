@@ -9,28 +9,10 @@
 mod common;
 
 use std::f64::consts::TAU;
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 
 use common::Scratch;
 use compactc_harness::{Analysis, Deck, Harness};
-
-/// Builds the synthetic fixture once for this test binary.
-fn fixture() -> &'static PathBuf {
-    static FIXTURE: OnceLock<(Scratch, PathBuf)> = OnceLock::new();
-    &FIXTURE
-        .get_or_init(|| {
-            let scratch = Scratch::new("ngspice");
-            let source = common::crate_dir()
-                .join("tests")
-                .join("fixtures")
-                .join("synthetic.rs");
-            let library = common::compile(scratch.path(), "synthetic", &source, &[]);
-            (scratch, library)
-        })
-        .1
-}
 
 fn close(actual: f64, expected: f64, tolerance: f64, what: &str) {
     assert!(
@@ -56,9 +38,16 @@ fn ngspice_loads_the_fixture_and_simulates_its_known_values() {
         .unwrap_or("ngspice, version unknown");
     eprintln!("osdi layout check: {}", release.trim());
 
+    let scratch = Scratch::new("ngspice");
+    let source = common::crate_dir()
+        .join("tests")
+        .join("fixtures")
+        .join("synthetic.rs");
+    let library = common::compile(scratch.path(), "synthetic", &source, &[]);
+
     let deck = |device: &str, model: &str, source: &str, rest: &[&str], node: &str| {
         let deck = Deck::new("compactc osdi layout")
-            .pre_osdi(fixture())
+            .pre_osdi(&library)
             .line(source)
             .line(device)
             .line(format!(".model probe compactc_probe {model}"));
