@@ -1343,7 +1343,6 @@ mod tests {
     use crate::preproc::expand_includes_source;
     use crate::preproc::{expand_includes, Options as SourceOptions, Preprocessed, Severity};
     use crate::scratch::Scratch;
-    use crate::syntax::lexer;
 
     use super::super::token::Number;
     use Number::{Int, Real};
@@ -1354,29 +1353,45 @@ mod tests {
 
     struct Parsed {
         source: Preprocessed,
-        items: Vec<Item>,
-        diagnostics: Vec<Diagnostic>,
+        parsed: super::super::Parsed,
     }
 
     impl Parsed {
+        fn new(source: Preprocessed) -> Self {
+            let parsed = super::super::parse(&source, &super::super::Options::default());
+            Self { source, parsed }
+        }
+
+        fn items(&self) -> &[Item] {
+            self.parsed.items()
+        }
+
+        fn diagnostics(&self) -> &Diagnostics {
+            self.parsed.diagnostics()
+        }
+
+        fn render(&self) -> String {
+            self.parsed.render(&self.source)
+        }
+
         /// The only module of the text, which holds no diagnostic.
         fn module(&self) -> ModuleDecl {
-            assert!(self.diagnostics.is_empty(), "{:?}", self.messages());
-            match self.items.as_slice() {
+            assert!(self.diagnostics().is_empty(), "{:?}", self.messages());
+            match self.items() {
                 [Item::Module(module)] => module.clone(),
                 items => panic!("one module: {items:?}"),
             }
         }
 
         fn messages(&self) -> Vec<String> {
-            self.diagnostics
+            self.diagnostics()
                 .iter()
                 .map(|diagnostic| diagnostic.message.clone())
                 .collect()
         }
 
         fn kinds(&self) -> Vec<Kind> {
-            self.diagnostics
+            self.diagnostics()
                 .iter()
                 .map(|diagnostic| diagnostic.kind)
                 .collect()
@@ -1384,7 +1399,7 @@ mod tests {
 
         /// The source each diagnostic is anchored to.
         fn anchors(&self) -> Vec<&str> {
-            self.diagnostics
+            self.diagnostics()
                 .iter()
                 .map(|diagnostic| self.snippet(diagnostic.span.expect("a span")))
                 .collect()
@@ -1393,7 +1408,7 @@ mod tests {
         /// The lines and columns the diagnostics are anchored to.
         fn places(&self) -> Vec<(usize, usize)> {
             let map = self.source.source_map();
-            self.diagnostics
+            self.diagnostics()
                 .iter()
                 .map(|diagnostic| {
                     let loc = map
@@ -1410,19 +1425,7 @@ mod tests {
     }
 
     fn parse(text: &str) -> Parsed {
-        let source = preprocessed(text);
-        let mut diags = Diagnostics::with_limit(100);
-        let items = parse_source(&source, &mut diags);
-        Parsed {
-            source,
-            items,
-            diagnostics: diags.iter().cloned().collect(),
-        }
-    }
-
-    fn parse_source(source: &Preprocessed, diags: &mut Diagnostics) -> Vec<Item> {
-        let tokens = lexer::lex(source, diags);
-        super::parse(&tokens, diags)
+        Parsed::new(preprocessed(text))
     }
 
     fn zero() -> Span {
@@ -1651,10 +1654,10 @@ mod tests {
             "endnature\n",
         );
         let parsed = parse(source);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
-        let [Item::Nature(base), Item::Nature(alias), Item::Nature(derived)] = &parsed.items[..]
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        let [Item::Nature(base), Item::Nature(alias), Item::Nature(derived)] = parsed.items()
         else {
-            panic!("three natures: {:?}", parsed.items)
+            panic!("three natures: {:?}", parsed.items())
         };
 
         assert_eq!(name(&base.name), "ttl_curr");
@@ -1735,9 +1738,9 @@ mod tests {
             "enddiscipline\n",
         );
         let parsed = parse(source);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
-        let [Item::Discipline(electrical), Item::Discipline(domainless)] = &parsed.items[..] else {
-            panic!("two disciplines: {:?}", parsed.items)
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        let [Item::Discipline(electrical), Item::Discipline(domainless)] = parsed.items() else {
+            panic!("two disciplines: {:?}", parsed.items())
         };
         assert_eq!(name(&electrical.name), "electrical");
         assert_eq!(electrical.potential().map(name), Some("Voltage"));
@@ -2133,11 +2136,11 @@ mod tests {
             "(* note *) discipline d;\n",
             "enddiscipline\n",
         ));
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
-        assert_eq!(parsed.items.len(), 2);
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        assert_eq!(parsed.items().len(), 2);
         assert_eq!(
             parsed
-                .items
+                .items()
                 .iter()
                 .map(|item| match item {
                     Item::Nature(nature) => name(&nature.name).to_owned(),
@@ -2159,7 +2162,7 @@ mod tests {
         assert!(module.parameters.is_empty());
 
         let parsed = parse("module m;\nendmodule\n");
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
         assert_eq!(parsed.snippet(parsed.module().span), "module m;\nendmodule");
     }
 
@@ -2279,7 +2282,7 @@ mod tests {
             "  parameter real x = 1 from [5:1], y = 2 from (-inf:inf), z = 3 from (1:5);\n",
             "endmodule\n",
         ));
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
         let module = parsed.module();
         let [x, y, z] = parameters(&module)[..] else {
             panic!("three parameters")
@@ -2571,14 +2574,14 @@ mod tests {
             assert_eq!(parsed.messages(), *messages, "{text}");
             assert!(
                 parsed
-                    .diagnostics
+                    .diagnostics()
                     .iter()
                     .all(|diagnostic| diagnostic.severity == Severity::Error),
                 "{text}"
             );
-            assert_eq!(parsed.anchors().len(), parsed.diagnostics.len(), "{text}");
+            assert_eq!(parsed.anchors().len(), parsed.diagnostics().len(), "{text}");
             let map = parsed.source.source_map();
-            for diagnostic in &parsed.diagnostics {
+            for diagnostic in parsed.diagnostics().iter() {
                 assert!(
                     map.lookup(diagnostic.span.expect("a span").lo).is_some(),
                     "{text}: {diagnostic}"
@@ -2625,8 +2628,8 @@ mod tests {
                 "expected `,` or `)` after the port, found `;`",
             ]
         );
-        let [Item::Module(m), Item::Module(broken), Item::Module(good)] = &parsed.items[..] else {
-            panic!("three modules: {:?}", parsed.items)
+        let [Item::Module(m), Item::Module(broken), Item::Module(good)] = parsed.items() else {
+            panic!("three modules: {:?}", parsed.items())
         };
         assert_eq!(
             m.items
@@ -2693,8 +2696,8 @@ mod tests {
                 parsed.messages(),
                 ["the expression nests more than 128 levels deep, deeper than the parser follows"]
             );
-            let [Item::Module(module)] = &parsed.items[..] else {
-                panic!("one module: {:?}", parsed.items)
+            let [Item::Module(module)] = parsed.items() else {
+                panic!("one module: {:?}", parsed.items())
             };
             let [r, s] = parameters(module)[..] else {
                 panic!("the declaration after the deep one is read too")
@@ -2709,7 +2712,7 @@ mod tests {
             ")".repeat(128)
         );
         let parsed = parse(&shallow);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
         assert!(!parameters(&parsed.module())[0].default.is_missing());
     }
 
@@ -2734,7 +2737,7 @@ mod tests {
                 "module m;\n  parameter real r = {text}, s = 2;\nendmodule\n"
             ));
             assert_eq!(parsed.kinds(), [Kind::NestingTooDeep], "{}", &text[..20]);
-            let [Item::Module(module)] = &parsed.items[..] else {
+            let [Item::Module(module)] = parsed.items() else {
                 panic!("one module")
             };
             let [r, s] = parameters(module)[..] else {
@@ -2749,9 +2752,9 @@ mod tests {
             "+1".repeat(512)
         );
         let parsed = parse(&longest);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.messages());
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
         // Walking the highest tree the parser builds does not overflow.
-        assert!(!format!("{:?}", parsed.items.clone()).is_empty());
+        assert!(!format!("{:?}", parsed.items().to_vec()).is_empty());
     }
 
     #[test]
@@ -2762,7 +2765,7 @@ mod tests {
             format!("  parameter real r = {deep};\n").repeat(130)
         );
         let parsed = parse(&text);
-        let [Item::Module(module)] = &parsed.items[..] else {
+        let [Item::Module(module)] = parsed.items() else {
             panic!("one module")
         };
         let params = parameters(module);
@@ -2783,13 +2786,12 @@ mod tests {
             out.text(),
             "module m;\n  parameter real r = 1 from [0:inf), s = 2;\nendmodule\n"
         );
-        let mut diags = Diagnostics::with_limit(100);
-        let items = parse_source(&out, &mut diags);
-        assert!(diags.is_empty());
-        let [Item::Module(module)] = &items[..] else {
-            panic!("one module: {items:?}")
+        let parsed = Parsed::new(out);
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("one module: {:?}", parsed.items())
         };
-        let map = out.source_map();
+        let map = parsed.source.source_map();
         assert_eq!(map.snippet(module.span), None);
         let ModuleItem::Parameter(declaration) = &module.items[0] else {
             panic!("the parameter: {:?}", module.items)
@@ -2821,10 +2823,9 @@ mod tests {
         );
         let root = temp.write("top.va", "`include \"disc.vams\"\nmodule m;\nendmodule\n");
         let out = expand_includes(&root, &SourceOptions::default()).expect("no diagnostic");
-        let mut diags = Diagnostics::with_limit(100);
-        let items = parse_source(&out, &mut diags);
-        assert_eq!(items.len(), 2);
-        let diagnostics: Vec<Diagnostic> = diags.iter().cloned().collect();
+        let parsed = Parsed::new(out);
+        assert_eq!(parsed.items().len(), 2);
+        let diagnostics: Vec<Diagnostic> = parsed.diagnostics().iter().cloned().collect();
         let [diagnostic] = &diagnostics[..] else {
             panic!("one diagnostic: {diagnostics:?}")
         };
@@ -2833,7 +2834,7 @@ mod tests {
             diagnostic.message,
             "expected the name of a nature, found `;`"
         );
-        let map = out.source_map();
+        let map = parsed.source.source_map();
         let loc = map
             .lookup(diagnostic.span.expect("a span").lo)
             .expect("located");
@@ -2841,7 +2842,7 @@ mod tests {
         assert_eq!((loc.line, loc.column), (2, 12));
         assert_eq!(map.snippet(diagnostic.span.unwrap()), Some(";"));
         assert_eq!(
-            diags.render(map),
+            parsed.render(),
             format!(
                 "{}:2:12: error: expected the name of a nature, found `;`\n  included from {}:1:1\n",
                 header.display(),
