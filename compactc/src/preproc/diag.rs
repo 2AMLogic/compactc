@@ -205,10 +205,16 @@ impl Diagnostics {
         let mut out = String::new();
         for diagnostic in &self.items {
             let location = diagnostic.span.and_then(|span| map.lookup(span.lo));
-            let file = location.map(|loc| map.file(loc.file).name().to_owned());
-            match (location, file) {
-                (Some(loc), Some(file)) => {
-                    let _ = writeln!(out, "{}:{}:{}: {}", file, loc.line, loc.column, diagnostic);
+            match location {
+                Some(loc) => {
+                    let _ = writeln!(
+                        out,
+                        "{}:{}:{}: {}",
+                        map.file(loc.file).name(),
+                        loc.line,
+                        loc.column,
+                        diagnostic
+                    );
                     for includer in map.includers(loc.file) {
                         let _ = writeln!(
                             out,

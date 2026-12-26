@@ -222,11 +222,9 @@ impl SourceMap {
     pub fn includers(&self, file: FileId) -> impl Iterator<Item = Loc> + '_ {
         let mut next = self.file(file).included_from();
         std::iter::from_fn(move || {
-            let directive = next?;
-            next = self
-                .lookup(directive.lo)
-                .and_then(|loc| self.file(loc.file).included_from());
-            self.lookup(directive.lo)
+            let loc = self.lookup(next.take()?.lo)?;
+            next = self.file(loc.file).included_from();
+            Some(loc)
         })
     }
 }
@@ -371,5 +369,29 @@ mod tests {
         assert_eq!(map.files()[0].id(), top);
         assert_eq!(map.files()[1].id(), leaf);
         assert_eq!(map.file(leaf).included_from(), Some(top_span(&map, top)));
+    }
+
+    #[test]
+    fn a_directive_inside_a_character_ends_the_chain_permanently() {
+        let mut map = SourceMap::new();
+        let top = map.add_file("top.va", "é\n", None);
+        let inside = BytePos(map.file(top).span().lo.0 + 1);
+        let mid = map.add_file(
+            "mid.va",
+            TOP,
+            Some(Span::new(inside, BytePos(inside.0 + 1))),
+        );
+        let leaf = map.add_file("leaf.va", LEAF, Some(top_span(&map, mid)));
+        let mut chain = map.includers(leaf);
+        assert_eq!(
+            chain.next(),
+            Some(Loc {
+                file: mid,
+                line: 2,
+                column: 3
+            })
+        );
+        assert_eq!(chain.next(), None);
+        assert_eq!(chain.next(), None);
     }
 }
