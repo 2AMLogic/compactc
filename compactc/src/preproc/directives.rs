@@ -209,7 +209,7 @@ impl Pass<'_> {
     /// in its replacement text are only seen when the macro is expanded.
     fn read_definition(&mut self, keyword: Span) {
         let active = self.active();
-        let operand = self.read_spelling(0, active, Output::default(), |piece| {
+        let operand = self.read_spelling(0, active.then(Output::default), false, |piece| {
             definition_chunk(
                 &piece.text.as_bytes()[..piece.range.end],
                 piece.range.start,
@@ -227,8 +227,8 @@ impl Pass<'_> {
     fn read_spelling(
         &mut self,
         floor: usize,
-        keep: bool,
-        mut output: Output,
+        mut output: Option<Output>,
+        rescan_macro_names: bool,
         chunk: impl Fn(&Fragment) -> ChunkEnd,
     ) -> Option<Fragment> {
         let depth = self.inputs.len();
@@ -242,8 +242,13 @@ impl Pass<'_> {
             let limit = piece.range.end;
             let (end, binding) = match chunk(&piece) {
                 ChunkEnd::Separator(at) => {
-                    if keep {
-                        self.append_spelling(&mut output, &piece, start..at)?;
+                    if let Some(output) = &mut output {
+                        self.append_spelling(output, &piece, start..at)?;
+                        if rescan_macro_names && self.macros.contains_key(output.as_str()) {
+                            // Expand this prefix before consuming the next join.
+                            self.inputs[i].range.start = at;
+                            break;
+                        }
                     }
                     self.inputs[i].range.start = at + 2;
                     index = i + 1;
@@ -251,7 +256,7 @@ impl Pass<'_> {
                 }
                 ChunkEnd::UnclosedComment(open) => {
                     self.inputs[i].range.start = limit;
-                    if keep {
+                    if output.is_some() {
                         self.error(
                             Kind::UnterminatedComment,
                             piece.spelling_span(open..open + 2),
@@ -265,15 +270,15 @@ impl Pass<'_> {
             };
             self.inputs[i].range.start = end;
             let finished = binding.is_none() && (end < limit || i == floor);
-            if finished && output.is_empty() {
-                return keep.then(|| {
+            if finished && output.as_ref().is_none_or(|out| out.as_str().is_empty()) {
+                return output.map(|_| {
                     let mut literal = piece.part(start..end);
                     literal.env = None;
                     literal
                 });
             }
-            if keep {
-                self.append_spelling(&mut output, &piece, start..end)?;
+            if let Some(output) = &mut output {
+                self.append_spelling(output, &piece, start..end)?;
             }
             if let Some(word) = binding {
                 self.inputs[i].range.start = word.end;
@@ -290,7 +295,7 @@ impl Pass<'_> {
                 self.inputs.truncate(i.max(depth));
             }
         }
-        keep.then(|| output.into_fragment())
+        output.map(Output::into_fragment)
     }
 
     fn define(&mut self, keyword: Span, operand: Fragment) {
@@ -381,7 +386,7 @@ impl Pass<'_> {
             let mut output = Output::default();
             self.append_spelling(&mut output, &name, name.range.clone())?;
             let parent = name.env;
-            name = self.read_spelling(floor, true, output, |piece| {
+            name = self.read_spelling(floor, Some(output), macro_use, |piece| {
                 let start = piece.range.start;
                 let bytes = &piece.text.as_bytes()[..piece.range.end];
                 let end = ident_end(bytes, start);
@@ -418,7 +423,7 @@ impl Pass<'_> {
             // An escaped formal supplied this backslash. Its actual can
             // assemble a single identifier from several differently bound runs.
             piece.range.start += 1;
-            let spelling = self.read_spelling(floor, true, Output::default(), |p| {
+            let spelling = self.read_spelling(floor, Some(Output::default()), false, |p| {
                 escaped_name_chunk(&p.text.as_bytes()[..p.range.end], p.range.start, |word| {
                     p.binding(&p.text[word.clone()]).is_some()
                 })
@@ -638,9 +643,8 @@ impl Pass<'_> {
             );
             return;
         }
-        if self.frames.is_empty() {
-            self.outermost_use = Some(invocation);
-        }
+        let outermost_use = self.outermost_use;
+        self.outermost_use.get_or_insert(invocation);
         let mut body = defined.body.clone();
         let env = Arc::new(Frame {
             name: name.into(),
@@ -657,6 +661,7 @@ impl Pass<'_> {
         }
         self.walk(body);
         self.invocation = outer;
+        self.outermost_use = outermost_use;
         self.frames.pop();
     }
 

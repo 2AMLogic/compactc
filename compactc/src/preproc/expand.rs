@@ -77,8 +77,8 @@ pub(super) struct Output {
 }
 
 impl Output {
-    pub(super) fn is_empty(&self) -> bool {
-        self.text.is_empty()
+    pub(super) fn as_str(&self) -> &str {
+        &self.text
     }
 
     fn append(&mut self, piece: &str, start: BytePos) {
@@ -445,7 +445,8 @@ pub(super) struct Pass<'o> {
     /// The use in source text that began the expansion under way, where what
     /// goes wrong inside it is reported.
     pub(super) invocation: Option<Span>,
-    /// The latest use written outside every macro body.
+    /// The outermost active macro call in this file, even while walking a
+    /// source argument whose own spelling supplies the diagnostic span.
     pub(super) outermost_use: Option<Span>,
     /// Macro calls and argument substitutions charged to the pass.
     pub(super) expansions: usize,
@@ -567,7 +568,9 @@ impl<'o> Pass<'o> {
         }
         let invocation = self.invocation.take();
         let argument_of = self.argument_of.take();
+        let outermost_use = self.outermost_use.take();
         self.walk_isolated(self.file_fragment(id));
+        self.outermost_use = outermost_use;
         self.argument_of = argument_of;
         self.invocation = invocation;
         if let Some(call) = &mut call_output {
@@ -799,12 +802,10 @@ impl<'o> Pass<'o> {
     /// the next, as in ``a``b`` with `` ` `` for `a`. Rescan the two as one
     /// use or directive. What goes wrong is reported at the outermost use.
     pub(super) fn joined_directive(&mut self, fragment: &Fragment, grave: Range<usize>) {
-        let Some(separator) = self.separator_index() else {
-            return;
-        };
-        let parent = self.inputs[separator].env.clone();
         let keyword = fragment.spelling_span(grave);
         let depth = self.inputs.len();
+        // The join belongs to this expansion, while its name keeps the scope
+        // from which it was substituted.
         let invocation = std::mem::replace(&mut self.invocation, self.outermost_use);
         let argument_of = self.argument_of.take();
         let name = self.take_name(0).and_then(|(name, escaped)| {
@@ -814,8 +815,7 @@ impl<'o> Pass<'o> {
                 Some((self.join_name(name, true)?, false))
             }
         });
-        if let Some((mut spelling, escaped)) = name {
-            spelling.env = parent;
+        if let Some((spelling, escaped)) = name {
             self.run_directive(spelling, escaped, false, keyword, fragment);
         } else if self.active() && !self.stopped() {
             self.error(

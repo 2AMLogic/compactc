@@ -1845,3 +1845,102 @@ fn joins_past_argument_comments_and_into_macro_uses_parse_as_written() {
     );
     assert!(out.text().contains(" gain=3;"), "{}", out.text());
 }
+
+#[test]
+fn a_macro_name_is_rescanned_at_each_join() {
+    let source = concat!(
+        "`define SCALE2 5\n",
+        "`define SCALE20 8\n",
+        "`define CORNER20 9\n",
+        "`define PICK(a,b) `SCALE``a``b\n",
+        "`define LOOKUP(a,b) `CORNER``a``b\n",
+        "`define APPEND(a,b) a``b\n",
+        "module m;\n",
+        "  parameter real direct=`APPEND(`SCALE2,0), selected=`PICK(2,0), fallback=`LOOKUP(2,0);\n",
+        "endmodule\n",
+    );
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(decl)] = &module.items[..] else {
+        panic!("expected a parameter declaration")
+    };
+    assert_eq!(decl.params.len(), 3);
+    for (param, value) in decl.params.iter().zip([50, 50, 9]) {
+        assert_eq!(param.default.kind, ExprKind::Number(Number::Int(value)));
+    }
+    let joined = out.text().find("selected=50").unwrap() + "selected=".len();
+    let value = source.find("SCALE2 5").unwrap() + "SCALE2 ".len();
+    let suffix = source.find("PICK(2,0)").unwrap() + "PICK(2,".len();
+    assert_eq!(out.origin(joined).unwrap().0, value);
+    assert_eq!(out.origin(joined + 1).unwrap().0, suffix);
+}
+
+#[test]
+fn a_joined_macro_name_keeps_its_callers_scope() {
+    let source = concat!(
+        "`define JOIN(a,b) a``b\n",
+        "module m;\n",
+        "  parameter real direct=`JOIN(7,0), nested=`JOIN(`,JOIN)(7,0);\n",
+        "endmodule\n",
+    );
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(decl)] = &module.items[..] else {
+        panic!("expected a parameter declaration")
+    };
+    assert_eq!(decl.params.len(), 2);
+    for param in &decl.params {
+        assert_eq!(param.default.kind, ExprKind::Number(Number::Int(70)));
+    }
+
+    let recursive = "`define JOIN(a,b) a``b\n`define LOOP `JOIN(`,LOOP)\n`LOOP\n";
+    let failure = preprocess_source("model.va", recursive, &Options::default()).unwrap_err();
+    let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("expected one diagnostic: {failure}");
+    };
+    assert_eq!(diagnostic.kind, Kind::RecursiveMacro);
+    let map = failure.source_map();
+    let span = diagnostic.span.unwrap();
+    assert_eq!(map.snippet(span), Some("`LOOP"));
+    assert_eq!(map.lookup(span.lo).unwrap().line, 3);
+}
+
+#[test]
+fn a_joined_macro_error_in_a_header_keeps_the_include_chain() {
+    let temp = Scratch::new("joined-header-diagnostic");
+    let header = temp.write(
+        "config.vh",
+        "`define JOIN(a,b) a``b\nmodule m; parameter real p=`JOIN(`,MISSING); endmodule\n",
+    );
+    for include in ["`include \"config.vh\"", "`LOAD"] {
+        let root = temp.write(
+            "model.va",
+            &format!("`define LOAD `include \"config.vh\"\n{include}\n"),
+        );
+        let failure = preprocess(&root, &Options::default()).unwrap_err();
+        let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+            panic!("expected one diagnostic: {failure}");
+        };
+        assert_eq!(diagnostic.kind, Kind::UndefinedMacro);
+        assert!(diagnostic.message.contains("`MISSING"), "{failure}");
+        let map = failure.source_map();
+        let span = diagnostic.span.unwrap();
+        let loc = map.lookup(span.lo).unwrap();
+        assert_eq!(map.file(loc.file).name(), shown(&header));
+        assert_eq!((loc.line, loc.column), (2, 28));
+        assert_eq!(map.snippet(span), Some("`JOIN(`,MISSING)"));
+        let rendered = failure.to_string();
+        assert!(
+            rendered.contains(&format!("included from {}:2:1", shown(&root))),
+            "{rendered}"
+        );
+    }
+}

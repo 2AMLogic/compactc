@@ -93,7 +93,9 @@
 //! macro use ends that name.
 //! Whitespace and comments around an actual argument are not part of it. A
 //! grave accent joined to a following name, as in ```a``b``` with `` ` `` for
-//! `a`, is rescanned as a use of that macro or as that directive.
+//! `a`, is rescanned as a use of that macro or as that directive. In a macro
+//! use with several joins, each new name is looked up before joining the next
+//! token. A defined prefix expands with the rest of the input still available.
 //!
 //! Macro stringification is unsupported. A macro-quoted string delimited by
 //! `` `" `` passes through verbatim, including formal parameter names and
