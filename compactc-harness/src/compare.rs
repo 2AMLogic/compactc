@@ -293,7 +293,8 @@ trait Column {
     fn points(&self) -> usize;
     /// The sample at `point`, which is below [`Self::points`].
     fn sample_at(&self, point: usize) -> Sample;
-    /// The sweep value at `point`; `None` where there is no sweep.
+    /// The sweep value at `point`, which is below [`Self::points`].
+    /// Returns `None` where there is no sweep.
     fn sweep_at(&self, point: usize) -> Option<f64>;
 }
 
@@ -315,14 +316,16 @@ impl Column for Signal {
 struct PlotColumn<'a> {
     plot: &'a RawData,
     variable: usize,
+    has_sweep: bool,
 }
 
 impl<'a> PlotColumn<'a> {
     /// The vector of `plot` named `name`; `None` when the plot has none.
-    fn new(plot: &'a RawData, name: &str) -> Option<Self> {
+    fn new(plot: &'a RawData, name: &str, has_sweep: bool) -> Option<Self> {
         Some(Self {
             plot,
             variable: plot.variable_index(name)?,
+            has_sweep,
         })
     }
 }
@@ -337,7 +340,7 @@ impl Column for PlotColumn<'_> {
     }
 
     fn sweep_at(&self, point: usize) -> Option<f64> {
-        self.plot.sweep_at(point)
+        self.has_sweep.then(|| self.plot.value(0, point).re)
     }
 }
 
@@ -458,10 +461,11 @@ impl Compare {
         reference: &RawData,
         candidate: &RawData,
     ) -> Result<Comparison, CompareError> {
+        let sweep = reference.sweep_variable();
         let names: Vec<&str> = reference
             .variables()
             .iter()
-            .filter(|variable| Some(*variable) != reference.sweep_variable())
+            .filter(|variable| Some(*variable) != sweep)
             .map(|variable| variable.name.as_str())
             .collect();
         if names.is_empty() {
@@ -480,15 +484,22 @@ impl Compare {
         if names.is_empty() {
             return Err(CompareError::EmptySelection);
         }
+        let reference_has_sweep = reference.sweep_variable().is_some();
+        let candidate_has_sweep = candidate.sweep_variable().is_some();
         let mut signals = Vec::with_capacity(names.len());
-        for name in names {
-            let expected = PlotColumn::new(reference, name).ok_or(CompareError::MissingSignal {
-                name: (*name).to_owned(),
-                side: Side::Reference,
-            })?;
-            let found = PlotColumn::new(candidate, name).ok_or(CompareError::MissingSignal {
-                name: (*name).to_owned(),
-                side: Side::Candidate,
+        for &name in names {
+            let expected =
+                PlotColumn::new(reference, name, reference_has_sweep).ok_or_else(|| {
+                    CompareError::MissingSignal {
+                        name: name.to_owned(),
+                        side: Side::Reference,
+                    }
+                })?;
+            let found = PlotColumn::new(candidate, name, candidate_has_sweep).ok_or_else(|| {
+                CompareError::MissingSignal {
+                    name: name.to_owned(),
+                    side: Side::Candidate,
+                }
             })?;
             signals.push(self.columns(name, &expected, &found)?);
         }
@@ -513,12 +524,16 @@ mod tests {
     }
 
     fn plot(variables: &[&str], columns: &[&[f64]]) -> RawData {
+        named_plot("Transient Analysis", variables, columns)
+    }
+
+    fn named_plot(plot_name: &str, variables: &[&str], columns: &[&[f64]]) -> RawData {
         let real: Vec<Vec<Sample>> = columns
             .iter()
             .map(|column| column.iter().map(|&re| Sample::real(re)).collect())
             .collect();
         let columns: Vec<&[Sample]> = real.iter().map(Vec::as_slice).collect();
-        plot_of("Transient Analysis", false, variables, &columns)
+        plot_of(plot_name, false, variables, &columns)
     }
 
     fn plot_of(
@@ -1183,6 +1198,59 @@ mod tests {
             .plots(&reference, &reference)
             .unwrap_err();
         assert_eq!(err, CompareError::EmptySelection);
+    }
+
+    #[test]
+    fn an_operating_point_reference_compares_every_vector_in_order() {
+        let reference = named_plot(
+            "Operating Point",
+            &["v(out)", "v(dd)", "i(v1)"],
+            &[&[0.5], &[1.5], &[-5e-4]],
+        );
+        let candidate = named_plot(
+            "operating point",
+            &["i(v1)", "v(dd)", "v(out)"],
+            &[&[-5e-4], &[1.5], &[0.5]],
+        );
+        let result = Compare::new(Tolerance::new(1e-12, 1e-12))
+            .plots(&reference, &candidate)
+            .unwrap();
+        let names: Vec<&str> = result.signals.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["v(out)", "v(dd)", "i(v1)"]);
+        assert!(result.passes());
+        assert_eq!(result.mismatch_count(), 0);
+    }
+
+    #[test]
+    fn a_selection_uses_each_plots_first_plot_name_to_determine_its_sweep() {
+        let point = RawData::parse(
+            b"pLoTnAmE: oPeRaTiNg PoInT\n\
+              Plotname: Transient Analysis\n\
+              Flags: real\n\
+              No. Variables: 1\n\
+              No. Points: 1\n\
+              Variables:\n\
+              0 v(out) voltage\n\
+              Values:\n\
+              0 0.5\n",
+        )
+        .unwrap();
+        let swept = plot(&["time", "v(out)"], &[&[0.0], &[0.5]]);
+        let compare = Compare::new(Tolerance::new(0.0, 0.0));
+        for (reference, candidate, reference_sweep, candidate_sweep) in [
+            (&point, &swept, None, Some(0.0)),
+            (&swept, &point, Some(0.0), None),
+        ] {
+            assert_eq!(
+                compare.selected(reference, candidate, &["v(out)"]),
+                Err(CompareError::Sweep {
+                    name: "v(out)".to_owned(),
+                    index: 0,
+                    reference: reference_sweep,
+                    candidate: candidate_sweep,
+                })
+            );
+        }
     }
 
     #[test]

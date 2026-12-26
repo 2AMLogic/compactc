@@ -74,8 +74,6 @@ impl std::error::Error for ParseError {}
 /// One plot of a `.raw` file: its header, its vectors and their values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawData {
-    title: String,
-    plot_name: String,
     header: Vec<(String, String)>,
     variables: Vec<Variable>,
     points: usize,
@@ -93,9 +91,6 @@ impl RawData {
         let mut lines = Lines::new(bytes);
         let mut header = Vec::new();
         let mut variables = Vec::new();
-        let mut points = 0;
-        let mut complex = false;
-        let mut data = None;
         while let Some(raw) = lines.next() {
             let text = utf8(raw, lines.line)?;
             match text.trim() {
@@ -104,19 +99,20 @@ impl RawData {
                     variables = read_variables(&mut lines, count)?;
                 }
                 "Binary:" | "Values:" => {
-                    points = header_count(&header, "No. Points", lines.line)?;
+                    let points = header_count(&header, "No. Points", lines.line)?;
                     if variables.is_empty() {
                         return Err(ParseError::new(lines.line, "missing Variables section"));
                     }
-                    complex = is_complex(&header);
-                    data = Some(read_data(
-                        &mut lines,
-                        text.trim(),
-                        variables.len(),
+                    let complex = is_complex(&header);
+                    let data =
+                        read_data(&mut lines, text.trim(), variables.len(), points, complex)?;
+                    return Ok(RawData {
+                        header,
+                        variables,
                         points,
                         complex,
-                    )?);
-                    break;
+                        data,
+                    });
                 }
                 _ => {
                     let (key, value) = text.trim().split_once(':').ok_or_else(|| {
@@ -126,31 +122,20 @@ impl RawData {
                 }
             }
         }
-        let data =
-            data.ok_or_else(|| ParseError::new(lines.line + 1, "file ends before a data marker"))?;
-        Ok(RawData {
-            title: header_value(&header, "Title")
-                .unwrap_or_default()
-                .to_owned(),
-            plot_name: header_value(&header, "Plotname")
-                .unwrap_or_default()
-                .to_owned(),
-            header,
-            variables,
-            points,
-            complex,
-            data,
-        })
+        Err(ParseError::new(
+            lines.line + 1,
+            "file ends before a data marker",
+        ))
     }
 
-    /// The `Title` header field.
+    /// The `Title` header field; empty when the plot has none.
     pub fn title(&self) -> &str {
-        &self.title
+        self.header("Title").unwrap_or_default()
     }
 
-    /// The `Plotname` header field.
+    /// The `Plotname` header field; empty when the plot has none.
     pub fn plot_name(&self) -> &str {
-        &self.plot_name
+        self.header("Plotname").unwrap_or_default()
     }
 
     /// Whether the `Flags` header field names `complex`.
@@ -176,7 +161,7 @@ impl RawData {
     /// The sweep vector, which is the first vector of every plot except an
     /// operating point.
     pub fn sweep_variable(&self) -> Option<&Variable> {
-        if self.plot_name.eq_ignore_ascii_case("Operating Point") {
+        if self.plot_name().eq_ignore_ascii_case("Operating Point") {
             None
         } else {
             self.variables.first()
@@ -217,13 +202,6 @@ impl RawData {
     /// none. The match is case-sensitive.
     pub(crate) fn variable_index(&self, name: &str) -> Option<usize> {
         self.variables.iter().position(|v| v.name == name)
-    }
-
-    /// The sweep value of `point`, or `None` when the plot has no sweep or
-    /// `point` is out of range.
-    pub(crate) fn sweep_at(&self, point: usize) -> Option<f64> {
-        self.sweep_variable()?;
-        self.sample(0, point).map(|s| s.re)
     }
 
     /// [`Self::sample`] for indices the caller has checked.
@@ -731,6 +709,58 @@ mod tests {
         let plot = RawData::parse(&binary(&header, &REAL_VALUES)).unwrap();
         assert!(!plot.is_complex());
         assert_eq!(plot.sample(1, 1), Some(Sample::real(REAL_VALUES[4])));
+    }
+
+    #[test]
+    fn title_and_plot_name_take_the_first_header_field_ignoring_case() {
+        let header = [
+            "tItLe: divider probe",
+            "TITLE: a later duplicate",
+            "pLoTnAmE: OPERATING POINT",
+            "PLOTNAME: Transient Analysis",
+            "Flags: real",
+            "No. Variables: 2",
+            "No. Points: 1",
+            "Variables:",
+            "\t0\tv(out)\tvoltage",
+            "\t1\ti(v1)\tcurrent",
+        ];
+        for bytes in [
+            binary(&header, &[0.5, -0.0005]),
+            ascii(&header, &[&["0.5", "-0.0005"]]),
+        ] {
+            let plot = RawData::parse(&bytes).unwrap();
+            assert_eq!(plot.title(), "divider probe");
+            assert_eq!(plot.plot_name(), "OPERATING POINT");
+            assert_eq!(plot.header("title"), Some(plot.title()));
+            assert_eq!(plot.header("PlotName"), Some(plot.plot_name()));
+            assert_eq!(plot.sweep_variable(), None);
+            assert_eq!(plot.sweep(), None);
+        }
+    }
+
+    #[test]
+    fn missing_title_and_plot_name_are_empty_and_leave_the_first_vector_as_the_sweep() {
+        let header = [
+            "Date: Sat Dec 19 21:56:45  2026",
+            "Flags: real",
+            "No. Variables: 2",
+            "No. Points: 1",
+            "Variables:",
+            "\t0\tv(out)\tvoltage",
+            "\t1\ti(v1)\tcurrent",
+        ];
+        let plot = RawData::parse(&binary(&header, &[0.5, -0.0005])).unwrap();
+        assert_eq!(plot.title(), "");
+        assert_eq!(plot.plot_name(), "");
+        assert_eq!(plot.header("Title"), None);
+        assert_eq!(plot.header("Plotname"), None);
+        assert_eq!(
+            plot.sweep_variable().map(|v| v.name.as_str()),
+            Some("v(out)")
+        );
+        assert_eq!(plot.sweep(), Some(vec![0.5]));
+        assert_eq!(plot.signal("i(v1)").map(|s| s.sweep), Some(vec![0.5]));
     }
 
     fn parse_error(bytes: &[u8]) -> ParseError {
