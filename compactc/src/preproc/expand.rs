@@ -250,8 +250,7 @@ pub(super) struct Fragment {
     /// The expansion whose body contains this piece, including any arguments
     /// written there. An index into [`Pass::frames`].
     pub(super) env: Option<usize>,
-    /// Whether the piece is a whole file. Conditional directives and
-    /// definitions mean something in a file alone.
+    /// Whether the piece is a whole file.
     pub(super) whole_file: bool,
 }
 
@@ -334,6 +333,9 @@ pub(super) struct Pass<'o> {
     /// Unread pieces, next at the back. A replacement can read the caller's
     /// parentheses, even when another replacement lies between the two.
     pub(super) inputs: Vec<Fragment>,
+    /// The conditionals open in the file the pass is in, innermost last,
+    /// whether the file or the text of a macro it uses opened them.
+    pub(super) conds: Vec<Open>,
     /// The macros defined so far.
     pub(super) macros: Arc<BTreeMap<Box<str>, Macro>>,
     /// One frame per active call, including object-like macros.
@@ -374,6 +376,7 @@ impl<'o> Pass<'o> {
             macro_calls: Vec::new(),
             stack: Vec::new(),
             inputs: Vec::new(),
+            conds: Vec::new(),
             macros: Arc::default(),
             frames: Vec::new(),
             argument_of: None,
@@ -437,7 +440,18 @@ impl<'o> Pass<'o> {
         };
         let invocation = self.invocation.take();
         let argument_of = self.argument_of.take();
+        let conds = std::mem::take(&mut self.conds);
         self.walk_isolated(fragment);
+        if !self.stopped() {
+            for cond in std::mem::take(&mut self.conds) {
+                self.error(
+                    Kind::UnterminatedConditional,
+                    cond.opening,
+                    format!("`{} {} is never closed by `endif", cond.written, cond.name),
+                );
+            }
+        }
+        self.conds = conds;
         self.argument_of = argument_of;
         self.invocation = invocation;
     }
@@ -481,7 +495,6 @@ impl<'o> Pass<'o> {
     }
 
     fn walk_piece(&mut self, fragment: &Fragment) {
-        let mut conds = Vec::new();
         while !self.stopped() {
             let cursor = self.inputs.last_mut().unwrap();
             let Some(item) = scan::next(&fragment.text[cursor.range.clone()], cursor.start())
@@ -491,36 +504,26 @@ impl<'o> Pass<'o> {
             let range = fragment.range_of(item.span());
             cursor.range.start = range.end;
             match item {
-                Item::Text { .. } if Self::active(&conds) => {
+                Item::Text { .. } if self.active() => {
                     self.emit_text(fragment, range);
                 }
                 Item::Text { .. } => {}
                 Item::Directive(directive) if self.mode == Mode::Includes => {
-                    if directive.name == "include" {
+                    if directive.name == "include" && !directive.is_escaped() {
                         self.include(directive, fragment);
                     } else {
                         self.emit(fragment, range);
                     }
                 }
-                Item::Directive(directive) => self.directive(directive, fragment, &mut conds),
+                Item::Directive(directive) => self.directive(directive, fragment),
             }
-        }
-        if self.stopped() {
-            return;
-        }
-        for cond in conds {
-            self.error(
-                Kind::UnterminatedConditional,
-                cond.opening,
-                format!("`{} {} is never closed by `endif", cond.written, cond.name),
-            );
         }
     }
 
     /// Whether the text where the walk is is active: the branch of every
     /// conditional that is open is taken.
-    pub(super) fn active(conds: &[Open<'_>]) -> bool {
-        conds.last().is_none_or(|cond| cond.active)
+    pub(super) fn active(&self) -> bool {
+        self.conds.last().is_none_or(|cond| cond.active)
     }
 
     /// The text of a run of ordinary source, as the mode makes of it: the
@@ -584,27 +587,30 @@ impl<'o> Pass<'o> {
     }
 
     /// Handles one directive with the cursor just past its operand.
-    fn directive<'a>(
-        &mut self,
-        directive: Directive<'a>,
-        fragment: &'a Fragment,
-        conds: &mut Vec<Open<'a>>,
-    ) {
-        if let Some(actual) = self.binding(fragment, directive.name).cloned() {
+    fn directive(&mut self, directive: Directive<'_>, fragment: &Fragment) {
+        let formal = self
+            .active()
+            .then(|| self.binding(fragment, directive.name));
+        if let Some(actual) = formal.flatten().cloned() {
             // A formal can itself be spelled like a directive. Its literal
             // spelling cannot determine how much of the caller to consume.
             self.inputs.last_mut().unwrap().range.start = fragment.range_of(directive.keyword).end;
             self.substitute_name(directive, fragment, actual);
             return;
         }
-        if let Some(kind) = Conditional::of(directive.name) {
-            self.conditional(kind, directive, fragment, conds);
-        } else if Self::active(conds) {
-            match directive.name {
+        let keyword = if directive.is_escaped() {
+            ""
+        } else {
+            directive.name
+        };
+        if let Some(kind) = Conditional::of(keyword) {
+            self.conditional(kind, directive, fragment);
+        } else if self.active() {
+            match keyword {
                 "include" => self.include(directive, fragment),
                 "define" => self.define(directive, fragment),
                 "undef" => self.undef(directive, fragment),
-                name if STANDING.contains(&name) => {
+                word if STANDING.contains(&word) => {
                     self.emit(fragment, fragment.range_of(directive.span()));
                 }
                 _ => {
@@ -747,7 +753,9 @@ impl<'o> Pass<'o> {
             self.cycle(first, span, name, &target_name);
             return;
         }
-        let included = self.map.add_file(target_name, text, Some(span));
+        // A use of a macro that produced the include is what loaded the file.
+        let from = self.invocation.unwrap_or(span);
+        let included = self.map.add_file(target_name, text, Some(from));
         self.stack.push(ActiveFile {
             id: included,
             key,

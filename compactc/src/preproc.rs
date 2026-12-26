@@ -85,15 +85,24 @@
 //! `__VAMS_ENABLE__` is predefined with an empty replacement and survives
 //! `undef` (VAMS-2023, 10.4–10.5).
 //!
-//! A `define`, an `undef` and the conditional directives mean something in a
-//! file alone: one that the expansion of a macro produces is reported at the
-//! use. An `include` that an expansion produces is followed like any other.
+//! A `define`, an `undef`, a conditional directive or an `include` that an
+//! expansion produces takes effect like one written in the file that uses the
+//! macro, so a macro can open a conditional that the file closes. Two forms
+//! are reported instead: a `define` in the text of a macro that uses that
+//! macro's formal parameters, and a `define`, `undef` or conditional whose own
+//! name is supplied by an argument.
+//!
+//! A macro name may be an escaped identifier (2.8.1), whose backslash is not
+//! part of the name. An escaped name is never a compiler directive. The white
+//! space that ends it keeps a parenthesis from following the name at once, so
+//! a macro defined with an escaped name takes no parameter list.
 //!
 //! The text of a macro is its `define` from after the macro name, or after
 //! the parameter list, to the end of its last continued line, without the
 //! white space at either end. Each line continuation in it becomes one space.
-//! Block comments and string literals are part of it. A trailing line
-//! comment ends the definition and stays out of the replacement.
+//! Block comments and string literals are part of it. A line comment stays out
+//! of the replacement; one that ends in a backslash continues the definition
+//! on the next line.
 //!
 //! ```
 //! use compactc::preproc::{preprocess_source, Options};

@@ -57,8 +57,9 @@ pub enum Kind {
     UnbalancedConditional,
     /// An `ifdef or `ifndef is never closed by an `endif` in its file.
     UnterminatedConditional,
-    /// A conditional directive, a `define or an `undef stands in the text a
-    /// macro expands to, where it has no meaning.
+    /// An expansion produces a directive the pass cannot carry out: a `define
+    /// that uses its macro's formal parameters, or a `define, `undef or
+    /// conditional whose own name an argument supplies.
     DirectiveInExpansion,
     /// A macro expands into text that uses the macro again, directly or
     /// through other macros.

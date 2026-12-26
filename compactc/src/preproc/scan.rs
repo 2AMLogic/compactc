@@ -57,6 +57,12 @@ pub struct Directive<'a> {
 }
 
 impl Directive<'_> {
+    /// Whether the name is written as an escaped identifier, which names a
+    /// macro and never one of the compiler directives.
+    pub(super) fn is_escaped(&self) -> bool {
+        self.keyword.hi.0 - self.keyword.lo.0 == self.name.len() + 2
+    }
+
     /// The whole directive, from its grave accent to the end of its operand.
     pub fn span(&self) -> Span {
         Span::new(self.keyword.lo, self.operand.hi)
@@ -114,6 +120,25 @@ pub(super) fn ident_end(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// The macro name at `i`, as the range of the identifier it denotes: a simple
+/// identifier, or an escaped one without its backslash, which is not part of
+/// the name (Accellera Verilog-AMS LRM, 2.8.1).
+pub(super) fn macro_name(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    match bytes.get(i) {
+        Some(&byte) if is_ident_start(byte) => Some((i, ident_end(bytes, i))),
+        Some(b'\\') if bytes.get(i + 1).is_some_and(|&byte| !is_space(byte)) => {
+            Some((i + 1, escaped_identifier(bytes, i)))
+        }
+        _ => None,
+    }
+}
+
+/// Where the line comment that ends at `end` carries on to the next line: at
+/// the backslash that continues it, when one does.
+pub(super) fn comment_continuation(bytes: &[u8], end: usize) -> Option<usize> {
+    (line_break(bytes, end) > 0 && bytes[..end].ends_with(b"\\")).then(|| end - 1)
 }
 
 /// How many bytes the line break at `i` takes: one for `\n`, two for
@@ -231,22 +256,26 @@ pub(super) fn include_operand(bytes: &[u8], from: usize) -> (usize, usize) {
             return (quote, close);
         }
     }
-    if bytes.get(quote) == Some(&b'`') && bytes.get(quote + 1).is_some_and(|&b| is_ident_start(b)) {
-        let end = ident_end(bytes, quote + 1);
-        return (from, include_macro_end(bytes, end));
+    if bytes.get(quote) == Some(&b'`') {
+        if let Some((_, end)) = macro_name(bytes, quote + 1) {
+            return (from, include_macro_end(bytes, end));
+        }
     }
     (from, line_end(bytes, quote))
 }
 
 /// A macro supplying a filename can have a parenthesized argument list.
-/// Stop at its closing parenthesis, skipping quoted and commented text.
+/// Stop at its closing parenthesis, on whichever line that is, skipping
+/// quoted and commented text. A list that is never closed ends with its first
+/// line, so it takes no later directive with it.
 fn include_macro_end(bytes: &[u8], name_end: usize) -> usize {
     let mut i = skip_trivia(bytes, name_end);
     if bytes.get(i) != Some(&b'(') {
         return name_end;
     }
     let mut depth = 0;
-    while i < bytes.len() && line_break(bytes, i) == 0 {
+    let open = i;
+    while i < bytes.len() {
         if let Some(end) = non_code_at(bytes, i) {
             i = end;
             continue;
@@ -263,7 +292,7 @@ fn include_macro_end(bytes: &[u8], name_end: usize) -> usize {
         }
         i += 1;
     }
-    i
+    line_end(bytes, open)
 }
 
 impl<'a> Scanner<'a> {
@@ -272,9 +301,7 @@ impl<'a> Scanner<'a> {
         while i < self.bytes.len() {
             if let Some(end) = non_code_at(self.bytes, i) {
                 i = end;
-            } else if self.bytes[i] == b'`'
-                && self.bytes.get(i + 1).is_some_and(|&b| is_ident_start(b))
-            {
+            } else if self.bytes[i] == b'`' && macro_name(self.bytes, i + 1).is_some() {
                 if i == 0 {
                     return Some(Item::Directive(self.directive()));
                 }
@@ -304,7 +331,13 @@ impl<'a> Scanner<'a> {
                 b'\\' => i + 2,
                 _ if break_len > 0 && i > 0 && bytes[i - 1] == b'\\' => i + break_len,
                 _ if break_len > 0 => return i,
-                b'/' if bytes.get(i + 1) == Some(&b'/') => return line_end(bytes, i),
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    let end = line_end(bytes, i);
+                    match comment_continuation(bytes, end) {
+                        Some(backslash) => backslash,
+                        None => return end,
+                    }
+                }
                 b'/' if bytes.get(i + 1) == Some(&b'*') => block_comment(bytes, i),
                 b'"' => string(bytes, i).0,
                 _ => i + 1,
@@ -322,19 +355,16 @@ impl<'a> Scanner<'a> {
         while matches!(self.bytes.get(i), Some(b' ' | b'\t')) {
             i += 1;
         }
-        if self.bytes.get(i).is_some_and(|byte| is_ident_start(*byte)) {
-            (i, ident_end(self.bytes, i))
-        } else {
-            (from, from)
-        }
+        macro_name(self.bytes, i).unwrap_or((from, from))
     }
 
     /// The grave accent and identifier at the start of this piece, plus
     /// the operand that belongs to this directive.
     fn directive(&self) -> Directive<'a> {
-        let name_end = ident_end(self.bytes, 1);
-        let name = &self.text[1..name_end];
-        let (operand_start, end) = match name {
+        let (name_start, name_end) = macro_name(self.bytes, 1).expect("a directive has a name");
+        let name = &self.text[name_start..name_end];
+        let keyword_name = if name_start == 1 { name } else { "" };
+        let (operand_start, end) = match keyword_name {
             "include" => include_operand(self.bytes, name_end),
             "define" => (name_end, self.macro_text_end(name_end)),
             "ifdef" | "ifndef" | "elsif" | "undef" => self.name_operand(name_end),

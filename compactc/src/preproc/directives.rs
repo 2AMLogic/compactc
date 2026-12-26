@@ -31,8 +31,8 @@ use std::sync::Arc;
 use super::diag::Kind;
 use super::expand::{Argument, Fragment, Frame, Macro, Pass, MAX_MACRO_DEPTH, STANDING};
 use super::scan::{
-    ident_end, is_ident_continue, is_ident_start, is_space, line_break, non_code_at, skip_trivia,
-    Directive,
+    comment_continuation, ident_end, is_ident_continue, is_ident_start, is_space, line_break,
+    macro_name, non_code_at, skip_trivia, Directive,
 };
 use super::source::{BytePos, Span};
 
@@ -65,7 +65,7 @@ impl Conditional {
 
 /// One `ifdef or `ifndef of a file that is still open, and which of its
 /// branches have been taken so far.
-pub(super) struct Open<'a> {
+pub(super) struct Open {
     /// Whether the text around the conditional is active: no branch of a
     /// conditional inside an inactive branch is ever taken.
     parent: bool,
@@ -75,39 +75,30 @@ pub(super) struct Open<'a> {
     pub(super) active: bool,
     /// Whether an `else has been seen.
     else_seen: bool,
-    /// The keyword of the directive that opened the conditional.
+    /// Where the conditional was opened: its keyword, or the use of the
+    /// macro that produced it.
     pub(super) opening: Span,
     /// That keyword, and the macro name it names.
-    pub(super) written: &'a str,
-    pub(super) name: &'a str,
+    pub(super) written: Box<str>,
+    pub(super) name: Box<str>,
 }
 
 impl Pass<'_> {
     /// Handles one conditional directive, in an active branch or not: the
     /// directives have to be followed either way to find the `endif that
     /// closes the conditional.
-    pub(super) fn conditional<'a>(
+    pub(super) fn conditional(
         &mut self,
         directive: Conditional,
-        found: Directive<'a>,
-        fragment: &'a Fragment,
-        conds: &mut Vec<Open<'a>>,
+        found: Directive<'_>,
+        fragment: &Fragment,
     ) {
-        if !fragment.whole_file {
-            self.in_expansion(
-                found.keyword,
-                format!(
-                    "a `{} directive cannot be produced by macro expansion",
-                    found.name
-                ),
-            );
-            return;
-        }
         let keyword = found.keyword;
-        let name = &fragment.text[fragment.range_of(found.operand)];
+        let name = self.named_operand(found, fragment);
+        let name = name.as_str();
         match directive {
             Conditional::IfDef | Conditional::IfNotDef => {
-                let parent = Pass::active(conds);
+                let parent = self.active();
                 let on = !name.is_empty()
                     && self.macros.contains_key(name) == (directive == Conditional::IfDef);
                 if name.is_empty() {
@@ -117,18 +108,19 @@ impl Pass<'_> {
                         format!("`{} is not followed by a macro name", found.name),
                     );
                 }
-                conds.push(Open {
+                let opening = self.invocation.unwrap_or(keyword);
+                self.conds.push(Open {
                     parent,
                     taken: on,
                     active: parent && on,
                     else_seen: false,
-                    opening: keyword,
-                    written: found.name,
-                    name,
+                    opening,
+                    written: found.name.into(),
+                    name: name.into(),
                 });
             }
             Conditional::Elsif => {
-                let Some(top) = conds.last_mut() else {
+                let Some(top) = self.conds.last_mut() else {
                     self.error(
                         Kind::UnbalancedConditional,
                         keyword,
@@ -137,26 +129,24 @@ impl Pass<'_> {
                     return;
                 };
                 if top.else_seen {
-                    self.error(
-                        Kind::UnbalancedConditional,
-                        keyword,
-                        format!("`elsif follows the `else of `{} {}", top.written, top.name),
-                    );
                     top.active = false;
+                    let message =
+                        format!("`elsif follows the `else of `{} {}", top.written, top.name);
+                    self.error(Kind::UnbalancedConditional, keyword, message);
                 } else if name.is_empty() {
+                    top.active = false;
                     self.error(
                         Kind::MalformedDirective,
                         keyword,
                         "`elsif is not followed by a macro name",
                     );
-                    top.active = false;
                 } else {
                     top.active = top.parent && !top.taken && self.macros.contains_key(name);
                     top.taken |= top.active;
                 }
             }
             Conditional::Else => {
-                let Some(top) = conds.last_mut() else {
+                let Some(top) = self.conds.last_mut() else {
                     self.error(
                         Kind::UnbalancedConditional,
                         keyword,
@@ -165,15 +155,12 @@ impl Pass<'_> {
                     return;
                 };
                 if top.else_seen {
-                    self.error(
-                        Kind::UnbalancedConditional,
-                        keyword,
-                        format!(
-                            "a second `else follows the `else of `{} {}",
-                            top.written, top.name
-                        ),
-                    );
                     top.active = false;
+                    let message = format!(
+                        "a second `else follows the `else of `{} {}",
+                        top.written, top.name
+                    );
+                    self.error(Kind::UnbalancedConditional, keyword, message);
                 } else {
                     top.active = top.parent && !top.taken;
                     top.taken = true;
@@ -181,7 +168,7 @@ impl Pass<'_> {
                 }
             }
             Conditional::Endif => {
-                if conds.pop().is_none() {
+                if self.conds.pop().is_none() {
                     self.error(
                         Kind::UnbalancedConditional,
                         keyword,
@@ -194,13 +181,6 @@ impl Pass<'_> {
 
     /// Defines the macro a `define directive names, as it is written.
     pub(super) fn define(&mut self, found: Directive<'_>, fragment: &Fragment) {
-        if !fragment.whole_file {
-            self.in_expansion(
-                found.keyword,
-                "a `define cannot be produced by macro expansion".to_owned(),
-            );
-            return;
-        }
         let operand = fragment.range_of(found.operand);
         let bytes = &fragment.text.as_bytes()[operand.clone()];
         let at = |range: Range<usize>| {
@@ -213,15 +193,23 @@ impl Pass<'_> {
         while matches!(bytes.get(name), Some(b' ' | b'\t')) {
             name += 1;
         }
-        if !bytes.get(name).is_some_and(|byte| is_ident_start(*byte)) {
+        let Some((name, name_end)) = macro_name(bytes, name) else {
             self.error(
                 Kind::MalformedDefine,
                 found.keyword,
                 "`define is not followed by a macro name",
             );
             return;
+        };
+        // The text of a macro is a range of a file, so a `define that a macro
+        // produces cannot take that macro's arguments into its own text.
+        if self.uses_formal(fragment, operand.clone()) {
+            self.in_expansion(
+                found.keyword,
+                "a `define in the text of a macro cannot use its formal arguments".to_owned(),
+            );
+            return;
         }
-        let name_end = ident_end(bytes, name);
         let (params, after) = if bytes.get(name_end) == Some(&b'(') {
             match parse_parameters(bytes, name_end) {
                 Ok(found) => (Some(found.0), found.1),
@@ -262,15 +250,8 @@ impl Pass<'_> {
 
     /// Removes the macro an `undef` directive names, when it is defined.
     pub(super) fn undef(&mut self, found: Directive<'_>, fragment: &Fragment) {
-        if !fragment.whole_file {
-            self.in_expansion(
-                found.keyword,
-                "an `undef cannot be produced by macro expansion".to_owned(),
-            );
-            return;
-        }
-        let range = fragment.range_of(found.operand);
-        if range.is_empty() {
+        let name = self.named_operand(found, fragment);
+        if name.is_empty() {
             self.error(
                 Kind::MalformedDirective,
                 found.keyword,
@@ -278,10 +259,45 @@ impl Pass<'_> {
             );
             return;
         }
-        let name = &fragment.text[range];
         if name != VAMS_ENABLE {
-            Arc::make_mut(&mut self.macros).remove(name);
+            Arc::make_mut(&mut self.macros).remove(name.as_str());
         }
+    }
+
+    /// The macro name an `ifdef, `ifndef, `elsif or `undef names, which is
+    /// the argument's when it names a formal parameter. Empty without one.
+    fn named_operand(&self, found: Directive<'_>, fragment: &Fragment) -> String {
+        let written = &fragment.text[fragment.range_of(found.operand)];
+        let Some(actual) = self.binding(fragment, written) else {
+            return written.to_owned();
+        };
+        actual
+            .first()
+            .and_then(|piece| {
+                let text = piece.remaining();
+                macro_name(text.as_bytes(), 0).map(|(lo, hi)| text[lo..hi].to_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether an identifier in `range` is a formal parameter in scope.
+    fn uses_formal(&self, fragment: &Fragment, range: Range<usize>) -> bool {
+        let bytes = &fragment.text.as_bytes()[..range.end];
+        let mut i = range.start;
+        while i < range.end {
+            if let Some(end) = non_code_at(bytes, i) {
+                i = end;
+            } else if is_ident_continue(bytes[i]) {
+                let end = ident_end(bytes, i);
+                if self.binding(fragment, &fragment.text[i..end]).is_some() {
+                    return true;
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        false
     }
 
     pub(super) fn binding(&self, fragment: &Fragment, name: &str) -> Option<&Argument> {
@@ -329,7 +345,8 @@ impl Pass<'_> {
         self.inputs.extend(actual.into_iter().rev());
         let name = self.next_token(depth).and_then(|i| {
             let piece = &mut self.inputs[i];
-            let word = piece.leading_ident()?;
+            let (lo, hi) = macro_name(piece.remaining().as_bytes(), 0)?;
+            let word = piece.range.start + lo..piece.range.start + hi;
             piece.range.start = word.end;
             Some(piece.part(word))
         });
@@ -499,6 +516,13 @@ impl Pass<'_> {
                     continue;
                 }
             }
+            if bytes[i..range.end].starts_with(b"//") {
+                self.emit(fragment, copied..i);
+                let end = non_code_at(bytes, i).unwrap_or(range.end).min(range.end);
+                i = comment_continuation(bytes, end).unwrap_or(end);
+                copied = i;
+                continue;
+            }
             if let Some(end) = non_code_at(bytes, i) {
                 i = end.min(range.end);
                 continue;
@@ -527,6 +551,11 @@ impl Pass<'_> {
                     self.walk_inputs(depth);
                     i = self.inputs.last().unwrap().range.start;
                     copied = i;
+                    // The argument can have opened a branch left out.
+                    if !self.active() {
+                        copied = range.end;
+                        break;
+                    }
                     continue;
                 }
                 i = end;
@@ -679,8 +708,9 @@ fn argument_end(text: &str) -> usize {
     trimmed
 }
 
-/// Skip a based literal, including the optional space before its digits
-/// (Accellera Verilog-AMS LRM, 2.6.1).
+/// Skip the base of a based literal and the digits attached to it
+/// (Accellera Verilog-AMS LRM, 2.6.1). Digits set apart from the base are a
+/// token of their own, which can name a formal parameter.
 fn based_number_end(bytes: &[u8], quote: usize) -> Option<usize> {
     let mut i = quote + 1;
     if matches!(bytes.get(i), Some(b's' | b'S')) {
@@ -693,10 +723,13 @@ fn based_number_end(bytes: &[u8], quote: usize) -> Option<usize> {
         return None;
     }
     i += 1;
-    while bytes.get(i).is_some_and(|&byte| is_space(byte)) {
+    while bytes
+        .get(i)
+        .is_some_and(|&byte| is_ident_continue(byte) || byte == b'?')
+    {
         i += 1;
     }
-    Some(ident_end(bytes, i))
+    Some(i)
 }
 
 /// The formal parameters of a macro whose parameter list opens at `open`,
@@ -726,30 +759,27 @@ fn parse_parameters(bytes: &[u8], open: usize) -> Result<(Vec<Range<usize>>, usi
 }
 
 /// The range of the text of a macro in the operand of its `define`, which
-/// begins at `from`: to the end of the operand, without the white space and
-/// the line continuations at either end. A trailing line comment belongs
-/// to the definition, since copying it would comment out the caller's text.
+/// begins at `from`: from its first token through its last, without the white
+/// space, line continuations and line comments at either end. A line comment
+/// is not replacement text, since copying it would comment out what follows.
 fn body_range(bytes: &[u8], from: usize) -> Range<usize> {
-    let mut lo = from;
-    loop {
-        match bytes.get(lo) {
-            Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0c) => lo += 1,
-            Some(b'\\') if line_break(bytes, lo + 1) > 0 => lo += 1 + line_break(bytes, lo + 1),
-            _ => break,
+    let mut body: Option<Range<usize>> = None;
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && line_break(bytes, i + 1) > 0 {
+            i += 1 + line_break(bytes, i + 1);
+        } else if bytes[i..].starts_with(b"//") {
+            let end = non_code_at(bytes, i).unwrap_or(bytes.len());
+            i = comment_continuation(bytes, end).unwrap_or(end);
+        } else if is_space(bytes[i]) {
+            i += 1;
+        } else {
+            let start = i;
+            i = non_code_at(bytes, i).unwrap_or(i + 1);
+            body.get_or_insert(start..i).end = i;
         }
     }
-    let mut hi = lo;
-    while hi < bytes.len() && !bytes[hi..].starts_with(b"//") {
-        hi = non_code_at(bytes, hi).unwrap_or(hi + 1);
-    }
-    while hi > lo {
-        match bytes[hi - 1] {
-            b' ' | b'\t' | b'\r' | b'\n' | 0x0c => hi -= 1,
-            b'\\' if line_break(bytes, hi) > 0 => hi -= 1,
-            _ => break,
-        }
-    }
-    lo..hi
+    body.unwrap_or(from..from)
 }
 
 #[cfg(test)]
@@ -851,7 +881,7 @@ mod tests {
         assert_eq!(out.text(), "\n\"a b\" /* c */\n");
         let out = output("`define URL \"a//b\" /* // */ // note\r\n`URL;\n");
         assert_eq!(out.text(), "\r\n\"a//b\" /* // */;\n");
-        let out = output("`define N 5 // note \\\n`N + 1;\n");
+        let out = output("`define N 5 // note\n`N + 1;\n");
         assert_eq!(out.text(), "\n5 + 1;\n");
     }
 
@@ -905,7 +935,7 @@ mod tests {
             "\nb = x + aa + a1 + \"a\" + /* a */ \\a + `\"a`\";\n"
         );
         let out = output("`define F(e) 1e-3 + 1.5e+2 + 8'h e + $e + e\n`F(2)\n");
-        assert_eq!(out.text(), "\n1e-3 + 1.5e+2 + 8'h e + $e + 2\n");
+        assert_eq!(out.text(), "\n1e-3 + 1.5e+2 + 8'h 2 + $e + 2\n");
         let out = output("`define F(m) 2m + m\n`F(3)\n");
         assert_eq!(out.text(), "\n2m + 3\n");
     }
@@ -1878,28 +1908,107 @@ mod tests {
     }
 
     #[test]
-    fn a_directive_produced_by_an_expansion_is_reported_at_the_use() {
-        let failure = failing(concat!(
-            "`define D `define X 1\n",
-            "a = `D;\n",
-            "`define C `ifdef Y\n",
-            "b = `C;\n",
-            "`define F(x) x\n",
-            "c = `F(`undef F);\n",
+    fn a_define_or_undef_produced_by_an_expansion_takes_effect_in_the_file() {
+        let out = output(concat!(
+            "`define SET `define FEATURE 1\n",
+            "`SET\n",
+            "`ifdef FEATURE\non\n`else\noff\n`endif\n",
+            "`define ID(x) x\n",
+            "`ID(`undef FEATURE)\n",
+            "`ifdef FEATURE\non\n`else\noff\n`endif\n",
         ));
-        assert_eq!(kinds(&failure), [Kind::DirectiveInExpansion; 3]);
+        let words: Vec<_> = out.text().split_whitespace().collect();
+        assert_eq!(words, ["on", "off"]);
+    }
+
+    #[test]
+    fn a_conditional_produced_by_an_expansion_is_closed_by_the_file() {
+        for (defined, expected) in [("`define FEATURE\n", "a"), ("", "b")] {
+            let out = output(&format!(
+                "{defined}`define BEGIN `ifdef FEATURE\n`BEGIN\na\n`else\nb\n`endif\n"
+            ));
+            assert_eq!(out.text().trim(), expected);
+        }
+        let out = output(concat!(
+            "`define IF(name) `ifdef name\n",
+            "`define ON\n",
+            "`IF(ON) a `endif `IF(OFF) b `endif\n",
+        ));
+        assert_eq!(out.text().split_whitespace().collect::<Vec<_>>(), ["a"]);
+        let failure = failing("`define C `ifdef Y\nb = `C;\n");
+        assert_eq!(kinds(&failure), [Kind::UnterminatedConditional]);
+        assert_eq!(snippets(&failure), ["`C"]);
+    }
+
+    #[test]
+    fn a_produced_define_cannot_take_the_formals_of_its_macro() {
+        let failure = failing("`define MK(v) `define N v\n`MK(1)\n");
+        assert_eq!(kinds(&failure), [Kind::DirectiveInExpansion]);
+        assert_eq!(snippets(&failure), ["`MK(1)"]);
+    }
+
+    #[test]
+    fn a_formal_set_apart_from_the_base_of_a_number_is_substituted() {
+        let out = output("`define NIBBLE(A) 4'h A\ngain = `NIBBLE(3);\n");
+        assert_eq!(out.text(), "\ngain = 4'h 3;\n");
+        let out = output("`define NIBBLE(A) 4'hA\ngain = `NIBBLE(3);\n");
+        assert_eq!(out.text(), "\ngain = 4'hA;\n");
+    }
+
+    #[test]
+    fn a_line_comment_that_ends_in_a_backslash_continues_the_definition() {
+        for newline in ["\n", "\r\n"] {
+            let out = output(&format!(
+                "`define LAYER(x) x // nominal \\{newline} + 2{newline}gain = `LAYER(3);{newline}"
+            ));
+            let words: Vec<_> = out.text().split_whitespace().collect();
+            assert_eq!(words, ["gain", "=", "3", "+", "2;"]);
+        }
+        let out = output("`define N // only \\\n // notes \\\n 5\n`N;\n");
+        assert_eq!(out.text(), "\n5;\n");
+    }
+
+    #[test]
+    fn a_macro_name_can_be_an_escaped_identifier() {
+        let out = output("`define \\gain.nom 2\nr = `\\gain.nom +1;\n");
+        assert_eq!(out.text(), "\nr = 2 +1;\n");
+        // The backslash is not part of the name, and an escaped name is
+        // never a directive.
+        let out = output(concat!(
+            "`define \\N 2\n`ifdef \\N\n`N `\\N \n`endif\n",
+            "`undef \\N\n`ifdef N\nno\n`endif\n",
+        ));
         assert_eq!(
-            messages(&failure),
-            [
-                "a `define cannot be produced by macro expansion, in the text of macro `D",
-                "a `ifdef directive cannot be produced by macro expansion, in the text of macro `C",
-                "an `undef cannot be produced by macro expansion, in an argument of macro `F"
-            ]
+            out.text().split_whitespace().collect::<Vec<_>>(),
+            ["2", "2"]
         );
-        // The first two stand in the text of a macro and are reported at
-        // its use; the third is written in the argument of the use, where
-        // it is reported.
-        assert_eq!(snippets(&failure), ["`D", "`C", "`undef"]);
+        for source in ["`\\missing.one ;\n", "`\\include \"x\"\n"] {
+            assert_eq!(kinds(&failing(source)), [Kind::UndefinedMacro], "{source}");
+        }
+    }
+
+    #[test]
+    fn the_arguments_of_a_file_name_macro_can_span_lines() {
+        let dir = TempDir::new("include-lines");
+        dir.write("header.vh", "`define GAIN 7\n");
+        let root = dir.write(
+            "top.va",
+            "`define FILE(x) x\n`include `FILE(\n\"header.vh\"\n)\ngain = `GAIN;\n",
+        );
+        let out = preprocess(&root, &Options::default()).expect("preprocesses");
+        assert!(out.text().ends_with("gain = 7;\n"), "{:?}", out.text());
+    }
+
+    #[test]
+    fn the_include_chain_names_the_use_that_produced_an_include() {
+        let dir = TempDir::new("include-use");
+        dir.write("defs.vh", "`define IMPORT `include \"gain.vh\"\n");
+        dir.write("gain.vh", "`MISSING\n");
+        let root = dir.write("top.va", "`include \"defs.vh\"\n\n`IMPORT\n");
+        let failure = preprocess(&root, &Options::default()).expect_err("fails");
+        let shown = failure.to_string();
+        assert!(shown.contains("top.va:3:1"), "{shown}");
+        assert!(!shown.contains("defs.vh:1"), "{shown}");
     }
 
     #[test]
