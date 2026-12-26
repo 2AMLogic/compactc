@@ -1574,3 +1574,53 @@ fn text_after_a_macro_supplied_include_name_keeps_the_invocation_span() {
         Some("`HEADER(2,7)")
     );
 }
+
+#[test]
+fn an_unclosed_macro_quote_ends_with_the_line_of_its_definition() {
+    for text in [
+        "module first; endmodule\n`define UNUSED `\"unclosed\nmodule second; endmodule\n",
+        "module first; endmodule\r\n`define UNUSED `\"unclosed\r\nmodule second; endmodule\r\n",
+        "module first; endmodule\n`define UNUSED `\"unclosed\nmodule second; endmodule\n`define V `\"x`\"\n",
+    ] {
+        let out = preprocess_source("t.va", text, &Options::default()).expect("expands");
+        let unit = syntax::parse(&out, &syntax::Options::default());
+        assert!(!unit.has_errors(), "{}", unit.render(&out));
+        assert_eq!(unit.items().len(), 2, "{:?}", out.text());
+    }
+}
+
+#[test]
+fn a_call_whose_name_an_argument_supplies_is_not_its_own_recursion() {
+    let text = "`define N 7\n`define READ(x) `x\n\
+                module m; parameter integer v=`READ(READ(N)); endmodule\n";
+    let out = preprocess_source("t.va", text, &Options::default()).expect("expands");
+    assert!(out.text().contains("v=7;"), "{:?}", out.text());
+
+    for text in [
+        "`define READ(x) `x\n`define A `READ(A)\n`A\n",
+        "`define READ(x) `x\n`define A `READ(READ(A))\n`A\n",
+    ] {
+        let failure = preprocess_source("t.va", text, &Options::default()).expect_err("recurses");
+        let kinds: Vec<_> = failure.diagnostics().iter().map(|d| d.kind).collect();
+        assert_eq!(kinds, [Kind::RecursiveMacro], "{text:?}");
+    }
+}
+
+#[test]
+fn a_declaration_begun_in_a_header_has_an_ordered_span_in_the_includer() {
+    let temp = Scratch::new("header-span");
+    temp.write("module.vh", "module m; parameter real x=4;\n");
+    let root = temp.write("top.va", "`include \"module.vh\"\nendmodule\n");
+    for pass in [preprocess, expand_includes] {
+        let out = pass(&root, &Options::default()).expect("expands");
+        let unit = syntax::parse(&out, &syntax::Options::default());
+        assert!(!unit.has_errors(), "{}", unit.render(&out));
+        let [Item::Module(module)] = unit.items() else {
+            panic!("expected a module")
+        };
+        let span = module.span;
+        let text = out.source_map().snippet(span).expect("an ordered span");
+        assert!(text.starts_with("`include"), "{text:?}");
+        assert!(text.ends_with("endmodule"), "{text:?}");
+    }
+}

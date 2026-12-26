@@ -424,6 +424,9 @@ impl Pass<'_> {
             return;
         }
         if let Some((spelling, escaped)) = self.take_name(depth) {
+            // The call was written where its name was, which for a name an
+            // argument supplies is not the text that asked for it.
+            let parent = spelling.env.clone();
             let word = spelling.remaining();
             let keyword = found.keyword;
             let directive = if escaped { "" } else { word };
@@ -434,7 +437,7 @@ impl Pass<'_> {
                         self.emit(fragment, tick..tick + 1);
                         self.emit(&spelling, spelling.range.clone());
                     }
-                    _ => self.expand_named(word, keyword, fragment),
+                    _ => self.expand_named(word, keyword, fragment, parent),
                 }
             }
         } else if self.active() && !self.stopped() {
@@ -447,7 +450,15 @@ impl Pass<'_> {
         self.walk_inputs(depth);
     }
 
-    pub(super) fn expand_named(&mut self, name: &str, keyword: Span, fragment: &Fragment) {
+    /// Expands the macro called `name`. `parent` is the expansion in whose
+    /// text that name was written.
+    pub(super) fn expand_named(
+        &mut self,
+        name: &str,
+        keyword: Span,
+        fragment: &Fragment,
+        parent: Option<Arc<Frame>>,
+    ) {
         let Some(defined) = self.macros.get(name).cloned() else {
             let inside = self.inside();
             self.error(
@@ -518,7 +529,6 @@ impl Pass<'_> {
             }
             arguments = actuals;
         }
-        let parent = fragment.env.clone();
         self.expand(&defined, name, parent, arguments, invocation);
     }
 

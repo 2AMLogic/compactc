@@ -168,8 +168,10 @@ impl Preprocessed {
     }
 
     /// A syntax construct wholly within one source run keeps its spelling.
-    /// Across runs, project macro-produced endpoints to their invocation.
-    /// For an include splice, the lexer and parser retain both source ends.
+    /// Across runs, macro-produced endpoints project to their invocation.
+    /// An include splice retains both source ends when they are in order.
+    /// One that begins in a header and ends after it has no such range, and
+    /// is lifted to the nearest common includer.
     pub(crate) fn syntax_span(&self, range: Range<usize>) -> Span {
         if let Some(spelling) = self.span_of(range.clone()) {
             return spelling;
@@ -181,7 +183,7 @@ impl Preprocessed {
         let last_spelling = self.origin(end).expect("syntax end in the output");
         let hi = BytePos(last_spelling.0 + 1);
         match (self.call_at(range.start), self.call_at(end)) {
-            (None, None) => Span::new(lo, hi),
+            (None, None) if lo < hi => Span::new(lo, hi),
             (first, last) => self.map.cover(
                 first.unwrap_or(Span::new(lo, lo)),
                 last.unwrap_or(Span::new(last_spelling, hi)),
@@ -747,7 +749,8 @@ impl<'o> Pass<'o> {
                     let mut start = self.output.text.len();
                     let mut nested_calls = self.macro_calls.len();
                     let depth = self.inputs.len();
-                    self.expand_named(directive.name, directive.keyword, fragment);
+                    let parent = fragment.env.clone();
+                    self.expand_named(directive.name, directive.keyword, fragment, parent);
                     self.walk_inputs(depth);
                     let end = self.output.text.len();
                     if names_file && self.include_operand.is_none() {

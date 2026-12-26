@@ -197,12 +197,14 @@ pub(super) fn string(bytes: &[u8], i: usize) -> (usize, bool) {
 }
 
 /// Where the `" string that opens at `i` ends: after its closing `"`, or at
-/// the end of the text when it is never closed.
+/// its line break when no closing `"` comes first. A line that a backslash
+/// continues does not end it.
 fn macro_string(bytes: &[u8], i: usize) -> usize {
     let mut j = i + 2;
     while j < bytes.len() {
         match bytes[j] {
-            b'\\' => j += 2,
+            b'\\' => j += 1 + line_break(bytes, j + 1).max(1),
+            _ if line_break(bytes, j) > 0 => return j,
             b'`' if bytes.get(j + 1) == Some(&b'"') => return j + 2,
             _ => j += 1,
         }
@@ -623,15 +625,27 @@ mod tests {
     }
 
     #[test]
-    fn a_macro_string_is_left_whole_even_across_lines() {
+    fn a_macro_string_is_left_whole_across_continued_lines_only() {
         let open =
-            "`\" first `include \"inside.va\"\n  line \"quoted `include \"also.va\"\"\n`\"\n";
+            "`\" first `include \"inside.va\"\\\n  line \"quoted `include \"also.va\"\"\\\r\n`\"\n";
         assert_eq!(
             items(&format!("{open}`include \"after.va\"\n")),
             [text(open), dir("include", "\"after.va\""), text("\n")]
         );
         let unclosed = "`\" never closed `include \"inside.va\"";
         assert_eq!(items(unclosed), [text(unclosed)]);
+        assert_eq!(
+            items(&format!("{unclosed}\n`include \"after.va\"\n")),
+            [
+                text(&format!("{unclosed}\n")),
+                dir("include", "\"after.va\""),
+                text("\n")
+            ]
+        );
+        assert_eq!(
+            items("`define U `\"open\nx `\"\n"),
+            [dir("define", " U `\"open"), text("\nx `\"\n")]
+        );
     }
 
     #[test]
