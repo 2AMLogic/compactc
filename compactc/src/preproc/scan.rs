@@ -39,9 +39,9 @@ pub struct Directive<'a> {
     /// The grave accent and the name.
     pub keyword: Span,
     /// What follows the name and belongs to the directive: the quoted file
-    /// name of an `include, or the rest of its line when the file name is
-    /// malformed; the macro a `define defines, up to the end of its last
-    /// continued line; the macro name of an `ifdef, `ifndef, `elsif or `undef,
+    /// name or macro use of an `include, or the rest of its line when the
+    /// file name is malformed; the macro a `define defines, up to the end of
+    /// its last continued line; the macro name of an `ifdef, `ifndef, `elsif or `undef,
     /// when one follows the keyword on its line; nothing for any other
     /// directive, so the use of a macro and its arguments are separate items.
     pub operand: Span,
@@ -135,7 +135,7 @@ fn block_comment(bytes: &[u8], i: usize) -> usize {
 /// Where the string literal whose opening quote is at `i` ends, and whether a
 /// closing quote ends it. A string literal ends at its line break when no
 /// closing quote comes first.
-fn string(bytes: &[u8], i: usize) -> (usize, bool) {
+pub(super) fn string(bytes: &[u8], i: usize) -> (usize, bool) {
     let mut j = i + 1;
     while j < bytes.len() {
         match bytes[j] {
@@ -216,8 +216,8 @@ impl<'a> Scanner<'a> {
     }
 
     /// Where the file name of an `include` whose name ends at `from` is, and
-    /// where the directive ends. A file name is a string literal that closes
-    /// on the same line. Without one, the operand is the rest of the line.
+    /// where the directive ends. A string or macro use leaves any following
+    /// whitespace and comments in the surrounding text.
     fn include_operand(&self, from: usize) -> (usize, usize) {
         let mut quote = from;
         while matches!(self.bytes.get(quote), Some(b' ' | b'\t')) {
@@ -229,7 +229,48 @@ impl<'a> Scanner<'a> {
                 return (quote, close);
             }
         }
+        if self.bytes.get(quote) == Some(&b'`')
+            && self
+                .bytes
+                .get(quote + 1)
+                .is_some_and(|&b| is_ident_start(b))
+        {
+            let end = ident_end(self.bytes, quote + 1);
+            return (from, self.include_macro_end(end));
+        }
         (from, line_end(self.bytes, quote))
+    }
+
+    /// A macro supplying a filename can have a parenthesized argument list.
+    /// Stop at its closing parenthesis, skipping quoted and commented text.
+    fn include_macro_end(&self, name_end: usize) -> usize {
+        let bytes = self.bytes;
+        let mut i = name_end;
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'(') {
+            return name_end;
+        }
+        let mut depth = 0;
+        while i < bytes.len() && line_break(bytes, i) == 0 {
+            if let Some(end) = non_code_at(bytes, i) {
+                i = end;
+                continue;
+            }
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        i
     }
 
     /// Where the macro text of a `define` whose name ends at `from` ends: at
@@ -244,7 +285,7 @@ impl<'a> Scanner<'a> {
                 b'\\' => i + 2,
                 _ if break_len > 0 && i > 0 && bytes[i - 1] == b'\\' => i + break_len,
                 _ if break_len > 0 => return i,
-                b'/' if bytes.get(i + 1) == Some(&b'/') => line_end(bytes, i),
+                b'/' if bytes.get(i + 1) == Some(&b'/') => return line_end(bytes, i),
                 b'/' if bytes.get(i + 1) == Some(&b'*') => block_comment(bytes, i),
                 b'"' => string(bytes, i).0,
                 _ => i + 1,

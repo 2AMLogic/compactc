@@ -15,7 +15,7 @@ use compactc::preproc::{
     bundled_header, expand_includes, expand_includes_source, preprocess, preprocess_source, Kind,
     Loc, Options, BUNDLED_DIR, MAX_MACRO_DEPTH,
 };
-use compactc::syntax::{self, Item, ModuleItem};
+use compactc::syntax::{self, BinaryOp, ExprKind, Item, ModuleItem, Number};
 use std::path::PathBuf;
 
 /// The names of every file the output came from, in the order they were read.
@@ -690,6 +690,38 @@ const WIDE: &str = concat!(
     "  parameter real area = ((w) * (w));\n",
     "endmodule\n",
 );
+
+#[test]
+fn parameter_macros_preserve_the_exponent_and_the_rest_of_the_declaration() {
+    let source = concat!(
+        "`define FACTOR(e) (1e-3 * e)\n",
+        "`define N 5 // nominal\n",
+        "module device;\n",
+        "  parameter real gain = `FACTOR(2);\n",
+        "  parameter real n = `N + 1;\n",
+        "endmodule\n",
+    );
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(gain), ModuleItem::Parameter(n)] = &module.items[..] else {
+        panic!("expected two parameter declarations")
+    };
+    for (param, operator, left, right) in [
+        (gain, BinaryOp::Mul, Number::Real(1e-3), Number::Int(2)),
+        (n, BinaryOp::Add, Number::Int(5), Number::Int(1)),
+    ] {
+        let ExprKind::Binary { op, lhs, rhs } = &param.params[0].default.kind else {
+            panic!("expected a binary expression")
+        };
+        assert_eq!(*op, operator);
+        assert_eq!(lhs.kind, ExprKind::Number(left));
+        assert_eq!(rhs.kind, ExprKind::Number(right));
+    }
+}
 
 #[test]
 fn a_macro_parameterized_model_preprocesses_to_the_text_the_parser_reads() {

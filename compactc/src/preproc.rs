@@ -51,11 +51,11 @@
 //! - `ifdef`, `ifndef`, `elsif`, `else` and `endif`
 //!   ([conditional directives](#conditional-directives)).
 //!
-//! The other directives the LRM defines, such as `timescale`, `resetall`,
-//! `default_discipline`, `default_transition`, `line`, `pragma`,
-//! `begin_keywords`, `celldefine` and `undefineall`, are left in the text
-//! where they stand. They are never taken for a macro, so they are never
-//! reported as undefined; the lexer reports each as a directive it cannot
+//! The other directives (VAMS-2023, 10.1), such as `timescale`, `resetall`,
+//! `default_discipline`, `default_transition`, `default_nettype`, `line`,
+//! `__FILE__`, `__LINE__`, `pragma`, `begin_keywords`, `celldefine` and
+//! `undefineall`, are left in the text where they stand. The lexer reports
+//! each as a directive it cannot
 //! read ([`Kind::CompilerDirective`]), until a later stage of the front end
 //! interprets them. A `" string is left in the text as it is, too.
 //!
@@ -70,14 +70,17 @@
 //! parameter list is replaced by its text wherever its name follows a grave
 //! accent. A macro with a parameter list, `` `define F(a, b) ``, takes its
 //! arguments from the parentheses that follow its use, `` `F(x, (y, z))``:
-//! they are split at the commas that lie directly inside the parentheses,
-//! past whatever a comment, a string or an escaped identifier holds, and each
-//! formal parameter in the text of the macro gives way to its argument. The
-//! use of a macro is expanded as the macro is defined at that moment, and
-//! only where the text it stands in is reached, so a macro used in a branch
+//! commas inside nested parentheses, brackets, braces, comments, strings and
+//! escaped identifiers stay in the argument. Each identifier token that
+//! matches a formal parameter gives way to its argument. The use of a macro
+//! is expanded as the macro is defined at that moment, and only where the
+//! text it stands in is reached, so a macro used in a branch
 //! that a conditional directive leaves out is never expanded and never
 //! reported as undefined. A use that names no defined macro is reported
 //! there.
+//!
+//! `__VAMS_ENABLE__` is predefined with an empty replacement and survives
+//! `undef` (VAMS-2023, 10.4–10.5).
 //!
 //! A `define`, an `undef` and the conditional directives mean something in a
 //! file alone: one that the expansion of a macro produces is reported at the
@@ -86,7 +89,8 @@
 //! The text of a macro is its `define` from after the macro name, or after
 //! the parameter list, to the end of its last continued line, without the
 //! white space at either end. Each line continuation in it becomes one space.
-//! Comments and string literals are part of it, as they are of any text.
+//! Block comments and string literals are part of it. A trailing line
+//! comment ends the definition and stays out of the replacement.
 //!
 //! ```
 //! use compactc::preproc::{preprocess_source, Options};
@@ -105,7 +109,9 @@
 //! ```
 //!
 //! A macro may use another macro. A macro whose text leads back to the macro
-//! being expanded is reported as recursive, and a chain that nests deeper
+//! being expanded is reported as recursive. An argument keeps the scope in
+//! which it was written, so nested calls such as `` `ID(`ID(3)) `` are finite
+//! even inside another macro. A chain that nests deeper
 //! than [`MAX_MACRO_DEPTH`] levels is reported too. The pass expands at most
 //! [`Options::max_expansions`] macro uses and writes at most
 //! [`Options::max_output_bytes`] bytes, so a chain of macros that doubles at
@@ -150,8 +156,9 @@
 //!
 //! A bundled header includes another by the third rule alone.
 //!
-//! A file name an `include` operand names may come from a macro: the operand
-//! of an `include` that is no quoted string is expanded until it is one.
+//! A macro can supply the quoted file name of an `include`. The pass reads
+//! one string token after expansion and preserves the text that follows it,
+//! including spaces and comments, after the included file.
 //!
 //! # File names
 //!
@@ -163,12 +170,10 @@
 //!
 //! # Cycles and bounds
 //!
-//! An `include` of a file that is being expanded already, directly or through
-//! other files, is an error at the directive that closes the cycle, unless
-//! the file has an include guard that is engaged: [`preprocess`] then
-//! includes it, and nothing the guard covers is reached a second time. A
-//! guard is engaged when its `ifndef names a macro that is defined, or its
-//! `ifdef names one that is not. [`expand_includes`] reads no directive but
+//! [`preprocess`] reports a cycle when it would enter an active file with
+//! the same text and macro definitions as on an earlier entry. A change in
+//! definitions lets the pass select branches again, so a guard need only
+//! cover the recursive include. [`expand_includes`] reads no directive but
 //! `include`, so there every re-inclusion is a cycle. Two inclusions are of
 //! the same file when a header bundled with compactc gives them the same
 //! name, and otherwise when their canonical paths are equal.

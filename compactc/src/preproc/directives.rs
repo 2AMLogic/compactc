@@ -22,18 +22,22 @@
 //! `ifdef` before it in the same file, is reported where it stands. A macro
 //! is defined from its `define` to the end of the pass, over every file.
 //!
-//! An include guard, the `ifndef a header opens with and the `endif it ends
-//! with, makes a header that is being included already harmless to include
-//! again: nothing it guards is reached. [`include_guard`] tells such a file.
+//! A guard can protect a single include. On re-entry the same conditional
+//! walk selects the branches using the definitions in effect at that point.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::diag::Kind;
-use super::expand::{Fragment, Macro, Pass, MAX_MACRO_DEPTH};
+use super::expand::{Fragment, Frame, Macro, Pass, MAX_MACRO_DEPTH};
 use super::scan::{
-    self, ident_end, is_ident_start, is_space, line_break, non_code_at, Directive, Item,
+    ident_end, is_ident_continue, is_ident_start, is_space, line_break, non_code_at, Directive,
+    Item,
 };
 use super::source::{BytePos, Span};
+
+/// Always defined in Verilog-AMS, even after an undef (VAMS-2023, 10.4–10.5).
+pub(super) const VAMS_ENABLE: &str = "__VAMS_ENABLE__";
 
 /// Which directive of a conditional a directive is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,46 +94,6 @@ pub(super) struct Open<'a> {
     /// That keyword, and the macro name it names.
     pub(super) written: &'a str,
     pub(super) name: &'a str,
-}
-
-/// The include guard of the text of a file: whether the conditional it
-/// opens with is `ifndef, and the macro that conditional names. A file has
-/// one when its first directive is an `ifdef or an `ifndef with a macro
-/// name, its last directive is the `endif that closes it, and no
-/// conditional in the file closes before that one. The text that lies before
-/// the first directive and after the last is left alone by the guard, and
-/// the rest is reached only when the guard is not engaged.
-pub(super) fn include_guard(text: &str) -> Option<(bool, &str)> {
-    let items = scan::scan(text, BytePos(0));
-    let directives: Vec<Directive<'_>> = items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Directive(directive) => Some(*directive),
-            Item::Text { .. } => None,
-        })
-        .collect();
-    let first = directives[0];
-    let last = *directives.last()?;
-    let negated = match first.name {
-        "ifndef" => true,
-        "ifdef" => false,
-        _ => return None,
-    };
-    if first.operand.is_empty() || last.name != "endif" {
-        return None;
-    }
-    let mut depth = 0usize;
-    for directive in &directives[..directives.len() - 1] {
-        match directive.name {
-            "ifdef" | "ifndef" => depth += 1,
-            "endif" => depth = depth.checked_sub(1)?,
-            _ => {}
-        }
-        if depth == 0 {
-            return None;
-        }
-    }
-    Some((negated, &text[first.operand.lo.0..first.operand.hi.0]))
 }
 
 impl Pass<'_> {
@@ -294,7 +258,7 @@ impl Pass<'_> {
             (None, name_end)
         };
         let body = body_range(bytes, after);
-        self.macros.insert(
+        Arc::make_mut(&mut self.macros).insert(
             fragment.text[operand.start + name..operand.start + name_end].into(),
             Macro {
                 text: fragment.text.clone(),
@@ -328,7 +292,10 @@ impl Pass<'_> {
             );
             return;
         }
-        self.macros.remove(&fragment.text[range]);
+        let name = &fragment.text[range];
+        if name != VAMS_ENABLE {
+            Arc::make_mut(&mut self.macros).remove(name);
+        }
     }
 
     /// Expands the use of the macro `name`, the directive `found` at the
@@ -353,7 +320,7 @@ impl Pass<'_> {
             return i + 1;
         };
         let Some(params) = &defined.params else {
-            self.expand(&defined, name, None, found.keyword);
+            self.expand(&defined, name, fragment.env, Vec::new(), found.keyword);
             return i + 1;
         };
         let Some(Use {
@@ -380,7 +347,7 @@ impl Pass<'_> {
                 },
             );
         } else {
-            self.expand(&defined, name, Some(arguments), invocation);
+            self.expand(&defined, name, fragment.env, arguments, invocation);
         }
         if let Some(tail) = tail {
             self.emit_text(fragment, tail);
@@ -429,10 +396,9 @@ impl Pass<'_> {
             return None;
         };
         // The arguments: what lies between the parentheses, split at the
-        // commas that lie directly inside them. A parenthesis or a comma
-        // inside a comment, a string or an escaped identifier does not count.
+        // commas outside nested groups, comments, strings and escaped names.
         let mut arguments = Vec::new();
-        let mut depth = 1usize;
+        let mut closers = vec![b')'];
         let mut start = from;
         let mut resume = from;
         let mut closed = None;
@@ -450,15 +416,17 @@ impl Pass<'_> {
                         }
                         let at = range.start + k;
                         match bytes[k] {
-                            b'(' => depth += 1,
-                            b')' => {
-                                depth -= 1;
-                                if depth == 0 {
+                            b'(' => closers.push(b')'),
+                            b'[' => closers.push(b']'),
+                            b'{' => closers.push(b'}'),
+                            byte if closers.last() == Some(&byte) => {
+                                closers.pop();
+                                if closers.is_empty() {
                                     closed = Some((n, at, range.end));
                                     break 'items;
                                 }
                             }
-                            b',' if depth == 1 => {
+                            b',' if closers.len() == 1 => {
                                 arguments.push(fragment.part(start..at));
                                 start = at + 1;
                             }
@@ -499,11 +467,12 @@ impl Pass<'_> {
         &mut self,
         defined: &Macro,
         name: &str,
-        arguments: Option<Vec<Fragment>>,
+        parent: Option<usize>,
+        arguments: Vec<Fragment>,
         invocation: Span,
     ) {
-        let outermost = self.outermost(name);
-        if self.depth >= MAX_MACRO_DEPTH {
+        if self.frames.len() >= MAX_MACRO_DEPTH {
+            let outermost = self.ancestors(parent).last().unwrap_or(name);
             self.error(
                 Kind::MacroDepthExceeded,
                 invocation,
@@ -515,6 +484,7 @@ impl Pass<'_> {
         }
         if self.expansions >= self.options.max_expansions {
             if !self.stopped() {
+                let outermost = self.ancestors(parent).last().unwrap_or(name);
                 self.error(
                     Kind::ExpansionsExceeded,
                     invocation,
@@ -527,7 +497,7 @@ impl Pass<'_> {
             self.exhausted = true;
             return;
         }
-        if self.active.iter().any(|active| active.as_ref() == name) {
+        if self.ancestors(parent).any(|active| active == name) {
             self.error(
                 Kind::RecursiveMacro,
                 invocation,
@@ -535,31 +505,28 @@ impl Pass<'_> {
             );
             return;
         }
-        let env = arguments.map(|arguments| {
-            let params = defined.params.as_deref().unwrap_or_default();
-            self.bindings
-                .push(params.iter().cloned().zip(arguments).collect());
-            self.bindings.len() - 1
+        let params = defined.params.as_deref().unwrap_or_default();
+        let env = self.frames.len();
+        self.frames.push(Frame {
+            name: name.into(),
+            parent,
+            bindings: params.iter().cloned().zip(arguments).collect(),
         });
         let body = Fragment {
             text: defined.text.clone(),
             base: defined.base,
             range: defined.body.clone(),
-            env,
+            env: Some(env),
             whole_file: false,
-            macro_text: true,
         };
-        self.depth += 1;
         self.expansions += 1;
-        self.active.push(name.into());
         let outer = self.invocation;
         if self.invocation.is_none() {
             self.invocation = Some(invocation);
         }
         self.walk(&body);
         self.invocation = outer;
-        self.active.pop();
-        self.depth -= 1;
+        self.frames.pop();
     }
 
     /// Appends a run of the text of a macro: each formal parameter it holds
@@ -585,11 +552,25 @@ impl Pass<'_> {
                 i = end.min(range.end);
                 continue;
             }
-            if is_ident_start(bytes[i]) {
-                let end = ident_end(bytes, i);
+            if bytes[i] == b'\'' {
+                if let Some(end) = based_number_end(&bytes[..range.end], i) {
+                    i = end;
+                    continue;
+                }
+            }
+            if is_ident_continue(bytes[i]) {
+                let end = ident_end(&bytes[..range.end], i);
+                // Consume the whole run even when it starts with a digit
+                // or dollar. In particular, 1e-3, 2m and $e contain no
+                // separate identifier for a formal to match.
+                if !is_ident_start(bytes[i]) {
+                    i = end;
+                    continue;
+                }
                 let word = &fragment.text[i..end];
                 let argument = fragment.env.and_then(|env| {
-                    self.bindings[env]
+                    self.frames[env]
+                        .bindings
                         .iter()
                         .find(|(param, _)| &fragment.text[param.clone()] == word)
                         .map(|(_, argument)| argument.clone())
@@ -611,14 +592,16 @@ impl Pass<'_> {
     /// text is a use of its own: a macro that is being expanded around it
     /// may be used in it again, and what goes wrong in it is reported there.
     fn walk_argument(&mut self, argument: &Fragment) {
-        if argument.macro_text {
+        if argument.env.is_some() {
             self.walk(argument);
             return;
         }
-        let (active, invocation) = (std::mem::take(&mut self.active), self.invocation.take());
-        let argument_of = std::mem::replace(&mut self.argument_of, active.last().cloned());
+        let invocation = self.invocation.take();
+        let argument_of = std::mem::replace(
+            &mut self.argument_of,
+            self.frames.last().map(|frame| frame.name.clone()),
+        );
         self.walk(argument);
-        self.active = active;
         self.argument_of = argument_of;
         self.invocation = invocation;
     }
@@ -634,19 +617,17 @@ impl Pass<'_> {
         );
     }
 
-    /// The name of the macro whose use in the source text began the
-    /// expansion under way, or `name` when there is none.
-    fn outermost(&self, name: &str) -> String {
-        self.active
-            .first()
-            .map_or_else(|| name.to_owned(), |name| name.to_string())
+    /// Follow the bodies containing a use, skipping calls that merely
+    /// substitute the argument in which it was written.
+    fn ancestors(&self, env: Option<usize>) -> impl Iterator<Item = &str> {
+        std::iter::successors(env, |&i| self.frames[i].parent).map(|i| self.frames[i].name.as_ref())
     }
 
     /// `, in the text of macro `M` or `, in an argument of macro `M`, when
     /// the pass is inside the expansion of one.
     fn inside(&self) -> String {
-        if let Some(name) = self.active.last() {
-            return format!(", in the text of macro `{name}");
+        if let Some(frame) = self.frames.last().filter(|_| self.invocation.is_some()) {
+            return format!(", in the text of macro `{}", frame.name);
         }
         self.argument_of
             .as_deref()
@@ -654,6 +635,26 @@ impl Pass<'_> {
                 format!(", in an argument of macro `{name}")
             })
     }
+}
+
+/// Skip a based literal, including the optional space before its digits
+/// (Accellera Verilog-AMS LRM, 2.6.1).
+fn based_number_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    let mut i = quote + 1;
+    if matches!(bytes.get(i), Some(b's' | b'S')) {
+        i += 1;
+    }
+    if !matches!(
+        bytes.get(i),
+        Some(b'b' | b'B' | b'd' | b'D' | b'h' | b'H' | b'o' | b'O')
+    ) {
+        return None;
+    }
+    i += 1;
+    while bytes.get(i).is_some_and(|&byte| is_space(byte)) {
+        i += 1;
+    }
+    Some(ident_end(bytes, i))
 }
 
 /// The formal parameters of a macro whose parameter list opens at `open`,
@@ -688,7 +689,8 @@ fn parse_parameters(bytes: &[u8], open: usize) -> Result<(Vec<Range<usize>>, usi
 
 /// The range of the text of a macro in the operand of its `define`, which
 /// begins at `from`: to the end of the operand, without the white space and
-/// the line continuations at either end.
+/// the line continuations at either end. A trailing line comment belongs
+/// to the definition, since copying it would comment out the caller's text.
 fn body_range(bytes: &[u8], from: usize) -> Range<usize> {
     let mut lo = from;
     loop {
@@ -698,7 +700,10 @@ fn body_range(bytes: &[u8], from: usize) -> Range<usize> {
             _ => break,
         }
     }
-    let mut hi = bytes.len();
+    let mut hi = lo;
+    while hi < bytes.len() && !bytes[hi..].starts_with(b"//") {
+        hi = non_code_at(bytes, hi).unwrap_or(hi + 1);
+    }
     while hi > lo {
         match bytes[hi - 1] {
             b' ' | b'\t' | b'\r' | b'\n' | 0x0c => hi -= 1,
@@ -806,6 +811,10 @@ mod tests {
     fn the_text_of_a_macro_is_trimmed_and_keeps_its_comments_and_strings() {
         let out = output("`define TEXT  \"a b\" /* c */  \n`TEXT\n");
         assert_eq!(out.text(), "\n\"a b\" /* c */\n");
+        let out = output("`define URL \"a//b\" /* // */ // note\r\n`URL;\n");
+        assert_eq!(out.text(), "\r\n\"a//b\" /* // */;\n");
+        let out = output("`define N 5 // note \\\n`N + 1;\n");
+        assert_eq!(out.text(), "\n5 + 1;\n");
     }
 
     #[test]
@@ -857,6 +866,10 @@ mod tests {
             out.text(),
             "\nb = x + aa + a1 + \"a\" + /* a */ \\a + `\"a`\";\n"
         );
+        let out = output("`define F(e) 1e-3 + 1.5e+2 + 8'h e + $e + e\n`F(2)\n");
+        assert_eq!(out.text(), "\n1e-3 + 1.5e+2 + 8'h e + $e + 2\n");
+        let out = output("`define F(m) 2m + m\n`F(3)\n");
+        assert_eq!(out.text(), "\n2m + 3\n");
     }
 
     #[test]
@@ -915,6 +928,20 @@ mod tests {
         let failure = failing("`define A(x) x\n`define B `A(`B)\n`B\n");
         assert_eq!(kinds(&failure), [Kind::RecursiveMacro]);
         assert_eq!(messages(&failure), ["macro `B expands into itself"]);
+    }
+
+    #[test]
+    fn nested_arguments_keep_their_callers_scope() {
+        let out = output(concat!(
+            "`define ID(x) x\n",
+            "`define VALUE `ID(`ID(3))\n",
+            "`define WRAP(x) `ID(`ID(x))\n",
+            "`VALUE `WRAP(4) `ID({hi, lo}) `ID(bus[1, 2])\n",
+        ));
+        assert_eq!(out.text(), "\n\n\n3 4 {hi, lo} bus[1, 2]\n");
+        let failure = failing("`define ID(x) x\n`define LOOP(x) `ID(`LOOP(x))\n`LOOP(3)\n");
+        assert_eq!(kinds(&failure), [Kind::RecursiveMacro]);
+        assert_eq!(snippets(&failure), ["`LOOP(3)"]);
     }
 
     #[test]
@@ -1195,8 +1222,8 @@ mod tests {
 
     #[test]
     fn a_macro_with_one_parameter_takes_one_empty_argument() {
-        let out = output("`define ONE(a) [a]\nx = `ONE();\n");
-        assert_eq!(out.text(), "\nx = [];\n");
+        let out = output("`define ONE(a) [a]\nx = `ONE(); y = `ONE( \t\n );\n");
+        assert_eq!(out.text(), "\nx = []; y = [];\n");
         let out = output("`define NONE() 1\nx = `NONE();\n");
         assert_eq!(out.text(), "\nx = 1;\n");
         let failure = failing("`define NONE() 1\nx = `NONE(1);\n");
@@ -1521,8 +1548,7 @@ mod tests {
         assert_eq!(kinds(&failure), [Kind::IncludeCycle]);
         assert_eq!(places(&failure), [(2, 1)]);
 
-        // A guard that closes before the last directive of the file covers
-        // only part of it, and is no guard.
+        // The include outside the guard remains active.
         temp.write(
             "early.va",
             "`ifndef EARLY\n`define EARLY\n`endif\n`include \"early.va\"\n",
@@ -1530,6 +1556,44 @@ mod tests {
         let failure =
             preprocess(&temp.path().join("early.va"), &Options::default()).expect_err("a cycle");
         assert_eq!(kinds(&failure), [Kind::IncludeCycle]);
+    }
+
+    #[test]
+    fn reentry_uses_the_current_macros_and_the_reloaded_source() {
+        let temp = TempDir::new("reentry");
+        let header = temp.write(
+            "model.va",
+            concat!(
+                "`define PREFIX 1\n",
+                "`ifndef MODEL_SEEN\n",
+                "`define MODEL_SEEN\n",
+                "`include \"model.va\"\n",
+                "inside\n",
+                "`endif\n",
+                "`define SUFFIX 2\n",
+                "`SUFFIX\n",
+            ),
+        );
+        let out = preprocess(&header, &Options::default()).unwrap();
+        assert_eq!(out.text().matches("inside").count(), 1);
+        assert_eq!(out.text().matches('2').count(), 2);
+        assert_eq!(out.source_map().files().len(), 2);
+
+        // Only the second file guards its include. The first file is
+        // entered twice, and its include of the second file is still active.
+        let first = temp.write("first.va", "`include \"second.va\"\nfirst\n");
+        temp.write(
+            "second.va",
+            "`ifndef SEEN\n`define SEEN\n`include \"first.va\"\n`endif\nsecond\n",
+        );
+        let out = preprocess(&first, &Options::default()).unwrap();
+        assert_eq!(out.text().matches("first").count(), 2);
+        assert_eq!(out.text().matches("second").count(), 2);
+
+        let disk = temp.write("disk.va", "plain text\n");
+        let out = preprocess_source(&shown(&disk), "`include \"disk.va\"\n", &Options::default())
+            .unwrap();
+        assert_eq!(out.text(), "plain text\n\n");
     }
 
     #[test]
@@ -1632,6 +1696,38 @@ mod tests {
     }
 
     #[test]
+    fn macro_include_preserves_the_source_after_the_filename() {
+        let temp = TempDir::new("include-tail");
+        temp.write("leaf.va", "leaf");
+        let top = temp.write(
+            "top.va",
+            concat!(
+                "`define HEADER \"leaf.va\"\n",
+                "`define WRAP(h) h\n",
+                "`include `HEADER  \t\n",
+                "`include `WRAP(`HEADER) // note \"quoted\"\n",
+                "`include `HEADER /* multi\nline */\n",
+                "`define ANNOTATED `HEADER /* from definition */\n",
+                "`include `ANNOTATED\n",
+            ),
+        );
+        let out = preprocess(&top, &Options::default()).unwrap();
+        assert_eq!(
+            out.text(),
+            concat!(
+                "\n\nleaf  \t\n",
+                "leaf // note \"quoted\"\n",
+                "leaf /* multi\nline */\n",
+                "\nleaf /* from definition */\n",
+            )
+        );
+        let offset = out.text().find("// note").unwrap();
+        assert_eq!(place(&out, offset), (shown(&top), 4, 25));
+        let offset = out.text().find("/* from definition */").unwrap();
+        assert_eq!(place(&out, offset), (shown(&top), 7, 27));
+    }
+
+    #[test]
     fn a_macro_can_supply_an_include_directive() {
         let temp = TempDir::new("macro-include-directive");
         temp.write("leaf.va", "// leaf\n");
@@ -1656,6 +1752,21 @@ mod tests {
         );
         let failure = failing("`ifdef `timescale\n`endif\n");
         assert_eq!(kinds(&failure), [Kind::MalformedDirective]);
+    }
+
+    #[test]
+    fn vams_is_predefined_and_undef_cannot_disable_it() {
+        let out = output(concat!(
+            "`ifdef __VAMS_ENABLE__\nanalog\n`else\ndigital\n`endif\n",
+            "`undef __VAMS_ENABLE__\n",
+            "`ifndef __VAMS_ENABLE__\ndigital\n`elsif __VAMS_ENABLE__\nanalog\n`endif\n",
+            "`default_nettype none\n`__FILE__ `__LINE__\n",
+        ));
+        assert_eq!(out.text().matches("analog").count(), 2);
+        assert!(!out.text().contains("digital"));
+        assert!(out
+            .text()
+            .ends_with("`default_nettype none\n`__FILE__ `__LINE__\n"));
     }
 
     #[test]

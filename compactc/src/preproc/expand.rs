@@ -4,13 +4,14 @@
 //! leave every other directive alone. [`preprocess`] makes it interpret the
 //! other directives too, which is what [`directives`] adds.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::diag::{Diagnostic, Diagnostics, Kind};
-use super::directives::{include_guard, Conditional, Open};
+use super::directives::{Conditional, Open, VAMS_ENABLE};
 use super::scan::{self, Directive, Item};
 use super::search::{self, FileKey, Options};
 use super::source::{BytePos, FileId, Loc, SourceMap, Span};
@@ -37,6 +38,27 @@ pub struct Preprocessed {
 struct Anchor {
     out: usize,
     src: BytePos,
+}
+
+/// Mapped text, either the pass output or an expanded include operand.
+#[derive(Default)]
+struct Output {
+    text: String,
+    anchors: Vec<Anchor>,
+    open: Option<BytePos>,
+}
+
+impl Output {
+    fn append(&mut self, piece: &str, start: BytePos) {
+        if self.open != Some(start) {
+            self.anchors.push(Anchor {
+                out: self.text.len(),
+                src: start,
+            });
+        }
+        self.text.push_str(piece);
+        self.open = Some(BytePos(start.0 + piece.len()));
+    }
 }
 
 impl Preprocessed {
@@ -190,16 +212,12 @@ pub(super) struct Fragment {
     pub(super) base: BytePos,
     /// The bytes of `text` the piece covers.
     pub(super) range: Range<usize>,
-    /// The actual arguments of the macro use whose formal parameters the
-    /// piece may hold, when the piece is the text of a macro that has
-    /// parameters: an index into [`Pass::bindings`].
+    /// The expansion whose body contains this piece, including any arguments
+    /// written there. An index into [`Pass::frames`].
     pub(super) env: Option<usize>,
     /// Whether the piece is a whole file. Conditional directives and
     /// definitions mean something in a file alone.
     pub(super) whole_file: bool,
-    /// Whether the piece is the text of a macro, where a backslash before a
-    /// line break continues a line.
-    pub(super) macro_text: bool,
 }
 
 impl Fragment {
@@ -218,14 +236,14 @@ impl Fragment {
     /// kind, without the white space at either end.
     pub(super) fn part(&self, range: Range<usize>) -> Self {
         let text = &self.text[range.clone()];
+        let trimmed = text.trim_start();
+        let start = range.end - trimmed.len();
         Self {
             text: self.text.clone(),
             base: self.base,
-            range: range.start + (text.len() - text.trim_start().len())
-                ..range.end - (text.len() - text.trim_end().len()),
+            range: start..start + trimmed.trim_end().len(),
             env: self.env,
             whole_file: false,
-            macro_text: self.macro_text,
         }
     }
 }
@@ -244,34 +262,41 @@ pub(super) struct Macro {
     pub(super) body: Range<usize>,
 }
 
+/// Compare definitions independently of the source map position assigned to
+/// each inclusion of the same file.
+impl PartialEq for Macro {
+    fn eq(&self, other: &Self) -> bool {
+        self.body == other.body && self.params == other.params && self.text == other.text
+    }
+}
+
+/// One active call. Its parent is the expansion in which the call was
+/// written, which can differ from the call that is currently using it.
+pub(super) struct Frame {
+    pub(super) name: Box<str>,
+    pub(super) parent: Option<usize>,
+    pub(super) bindings: Vec<(Range<usize>, Fragment)>,
+}
+
 pub(super) struct Pass<'o> {
     pub(super) options: &'o Options,
     mode: Mode,
     map: SourceMap,
     diags: Diagnostics,
-    text: String,
-    anchors: Vec<Anchor>,
-    /// Where in the source the next output byte continues from.
-    open: Option<BytePos>,
+    output: Output,
     /// The files being expanded, the root first. The last is the one the
     /// pass is in.
     stack: Vec<ActiveFile>,
     /// The macros defined so far.
-    pub(super) macros: std::collections::BTreeMap<Box<str>, Macro>,
-    /// The actual arguments of each macro use with parameters that is being
-    /// expanded, each with the ranges of the formal parameters it fills.
-    pub(super) bindings: Vec<Vec<(Range<usize>, Fragment)>>,
-    /// The macros whose text is being expanded, the one in the source text
-    /// first. A macro that appears in it again expands into itself.
-    pub(super) active: Vec<Box<str>>,
+    pub(super) macros: Arc<BTreeMap<Box<str>, Macro>>,
+    /// One frame per active call, including object-like macros.
+    pub(super) frames: Vec<Frame>,
     /// The macro whose argument, written in the source text, is being
     /// walked, when one is.
     pub(super) argument_of: Option<Box<str>>,
     /// The use in source text that began the expansion under way, where what
     /// goes wrong inside it is reported.
     pub(super) invocation: Option<Span>,
-    /// How many macro uses the expansion under way lies within.
-    pub(super) depth: usize,
     /// How many macro uses the pass has expanded.
     pub(super) expansions: usize,
     /// Whether the pass has given up writing, the output being too large.
@@ -280,13 +305,15 @@ pub(super) struct Pass<'o> {
     pub(super) exhausted: bool,
     /// Text the pass writes into instead of its output, innermost last: the
     /// expansion of an `include file name that a macro supplies.
-    collectors: Vec<String>,
+    collectors: Vec<Output>,
 }
 
 /// A file the pass is in, and what it is known as for cycle detection.
 struct ActiveFile {
     id: FileId,
     key: FileKey,
+    /// The definitions on entry, shared until a directive changes them.
+    macros: Arc<BTreeMap<Box<str>, Macro>>,
 }
 
 impl<'o> Pass<'o> {
@@ -296,16 +323,12 @@ impl<'o> Pass<'o> {
             mode,
             map: SourceMap::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
-            text: String::new(),
-            anchors: Vec::new(),
-            open: None,
+            output: Output::default(),
             stack: Vec::new(),
-            macros: std::collections::BTreeMap::new(),
-            bindings: Vec::new(),
-            active: Vec::new(),
+            macros: Arc::default(),
+            frames: Vec::new(),
             argument_of: None,
             invocation: None,
-            depth: 0,
             expansions: 0,
             overflowed: false,
             exhausted: false,
@@ -331,16 +354,29 @@ impl<'o> Pass<'o> {
     fn start(mut self, name: String, text: String, key: FileKey) -> Result<Preprocessed, Failure> {
         let root = self.map.add_file(name, text, None);
         let start = self.map.file(root).span().lo;
-        self.anchors.push(Anchor { out: 0, src: start });
-        self.open = Some(start);
-        self.stack.push(ActiveFile { id: root, key });
+        self.output.append("", start);
+        if self.mode == Mode::All {
+            // VAMS-2023 10.5 specifies presence, with no replacement text.
+            Arc::make_mut(&mut self.macros).insert(
+                VAMS_ENABLE.into(),
+                Macro {
+                    text: self.map.file(root).share(),
+                    base: start,
+                    params: None,
+                    body: 0..0,
+                },
+            );
+        }
+        self.stack.push(ActiveFile {
+            id: root,
+            key,
+            macros: self.macros.clone(),
+        });
         self.walk_file(root);
         self.finish()
     }
 
-    /// Walks the file `id` as a whole file, on its own as far as macros go:
-    /// a macro whose text led to the file being included is not expanded in
-    /// it again.
+    /// Start a file in its own scope for recursion checks and diagnostics.
     fn walk_file(&mut self, id: FileId) {
         let file = self.map.file(id);
         let fragment = Fragment {
@@ -349,12 +385,10 @@ impl<'o> Pass<'o> {
             range: 0..file.text().len(),
             env: None,
             whole_file: true,
-            macro_text: false,
         };
-        let (active, invocation) = (std::mem::take(&mut self.active), self.invocation.take());
+        let invocation = self.invocation.take();
         let argument_of = self.argument_of.take();
         self.walk(&fragment);
-        self.active = active;
         self.argument_of = argument_of;
         self.invocation = invocation;
     }
@@ -409,7 +443,7 @@ impl<'o> Pass<'o> {
     /// run as it is, unless it is the text of a macro or names its
     /// parameters.
     pub(super) fn emit_text(&mut self, fragment: &Fragment, range: Range<usize>) {
-        if fragment.macro_text || fragment.env.is_some() {
+        if fragment.env.is_some() {
             self.emit_macro_text(fragment, range);
         } else {
             self.emit(fragment, range);
@@ -427,18 +461,8 @@ impl<'o> Pass<'o> {
         if piece.is_empty() || !self.charge(piece.len(), start) {
             return;
         }
-        if let Some(sink) = self.collectors.last_mut() {
-            sink.push_str(piece);
-            return;
-        }
-        if self.open != Some(start) {
-            self.anchors.push(Anchor {
-                out: self.text.len(),
-                src: start,
-            });
-        }
-        self.text.push_str(piece);
-        self.open = Some(BytePos(start.0 + piece.len()));
+        let sink = self.collectors.last_mut().unwrap_or(&mut self.output);
+        sink.append(piece, start);
     }
 
     /// Appends one space for the line continuation whose backslash is the
@@ -450,7 +474,7 @@ impl<'o> Pass<'o> {
     /// Charges `bytes` against the size of the output. `false` when the pass
     /// has given up: it records why once, where `at` is.
     fn charge(&mut self, bytes: usize, at: BytePos) -> bool {
-        let written = self.text.len() + self.collectors.last().map_or(0, String::len);
+        let written = self.output.text.len() + self.collectors.last().map_or(0, |c| c.text.len());
         if self.overflowed {
             return false;
         }
@@ -517,9 +541,41 @@ impl<'o> Pass<'o> {
     /// records why it cannot.
     fn include(&mut self, directive: Directive<'_>, fragment: &Fragment) {
         let span = directive.span();
-        let Some(name) = self.include_name(directive, fragment) else {
+        let range = fragment.range_of(directive.operand);
+        let operand = &fragment.text[range.clone()];
+        let literal = operand.trim_start_matches([' ', '\t']);
+        if literal.starts_with('"') || self.mode == Mode::Includes {
+            if let Some((name, _)) = self.quoted_name(literal, span) {
+                self.include_file(name, span);
+            }
+            return;
+        }
+        let Some(expanded) = self.expand_operand(&fragment.part(range)) else {
             return;
         };
+        let Some((name, tail)) = self.quoted_name(&expanded.text, span) else {
+            return;
+        };
+        self.include_file(name, span);
+        // The macro itself may have supplied text after the filename.
+        // Replay those runs after the included file with their original anchors.
+        let start = expanded.text.len() - tail.len();
+        for (i, anchor) in expanded.anchors.iter().enumerate() {
+            let end = expanded
+                .anchors
+                .get(i + 1)
+                .map_or(expanded.text.len(), |a| a.out);
+            let from = start.max(anchor.out);
+            if from < end {
+                self.emit_piece(
+                    &expanded.text[from..end],
+                    BytePos(anchor.src.0 + from - anchor.out),
+                );
+            }
+        }
+    }
+
+    fn include_file(&mut self, name: &str, span: Span) {
         let depth = self.stack.len() - 1;
         if depth >= self.options.max_include_depth {
             self.error(
@@ -533,7 +589,7 @@ impl<'o> Pass<'o> {
             );
             return;
         }
-        let target = match search::resolve(&name, self.current_dir(), self.options) {
+        let target = match search::resolve(name, self.current_dir(), self.options) {
             Ok(target) => target,
             Err(searched) => {
                 self.error(
@@ -548,12 +604,11 @@ impl<'o> Pass<'o> {
             }
         };
         let key = target.key();
-        let open = self.stack.iter().position(|active| active.key == key);
-        // A file that is being included already is included again. In the
-        // include stage alone that is a cycle, whatever the file holds.
-        if let Some(first) = open.filter(|_| self.mode == Mode::Includes) {
-            self.cycle(first, span, &name, &target.name());
-            return;
+        if self.mode == Mode::Includes {
+            if let Some(first) = self.stack.iter().position(|active| active.key == key) {
+                self.cycle(first, span, name, &target.name());
+                return;
+            }
         }
         let text = match target.load() {
             Ok(text) => text,
@@ -567,53 +622,38 @@ impl<'o> Pass<'o> {
             }
         };
         let target_name = target.name();
-        // A file whose include guard is engaged leaves out everything it
-        // guards, so including it again is harmless; without one the
-        // inclusion is a cycle.
-        if let Some(first) = open {
-            if !self.guard_engaged(&text) {
-                self.cycle(first, span, &name, &target_name);
-                return;
-            }
+        // Repeating the same input with the same definitions repeats the
+        // include chain. Otherwise let the normal conditional walk decide
+        // which includes are reached, even inside a partial guard.
+        if let Some(first) = self.stack.iter().position(|active| {
+            active.key == key
+                && self.map.file(active.id).text() == text
+                && active.macros == self.macros
+        }) {
+            self.cycle(first, span, name, &target_name);
+            return;
         }
         let included = self.map.add_file(target_name, text, Some(span));
-        self.stack.push(ActiveFile { id: included, key });
+        self.stack.push(ActiveFile {
+            id: included,
+            key,
+            macros: self.macros.clone(),
+        });
         self.walk_file(included);
         self.stack.pop();
     }
 
-    /// The file the `include` directive names, or `None` once what is wrong
-    /// with its operand is reported. A quoted file name is taken as it is
-    /// written. In the full pass a file name a macro supplies is expanded
-    /// first.
-    fn include_name(&mut self, directive: Directive<'_>, fragment: &Fragment) -> Option<String> {
-        let range = fragment.range_of(directive.operand);
-        let operand = &fragment.text[range.clone()];
-        let span = directive.span();
-        let literal = operand.trim_start_matches([' ', '\t']);
-        if !literal.starts_with('"') && self.mode == Mode::All {
-            let expanded = self.expand_to_string(&Fragment {
-                text: fragment.text.clone(),
-                base: fragment.base,
-                range,
-                env: fragment.env,
-                whole_file: false,
-                macro_text: fragment.macro_text,
-            })?;
-            return self.quoted_name(&expanded, span);
-        }
-        self.quoted_name(literal, span)
-    }
-
-    /// The file name inside a quoted `include` operand, or `None` once the
-    /// operand is reported as malformed.
-    fn quoted_name(&mut self, operand: &str, span: Span) -> Option<String> {
+    /// Read one string token and leave the following text outside the name.
+    fn quoted_name<'a>(&mut self, operand: &'a str, span: Span) -> Option<(&'a str, &'a str)> {
         let trimmed = operand.trim_start_matches([' ', '\t']);
-        match trimmed
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-        {
-            Some("") => {
+        let name = if trimmed.starts_with('"') {
+            let (end, closed) = scan::string(trimmed.as_bytes(), 0);
+            closed.then(|| (&trimmed[1..end - 1], &trimmed[end..]))
+        } else {
+            None
+        };
+        match name {
+            Some(("", _)) => {
                 self.error(
                     Kind::MalformedInclude,
                     span,
@@ -621,7 +661,7 @@ impl<'o> Pass<'o> {
                 );
                 None
             }
-            Some(name) => Some(name.to_owned()),
+            Some(token) => Some(token),
             None => {
                 let message = if trimmed.starts_with('"') {
                     "the file name of `include is not closed on its line"
@@ -652,21 +692,11 @@ impl<'o> Pass<'o> {
         );
     }
 
-    /// Whether `text`, a file that is to be included again, is wrapped in an
-    /// include guard that is engaged, so that nothing it guards reaches the
-    /// output and no macro is defined by it.
-    fn guard_engaged(&self, text: &str) -> bool {
-        match include_guard(text) {
-            Some((negated, name)) => self.macros.contains_key(name) == negated,
-            None => false,
-        }
-    }
-
     /// The text `fragment` expands to, written into a collector instead of
     /// the output. `None` when something in it is reported.
-    fn expand_to_string(&mut self, fragment: &Fragment) -> Option<String> {
+    fn expand_operand(&mut self, fragment: &Fragment) -> Option<Output> {
         let before = self.diags.error_count();
-        self.collectors.push(String::new());
+        self.collectors.push(Output::default());
         self.walk(fragment);
         let collected = self.collectors.pop()?;
         (self.diags.error_count() == before).then_some(collected)
@@ -698,21 +728,24 @@ impl<'o> Pass<'o> {
             })
         } else {
             Ok(Preprocessed {
-                text: self.text,
-                anchors: self.anchors,
+                text: self.output.text,
+                anchors: self.output.anchors,
                 map: self.map,
             })
         }
     }
 }
 
-/// The compiler directives the LRM defines (Accellera Verilog-AMS LRM,
-/// 2.8.4) that the pass neither interprets nor treats as a macro: they stay
+/// The compiler directives the LRM defines (Accellera VAMS-2023, 10.1)
+/// that the pass neither interprets nor treats as a macro: they stay
 /// in the text where they stand, for the parser to report.
 const STANDING: &[&str] = &[
+    "__FILE__",
+    "__LINE__",
     "begin_keywords",
     "celldefine",
     "default_discipline",
+    "default_nettype",
     "default_transition",
     "end_keywords",
     "endcelldefine",
@@ -775,6 +808,19 @@ mod tests {
 
     fn shown(path: &std::path::Path) -> String {
         path.display().to_string()
+    }
+
+    #[test]
+    fn completed_calls_release_their_argument_bindings() {
+        let options = Options::default();
+        let mut pass = Pass::new(&options, Mode::All);
+        let mut text = String::from("`define DROP(x, y)\n`define CALL(x) `DROP(x, x)\n");
+        text.push_str(&"`CALL(1)".repeat(1000));
+        let root = pass.map.add_file("top.va", text, None);
+        pass.walk_file(root);
+        assert_eq!(pass.expansions, 2000);
+        assert!(pass.frames.is_empty());
+        assert!(!pass.diags.has_errors());
     }
 
     #[test]
