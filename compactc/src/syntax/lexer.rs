@@ -720,9 +720,9 @@ impl<'a, 'd> Lexer<'a, 'd> {
 mod tests {
     use super::*;
     use crate::preproc::expand_includes_source;
-    use crate::preproc::testutil::TempDir;
     use crate::preproc::BytePos;
     use crate::preproc::{expand_includes, Options};
+    use crate::scratch::Scratch;
 
     fn preprocessed(text: &str) -> Preprocessed {
         expand_includes_source("test.va", text, &Options::default()).expect("no include")
@@ -1265,7 +1265,7 @@ mod tests {
 
     #[test]
     fn every_token_is_located_in_the_file_line_and_column_it_came_from() {
-        let temp = TempDir::new("lexer-places");
+        let temp = Scratch::new("lexer-places");
         let leaf = temp.write("mid/leaf.va", "nature Voltage;\n  access = V;\nendnature\n");
         let root = temp.write(
             "top.va",
@@ -1306,7 +1306,7 @@ mod tests {
 
     #[test]
     fn a_token_an_include_runs_through_is_located_at_both_ends() {
-        let temp = TempDir::new("lexer-split");
+        let temp = Scratch::new("lexer-split");
         let unit = temp.write("unit.va", ".5k");
         let root = temp.write("top.va", "parameter real r = 1`include \"unit.va\";\n");
         let out = expand_includes(&root, &Options::default()).expect("no diagnostic");

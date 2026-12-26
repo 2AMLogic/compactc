@@ -1152,8 +1152,8 @@ pub(super) const STANDING: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preproc::testutil::TempDir;
     use crate::preproc::{Diagnostic, Severity};
+    use crate::scratch::Scratch;
     use std::path::PathBuf;
 
     fn options(paths: &[PathBuf], depth: usize) -> Options {
@@ -1216,7 +1216,7 @@ mod tests {
 
     #[test]
     fn other_directives_stay_while_includes_expand_in_place() {
-        let temp = TempDir::new("in-place");
+        let temp = Scratch::new("in-place");
         temp.write("leaf.va", "from leaf\n");
         let root = temp.write(
             "top.va",
@@ -1232,7 +1232,7 @@ mod tests {
 
     #[test]
     fn output_positions_map_back_to_file_line_and_column() {
-        let temp = TempDir::new("mapping");
+        let temp = Scratch::new("mapping");
         temp.write("mid/leaf.va", "// leaf 1\n  // leaf 2\n");
         let root = temp.write(
             "top.va",
@@ -1331,7 +1331,7 @@ mod tests {
 
     #[test]
     fn a_direct_cycle_is_reported_where_it_closes() {
-        let temp = TempDir::new("cycle");
+        let temp = Scratch::new("cycle");
         temp.write("self.va", "line 1\n`include \"./self.va\"\n");
         let root = temp.path().join("self.va");
         let failure = expand_includes(&root, &Options::default()).expect_err("the pass fails");
@@ -1352,7 +1352,7 @@ mod tests {
 
     #[test]
     fn an_indirect_cycle_is_reported_in_the_file_that_closes_it_with_its_chain() {
-        let temp = TempDir::new("indirect");
+        let temp = Scratch::new("indirect");
         temp.write("a.va", "`include \"b.va\"\n");
         temp.write("b.va", "`include \"c.va\"\n");
         temp.write("c.va", "`include \"a.va\"\n");
@@ -1376,7 +1376,7 @@ mod tests {
 
     #[test]
     fn a_diamond_is_not_a_cycle() {
-        let temp = TempDir::new("diamond");
+        let temp = Scratch::new("diamond");
         temp.write("top.va", "`include \"left.va\"\n`include \"right.va\"\n");
         temp.write("left.va", "L `include \"shared.va\"\n");
         temp.write("right.va", "R `include \"shared.va\"\n");
@@ -1465,7 +1465,7 @@ mod tests {
 
     #[test]
     fn nesting_is_bounded() {
-        let temp = TempDir::new("depth");
+        let temp = Scratch::new("depth");
         for n in 0..8 {
             temp.write(
                 &format!("f{n}.va"),
@@ -1493,7 +1493,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_utf_8_is_reported_at_its_directive() {
-        let temp = TempDir::new("unreadable");
+        let temp = Scratch::new("unreadable");
         std::fs::write(temp.path().join("latin.va"), [0xff, b'\n']).expect("bytes");
         let top = shown(&temp.path().join("top.va"));
         let latin = shown(&temp.path().join("latin.va"));
@@ -1579,7 +1579,7 @@ mod tests {
 
     #[test]
     fn an_include_at_the_very_start_is_located_in_the_included_file() {
-        let temp = TempDir::new("leading");
+        let temp = Scratch::new("leading");
         temp.write("leaf.va", "// leaf\n");
         let top = shown(&temp.path().join("top.va"));
         let out =

@@ -1360,9 +1360,9 @@ impl<'t> Parser<'t> {
 mod tests {
     use super::*;
     use crate::preproc::expand_includes_source;
-    use crate::preproc::testutil::TempDir;
     use crate::preproc::BytePos;
     use crate::preproc::{expand_includes, Options as SourceOptions, Preprocessed, Severity};
+    use crate::scratch::Scratch;
     use crate::syntax::lexer;
 
     use super::super::token::Number;
@@ -2792,7 +2792,7 @@ mod tests {
 
     #[test]
     fn a_declaration_an_include_runs_through_keeps_both_of_its_ends() {
-        let temp = TempDir::new("parser-split");
+        let temp = Scratch::new("parser-split");
         let tail = temp.write("tail.va", " from [0:inf), s = 2;\nendmodule\n");
         let root = temp.write(
             "top.va",
@@ -2834,7 +2834,7 @@ mod tests {
 
     #[test]
     fn a_diagnostic_in_an_included_file_is_anchored_there() {
-        let temp = TempDir::new("parser-included");
+        let temp = Scratch::new("parser-included");
         let header = temp.write(
             "disc.vams",
             "discipline electrical;\n  potential;\nenddiscipline\n",

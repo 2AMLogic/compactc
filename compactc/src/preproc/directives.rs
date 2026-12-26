@@ -973,11 +973,11 @@ fn body_range(bytes: &[u8], from: usize) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preproc::testutil::TempDir;
     use crate::preproc::{
         preprocess, preprocess_source, Diagnostic, Failure, Kind, Loc, Options, Preprocessed,
         Severity, Span,
     };
+    use crate::scratch::Scratch;
     use std::path::Path;
 
     fn preprocessed(text: &str) -> Result<Preprocessed, Failure> {
@@ -1243,7 +1243,7 @@ mod tests {
             "`USE(default_nettype) wire\n",
         ));
         assert!(out.text().ends_with("x = 8 + 1;\n`default_nettype wire\n"));
-        let temp = TempDir::new("substituted-include");
+        let temp = Scratch::new("substituted-include");
         temp.write("values.va", "values");
         let path = temp.write(
             "top.va",
@@ -1827,7 +1827,7 @@ mod tests {
 
     #[test]
     fn a_conditional_can_be_opened_in_one_file_and_closed_in_another() {
-        let temp = TempDir::new("cond-files");
+        let temp = Scratch::new("cond-files");
         temp.write("open.va", "`ifdef USE_FAST\n");
         for (defined, expected) in [("`define USE_FAST\n", "fast"), ("", "slow")] {
             let top = temp.write(
@@ -1852,7 +1852,7 @@ mod tests {
 
     #[test]
     fn definitions_are_shared_across_included_files() {
-        let temp = TempDir::new("shared");
+        let temp = Scratch::new("shared");
         temp.write(
             "head.va",
             "`ifndef HEAD_VA\n`define HEAD_VA\n`define FROM_HEAD 7\n`endif\n",
@@ -1894,7 +1894,7 @@ mod tests {
 
     #[test]
     fn a_guarded_self_inclusion_succeeds_and_an_unguarded_one_is_a_cycle() {
-        let temp = TempDir::new("guards");
+        let temp = Scratch::new("guards");
         temp.write(
             "guarded.va",
             "// before the guard\n`ifndef GUARDED_VA\n`define GUARDED_VA\n`include \"guarded.va\"\ninside\n`endif\n// after the guard\n",
@@ -1959,7 +1959,7 @@ mod tests {
 
     #[test]
     fn reentry_uses_the_current_macros_and_the_reloaded_source() {
-        let temp = TempDir::new("reentry");
+        let temp = Scratch::new("reentry");
         let header = temp.write(
             "model.va",
             concat!(
@@ -2063,7 +2063,7 @@ mod tests {
 
     #[test]
     fn an_include_file_name_a_macro_supplies_is_expanded() {
-        let temp = TempDir::new("macro-include");
+        let temp = Scratch::new("macro-include");
         temp.write("leaf.va", "// leaf\n");
         let top = temp.write(
             "top.va",
@@ -2096,7 +2096,7 @@ mod tests {
 
     #[test]
     fn macro_include_preserves_the_source_after_the_filename() {
-        let temp = TempDir::new("include-tail");
+        let temp = Scratch::new("include-tail");
         temp.write("leaf.va", "leaf");
         let top = temp.write(
             "top.va",
@@ -2128,7 +2128,7 @@ mod tests {
 
     #[test]
     fn a_macro_can_supply_an_include_directive() {
-        let temp = TempDir::new("macro-include-directive");
+        let temp = Scratch::new("macro-include-directive");
         temp.write("leaf.va", "// leaf\n");
         let top = temp.write("top.va", "`define LEAF `include \"leaf.va\"\n`LEAF\n");
         let out = preprocess(&top, &Options::default()).expect("no diagnostic");
@@ -2307,7 +2307,7 @@ mod tests {
 
     #[test]
     fn directive_operands_continue_after_the_argument_that_supplies_the_keyword() {
-        let temp = TempDir::new("stream-operands");
+        let temp = Scratch::new("stream-operands");
         temp.write("value.vh", "included\n");
         let top = temp.write(
             "model.va",
@@ -2439,7 +2439,7 @@ mod tests {
 
     #[test]
     fn an_include_operand_takes_the_arguments_of_the_caller() {
-        let temp = TempDir::new("include-alias");
+        let temp = Scratch::new("include-alias");
         temp.write("values.vh", "loaded\n");
         let top = temp.write(
             "top.va",
@@ -2451,7 +2451,7 @@ mod tests {
 
     #[test]
     fn a_comment_only_expansion_can_precede_the_include_filename() {
-        let temp = TempDir::new("include-comment-expansion");
+        let temp = Scratch::new("include-comment-expansion");
         temp.write("values.vh", "loaded\n");
         let top = temp.write(
             "top.va",
@@ -2503,7 +2503,7 @@ mod tests {
 
     #[test]
     fn the_arguments_of_a_file_name_macro_can_span_lines() {
-        let dir = TempDir::new("include-lines");
+        let dir = Scratch::new("include-lines");
         dir.write("header.vh", "`define GAIN 7\n");
         let root = dir.write(
             "top.va",
@@ -2515,7 +2515,7 @@ mod tests {
 
     #[test]
     fn the_include_chain_names_the_use_that_produced_an_include() {
-        let dir = TempDir::new("include-use");
+        let dir = Scratch::new("include-use");
         dir.write("defs.vh", "`define IMPORT `include \"gain.vh\"\n");
         dir.write("gain.vh", "`MISSING\n");
         let root = dir.write("top.va", "`include \"defs.vh\"\n\n`IMPORT\n");
@@ -2544,7 +2544,7 @@ mod tests {
 
     #[test]
     fn a_macro_defined_in_an_included_file_is_located_there() {
-        let temp = TempDir::new("located-macro");
+        let temp = Scratch::new("located-macro");
         let header = temp.write("sub/head.va", "// header\n`define ANSWER 42\n");
         let top = temp.write("top.va", "`include \"sub/head.va\"\nx = `ANSWER;\n");
         let out = preprocess(&top, &Options::default()).expect("no diagnostic");

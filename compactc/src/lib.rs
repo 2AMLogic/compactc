@@ -14,3 +14,7 @@
 pub mod osdi;
 pub mod preproc;
 pub mod syntax;
+
+#[cfg(test)]
+#[path = "../tests/common/scratch.rs"]
+mod scratch;

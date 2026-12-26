@@ -195,9 +195,9 @@ pub(crate) fn read(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preproc::testutil::TempDir;
+    use crate::scratch::Scratch;
 
-    fn dirs(temp: &TempDir, names: &[&str]) -> Vec<PathBuf> {
+    fn dirs(temp: &Scratch, names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(|name| temp.path().join(name)).collect()
     }
 
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn an_absolute_name_resolves_to_itself_alone() {
-        let temp = TempDir::new("absolute");
+        let temp = Scratch::new("absolute");
         temp.write("abs/target.va", "");
         let paths = dirs(&temp, &["one"]);
         let target = temp.path().join("abs/target.va");
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_relative_name_is_searched_beside_the_includer_then_in_the_search_paths() {
-        let temp = TempDir::new("relative");
+        let temp = Scratch::new("relative");
         temp.write("here/target.va", "");
         temp.write("here/both.va", "");
         temp.write("one/both.va", "");
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn a_file_on_no_search_path_falls_back_to_the_bundled_headers_and_else_lists_what_was_searched()
     {
-        let temp = TempDir::new("fallback");
+        let temp = Scratch::new("fallback");
         temp.write("one/constants.vams", "");
         let elsewhere = temp.path().join("elsewhere");
         let paths = dirs(&temp, &["one", "two"]);
@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_directory_is_not_a_file_and_a_bundled_includer_finds_the_bundled_headers_first() {
-        let temp = TempDir::new("directory");
+        let temp = Scratch::new("directory");
         std::fs::create_dir_all(temp.path().join("here/thing.va")).expect("directory");
         temp.write("one/thing.va", "");
         let paths = dirs(&temp, &["one"]);
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn reading_reports_what_stopped_it() {
-        let temp = TempDir::new("read");
+        let temp = Scratch::new("read");
         let good = temp.write("good.va", "ok\n");
         assert_eq!(read(&good), Ok("ok\n".to_owned()));
         let missing = temp.path().join("missing.va");
