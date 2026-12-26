@@ -225,7 +225,8 @@ fn escaped_identifier(bytes: &[u8], i: usize) -> usize {
 /// Where the construct at `i` that holds no directive ends, when `i` is at
 /// one: a comment (2.4), a string literal (2.7), a `" string, or an escaped
 /// identifier (2.8.1). Such text is skipped whole wherever a directive or
-/// bracket could hide.
+/// bracket could hide. The two grave accents of a macro token separator
+/// also form one unit: its second accent cannot introduce a directive.
 pub(super) fn non_code_at(bytes: &[u8], i: usize) -> Option<usize> {
     match bytes.get(i) {
         Some(b'/') if bytes.get(i + 1) == Some(&b'/') => Some(line_end(bytes, i)),
@@ -233,6 +234,7 @@ pub(super) fn non_code_at(bytes: &[u8], i: usize) -> Option<usize> {
             Some(block_comment(bytes, i).unwrap_or(bytes.len()))
         }
         Some(b'"') => Some(string(bytes, i).0),
+        Some(b'`') if bytes.get(i + 1) == Some(&b'`') => Some(i + 2),
         Some(b'`') if bytes.get(i + 1) == Some(&b'"') => Some(macro_string(bytes, i)),
         Some(b'\\') => Some(escaped_identifier(bytes, i)),
         _ => None,
@@ -391,10 +393,10 @@ fn include_macro_end(bytes: &[u8], name_end: usize) -> usize {
 /// first line break that no backslash precedes. An unterminated block comment
 /// returns the position of its opening delimiter as an error.
 pub(super) fn define_end(bytes: &[u8], from: usize) -> Result<usize, usize> {
-    match definition_chunk(bytes, from, |_| false) {
+    match definition_chunk(bytes, from, false, |_| false) {
         ChunkEnd::End(end) => Ok(end),
         ChunkEnd::UnclosedComment(i) => Err(i),
-        ChunkEnd::Binding(_) => unreachable!("no bindings requested"),
+        ChunkEnd::Binding(_) | ChunkEnd::Separator(_) => unreachable!("literal definition"),
     }
 }
 
@@ -404,6 +406,8 @@ pub(super) enum ChunkEnd {
     End(usize),
     UnclosedComment(usize),
     Binding(std::ops::Range<usize>),
+    /// A token separator in the replacement currently being substituted.
+    Separator(usize),
 }
 
 /// Read the spelling following a substituted backslash. Whitespace ends the
@@ -430,6 +434,7 @@ pub(super) fn escaped_name_chunk(
 pub(super) fn definition_chunk(
     bytes: &[u8],
     from: usize,
+    replacement: bool,
     is_bound: impl Fn(&std::ops::Range<usize>) -> bool,
 ) -> ChunkEnd {
     let mut i = from;
@@ -447,6 +452,8 @@ pub(super) fn definition_chunk(
             i = end;
         } else if bytes[i..].starts_with(b"//") {
             i = line_end(bytes, i);
+        } else if replacement && bytes[i..].starts_with(b"``") {
+            return ChunkEnd::Separator(i);
         } else {
             let (end, name) = macro_text_token(bytes, i);
             if let Some(word) = name.map(|start| start..end).filter(&is_bound) {
@@ -615,7 +622,8 @@ mod tests {
     #[test]
     fn a_grave_accent_without_a_name_is_ordinary_source() {
         assert_eq!(items("a ` b"), [text("a ` b")]);
-        assert_eq!(items("``FOO"), [text("`"), dir("FOO", "")]);
+        assert_eq!(items("``FOO"), [text("``FOO")]);
+        assert_eq!(items("```FOO"), [text("``"), dir("FOO", "")]);
         assert_eq!(items("`1x"), [text("`1x")]);
         assert_eq!(items("`"), [text("`")]);
         assert_eq!(

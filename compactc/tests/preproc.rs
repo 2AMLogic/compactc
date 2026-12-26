@@ -692,6 +692,38 @@ const WIDE: &str = concat!(
 );
 
 #[test]
+fn concatenated_macro_arguments_name_the_parsed_parameters() {
+    let source = concat!(
+        "`define UNIT 9\n",
+        "`define JOIN(prefix,suffix) prefix``suffix\n",
+        "`define SENSE(pin) sense_``pin``_dc\n",
+        "module probe;\n",
+        "  parameter real `JOIN(p,UNIT)=1, `JOIN(of,fset)=2, `SENSE(out)=3;\n",
+        "endmodule\n",
+    );
+    let out = preprocess_source("probe.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected the probe module")
+    };
+    let [ModuleItem::Parameter(decl)] = &module.items[..] else {
+        panic!("expected one parameter declaration")
+    };
+    let names: Vec<_> = decl.params.iter().map(|p| p.name.name.as_str()).collect();
+    assert_eq!(names, ["pUNIT", "offset", "sense_out_dc"]);
+
+    let joined = out.text().find("pUNIT").unwrap();
+    let actuals = source.find("p,UNIT").unwrap();
+    assert_eq!(out.origin(joined).unwrap().0, actuals);
+    assert_eq!(out.origin(joined + 1).unwrap().0, actuals + 2);
+    assert_eq!(
+        out.source_map().snippet(decl.params[0].name.span),
+        Some("`JOIN(p,UNIT)")
+    );
+}
+
+#[test]
 fn parameter_macros_preserve_the_exponent_and_the_rest_of_the_declaration() {
     let source = concat!(
         "`define FACTOR(e) (1e-3 * e)\n",

@@ -318,6 +318,11 @@ impl Fragment {
         &self.text[self.range.clone()]
     }
 
+    /// Separators are interpreted in replacement text and actual arguments.
+    pub(super) fn starts_with_separator(&self) -> bool {
+        !self.whole_file && self.remaining().starts_with("``")
+    }
+
     pub(super) fn binding(&self, name: &str) -> Option<&Argument> {
         let frame = self.env.as_deref()?;
         frame
@@ -624,7 +629,7 @@ impl<'o> Pass<'o> {
             let range = fragment.range_of(item.span());
             cursor.range.start = range.end;
             match item {
-                Item::Text { .. } if fragment.env.is_some() => {
+                Item::Text { .. } if !fragment.whole_file => {
                     self.emit_macro_text(fragment, range);
                 }
                 Item::Text { .. } if self.active() => self.emit(fragment, range),
@@ -776,23 +781,28 @@ impl<'o> Pass<'o> {
 
     /// Handles one directive with the cursor just past its keyword.
     fn directive(&mut self, directive: Directive<'_>, fragment: &Fragment) {
-        if let Some(actual) = fragment.binding(directive.name) {
-            self.substitute_name(directive, fragment, actual);
+        let depth = self.inputs.len();
+        let actual = fragment.binding(directive.name);
+        let Some((spelling, escaped)) = self.directive_name(directive, fragment, actual) else {
+            self.walk_inputs(depth);
             return;
-        }
-        let keyword = if directive.is_escaped() {
-            ""
-        } else {
-            directive.name
         };
+        let name = spelling.remaining();
+        let keyword = if escaped { "" } else { name };
+        let literal = actual.is_none() && name == directive.name;
         if self.reject_include_directive(keyword, || {
-            fragment.spelling_span(fragment.range_of(directive.keyword))
+            if literal {
+                fragment.spelling_span(fragment.range_of(directive.keyword))
+            } else {
+                spelling.spelling_span(spelling.range.clone())
+            }
         }) {
+            self.inputs.truncate(depth);
             return;
         }
         // Keep the contiguous include spelling for diagnostics. The operand
         // itself is consumed from the stream and may span several pieces.
-        let include_span = if keyword == "include" && self.active() {
+        let include_span = if literal && keyword == "include" && self.active() {
             let from = fragment.range_of(directive.keyword).end;
             let (_, end) =
                 scan::include_operand(&fragment.text.as_bytes()[..fragment.range.end], from);
@@ -800,49 +810,43 @@ impl<'o> Pass<'o> {
         } else {
             directive.keyword
         };
-        let depth = self.inputs.len();
-        if self.control(keyword, directive.keyword, include_span) {
-            self.walk_inputs(depth);
-        } else if self.active() {
-            match keyword {
-                word if STANDING.contains(&word) => {
-                    self.emit(fragment, fragment.range_of(directive.span()));
+        let mut outermost = false;
+        if !self.control(keyword, directive.keyword, include_span) && self.active() {
+            if STANDING.contains(&keyword) {
+                let tick = fragment.range_of(directive.keyword).start;
+                self.emit(fragment, tick..tick + 1);
+                self.emit(&spelling, spelling.range.clone());
+            } else {
+                outermost = self.call_output.is_none();
+                if outermost {
+                    self.call_output = Some(CallOutput {
+                        start: self.output.text.len(),
+                        span: directive.keyword,
+                        segments: Vec::new(),
+                    });
                 }
-                _ => {
-                    let outermost = self.call_output.is_none();
-                    if outermost {
-                        self.call_output = Some(CallOutput {
-                            start: self.output.text.len(),
-                            span: directive.keyword,
-                            segments: Vec::new(),
-                        });
-                    }
-                    let parent = fragment.env.clone();
-                    self.expand_named(directive.name, directive.keyword, fragment, parent);
-                    self.walk_inputs(depth);
-                    if outermost {
-                        let mut call = self.call_output.take().unwrap();
-                        let end = self.output.text.len();
-                        if call.start == end && call.segments.is_empty() {
-                            return;
-                        }
-                        // An alias may have consumed parentheses from this
-                        // file. An `include operand reads them from the cursor
-                        // below the one its use was given.
-                        let close = self
-                            .inputs
-                            .iter()
-                            .filter(|cursor| cursor.base == fragment.base)
-                            .map(Fragment::start)
-                            .fold(directive.keyword.hi, Ord::max);
-                        call.span.hi = close;
-                        for &index in &call.segments {
-                            self.macro_calls[index].call = call.span;
-                        }
-                        call.record(end, &mut self.macro_calls);
-                    }
-                }
+                self.expand_named(name, directive.keyword, fragment, spelling.env.clone());
             }
+        }
+        self.walk_inputs(depth);
+        if outermost {
+            let mut call = self.call_output.take().unwrap();
+            let end = self.output.text.len();
+            if call.start == end && call.segments.is_empty() {
+                return;
+            }
+            // An alias may have consumed parentheses from this file. An
+            // include operand can read them from a cursor below its own.
+            call.span.hi = self
+                .inputs
+                .iter()
+                .filter(|cursor| cursor.base == fragment.base)
+                .map(Fragment::start)
+                .fold(call.span.hi, Ord::max);
+            for &index in &call.segments {
+                self.macro_calls[index].call = call.span;
+            }
+            call.record(end, &mut self.macro_calls);
         }
     }
 

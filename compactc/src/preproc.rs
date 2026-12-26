@@ -57,7 +57,7 @@
 //! `undefineall`, are left in the text where they stand. The lexer reports
 //! each as a directive it cannot
 //! read ([`Kind::CompilerDirective`]), until a later stage of the front end
-//! interprets them. A `" string is left in the text as it is, too.
+//! interprets them.
 //!
 //! [`expand_includes`] and [`expand_includes_source`] stop after the
 //! includes: every other directive stays in the text as it is written, so a
@@ -83,6 +83,20 @@
 //! reported as undefined. A use that names no defined macro is reported
 //! there.
 //!
+//! Two consecutive grave accents in replacement text or an actual argument
+//! separate tokens for substitution and contribute no bytes to the output. A macro
+//! `PIN(n)` with the body ```sense_``n``_dc``` expands `` `PIN(out) ``
+//! to `sense_out_dc`. The letters of the result retain their individual
+//! source locations. A bare name next to the separator stays a bare name,
+//! even when a macro of that name exists. In a conditional or `undef`
+//! operand, a join collects identifier characters. A separate grave-accented
+//! macro use ends that name.
+//!
+//! Macro stringification is unsupported. A macro-quoted string delimited by
+//! `` `" `` passes through verbatim, including formal parameter names and
+//! the embedded-quote spelling `` `\`" ``. The replacement `` `"n`" ``
+//! reaches the output exactly as written even when the argument is `out`.
+//!
 //! `__VAMS_ENABLE__` is predefined with an empty replacement and survives
 //! `undef` (VAMS-2023, 10.4–10.5). Compiler directive names and names
 //! beginning with `__VAMS_` are reserved in macro definitions.
@@ -92,8 +106,9 @@
 //! macro, so a macro can open a conditional that the file closes. Arguments
 //! are substituted first: a formal can supply the name of a directive or the
 //! macro name it operates on. A generated `define` reads its name and formal
-//! list after substitution, then stores the substituted body with its source
-//! origins. When called, it binds its own parameters throughout that body.
+//! list after substitution, then stores the body with its source origins.
+//! Token joins in the generating macro take effect as it builds this body.
+//! When called, the new macro binds its own parameters throughout that text.
 //! Directive operands can start in one argument and continue in the calling
 //! text. An uncontinued newline ends the logical line.
 //!

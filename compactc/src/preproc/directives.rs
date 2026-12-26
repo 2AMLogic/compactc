@@ -209,10 +209,11 @@ impl Pass<'_> {
     /// in its replacement text are only seen when the macro is expanded.
     fn read_definition(&mut self, keyword: Span) {
         let active = self.active();
-        let operand = self.read_spelling(0, active, |piece| {
+        let operand = self.read_spelling(0, active, Output::default(), |piece| {
             definition_chunk(
                 &piece.text.as_bytes()[..piece.range.end],
                 piece.range.start,
+                !piece.whole_file,
                 |word| piece.binding(&piece.text[word.clone()]).is_some(),
             )
         });
@@ -227,10 +228,10 @@ impl Pass<'_> {
         &mut self,
         floor: usize,
         keep: bool,
+        mut output: Output,
         chunk: impl Fn(&Fragment) -> ChunkEnd,
     ) -> Option<Fragment> {
         let depth = self.inputs.len();
-        let mut output = Output::default();
         let mut index = depth;
         while let Some(i) = (floor..index)
             .rev()
@@ -240,6 +241,14 @@ impl Pass<'_> {
             let start = piece.range.start;
             let limit = piece.range.end;
             let (end, binding) = match chunk(&piece) {
+                ChunkEnd::Separator(at) => {
+                    if keep {
+                        self.append_spelling(&mut output, &piece, start..at)?;
+                    }
+                    self.inputs[i].range.start = at + 2;
+                    index = i + 1;
+                    continue;
+                }
                 ChunkEnd::UnclosedComment(open) => {
                     self.inputs[i].range.start = limit;
                     if keep {
@@ -350,18 +359,66 @@ impl Pass<'_> {
     }
 
     fn operand_name(&mut self) -> String {
-        self.take_name(0)
-            .map_or_else(String::new, |(name, _)| name.remaining().to_owned())
+        let Some((name, escaped)) = self.take_name(0) else {
+            return String::new();
+        };
+        if escaped {
+            return name.remaining().to_owned();
+        }
+        self.join_name(name, false)
+            .map_or_else(String::new, |name| name.remaining().to_owned())
+    }
+
+    /// Read a pasted identifier across actual arguments and replacement text.
+    /// Each separator joins within its own piece. Continue into a caller only
+    /// at another separator, so adjacent caller text is not taken as a suffix.
+    /// In a macro use, an already defined left operand expands first.
+    fn join_name(&mut self, mut name: Fragment, macro_use: bool) -> Option<Fragment> {
+        while let Some(floor) = self.separator_index() {
+            if macro_use && self.macros.contains_key(name.remaining()) {
+                break;
+            }
+            let mut output = Output::default();
+            self.append_spelling(&mut output, &name, name.range.clone())?;
+            let parent = name.env;
+            name = self.read_spelling(floor, true, output, |piece| {
+                let start = piece.range.start;
+                let bytes = &piece.text.as_bytes()[..piece.range.end];
+                let end = ident_end(bytes, start);
+                if end > start && piece.binding(&piece.text[start..end]).is_some() {
+                    return ChunkEnd::Binding(start..end);
+                }
+                if !piece.whole_file && bytes[end..].starts_with(b"``") {
+                    return ChunkEnd::Separator(end);
+                }
+                ChunkEnd::End(end)
+            })?;
+            name.env = parent;
+        }
+        Some(name)
+    }
+
+    fn separator_index(&self) -> Option<usize> {
+        self.inputs
+            .iter()
+            .rposition(|p| !p.range.is_empty())
+            .filter(|&i| self.inputs[i].starts_with_separator())
     }
 
     fn take_name(&mut self, floor: usize) -> Option<(Fragment, bool)> {
-        let index = self.next_token(floor, skip_inline_trivia)?;
+        let index = loop {
+            let i = self.next_token(floor, skip_inline_trivia)?;
+            if !self.inputs[i].starts_with_separator() {
+                break i;
+            }
+            self.inputs[i].range.start += 2;
+        };
         let piece = &mut self.inputs[index];
         if piece.remaining() == "\\" {
             // An escaped formal supplied this backslash. Its actual can
             // assemble a single identifier from several differently bound runs.
             piece.range.start += 1;
-            let spelling = self.read_spelling(floor, true, |p| {
+            let spelling = self.read_spelling(floor, true, Output::default(), |p| {
                 escaped_name_chunk(&p.text.as_bytes()[..p.range.end], p.range.start, |word| {
                     p.binding(&p.text[word.clone()]).is_some()
                 })
@@ -407,55 +464,45 @@ impl Pass<'_> {
         }
     }
 
-    /// A formal following a grave accent supplies the macro name. Leave
-    /// any remaining tokens from the actual on the stream for the rescan.
-    pub(super) fn substitute_name(
+    /// Resolve a literal or substituted directive name before classifying it.
+    /// A defined macro on the left of a separator expands in its own right.
+    /// Otherwise rescan the joined spelling as the name of the directive.
+    pub(super) fn directive_name(
         &mut self,
         found: Directive<'_>,
         fragment: &Fragment,
-        actual: &Argument,
-    ) {
-        let depth = self.inputs.len();
+        actual: Option<&Argument>,
+    ) -> Option<(Fragment, bool)> {
         let end = fragment.range_of(found.keyword).end;
-        if !self.push_name_binding(
-            actual,
-            fragment,
-            end - found.name.len()..end,
-            found.is_escaped(),
-        ) {
-            return;
-        }
-        if let Some((spelling, escaped)) = self.take_name(depth) {
-            // The call was written where its name was, which for a name an
-            // argument supplies is not the text that asked for it.
-            let parent = spelling.env.clone();
-            let word = spelling.remaining();
-            let keyword = found.keyword;
-            let directive = if escaped { "" } else { word };
-            if self.reject_include_directive(directive, || {
-                spelling.spelling_span(spelling.range.clone())
-            }) {
-                self.inputs.truncate(depth);
-                return;
+        let word = end - found.name.len()..end;
+        let (spelling, escaped) = if let Some(actual) = actual {
+            let depth = self.inputs.len();
+            if !self.push_name_binding(actual, fragment, word, found.is_escaped()) {
+                return None;
             }
-            if !self.control(directive, keyword, keyword) && self.active() {
-                match directive {
-                    word if STANDING.contains(&word) => {
-                        let tick = fragment.range_of(keyword).start;
-                        self.emit(fragment, tick..tick + 1);
-                        self.emit(&spelling, spelling.range.clone());
-                    }
-                    _ => self.expand_named(word, keyword, fragment, parent),
+            let name = self.take_name(depth).or_else(|| {
+                let floor = self.separator_index()?;
+                self.take_name(floor)
+            });
+            let Some(name) = name else {
+                if self.active() && !self.stopped() {
+                    self.error(
+                        Kind::MalformedMacroUse,
+                        found.keyword,
+                        "expected a macro name after substituting the argument",
+                    );
                 }
-            }
-        } else if self.active() && !self.stopped() {
-            self.error(
-                Kind::MalformedMacroUse,
-                found.keyword,
-                "expected a macro name after substituting the argument",
-            );
+                return None;
+            };
+            name
+        } else {
+            (fragment.part(word), found.is_escaped())
+        };
+        if escaped {
+            Some((spelling, true))
+        } else {
+            Some((self.join_name(spelling, true)?, false))
         }
-        self.walk_inputs(depth);
     }
 
     /// Expands the macro called `name`. `parent` is the expansion in whose
@@ -658,15 +705,23 @@ impl Pass<'_> {
         true
     }
 
-    /// Appends a run of the text of a macro: each formal parameter it holds
-    /// gives way to the argument of the use, and each line continuation
-    /// becomes one space, located at its backslash.
+    /// Substitute a run of replacement text or an actual argument. Separators
+    /// disappear between source runs. In a macro body, a continued line emits
+    /// one space located at its backslash.
     pub(super) fn emit_macro_text(&mut self, fragment: &Fragment, range: Range<usize>) {
         let bytes = &fragment.text.as_bytes()[..range.end];
         let mut i = range.start;
         let mut copied = i;
         while i < range.end && self.can_walk() {
-            if bytes[i] == b'\\' {
+            if bytes[i..].starts_with(b"``") {
+                if self.active() {
+                    self.emit(fragment, copied..i);
+                }
+                i += 2;
+                copied = i;
+                continue;
+            }
+            if fragment.env.is_some() && bytes[i] == b'\\' {
                 let continued = line_break(bytes, i + 1);
                 if continued > 0 {
                     if self.active() {
@@ -678,7 +733,7 @@ impl Pass<'_> {
                     continue;
                 }
             }
-            if bytes[i..range.end].starts_with(b"//") {
+            if fragment.env.is_some() && bytes[i..range.end].starts_with(b"//") {
                 if self.active() {
                     self.emit(fragment, copied..i);
                 }
@@ -1017,6 +1072,45 @@ mod tests {
                 "j = 5 - 6;\n"
             )
         );
+    }
+
+    #[test]
+    fn pasted_names_are_read_as_one_preprocessor_token() {
+        let out = output(concat!(
+            "`define READ(kind) `VALUE_``kind\n",
+            "`define INSTALL(kind) `define VALUE_``kind 7\n",
+            "`define TEST(kind) `ifdef VALUE_``kind present `else absent `endif\n",
+            "`define DROP(kind) `undef VALUE_``kind\n",
+            "`INSTALL(DC)\n`TEST(DC)\n`READ(DC)\n`DROP(DC)\n`TEST(DC)\n",
+        ));
+        assert_eq!(words(&out), ["present", "7", "absent"]);
+    }
+
+    #[test]
+    fn joined_macro_uses_rescan_in_the_callers_scope() {
+        let out = output(concat!(
+            "`define GET(a,b) `a``b\n",
+            "`define FORWARD(n) `GET(F``n,_LIMIT)\n",
+            "`define ID(n) n\n",
+            "`define DC 7\n",
+            "`define ifdef_DC 8\n",
+            "`define FC_LIMIT 12\n",
+            "`GET(D,C)tail `GET(,DC) `ID(dc``_pin) `GET(ifdef,_DC)\n",
+            "`FORWARD(C)\n",
+            "`define D 3\n`GET(D,C)\n",
+        ));
+        assert_eq!(words(&out), ["7tail", "7", "dc_pin", "8", "12", "3C"]);
+        let failure = failing("`define LOOP(n) `LO``n(OP)\n`LOOP(OP)\n");
+        assert_eq!(kinds(&failure), [Kind::RecursiveMacro]);
+        assert_eq!(snippets(&failure), ["`LOOP(OP)"]);
+    }
+
+    #[test]
+    fn macro_quotes_and_literal_separators_keep_their_spelling() {
+        let replacement = r#"`"port`\`"port``dc`" "port``dc" /* port``dc */ \port``dc "#;
+        let source = format!("`define DESCRIBE(port) {replacement}\n`DESCRIBE(a)\n");
+        let out = output(&source);
+        assert_eq!(out.text().trim(), replacement.trim());
     }
 
     #[test]
