@@ -10,8 +10,25 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #53**: refactor: compare ngspice plot columns without building temporary signals
+- **PR #52**: refactor(harness): read the plot metadata from the parsed header
+- **PR #50**: test: run the parser unit tests through the public syntax entry point
+- **PR #48**: test: share Scratch with the compactc unit tests
+- **PR #47**: test: clean up the ngspice layout fixture's scratch directory
+- **PR #41**: feat: evaluate OSDI devices and check Jacobians by finite differences
+- **Issue #51** (closed): Compare ngspice plot columns without building temporary signals
+- **Issue #49** (closed): Use the parsed header as the source of ngspice plot metadata
+- **Issue #44** (closed): Run parser unit tests through the public syntax entry point
+- **Issue #43** (closed): Share Scratch with compactc unit tests so stale directories survive cleanup
+- **Issue #45** (closed): Remove the ngspice layout fixture cache so its temporary library is cleaned up
+- **Issue #33** (closed): Add an in-process evaluator for OSDI devices and check Jacobians against finite differences
+
 ### 2026-12-25
 
+- **PR #40**: test: require ngspice on both Linux CI architectures
+- **Issue #32** (closed): Run the ngspice differential tests in CI, where every one of them skips today
 - **PR #38**: test: share one scratch-directory helper across the compactc tests
 - **PR #35**: docs: correct ROADMAP.md status to match main and the tracker
 - **Issue #37** (closed): Consolidate the duplicated scratch-directory and generator helpers in the compactc tests
