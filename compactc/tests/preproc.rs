@@ -15,7 +15,7 @@ use compactc::preproc::{
     bundled_header, expand_includes, expand_includes_source, preprocess, preprocess_source, Kind,
     Loc, Options, BUNDLED_DIR, MAX_MACRO_DEPTH,
 };
-use compactc::syntax::{self, BinaryOp, ExprKind, Item, ModuleItem, Number};
+use compactc::syntax::{self, BinaryOp, ExprKind, Item, ModuleItem, Number, ValueRange};
 use std::path::PathBuf;
 
 /// The names of every file the output came from, in the order they were read.
@@ -778,13 +778,13 @@ fn a_generated_macro_binds_its_substituted_body_at_its_own_call() {
     let temp = Scratch::new("generated-macro");
     temp.write(
         "defs.vh",
-        "`define DEF(name, value) `define name(x) value\n",
+        "`define DEF(name, formal, value) `define name(formal) value\n",
     );
     let path = temp.write(
         "model.va",
         concat!(
             "`include \"defs.vh\"\n",
-            "`DEF(ADD_ONE, x+1)\n",
+            "`DEF(ADD_ONE, x, x+1)\n",
             "module m;\n",
             "parameter integer x = 2;\n",
             "parameter integer p = `ADD_ONE(7);\n",
@@ -846,7 +846,10 @@ fn an_argument_can_select_a_branch_from_inactive_replacement_text() {
 #[test]
 fn an_expanded_include_reads_its_filename_after_comments_and_maps_the_tail() {
     let temp = Scratch::new("include-operand-trivia");
-    temp.write("pars.vh", "parameter integer p=7;\n");
+    temp.write(
+        "pars.vh",
+        "`define ADD(v) v+1\nparameter integer p=`ADD(6);\n",
+    );
     let path = temp.write(
         "model.va",
         concat!(
@@ -865,9 +868,20 @@ fn an_expanded_include_reads_its_filename_after_comments_and_maps_the_tail() {
     let [ModuleItem::Parameter(p), ModuleItem::Parameter(q)] = &module.items[..] else {
         panic!("expected two parameter declarations")
     };
-    assert_eq!(p.params[0].default.kind, ExprKind::Number(Number::Int(7)));
+    let expression = &p.params[0].default;
+    let ExprKind::Binary {
+        op: BinaryOp::Add,
+        lhs,
+        rhs,
+    } = &expression.kind
+    else {
+        panic!("expected the included macro's addition")
+    };
+    assert_eq!(lhs.kind, ExprKind::Number(Number::Int(6)));
+    assert_eq!(rhs.kind, ExprKind::Number(Number::Int(1)));
+    assert_eq!(out.source_map().snippet(expression.span), Some("`ADD(6)"));
     assert_eq!(q.params[0].default.kind, ExprKind::Number(Number::Int(9)));
-    let header = out.locate(out.text().find("p=7").unwrap()).unwrap();
+    let header = out.locate(out.text().find("p=6+1").unwrap()).unwrap();
     let tail = out.locate(out.text().find("q=9").unwrap()).unwrap();
     assert_eq!(
         out.source_map().file(header.file).name(),
@@ -875,6 +889,109 @@ fn an_expanded_include_reads_its_filename_after_comments_and_maps_the_tail() {
     );
     assert_eq!(out.source_map().file(tail.file).name(), shown(&path));
     assert_eq!(tail.line, 3);
+}
+
+#[test]
+fn an_expanded_include_updates_macros_before_rescanning_its_tail() {
+    let temp = Scratch::new("include-before-tail");
+    let header = temp.write("config.vh", "`undef GAIN\n`define GAIN 7\n");
+    let path = temp.write(
+        "model.va",
+        concat!(
+            "`define GAIN 2\n",
+            "`define HEADER \"config.vh\" parameter integer p = `GAIN;\n",
+            "module m;\n",
+            "`include `HEADER\n",
+            "endmodule\n",
+        ),
+    );
+    let out = preprocess(&path, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(param)] = &module.items[..] else {
+        panic!("expected one parameter declaration")
+    };
+    assert_eq!(
+        param.params[0].default.kind,
+        ExprKind::Number(Number::Int(7))
+    );
+    let tail = out
+        .locate(out.text().find("parameter integer p").unwrap())
+        .unwrap();
+    let value = out.locate(out.text().find('7').unwrap()).unwrap();
+    assert_eq!(out.source_map().file(tail.file).name(), shown(&path));
+    assert_eq!(tail.line, 2);
+    assert_eq!(out.source_map().file(value.file).name(), shown(&header));
+    assert_eq!(value.line, 2);
+}
+
+#[test]
+fn half_open_parameter_ranges_survive_macro_argument_splitting() {
+    let source = concat!(
+        "`define PARAM(n,v,r) parameter real n=v r;\n",
+        "module m;\n",
+        "`PARAM(a,1,from (0:2])\n",
+        "`PARAM(b,1,from [0:2))\n",
+        "endmodule\n",
+    );
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(a), ModuleItem::Parameter(b)] = &module.items[..] else {
+        panic!("expected two parameter declarations")
+    };
+    for (param, lo_inclusive, hi_inclusive) in [(a, false, true), (b, true, false)] {
+        let [ValueRange::From(range)] = &param.params[0].ranges[..] else {
+            panic!("expected one range")
+        };
+        assert_eq!(range.lo.inclusive, lo_inclusive);
+        assert_eq!(range.hi.inclusive, hi_inclusive);
+        assert_eq!(range.lo.value.kind, ExprKind::Number(Number::Int(0)));
+        assert_eq!(range.hi.value.kind, ExprKind::Number(Number::Int(2)));
+    }
+}
+
+#[test]
+fn a_forwarded_empty_argument_matches_a_zero_formal_macro() {
+    let source = concat!(
+        "`define DEFAULT() 7\n",
+        "`define WRAP(arg) `DEFAULT(arg)\n",
+        "`define FORWARD(value) `WRAP(value)\n",
+        "module m;\n",
+        "parameter integer a = `DEFAULT();\n",
+        "parameter integer b = `WRAP();\n",
+        "parameter integer c = `FORWARD(/* empty */);\n",
+        "endmodule\n",
+    );
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    assert_eq!(module.items.len(), 3);
+    for item in &module.items {
+        let ModuleItem::Parameter(param) = item else {
+            panic!("expected a parameter declaration")
+        };
+        assert_eq!(
+            param.params[0].default.kind,
+            ExprKind::Number(Number::Int(7))
+        );
+    }
+    let nonempty = source.replace("/* empty */", "8");
+    let failure = preprocess_source("model.va", &nonempty, &Options::default()).unwrap_err();
+    let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("expected an arity error: {failure}")
+    };
+    assert_eq!(diagnostic.kind, Kind::MalformedMacroUse);
+    assert!(diagnostic.message.contains("1 is given"));
 }
 
 #[test]

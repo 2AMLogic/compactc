@@ -89,10 +89,11 @@
 //! expansion produces takes effect like one written in the file that uses the
 //! macro, so a macro can open a conditional that the file closes. Arguments
 //! are substituted first: a formal can supply the name of a directive or the
-//! macro name it operates on. A generated `define` stores the substituted
-//! body with its source origins. When called, it substitutes its own
-//! parameters throughout that body. A `define` whose directive name is an
-//! argument cannot start in that argument and continue in the text after it.
+//! macro name it operates on. A generated `define` reads its name and formal
+//! list after substitution, then stores the substituted body with its source
+//! origins. When called, it binds its own parameters throughout that body.
+//! A `define` whose directive name is an argument cannot start in that
+//! argument and continue in the text after it.
 //!
 //! A macro name may be an escaped identifier (2.8.1), whose backslash is not
 //! part of the name. An escaped name is never a compiler directive. The white

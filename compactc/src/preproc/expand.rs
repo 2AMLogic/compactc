@@ -414,13 +414,12 @@ pub(super) struct Pass<'o> {
     pub(super) expansions: usize,
     /// Whether the pass has given up writing, the output being too large.
     overflowed: bool,
-    /// Bytes assembled for definitions whose bodies substitute arguments.
+    /// Bytes assembled for definitions that substitute arguments.
     definition_bytes: usize,
     /// Whether the pass has given up expanding, there having been too many.
     pub(super) exhausted: bool,
-    /// Text the pass writes into instead of its output, innermost last: the
-    /// expansion of an `include file name that a macro supplies.
-    collectors: Vec<Output>,
+    /// An `include waiting for the first nontrivia token of its operand.
+    include_operand: Option<Span>,
 }
 
 /// A file the pass is in, and what it is known as for cycle detection.
@@ -451,7 +450,7 @@ impl<'o> Pass<'o> {
             overflowed: false,
             definition_bytes: 0,
             exhausted: false,
-            collectors: Vec::new(),
+            include_operand: None,
         }
     }
 
@@ -591,7 +590,28 @@ impl<'o> Pass<'o> {
     }
 
     /// Appends a range of `fragment` with its source origins.
-    pub(super) fn emit(&mut self, fragment: &Fragment, range: Range<usize>) {
+    pub(super) fn emit(&mut self, fragment: &Fragment, mut range: Range<usize>) {
+        if let Some(span) = self.include_operand {
+            let text = &fragment.text[range.clone()];
+            let token = scan::skip_trivia(text.as_bytes(), 0);
+            if token == text.len() {
+                return;
+            }
+            // Load the file before the walk resumes at the end of the
+            // filename. The current fragment and its caller stay live.
+            self.include_operand = None;
+            let invocation = self.invocation.take();
+            let filename = self.quoted_name(&text[token..], span);
+            if let Some((name, _)) = filename {
+                self.include_file(name, span);
+            }
+            self.invocation = invocation;
+            let Some((_, tail)) = filename else { return };
+            if !self.active() {
+                return;
+            }
+            range.start = range.end - tail.len();
+        }
         for (text, start) in fragment.runs(range) {
             if self.stopped() {
                 break;
@@ -605,13 +625,15 @@ impl<'o> Pass<'o> {
         if piece.is_empty() || !self.charge(piece.len(), start) {
             return;
         }
-        let sink = self.collectors.last_mut().unwrap_or(&mut self.output);
-        sink.append(piece, start);
+        self.output.append(piece, start);
     }
 
     /// Appends one space for the line continuation whose backslash is the
     /// byte `at` of the text of a macro.
     pub(super) fn emit_continuation(&mut self, fragment: &Fragment, at: usize) {
+        if self.include_operand.is_some() || !self.active() {
+            return;
+        }
         for (_, start) in fragment.runs(at..at + 1) {
             self.emit_piece(" ", start);
         }
@@ -644,7 +666,7 @@ impl<'o> Pass<'o> {
     /// Charges `bytes` against the size of the output. `false` when the pass
     /// has given up: it records why once, where `at` is.
     fn charge(&mut self, bytes: usize, at: BytePos) -> bool {
-        let written = self.output.text.len() + self.collectors.last().map_or(0, |c| c.text.len());
+        let written = self.output.text.len();
         if self.overflowed {
             return false;
         }
@@ -694,13 +716,17 @@ impl<'o> Pass<'o> {
                     self.emit(fragment, fragment.range_of(directive.span()));
                 }
                 _ => {
-                    let outermost = self.frames.is_empty() && self.collectors.is_empty();
+                    let outermost = self.include_operand.is_none()
+                        && (self.frames.is_empty() || fragment.whole_file);
                     let start = self.output.text.len();
+                    let nested_calls = self.macro_calls.len();
                     let depth = self.inputs.len();
                     self.expand_named(directive.name, directive.keyword, fragment);
                     self.walk_inputs(depth);
                     let end = self.output.text.len();
                     if outermost && start < end {
+                        // The outermost call also covers any file it included.
+                        self.macro_calls.truncate(nested_calls);
                         // An alias may have consumed parentheses from this cursor.
                         let close = self.inputs.last().unwrap().start();
                         self.macro_calls.push(Expansion {
@@ -734,43 +760,17 @@ impl<'o> Pass<'o> {
         }
     }
 
-    /// A substituted directive name can produce an include. Its operand
-    /// follows on the same stream used for function-like calls.
-    pub(super) fn include_at_cursor(&mut self, keyword: Span) {
-        let Some(index) = self.next_token(0) else {
-            self.error(
-                Kind::MalformedInclude,
-                keyword,
-                "`include is not followed by a quoted file name",
-            );
-            return;
-        };
-        let piece = &self.inputs[index];
-        let span = self.invocation.unwrap_or(keyword);
-        if !piece.remaining().starts_with('"') {
-            self.include_from_stream(span);
-            return;
-        }
-        let piece = piece.clone();
-        let (start, end) =
-            scan::include_operand(&piece.text.as_bytes()[..piece.range.end], piece.range.start);
-        self.inputs[index].range.start = end;
-        self.include_literal(&piece.text[start..end], span);
-    }
-
-    /// Expands the macro uses of an `include operand until they yield text,
-    /// which has to begin with the quoted file name. A use takes its
-    /// arguments from the same stream as a use anywhere else.
-    fn include_from_stream(&mut self, span: Span) {
+    /// Expands the macro uses of an `include operand. The first nontrivia
+    /// token emitted by that expansion names the file to process immediately.
+    pub(super) fn include_from_stream(&mut self, span: Span) {
         let errors = self.diags.error_count();
         let depth = self.inputs.len();
-        self.collectors.push(Output::default());
+        let enclosing = self
+            .include_operand
+            .replace(self.invocation.unwrap_or(span));
         while !self.stopped()
             && self.diags.error_count() == errors
-            && self
-                .collectors
-                .last()
-                .is_some_and(|c| scan::skip_trivia(c.text.as_bytes(), 0) == c.text.len())
+            && self.include_operand.is_some()
         {
             let Some(index) = self.next_token(0) else {
                 break;
@@ -799,33 +799,16 @@ impl<'o> Pass<'o> {
                 }
             }
         }
-        let expanded = self.collectors.pop().expect("the collector");
-        if self.diags.error_count() == errors {
-            self.include_collected(&expanded, span);
+        if self.include_operand.is_some() && self.diags.error_count() == errors {
+            self.error(
+                Kind::MalformedInclude,
+                span,
+                "`include is not followed by a quoted file name",
+            );
         }
+        self.include_operand = enclosing;
         // What is left of an argument follows the file.
         self.walk_inputs(depth);
-    }
-
-    fn include_collected(&mut self, expanded: &Output, span: Span) {
-        let operand = &expanded.text[scan::skip_trivia(expanded.text.as_bytes(), 0)..];
-        let Some((name, tail)) = self.quoted_name(operand, span) else {
-            return;
-        };
-        self.include_file(name, span);
-        // The macro itself may have supplied text after the filename.
-        // Replay those runs after the included file with their original anchors.
-        let start = expanded.text.len() - tail.len();
-        if !self.active() {
-            return;
-        }
-        for (text, origin) in mapped_runs(
-            &expanded.text,
-            &expanded.anchors,
-            start..expanded.text.len(),
-        ) {
-            self.emit_piece(text, origin);
-        }
     }
 
     fn include_file(&mut self, name: &str, span: Span) {

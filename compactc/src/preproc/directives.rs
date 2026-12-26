@@ -187,22 +187,23 @@ impl Pass<'_> {
         }
     }
 
-    /// Defines the macro a `define directive names, as it is written.
+    /// Defines the macro from its operand after substituting any formals
+    /// of the macro that produced the directive.
     pub(super) fn define(&mut self, found: Directive<'_>, fragment: &Fragment) {
-        let operand = fragment.range_of(found.operand);
-        let text = &fragment.text[operand.clone()];
+        let Some(operand) =
+            self.definition_operand(fragment.part(fragment.range_of(found.operand)))
+        else {
+            return;
+        };
+        let text = operand.remaining();
         let bytes = text.as_bytes();
         let at = |range: Range<usize>| {
             Span::new(
-                BytePos(fragment.base.0 + operand.start + range.start),
-                BytePos(fragment.base.0 + operand.start + range.end),
+                BytePos(operand.base.0 + operand.range.start + range.start),
+                BytePos(operand.base.0 + operand.range.start + range.end),
             )
         };
-        let mut name = 0;
-        while matches!(bytes.get(name), Some(b' ' | b'\t')) {
-            name += 1;
-        }
-        let Some((name, name_end)) = macro_name(bytes, name) else {
+        let Some((name, name_end)) = macro_name(bytes, skip_trivia(bytes, 0)) else {
             self.error(
                 Kind::MalformedDefine,
                 found.keyword,
@@ -211,25 +212,6 @@ impl Pass<'_> {
             return;
         };
         let written = &text[name..name_end];
-        let defined: Box<str> = match fragment.binding(written).cloned() {
-            None => written.into(),
-            Some(actual) => {
-                let depth = self.inputs.len();
-                self.inputs.extend(actual.into_iter().rev());
-                let supplied = self.take_name(depth);
-                let single = self.next_token(depth).is_none();
-                self.inputs.truncate(depth);
-                let Some(supplied) = supplied.filter(|_| single) else {
-                    self.error(
-                        Kind::MalformedDefine,
-                        found.keyword,
-                        "the argument naming the macro of a `define is not a single name",
-                    );
-                    return;
-                };
-                supplied.into()
-            }
-        };
         let (params, after) = if bytes.get(name_end) == Some(&b'(') {
             match parse_parameters(text, name_end) {
                 Ok((params, after)) => (Some(params.into()), after),
@@ -251,27 +233,23 @@ impl Pass<'_> {
             (None, name_end)
         };
         let body = body_range(bytes, after);
-        let body = fragment.part(operand.start + body.start..operand.start + body.end);
-        let Some(body) = self.definition_body(body, params.as_deref().unwrap_or_default()) else {
-            return;
-        };
-        Arc::make_mut(&mut self.macros).insert(defined, Macro { params, body });
+        let body = operand.part(operand.range.start + body.start..operand.range.start + body.end);
+        Arc::make_mut(&mut self.macros).insert(written.into(), Macro { params, body });
     }
 
-    /// Substitute the producer's parameters without executing any macro uses
-    /// or directives in the replacement text. The new parameters shadow the
-    /// producer's in the definition and bind throughout the result on use.
-    fn definition_body(&mut self, mut body: Fragment, params: &[Box<str>]) -> Option<Fragment> {
+    /// Substitute the producer's parameters across the whole definition.
+    /// Macro uses and directives in the body are evaluated at the new call.
+    fn definition_operand(&mut self, mut operand: Fragment) -> Option<Fragment> {
         {
-            let mut bindings = definition_bindings(&body, params).peekable();
+            let mut bindings = definition_bindings(&operand).peekable();
             if bindings.peek().is_some() {
                 let mut output = Output::default();
-                self.capture_replacement(&body, bindings, &mut output)?;
+                self.capture_replacement(&operand, bindings, &mut output)?;
                 return Some(output.into_fragment());
             }
         }
-        body.env = None;
-        Some(body)
+        operand.env = None;
+        Some(operand)
     }
 
     fn capture_replacement<'a>(
@@ -284,7 +262,7 @@ impl Pass<'_> {
         for (word, argument) in bindings {
             self.append_definition(output, fragment, start..word.start)?;
             for piece in argument {
-                self.capture_replacement(piece, definition_bindings(piece, &[]), output)?;
+                self.capture_replacement(piece, definition_bindings(piece), output)?;
             }
             start = word.end;
         }
@@ -395,7 +373,7 @@ impl Pass<'_> {
                 self.apply_conditional(kind, word, keyword, &operand.unwrap_or_default());
             } else if self.active() {
                 match directive {
-                    "include" => self.include_at_cursor(keyword),
+                    "include" => self.include_from_stream(keyword),
                     "define" => self.define_at_cursor(keyword, depth),
                     "undef" => {
                         let name = self.take_name(0).unwrap_or_default();
@@ -487,7 +465,7 @@ impl Pass<'_> {
                 );
                 return;
             };
-            let Some((actuals, close)) = read_arguments(&mut self.inputs, open, takes) else {
+            let Some((mut actuals, close)) = read_arguments(&mut self.inputs, open) else {
                 self.error(
                     Kind::MalformedMacroUse,
                     keyword,
@@ -502,6 +480,17 @@ impl Pass<'_> {
                         .is_some_and(|end| close <= end)
             }) {
                 invocation.hi = close;
+            }
+            if takes == 0 && actuals.len() == 1 {
+                // An empty list and one empty actual use the same syntax.
+                // A forwarded formal can disappear or supply only trivia.
+                let depth = self.inputs.len();
+                self.inputs.extend(actuals[0].iter().rev().cloned());
+                let empty = self.next_token(depth).is_none();
+                self.inputs.truncate(depth);
+                if empty {
+                    actuals.clear();
+                }
             }
             let given = actuals.len();
             if takes != given {
@@ -671,10 +660,7 @@ impl Pass<'_> {
 }
 
 /// The formals to resolve in the producer's scope before storing a definition.
-fn definition_bindings<'a>(
-    fragment: &'a Fragment,
-    params: &'a [Box<str>],
-) -> impl Iterator<Item = (Range<usize>, &'a Argument)> + 'a {
+fn definition_bindings(fragment: &Fragment) -> impl Iterator<Item = (Range<usize>, &Argument)> {
     let bytes = &fragment.text.as_bytes()[..fragment.range.end];
     let mut i = fragment.range.start;
     std::iter::from_fn(move || {
@@ -686,9 +672,7 @@ fn definition_bindings<'a>(
             if identifier {
                 let word = &fragment.text[start..end];
                 if let Some(argument) = fragment.binding(word) {
-                    if !params.iter().any(|param| param.as_ref() == word) {
-                        return Some((start..end, argument));
-                    }
+                    return Some((start..end, argument));
                 }
             }
         }
@@ -723,11 +707,12 @@ fn ancestors(env: Option<&Frame>) -> impl Iterator<Item = &str> {
 fn read_arguments(
     inputs: &mut [Fragment],
     open: usize,
-    count: usize,
 ) -> Option<(Vec<Argument>, Option<BytePos>)> {
     let mut arguments = Vec::new();
     let mut argument = Vec::new();
-    let mut closers = vec![b')'];
+    // A nested group with a colon can be an interval. In Verilog-AMS
+    // (LRM 3.4.2), the delimiters mark each bound independently.
+    let mut closers = vec![(b')', false)];
     for index in (0..=open).rev() {
         let piece = &inputs[index];
         let bytes = &piece.text.as_bytes()[..piece.range.end];
@@ -739,28 +724,24 @@ fn read_arguments(
                 continue;
             }
             match bytes[i] {
-                b'(' => closers.push(b')'),
-                b'[' => closers.push(b']'),
-                b'{' => closers.push(b'}'),
+                b'(' => closers.push((b')', false)),
+                b'[' => closers.push((b']', false)),
+                b'{' => closers.push((b'}', false)),
+                b':' if closers.len() > 1 => closers.last_mut().unwrap().1 = true,
                 b',' if closers.len() == 1 => {
                     argument.push(piece.part(start..i));
                     arguments.push(trim_argument(std::mem::take(&mut argument)));
                     start = i + 1;
                 }
-                byte if closers.last() == Some(&byte) => {
+                byte if closers.last().is_some_and(|&(expected, interval)| {
+                    expected == byte
+                        || interval && matches!((expected, byte), (b')', b']') | (b']', b')'))
+                }) =>
+                {
                     closers.pop();
                     if closers.is_empty() {
                         argument.push(piece.part(start..i));
-                        let last = trim_argument(argument);
-                        if count != 0
-                            || !arguments.is_empty()
-                            || last.iter().any(|p| {
-                                skip_trivia(&p.text.as_bytes()[..p.range.end], p.range.start)
-                                    < p.range.end
-                            })
-                        {
-                            arguments.push(last);
-                        }
+                        arguments.push(trim_argument(argument));
                         let close = piece.file_position(i + 1);
                         inputs[index].range.start = i + 1;
                         for consumed in &mut inputs[index + 1..] {
@@ -2092,13 +2073,16 @@ mod tests {
     fn a_produced_define_takes_the_formals_of_its_macro() {
         let out = output("`define SET_GAIN(v) `define GAIN v\n`SET_GAIN(7)\ngain = `GAIN;\n");
         assert_eq!(words(&out), ["gain", "=", "7;"]);
-        // The produced macro's own formals shadow the captured ones.
+        // The substituted formal binds the produced macro's argument.
         let out = output(concat!(
             "`define MK(v, w) `define F(v) v + w\n",
-            "`MK(1, 2)\n",
+            "`MK(x, 2)\n",
             "`F(3)\n",
         ));
         assert_eq!(words(&out), ["3", "+", "2"]);
+        let failure = failing("`define MK(v) `define F(v) v\n`MK(1)\n");
+        assert_eq!(kinds(&failure), [Kind::MalformedDefine]);
+        assert_eq!(snippets(&failure), ["`MK(1)"]);
         let out = output("`define SET(n) `define n 4\n`SET(N)\n`N\n");
         assert_eq!(words(&out), ["4"]);
     }
