@@ -64,11 +64,10 @@
 //! # What is resolved
 //!
 //! - **Natures** (3.6.1): the nature each is derived from (3.6.1.1), and
-//!   its `access`, `ddt_nature` and `idt_nature` attributes (3.6.1.2). A
-//!   derived nature takes each of these from the nature it is derived from
-//!   when it declares none of its own. The access function of a nature is
-//!   the name an analog expression applies to a branch; two natures may
-//!   share one.
+//!   its access function, units, absolute tolerance and integral and derivative
+//!   natures (3.6.1.2). A derived nature inherits its accessor and units.
+//!   It can specify its own constant tolerance and select a related nature
+//!   for either the integral or the derivative.
 //! - **Disciplines** (3.6.2): the natures bound to their potential and to
 //!   their flow (3.6.2.1), and their domain (3.6.2.2), continuous unless
 //!   declared otherwise.
@@ -79,11 +78,14 @@
 //!   access function applied to one net names the branch from that net to
 //!   the ground, and applied to two nets the branch between them (5.4.1).
 //!   Whichever way round such a branch is written, it is lowered to the one
-//!   branch, and the accesses differ in orientation alone.
+//!   branch, and the accesses differ in orientation alone. A grounded port
+//!   retains its direction and its connection to the reference node. All
+//!   names for the flow through that port resolve to one port branch.
 //! - **Parameters** (3.4), with their defaults evaluated and checked against
 //!   their ranges and exclusions (3.4.2), and **variables** (3.2) of the
 //!   module and of its named blocks (5.3.2). A name resolves to the nearest
-//!   declaration that precedes it.
+//!   declaration that precedes it. Accessor imports use the complete module
+//!   namespace (3.13.2).
 //!
 //! # What is typed
 //!
@@ -148,7 +150,7 @@
 //!
 //! [`syntax::parse`]: crate::syntax::parse
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem;
 use std::ops::Index;
 
@@ -199,6 +201,8 @@ pub struct Nature {
     /// The name of its access function (3.6.1.2): its own, or the one it
     /// takes from the nature it is derived from.
     pub access: Option<Ident>,
+    /// The evaluated absolute tolerance, inherited unless overridden (3.6.1.2).
+    pub abstol: Option<f64>,
     /// The nature the time derivative of a signal of this nature has.
     pub ddt_nature: Option<NatureId>,
     /// The nature the time integral of a signal of this nature has.
@@ -250,8 +254,7 @@ pub struct Module {
     /// The terminals, the ports of the header first, in the order they are
     /// declared.
     pub nodes: Vec<Node>,
-    /// The branches: the named ones in the order they are declared, then
-    /// each unnamed one where it is first accessed.
+    /// Branches in order of first declaration or access.
     pub branches: Vec<Branch>,
     /// The parameters, in the order they are declared.
     pub params: Vec<Param>,
@@ -271,6 +274,8 @@ pub struct Node {
     pub span: Span,
     /// Whether it is a port, a net of the body or a ground.
     pub kind: NodeKind,
+    /// Where this terminal is declared as ground (3.6.4), including grounded ports.
+    pub ground: Option<Span>,
     /// Its discipline, if one is declared for it.
     pub discipline: Option<DisciplineId>,
 }
@@ -294,9 +299,10 @@ pub enum NodeKind {
 /// LRM, 5.4.1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Branch {
-    /// The name of a named branch (Accellera Verilog-AMS LRM, 3.12); `None`
-    /// for a branch an access function creates.
+    /// The first name declared for this branch (3.12), if any.
     pub name: Option<Ident>,
+    /// Additional names declared for the same port flow (3.12.1).
+    pub aliases: Vec<Ident>,
     /// Where the branch is declared, or where it is first accessed.
     pub span: Span,
     /// Whether it is named, unnamed or a port branch.
@@ -441,7 +447,7 @@ impl Expr {
 /// What an [`Expr`] is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
-    /// A number as it is written, `inf` included.
+    /// A numeric literal, including `inf` in a parameter range endpoint.
     Const(Number),
     /// A parameter of the module.
     Param(ParamId),
@@ -1040,7 +1046,13 @@ impl Module {
     pub fn branch(&self, name: &str) -> Option<BranchId> {
         self.branches
             .iter()
-            .position(|branch| branch.name.as_ref().is_some_and(|n| n.name == name))
+            .position(|branch| {
+                branch
+                    .name
+                    .iter()
+                    .chain(&branch.aliases)
+                    .any(|n| n.name == name)
+            })
             .map(BranchId)
     }
 
@@ -1127,7 +1139,7 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         in_initial: false,
         conditional: false,
         in_analog: false,
-        grounded: HashSet::new(),
+        module_names: HashMap::new(),
         usage: HashMap::new(),
         without_discipline: Vec::new(),
     };
@@ -1141,8 +1153,14 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
     for index in 0..analyzer.disciplines.len() {
         analyzer.resolve_discipline(DisciplineId(index));
     }
+    // Resolve every parent first: an integral or derivative override can
+    // name a later declaration whose base nature must already be known.
+    let mut parent_first = Vec::new();
     for index in 0..analyzer.natures.len() {
-        analyzer.resolve_nature(NatureId(index));
+        analyzer.resolve_nature(NatureId(index), &mut parent_first);
+    }
+    for id in parent_first {
+        analyzer.resolve_nature_attributes(id);
     }
     for index in 0..analyzer.disciplines.len() {
         analyzer.check_discipline(DisciplineId(index));
@@ -1179,13 +1197,33 @@ enum State {
     Done,
 }
 
+/// Names reserved across a module when collecting terminal declarations.
+#[derive(Clone, Copy)]
+enum ModuleName {
+    Terminal(NodeId),
+    Other,
+}
+
 /// What a name declares in a scope: the module's, or a block's.
 #[derive(Clone, Copy)]
 enum Binding {
     Node(NodeId),
-    Branch(BranchId),
+    // An invalid declaration still reserves its name.
+    Branch(Option<(BranchId, BranchPath)>),
     Var(VarId),
     Param(ParamId),
+}
+
+/// A circuit connection in its written orientation. An explicitly named
+/// reference node contributes its discipline, even though its terminal
+/// is the same as the implicit ground.
+#[derive(Clone, Copy)]
+struct BranchPath {
+    from: Terminal,
+    to: Terminal,
+    kind: BranchKind,
+    from_discipline: DisciplineId,
+    to_discipline: Option<DisciplineId>,
 }
 
 /// Where a branch is probed, and whether anything contributes to it.
@@ -1233,9 +1271,9 @@ struct Analyzer {
     conditional: bool,
     /// Whether what is being lowered stands in an analog block.
     in_analog: bool,
-    /// The names the module declares as the ground, known before any branch
-    /// is, wherever the declaration stands.
-    grounded: HashSet<String>,
+    /// Module identifiers exclude same-named global accessors even before
+    /// the ordinary binding is visible (3.13.2).
+    module_names: HashMap<String, ModuleName>,
     /// How each branch of the module is used.
     usage: HashMap<BranchId, Usage>,
     /// The terminals already reported to have no discipline, so that the
@@ -1293,6 +1331,7 @@ impl Analyzer {
             span: decl.span,
             parent: None,
             access: None,
+            abstol: None,
             ddt_nature: None,
             idt_nature: None,
             attributes: decl.attributes.clone(),
@@ -1336,12 +1375,7 @@ impl Analyzer {
             match &self.disciplines[id.0].items[index] {
                 ast::DisciplineItem::Binding { side, nature, span } => {
                     let (side, nature, span) = (*side, nature.clone(), *span);
-                    let Some(bound) = self.nature_id(&nature.name) else {
-                        self.error(
-                            Kind::Undeclared,
-                            nature.span,
-                            format!("the nature `{}` is not declared", nature.name),
-                        );
+                    let Some(bound) = self.known_nature(&nature) else {
                         continue;
                     };
                     let slot = match side {
@@ -1407,81 +1441,52 @@ impl Analyzer {
         }
     }
 
-    /// The nature the parent of `id` names, when it is declared; nothing
-    /// is reported.
-    fn parent_target(&self, id: NatureId) -> Option<NatureId> {
-        match self.nature_parents[id.0].as_ref()? {
-            ast::NatureParent::Nature(name) => self.nature_id(&name.name),
+    fn known_nature(&mut self, name: &Ident) -> Option<NatureId> {
+        let id = self.nature_id(&name.name);
+        if id.is_none() {
+            self.error(
+                Kind::Undeclared,
+                name.span,
+                format!("the nature `{}` is not declared", name.name),
+            );
+        }
+        id
+    }
+
+    fn checked_parent(&mut self, id: NatureId) -> Option<NatureParent> {
+        match self.nature_parents[id.0].clone()? {
+            ast::NatureParent::Nature(name) => self.known_nature(&name).map(NatureParent::Nature),
             ast::NatureParent::Discipline { name, side } => {
-                let discipline = self.discipline_id(&name.name)?;
-                let discipline = &self.disciplines[discipline.0];
-                match side {
-                    Side::Potential => discipline.potential,
-                    Side::Flow => discipline.flow,
+                let discipline = self.known_discipline(&name)?;
+                let bound = match side {
+                    Side::Potential => self.disciplines[discipline.0].potential,
+                    Side::Flow => self.disciplines[discipline.0].flow,
+                };
+                if bound.is_none() {
+                    self.error(
+                        Kind::Undeclared,
+                        name.span,
+                        format!(
+                            "the discipline `{}` binds no nature to its {}",
+                            name.name,
+                            side_word(side)
+                        ),
+                    );
+                    return None;
                 }
+                Some(NatureParent::Discipline { discipline, side })
             }
         }
     }
 
-    /// The nature the parent of `id` names, reported where it is not, and
-    /// the parent as the HIR keeps it.
-    fn checked_parent(&mut self, id: NatureId) -> (Option<NatureParent>, Option<NatureId>) {
-        let Some(target) = self.parent_target(id) else {
-            match self.nature_parents[id.0].clone() {
-                None => {}
-                Some(ast::NatureParent::Nature(name)) => self.error(
-                    Kind::Undeclared,
-                    name.span,
-                    format!("the nature `{}` is not declared", name.name),
-                ),
-                Some(ast::NatureParent::Discipline { name, side }) => {
-                    if self.discipline_id(&name.name).is_none() {
-                        self.error(
-                            Kind::Undeclared,
-                            name.span,
-                            format!("the discipline `{}` is not declared", name.name),
-                        );
-                    } else {
-                        self.error(
-                            Kind::Undeclared,
-                            name.span,
-                            format!(
-                                "the discipline `{}` binds no nature to its {}",
-                                name.name,
-                                side_word(side)
-                            ),
-                        );
-                    }
-                }
-            }
-            return (None, None);
-        };
-        let parent = match self.nature_parents[id.0]
-            .as_ref()
-            .expect("a declared parent")
-        {
-            ast::NatureParent::Nature(_) => NatureParent::Nature(target),
-            ast::NatureParent::Discipline { name, side } => NatureParent::Discipline {
-                discipline: self
-                    .discipline_id(&name.name)
-                    .expect("the discipline of a resolved parent"),
-                side: *side,
-            },
-        };
-        (Some(parent), Some(target))
-    }
-
-    /// Follows the chain of parents of `id` from its root down, then gives
-    /// each nature on it the attributes it declares and the ones it takes
-    /// from its parent (Accellera Verilog-AMS LRM, 3.6.1.1, 3.6.1.2). A
-    /// chain that closes into itself is reported and broken.
-    fn resolve_nature(&mut self, id: NatureId) {
+    /// Resolve the parent chain and record its inheritance order (3.6.1.1).
+    /// Report and break a cycle where the chain revisits a nature.
+    fn resolve_nature(&mut self, id: NatureId, parent_first: &mut Vec<NatureId>) {
         if self.nature_states[id.0] == State::Done {
             return;
         }
         let mut path = Vec::new();
         let mut next = Some(id);
-        let mut broken = None;
         while let Some(at) = next {
             match self.nature_states[at.0] {
                 State::Done => break,
@@ -1492,34 +1497,36 @@ impl Analyzer {
                         name.span,
                         format!("the nature `{}` is derived from itself", name.name),
                     );
-                    broken = Some(at);
+                    self.natures[at.0].parent = None;
                     break;
                 }
                 State::Pending => {
                     self.nature_states[at.0] = State::Active;
                     path.push(at);
-                    next = self.parent_target(at);
+                    self.natures[at.0].parent = self.checked_parent(at);
+                    next = self.parent_nature(at);
                 }
             }
         }
-        for at in path.iter().rev() {
-            self.resolve_nature_attributes(*at, broken == Some(*at));
+        for at in path.into_iter().rev() {
             self.nature_states[at.0] = State::Done;
+            parent_first.push(at);
         }
     }
 
-    fn resolve_nature_attributes(&mut self, id: NatureId, broken: bool) {
+    fn resolve_nature_attributes(&mut self, id: NatureId) {
         let name = self.natures[id.0].name.name.clone();
-        let (mut parent, target) = self.checked_parent(id);
-        let inherited = target.map_or_else(Default::default, |target| {
-            let parent = &self.natures[target.0];
-            (parent.access.clone(), parent.ddt_nature, parent.idt_nature)
-        });
-        if broken {
-            parent = None;
-        }
-        self.natures[id.0].parent = parent;
-        let (mut access, mut ddt_nature, mut idt_nature) = inherited;
+        let target = self.parent_nature(id);
+        let (mut access, mut abstol, mut ddt_nature, mut idt_nature) =
+            target.map_or_else(Default::default, |target| {
+                let parent = &self.natures[target.0];
+                (
+                    parent.access.clone(),
+                    parent.abstol,
+                    parent.ddt_nature,
+                    parent.idt_nature,
+                )
+            });
 
         if self.nature_parents[id.0].is_none() {
             // A base nature says what it is (3.6.1.2).
@@ -1555,7 +1562,7 @@ impl Analyzer {
             match attribute.as_str() {
                 "access" => match &value.kind {
                     ast::ExprKind::Ident(function) => match &access {
-                        Some(inherited) if !broken && inherited.name != function.name => self.error(
+                        Some(inherited) if inherited.name != function.name => self.error(
                             Kind::Redeclared,
                             function.span,
                             format!(
@@ -1574,54 +1581,95 @@ impl Analyzer {
                     ),
                 },
                 "ddt_nature" | "idt_nature" => {
-                    let nature = match &value.kind {
-                        ast::ExprKind::Ident(nature) => match self.nature_id(&nature.name) {
-                            Some(found) => Some(found),
-                            None => {
-                                self.error(
-                                    Kind::Undeclared,
-                                    nature.span,
-                                    format!("the nature `{}` is not declared", nature.name),
-                                );
-                                None
-                            }
-                        },
-                        _ => {
-                            self.error(
-                                Kind::TypeMismatch,
-                                value.span,
-                                format!(
-                                    "the {attribute} attribute of the nature `{name}` shall name a nature"
-                                ),
-                            );
-                            None
+                    if let Some(related) = self.related_nature(id, &attribute, &value) {
+                        if attribute == "ddt_nature" {
+                            ddt_nature = Some(related);
+                        } else {
+                            idt_nature = Some(related);
                         }
-                    };
-                    if attribute == "ddt_nature" {
-                        ddt_nature = nature;
-                    } else {
-                        idt_nature = nature;
                     }
                 }
-                "units" if !broken => {
-                    let inherited = target.and_then(|target| self.units(target));
-                    let replaced = inherited.is_some_and(|units| {
-                        !matches!(&value.kind, ast::ExprKind::Str(own) if own == units)
-                    });
-                    if replaced {
-                        self.error(
-                            Kind::Redeclared,
-                            value.span,
-                            format!("the nature `{name}` cannot replace the units of the nature it is derived from"),
-                        );
+                "abstol" => {
+                    if let Some(tolerance) = self.nature_tolerance(&name, &value) {
+                        abstol = Some(tolerance);
                     }
                 }
+                "units" if target.is_some() => self.error(
+                    Kind::Redeclared,
+                    value.span,
+                    format!("the nature `{name}` inherits its units from its parent"),
+                ),
+                "units" if !matches!(value.kind, ast::ExprKind::Str(_)) => self.error(
+                    Kind::TypeMismatch,
+                    value.span,
+                    format!("the units of `{name}` must be a string"),
+                ),
                 _ => {}
             }
         }
+        self.natures[id.0].abstol = abstol;
         self.natures[id.0].access = access;
         self.natures[id.0].ddt_nature = ddt_nature;
         self.natures[id.0].idt_nature = idt_nature;
+    }
+
+    fn related_nature(
+        &mut self,
+        id: NatureId,
+        attribute: &str,
+        value: &ast::Expr,
+    ) -> Option<NatureId> {
+        let ast::ExprKind::Ident(name) = &value.kind else {
+            self.error(
+                Kind::TypeMismatch,
+                value.span,
+                format!(
+                    "the {attribute} attribute of the nature `{}` shall name a nature",
+                    self.natures[id.0].name.name
+                ),
+            );
+            return None;
+        };
+        let related = self.known_nature(name)?;
+        if let Some(parent) = self.parent_nature(id) {
+            // An unspecified integral or derivative defaults to the nature itself.
+            let inherited = match attribute {
+                "ddt_nature" => self.natures[parent.0].ddt_nature,
+                _ => self.natures[parent.0].idt_nature,
+            }
+            .unwrap_or(parent);
+            if self.base_nature(inherited) != self.base_nature(related) {
+                self.error(
+                    Kind::InvalidContext,
+                    value.span,
+                    format!(
+                        "the {attribute} of `{}` must share a base nature with `{}`",
+                        self.natures[id.0].name.name, self.natures[inherited.0].name.name
+                    ),
+                );
+                return None;
+            }
+        }
+        Some(related)
+    }
+
+    fn nature_tolerance(&mut self, name: &str, value: &ast::Expr) -> Option<f64> {
+        let expr = self.expr(value);
+        if expr.is_invalid() {
+            return None;
+        }
+        let result = evaluate(&[], &expr).map(as_real);
+        if let Ok(tolerance) = result {
+            if tolerance.is_finite() {
+                return Some(tolerance);
+            }
+        }
+        self.error(
+            Kind::TypeMismatch,
+            result.err().flatten().unwrap_or(value.span),
+            format!("the abstol of `{name}` must be a finite numeric constant"),
+        );
+        None
     }
 
     fn collect_access_functions(&mut self) {
@@ -1719,6 +1767,10 @@ impl Analyzer {
             .map_or(&[], |(_, natures)| natures.as_slice())
     }
 
+    fn access_hidden(&self, name: &str) -> bool {
+        self.module_names.contains_key(name) || self.lookup(name).is_some()
+    }
+
     fn lookup(&self, name: &str) -> Option<Binding> {
         self.bindings
             .iter()
@@ -1742,20 +1794,6 @@ impl Analyzer {
         );
     }
 
-    /// Binds `name` in the innermost scope; `false`, after reporting it,
-    /// when the scope already holds the name.
-    fn declare(&mut self, name: &Ident, binding: Binding) -> bool {
-        if self.taken(&name.name) {
-            self.redeclared(name);
-            return false;
-        }
-        self.bindings
-            .last_mut()
-            .expect("a scope")
-            .insert(name.name.clone(), binding);
-        true
-    }
-
     fn module(&mut self, decl: &ast::ModuleDecl) {
         self.module = Module {
             name: decl.name.clone(),
@@ -1772,18 +1810,42 @@ impl Analyzer {
         self.without_discipline.clear();
         self.in_analog = false;
         self.usage.clear();
-        // Every ground declaration applies to the whole module (3.6.4), so
-        // that no branch is made before its ends are known.
-        self.grounded = decl
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                ast::ModuleItem::Ground(ground) => Some(&ground.nodes),
-                _ => None,
-            })
-            .flatten()
-            .map(|name| name.name.clone())
-            .collect();
+        self.module_names.clear();
+        self.collect_module_declarations(decl);
+        for port in &decl.ports {
+            self.bind_terminal(&port.name);
+        }
+        for declaration in &decl.parameters {
+            self.parameters(declaration);
+        }
+        for item in &decl.items {
+            match item {
+                ast::ModuleItem::Node(decl) => {
+                    for node in &decl.nodes {
+                        self.bind_terminal(&node.name);
+                    }
+                }
+                ast::ModuleItem::Ground(decl) => {
+                    for node in &decl.nodes {
+                        self.bind_terminal(node);
+                    }
+                }
+                ast::ModuleItem::Parameter(declaration) => self.parameters(declaration),
+                ast::ModuleItem::Variable(declaration) => self.variables(declaration),
+                ast::ModuleItem::Branch(declaration) => self.branch_decl(declaration),
+                ast::ModuleItem::Analog(block) => self.analog(block),
+                ast::ModuleItem::Port(_) | ast::ModuleItem::Unsupported { .. } => {}
+            }
+        }
+        self.finish_module();
+        self.modules
+            .push(mem::replace(&mut self.module, Module::vacant()));
+    }
+
+    // A terminal's discipline, direction and ground connection describe the
+    // whole module. Determine these before resolving any branch. Its name
+    // still enters scope at its declaration, like other ordinary bindings.
+    fn collect_module_declarations(&mut self, decl: &ast::ModuleDecl) {
         for port in &decl.ports {
             let named = port.discipline.is_some();
             let discipline = port
@@ -1801,29 +1863,48 @@ impl Analyzer {
             // A discipline the header names and the unit lacks is reported
             // there: the end of the module need not report the port again.
             if named && discipline.is_none() {
-                if let Some(Binding::Node(id)) = self.lookup(&port.name.name) {
-                    self.without_discipline.push(id);
+                if let Some(ModuleName::Terminal(id)) = self.module_names.get(&port.name.name) {
+                    self.without_discipline.push(*id);
                 }
             }
         }
         for declaration in &decl.parameters {
-            self.parameters(declaration);
+            self.reserve_names(declaration.params.iter().map(|param| &param.name));
         }
         for item in &decl.items {
             match item {
                 ast::ModuleItem::Port(declaration) => self.port_decl(declaration),
                 ast::ModuleItem::Node(declaration) => self.node_decl(declaration),
                 ast::ModuleItem::Ground(declaration) => self.ground(declaration),
-                ast::ModuleItem::Parameter(declaration) => self.parameters(declaration),
-                ast::ModuleItem::Variable(declaration) => self.variables(declaration),
-                ast::ModuleItem::Branch(declaration) => self.branch_decl(declaration),
-                ast::ModuleItem::Analog(block) => self.analog(block),
+                ast::ModuleItem::Parameter(declaration) => {
+                    self.reserve_names(declaration.params.iter().map(|param| &param.name))
+                }
+                ast::ModuleItem::Variable(declaration) => {
+                    self.reserve_names(declaration.vars.iter().map(|var| &var.name))
+                }
+                ast::ModuleItem::Branch(declaration) => self.reserve_names(&declaration.names),
+                ast::ModuleItem::Analog(block) => {
+                    collect_block_names(&block.statement, &mut self.module_names)
+                }
                 ast::ModuleItem::Unsupported { .. } => {}
             }
         }
-        self.finish_module();
-        self.modules
-            .push(mem::replace(&mut self.module, Module::vacant()));
+    }
+
+    fn reserve_names<'a>(&mut self, names: impl IntoIterator<Item = &'a Ident>) {
+        for name in names {
+            self.module_names
+                .entry(name.name.clone())
+                .or_insert(ModuleName::Other);
+        }
+    }
+
+    fn bind_terminal(&mut self, name: &Ident) {
+        if let Some(&ModuleName::Terminal(id)) = self.module_names.get(&name.name) {
+            self.bindings[0]
+                .entry(name.name.clone())
+                .or_insert(Binding::Node(id));
+        }
     }
 
     /// Declares a terminal, or gives a port the discipline declared for it
@@ -1838,8 +1919,8 @@ impl Analyzer {
         if name.name.is_empty() {
             return;
         }
-        match self.lookup(&name.name) {
-            Some(Binding::Node(id)) => {
+        match self.module_names.get(&name.name).copied() {
+            Some(ModuleName::Terminal(id)) => {
                 let node = &self.module.nodes[id.0];
                 let port = matches!(node.kind, NodeKind::Port { .. });
                 let nets = matches!(kind, NodeKind::Internal | NodeKind::Ground);
@@ -1859,6 +1940,9 @@ impl Analyzer {
                     );
                     return;
                 }
+                if kind == NodeKind::Ground {
+                    self.module.nodes[id.0].ground = Some(name.span);
+                }
                 self.merge_discipline(id, name, discipline);
             }
             Some(_) => self.error(
@@ -1871,10 +1955,12 @@ impl Analyzer {
                     name: name.clone(),
                     span,
                     kind,
+                    ground: (kind == NodeKind::Ground).then_some(name.span),
                     discipline,
                 });
-                let id = Binding::Node(NodeId(self.module.nodes.len() - 1));
-                self.bindings[0].insert(name.name.clone(), id);
+                let id = NodeId(self.module.nodes.len() - 1);
+                self.module_names
+                    .insert(name.name.clone(), ModuleName::Terminal(id));
             }
         }
     }
@@ -1941,8 +2027,8 @@ impl Analyzer {
             if name.name.is_empty() {
                 continue;
             }
-            match self.lookup(&name.name) {
-                Some(Binding::Node(id))
+            match self.module_names.get(&name.name).copied() {
+                Some(ModuleName::Terminal(id))
                     if matches!(self.module.nodes[id.0].kind, NodeKind::Port { .. }) =>
                 {
                     let had = match self.module.nodes[id.0].kind {
@@ -1969,7 +2055,7 @@ impl Analyzer {
                     }
                     self.merge_discipline(id, name, discipline);
                 }
-                Some(Binding::Node(_)) => self.error(
+                Some(ModuleName::Terminal(_)) => self.error(
                     Kind::Undeclared,
                     name.span,
                     format!(
@@ -2121,15 +2207,33 @@ impl Analyzer {
 
     fn range(&mut self, range: &ast::Range) -> Range {
         Range {
-            lo: Bound {
-                value: self.expr(&range.lo.value),
-                inclusive: range.lo.inclusive,
-            },
-            hi: Bound {
-                value: self.expr(&range.hi.value),
-                inclusive: range.hi.inclusive,
-            },
+            lo: self.range_bound(&range.lo),
+            hi: self.range_bound(&range.hi),
             span: range.span,
+        }
+    }
+
+    // Syntax 3-2 admits inf and -inf as complete endpoints only.
+    fn range_bound(&mut self, bound: &ast::Bound) -> Bound {
+        let expr = &bound.value;
+        let infinity = |span| Expr {
+            kind: ExprKind::Const(Number::Real(f64::INFINITY)),
+            ty: Type::Real,
+            span,
+        };
+        let value = match &expr.kind {
+            ast::ExprKind::Inf => infinity(expr.span),
+            ast::ExprKind::Unary {
+                op: UnaryOp::Minus,
+                operand,
+            } if matches!(operand.kind, ast::ExprKind::Inf) => {
+                self.unary(UnaryOp::Minus, infinity(operand.span), expr.span)
+            }
+            _ => self.expr(expr),
+        };
+        Bound {
+            value,
+            inclusive: bound.inclusive,
         }
     }
 
@@ -2189,104 +2293,90 @@ impl Analyzer {
         }
     }
 
-    /// The end of a branch the net `id` is: the reference node when the net
-    /// is declared as the ground (3.6.4).
-    fn terminal(&self, id: NodeId) -> Terminal {
-        if self.grounded.contains(&self.module.nodes[id.0].name.name) {
-            Terminal::Ground
+    fn branch_path(
+        &mut self,
+        from: NodeId,
+        to: Option<NodeId>,
+        kind: BranchKind,
+        span: Span,
+    ) -> Option<BranchPath> {
+        let from_discipline = self.node_discipline(from)?;
+        let to_discipline = if let Some(to) = to {
+            let second = self.node_discipline(to)?;
+            if !self.compatible(from_discipline, second) {
+                self.error(Kind::DisciplineMismatch, span, format!(
+                    "no branch runs between `{}` and `{}`: they have the disciplines `{}` and `{}`",
+                    self.module[from].name.name, self.module[to].name.name,
+                    self.disciplines[from_discipline.0].name.name, self.disciplines[second.0].name.name
+                ));
+                return None;
+            }
+            Some(second)
         } else {
-            Terminal::Node(id)
-        }
-    }
-
-    /// Reports a branch whose two ends are one (5.4.1).
-    fn check_distinct(&mut self, from: Terminal, to: Terminal, span: Span) -> bool {
+            None
+        };
+        let terminal = |id: NodeId| {
+            if self.module[id].ground.is_some() {
+                Terminal::Ground
+            } else {
+                Terminal::Node(id)
+            }
+        };
+        let from = if kind == BranchKind::Port {
+            Terminal::Node(from)
+        } else {
+            terminal(from)
+        };
+        let to = to.map_or(Terminal::Ground, terminal);
         if from == to {
             self.error(
                 Kind::InvalidContext,
                 span,
                 "a branch runs between two distinct terminals, and both of these are one",
             );
+            return None;
         }
-        from != to
+        Some(BranchPath {
+            from,
+            to,
+            kind,
+            from_discipline,
+            to_discipline,
+        })
     }
 
-    /// Reports two nets whose disciplines are not compatible (3.11, 3.12);
-    /// a net without a discipline is left to the access that needs one.
-    fn check_compatible(&mut self, from: NodeId, to: NodeId, span: Span) -> bool {
-        let (from, to) = (&self.module.nodes[from.0], &self.module.nodes[to.0]);
-        let (Some(first), Some(second)) = (from.discipline, to.discipline) else {
-            return true;
-        };
-        if self.compatible(first, second) {
-            return true;
-        }
-        let message = format!(
-            "no branch runs between `{}` and `{}`: they have the disciplines `{}` and `{}`",
-            from.name.name,
-            to.name.name,
-            self.disciplines[first.0].name.name,
-            self.disciplines[second.0].name.name
-        );
-        self.error(Kind::DisciplineMismatch, span, message);
-        false
-    }
-
-    /// Declares the named branches of one declaration (Accellera
-    /// Verilog-AMS LRM, 3.12, 5.4.3). Each name is a branch of its own,
-    /// so that two names over the same terminals stay distinguishable.
+    /// Ordinary branch names denote distinct paths. All port-branch
+    /// declarations for a port name the same flow (3.12.1, 5.4.3).
     fn branch_decl(&mut self, decl: &ast::BranchDecl) {
-        let Some((from, to, kind)) = self.branch_terminals(&decl.terminals) else {
-            return;
-        };
+        let path = self.branch_terminals(&decl.terminals);
         for name in &decl.names {
             if name.name.is_empty() {
                 continue;
             }
-            let id = BranchId(self.module.branches.len());
-            if !self.declare(name, Binding::Branch(id)) {
+            if self.taken(&name.name) {
+                self.redeclared(name);
                 continue;
             }
-            self.module.branches.push(Branch {
-                name: Some(name.clone()),
-                span: decl.span,
-                kind,
-                from,
-                to,
-            });
+            let reference =
+                path.map(|path| (self.intern_branch(path, Some(name), decl.span), path));
+            self.bindings[0].insert(name.name.clone(), Binding::Branch(reference));
         }
     }
 
-    /// The terminals a branch declaration names (Accellera Verilog-AMS LRM,
-    /// 3.12): one net and the ground, two nets, or the branch through a
-    /// port.
-    fn branch_terminals(
-        &mut self,
-        terminals: &ast::BranchTerminals,
-    ) -> Option<(Terminal, Terminal, BranchKind)> {
+    fn branch_terminals(&mut self, terminals: &ast::BranchTerminals) -> Option<BranchPath> {
         match terminals {
             ast::BranchTerminals::Nets { from, to } => {
-                let span = from.span;
-                let from = self.net(from)?;
-                let to = match to {
-                    Some(to) => Some(self.net(to)?),
+                let first = self.net(from)?;
+                let second = match to {
+                    Some(name) => Some(self.net(name)?),
                     None => None,
                 };
-                if let Some(to) = to {
-                    self.check_compatible(from, to, span);
-                }
-                let from = self.terminal(from);
-                let to = to.map_or(Terminal::Ground, |to| self.terminal(to));
-                if !self.check_distinct(from, to, span) {
-                    return None;
-                }
-                Some((from, to, BranchKind::Named))
+                self.branch_path(first, second, BranchKind::Named, from.span)
             }
-            ast::BranchTerminals::Port(port) => Some((
-                Terminal::Node(self.port(port)?),
-                Terminal::Ground,
-                BranchKind::Port,
-            )),
+            ast::BranchTerminals::Port(name) => {
+                let port = self.port(name)?;
+                self.branch_path(port, None, BranchKind::Port, name.span)
+            }
         }
     }
 
@@ -2334,7 +2424,7 @@ impl Analyzer {
     fn check_grounds(&mut self) {
         for index in 0..self.module.nodes.len() {
             let node = &self.module.nodes[index];
-            if !self.grounded.contains(&node.name.name) {
+            if node.ground.is_none() {
                 continue;
             }
             let (name, span) = (node.name.name.clone(), node.name.span);
@@ -2639,11 +2729,14 @@ impl Analyzer {
                 ty: number_type(*number),
                 span,
             },
-            ast::ExprKind::Inf => Expr {
-                kind: ExprKind::Const(Number::Real(f64::INFINITY)),
-                ty: Type::Real,
-                span,
-            },
+            ast::ExprKind::Inf => {
+                self.error(
+                    Kind::InvalidContext,
+                    span,
+                    "`inf` is only valid as a parameter range endpoint",
+                );
+                Expr::invalid(span)
+            }
             ast::ExprKind::Str(_) => {
                 self.error(
                     Kind::TypeMismatch,
@@ -2653,7 +2746,10 @@ impl Analyzer {
                 Expr::invalid(span)
             }
             ast::ExprKind::Ident(name) => self.identifier(name),
-            ast::ExprKind::Unary { op, operand } => self.unary(*op, operand, span),
+            ast::ExprKind::Unary { op, operand } => {
+                let operand = self.expr(operand);
+                self.unary(*op, operand, span)
+            }
             ast::ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, span),
             ast::ExprKind::Conditional {
                 condition,
@@ -2708,7 +2804,7 @@ impl Analyzer {
                 Expr::invalid(span)
             }
             None => {
-                if self.access_function(&name.name).is_empty() {
+                if self.access_hidden(&name.name) || self.access_function(&name.name).is_empty() {
                     self.error(
                         Kind::Undeclared,
                         span,
@@ -2758,8 +2854,7 @@ impl Analyzer {
         Expr::invalid(name.span)
     }
 
-    fn unary(&mut self, op: UnaryOp, operand: &ast::Expr, span: Span) -> Expr {
-        let operand = self.expr(operand);
+    fn unary(&mut self, op: UnaryOp, operand: Expr, span: Span) -> Expr {
         if operand.is_invalid() {
             return Expr::invalid(span);
         }
@@ -2939,7 +3034,7 @@ impl Analyzer {
 
     fn call(&mut self, callee: &Ident, args: &[ast::Expr], span: Span) -> Expr {
         // A declaration of the module hides an access function (3.13.2).
-        if !self.access_function(&callee.name).is_empty() && self.lookup(&callee.name).is_none() {
+        if !self.access_function(&callee.name).is_empty() && !self.access_hidden(&callee.name) {
             return self.access_call(callee, args, span);
         }
         let mut function = None;
@@ -3267,7 +3362,7 @@ impl Analyzer {
             );
             return None;
         }
-        if self.lookup(&function.name).is_some() {
+        if self.access_hidden(&function.name) {
             self.error(
                 Kind::InvalidCall,
                 function.span,
@@ -3278,8 +3373,7 @@ impl Analyzer {
             );
             return None;
         }
-        let natures: Vec<NatureId> = self.access_function(&function.name).to_vec();
-        if natures.is_empty() {
+        if self.access_function(&function.name).is_empty() {
             self.error(
                 Kind::Undeclared,
                 function.span,
@@ -3290,30 +3384,13 @@ impl Analyzer {
             );
             return None;
         }
-        let (id, from, to) = self.branch_reference(branch, span)?;
-        let disciplines = self.branch_disciplines(from, to, span)?;
-        // The discipline that binds the function says which side is
-        // accessed, and every end of the branch has to supply that side.
-        let side = disciplines
-            .iter()
-            .find_map(|discipline| self.bound_side(*discipline, &natures))
-            .map(|(_, side)| side);
-        let supplies = |discipline: &DisciplineId| {
-            let discipline = &self.disciplines[discipline.0];
-            match side {
-                Some(Side::Potential) => discipline.potential.is_some(),
-                Some(Side::Flow) => discipline.flow.is_some(),
-                None => false,
-            }
-        };
-        let lacking = disciplines.iter().find(|discipline| !supplies(discipline));
-        let discipline = *lacking.unwrap_or(&disciplines[0]);
-        let bound = match lacking {
-            Some(_) => None,
-            None => disciplines
-                .iter()
-                .find_map(|discipline| self.bound_side(*discipline, &natures)),
-        };
+        let (named, path) = self.branch_reference(branch, span)?;
+        let natures = self.access_function(&function.name);
+        let disciplines = [Some(path.from_discipline), path.to_discipline];
+        let bound = disciplines
+            .into_iter()
+            .flatten()
+            .find_map(|id| self.bound_side(id, natures));
         let Some((nature, side)) = bound else {
             let accessed: Vec<&str> = natures
                 .iter()
@@ -3326,12 +3403,32 @@ impl Analyzer {
                     "`{}` is the access function of {}, which the discipline `{}` of the branch binds to neither its potential nor its flow",
                     function.name,
                     join(&accessed),
-                    self.disciplines[discipline.0].name.name
+                    self.disciplines[path.from_discipline.0].name.name
                 ),
             );
             return None;
         };
-        if self.module.branches[id.0].kind == BranchKind::Port && side != Side::Flow {
+        for id in disciplines.into_iter().flatten() {
+            let discipline = &self.disciplines[id.0];
+            let supplied = match side {
+                Side::Potential => discipline.potential,
+                Side::Flow => discipline.flow,
+            };
+            if supplied.is_none() {
+                self.error(
+                    Kind::DisciplineMismatch,
+                    span,
+                    format!(
+                        "the discipline `{}` at this branch endpoint supplies no {} for `{}`",
+                        discipline.name.name,
+                        side_word(side),
+                        function.name
+                    ),
+                );
+                return None;
+            }
+        }
+        if path.kind == BranchKind::Port && side != Side::Flow {
             self.error(
                 Kind::InvalidContext,
                 span,
@@ -3339,8 +3436,9 @@ impl Analyzer {
             );
             return None;
         }
-        let branch = &self.module.branches[id.0];
-        let orientation = if (branch.from, branch.to) == (from, to) {
+        let id = named.unwrap_or_else(|| self.intern_branch(path, None, span));
+        let branch = &self.module[id];
+        let orientation = if (branch.from, branch.to) == (path.from, path.to) {
             Orientation::Forward
         } else {
             Orientation::Reverse
@@ -3360,28 +3458,20 @@ impl Analyzer {
         &mut self,
         branch: &ast::AccessBranch,
         span: Span,
-    ) -> Option<(BranchId, Terminal, Terminal)> {
-        match branch {
+    ) -> Option<(Option<BranchId>, BranchPath)> {
+        let (from, to, kind) = match branch {
             ast::AccessBranch::One(name) => match self.lookup(&name.name) {
-                Some(Binding::Branch(id)) => {
-                    let branch = &self.module.branches[id.0];
-                    Some((id, branch.from, branch.to))
+                Some(Binding::Branch(reference)) => {
+                    return reference.map(|(id, path)| (Some(id), path))
                 }
-                Some(Binding::Node(id)) => {
-                    let (from, to) = (self.terminal(id), Terminal::Ground);
-                    if !self.check_distinct(from, to, span) {
-                        return None;
-                    }
-                    let branch = self.unnamed_branch(from, to, BranchKind::Unnamed, span);
-                    Some((branch, from, to))
-                }
+                Some(Binding::Node(id)) => (id, None, BranchKind::Unnamed),
                 Some(_) => {
                     self.error(
                         Kind::Undeclared,
                         name.span,
                         format!("`{}` is not a branch or a net", name.name),
                     );
-                    None
+                    return None;
                 }
                 None => {
                     self.error(
@@ -3389,87 +3479,51 @@ impl Analyzer {
                         name.span,
                         format!("`{}` is neither a declared branch nor a net", name.name),
                     );
-                    None
+                    return None;
                 }
             },
             ast::AccessBranch::Nets { from, to } => {
-                let from = self.net(from)?;
-                let to = self.net(to)?;
-                if !self.check_compatible(from, to, span) {
-                    return None;
-                }
-                let (from, to) = (self.terminal(from), self.terminal(to));
-                if !self.check_distinct(from, to, span) {
-                    return None;
-                }
-                let branch = self.unnamed_branch(from, to, BranchKind::Unnamed, span);
-                Some((branch, from, to))
+                (self.net(from)?, Some(self.net(to)?), BranchKind::Unnamed)
             }
-            ast::AccessBranch::Port(name) => {
-                let port = self.port(name)?;
-                let (from, to) = (Terminal::Node(port), Terminal::Ground);
-                let branch = self.unnamed_branch(from, to, BranchKind::Port, span);
-                Some((branch, from, to))
-            }
-        }
+            ast::AccessBranch::Port(name) => (self.port(name)?, None, BranchKind::Port),
+        };
+        Some((None, self.branch_path(from, to, kind, span)?))
     }
 
-    /// The unnamed branch between two terminals, created where it is first
-    /// accessed; a port branch is found by its port alone.
-    fn unnamed_branch(
-        &mut self,
-        from: Terminal,
-        to: Terminal,
-        kind: BranchKind,
-        span: Span,
-    ) -> BranchId {
-        let found = self.module.branches.iter().position(|branch| {
-            branch.kind == kind
-                && match kind {
-                    BranchKind::Port => branch.from == from,
-                    _ => {
-                        (branch.from, branch.to) == (from, to)
-                            || (branch.from, branch.to) == (to, from)
+    fn intern_branch(&mut self, path: BranchPath, name: Option<&Ident>, span: Span) -> BranchId {
+        let BranchPath { from, to, kind, .. } = path;
+        if kind != BranchKind::Named {
+            let found = self
+                .module
+                .branches
+                .iter_mut()
+                .enumerate()
+                .find(|(_, branch)| {
+                    branch.kind == kind
+                        && ((branch.from, branch.to) == (from, to)
+                            || (branch.from, branch.to) == (to, from))
+                });
+            if let Some((index, branch)) = found {
+                if let Some(name) = name {
+                    if branch.name.is_none() {
+                        branch.name = Some(name.clone());
+                    } else {
+                        branch.aliases.push(name.clone());
                     }
                 }
-        });
-        if let Some(found) = found {
-            return BranchId(found);
+                return BranchId(index);
+            }
         }
+        let id = BranchId(self.module.branches.len());
         self.module.branches.push(Branch {
-            name: None,
+            name: name.cloned(),
+            aliases: Vec::new(),
             span,
             kind,
             from,
             to,
         });
-        BranchId(self.module.branches.len() - 1)
-    }
-
-    /// The disciplines of the nets at the ends of a branch, which shall
-    /// have one each (Accellera Verilog-AMS LRM, 5.4.1); their
-    /// compatibility is checked where the branch is named. Never empty.
-    fn branch_disciplines(
-        &mut self,
-        from: Terminal,
-        to: Terminal,
-        span: Span,
-    ) -> Option<Vec<DisciplineId>> {
-        let mut found = Vec::with_capacity(2);
-        for terminal in [from, to] {
-            if let Terminal::Node(id) = terminal {
-                found.push(self.node_discipline(id)?);
-            }
-        }
-        if found.is_empty() {
-            self.error(
-                Kind::DisciplineMismatch,
-                span,
-                "a branch from the ground to the ground has no discipline",
-            );
-            return None;
-        }
-        Some(found)
+        id
     }
 
     fn node_discipline(&mut self, id: NodeId) -> Option<DisciplineId> {
@@ -3505,6 +3559,41 @@ impl Analyzer {
                 None
             }
         })
+    }
+}
+
+/// Named blocks introduce identifiers in their enclosing scope. Within a
+/// named block, further declarations belong to that block (5.3.2).
+fn collect_block_names(stmt: &ast::Stmt, names: &mut HashMap<String, ModuleName>) {
+    match &stmt.kind {
+        ast::StmtKind::Block(block) => {
+            if let Some(name) = &block.name {
+                names.entry(name.name.clone()).or_insert(ModuleName::Other);
+            } else {
+                for statement in &block.statements {
+                    collect_block_names(statement, names);
+                }
+            }
+        }
+        ast::StmtKind::If(conditional) => {
+            for arm in &conditional.arms {
+                collect_block_names(&arm.statement, names);
+            }
+            if let Some(otherwise) = &conditional.otherwise {
+                collect_block_names(otherwise, names);
+            }
+        }
+        ast::StmtKind::Case(case) => {
+            for item in &case.items {
+                let statement = match item {
+                    ast::CaseItem::Labels { statement, .. } | ast::CaseItem::Default(statement) => {
+                        statement
+                    }
+                };
+                collect_block_names(statement, names);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3572,43 +3661,33 @@ fn strip_conversion(expr: Expr) -> Expr {
 /// 4.2): made of numbers, parameters and mathematical functions of them
 /// alone, whichever of its parts an evaluation reaches.
 fn is_constant(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Const(_) | ExprKind::Param(_) => true,
-        ExprKind::Convert { operand, .. } | ExprKind::Unary { operand, .. } => is_constant(operand),
-        ExprKind::Binary { lhs, rhs, .. } => is_constant(lhs) && is_constant(rhs),
-        ExprKind::Conditional {
-            condition,
-            then,
-            otherwise,
-        } => is_constant(condition) && is_constant(then) && is_constant(otherwise),
-        ExprKind::Call {
-            function: Function::Math(_),
-            args,
-        } => args.iter().all(is_constant),
-        _ => false,
-    }
+    constant_with(expr, |function, _| matches!(function, Function::Math(_)))
 }
 
-/// Whether a condition holds the same way for the whole of a simulation:
-/// a constant expression, or one that also asks `$param_given`.
+/// A simulation-constant guard may also depend on parameter presence or
+/// on thermal voltage at an explicitly supplied, fixed temperature (9.15).
 fn is_static(expr: &Expr) -> bool {
+    constant_with(expr, |function, arity| match function {
+        Function::Math(_) | Function::ParamGiven(_) => true,
+        Function::Vt => arity == 1,
+        _ => false,
+    })
+}
+
+fn constant_with(expr: &Expr, permits: fn(Function, usize) -> bool) -> bool {
+    let constant = |part: &Expr| constant_with(part, permits);
     match &expr.kind {
         ExprKind::Const(_) | ExprKind::Param(_) => true,
-        ExprKind::Convert { operand, .. } | ExprKind::Unary { operand, .. } => is_static(operand),
-        ExprKind::Binary { lhs, rhs, .. } => is_static(lhs) && is_static(rhs),
+        ExprKind::Convert { operand, .. } | ExprKind::Unary { operand, .. } => constant(operand),
+        ExprKind::Binary { lhs, rhs, .. } => constant(lhs) && constant(rhs),
         ExprKind::Conditional {
             condition,
             then,
             otherwise,
-        } => is_static(condition) && is_static(then) && is_static(otherwise),
-        ExprKind::Call {
-            function: Function::ParamGiven(_),
-            ..
-        } => true,
-        ExprKind::Call {
-            function: Function::Math(_),
-            args,
-        } => args.iter().all(is_static),
+        } => constant(condition) && constant(then) && constant(otherwise),
+        ExprKind::Call { function, args } => {
+            permits(*function, args.len()) && args.iter().all(constant)
+        }
         _ => false,
     }
 }
@@ -3714,6 +3793,14 @@ fn eval_unary(op: UnaryOp, value: Number) -> Option<Number> {
         (Minus, Number::Real(value)) => Number::Real(-value),
         (LogicalNot, value) => Number::Int((as_real(value) == 0.0) as i64),
         (BitNot, Number::Int(value)) => Number::Int(!value),
+        (ReduceAnd, Number::Int(value)) => Number::Int((value == -1).into()),
+        (Nand, Number::Int(value)) => Number::Int((value != -1).into()),
+        (ReduceOr, Number::Int(value)) => Number::Int((value != 0).into()),
+        (Nor, Number::Int(value)) => Number::Int((value == 0).into()),
+        (ReduceXor | Xnor, Number::Int(value)) => {
+            let odd = (value as u32).count_ones() % 2 == 1;
+            Number::Int((odd == (op == ReduceXor)).into())
+        }
         _ => return None,
     })
 }

@@ -2375,9 +2375,9 @@ fn what_is_wrong_with_a_nature_or_a_discipline_is_reported_at_its_name() {
             (Kind::Redeclared, "domain discrete;"),
             (Kind::Undeclared, "Nothere"),
             (Kind::InvalidContext, "D"),
+            (Kind::Undeclared, "e"),
             (Kind::TypeMismatch, "1"),
             (Kind::Undeclared, "Nothere"),
-            (Kind::Undeclared, "e"),
         ],
         "{}",
         analyzed.render(&out)
@@ -2397,9 +2397,9 @@ fn what_is_wrong_with_a_nature_or_a_discipline_is_reported_at_its_name() {
             "the discipline `h` declares its domain a second time",
             "the nature `Nothere` is not declared",
             "the nature `D` is derived from itself",
+            "the discipline `e` binds no nature to its flow",
             "the access attribute of the nature `F` shall name a function, as in `access = V;`",
             "the nature `Nothere` is not declared",
-            "the discipline `e` binds no nature to its flow",
         ]
     );
     // The second nature A is not in the HIR; the cycle is broken at D.
@@ -3451,10 +3451,29 @@ fn reductions_and_arithmetic_shifts_stay_out_of_the_analog_block() {
             [Kind::InvalidContext],
             "{operator}"
         );
-        let outside = format!("parameter integer q = {operator}1 + 2;");
-        assert!(
-            !reported(&two_nets(&outside)).contains(&Kind::InvalidContext),
-            "{operator}"
+    }
+    for (expression, expected) in [
+        ("&-1", 1),
+        ("&1", 0),
+        ("~&-1", 0),
+        ("~&1", 1),
+        ("|2", 1),
+        ("|0", 0),
+        ("~|0", 1),
+        ("~|2", 0),
+        ("^3", 0),
+        ("^-2147483648", 1),
+        ("^-1", 0),
+        ("~^3", 1),
+        ("^~2", 0),
+    ] {
+        let items = format!("parameter integer q = {expression};");
+        let (out, _, analyzed) = lower("m.va", &two_nets(&items));
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        assert_eq!(
+            param_value(model(&analyzed), "q").1,
+            Some(Number::Int(expected)),
+            "{expression}"
         );
     }
     for operator in ["<<<", ">>>"] {
@@ -3475,4 +3494,198 @@ fn reductions_and_arithmetic_shifts_stay_out_of_the_analog_block() {
             "{shift}"
         );
     }
+}
+
+#[test]
+fn grounding_a_port_is_visible_without_accessing_it() {
+    let text = two_nets("ground p; analog I(n) <+ 1;");
+    let (out, _, grounded) = lower("m.va", &text);
+    let (plain_out, _, plain) = lower("m.va", &text.replace("ground p;", "         "));
+    assert!(!grounded.has_errors(), "{}", grounded.render(&out));
+    assert!(!plain.has_errors(), "{}", plain.render(&plain_out));
+    let (grounded, plain) = (model(&grounded), model(&plain));
+    let p = grounded.node("p").unwrap();
+    assert_eq!(
+        grounded[p].kind,
+        NodeKind::Port {
+            direction: Some(Direction::Inout)
+        }
+    );
+    let declaration = grounded[p].ground.expect("p is tied to ground");
+    assert_eq!(out.source_map().snippet(declaration), Some("p"));
+    assert_eq!(plain[p].ground, None);
+    assert_eq!(grounded[grounded.node("n").unwrap()].ground, None);
+}
+
+#[test]
+fn named_branches_check_the_final_disciplines_of_their_endpoints() {
+    for declarations in [
+        "branch (p,n) b; electrical p; thermal n;",
+        "electrical p; thermal n; branch (p,n) b;",
+    ] {
+        let text = format!("`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; {declarations} analog V(b) <+ 1; endmodule");
+        let (out, _, analyzed) = lower("m.va", &text);
+        assert_eq!(
+            kinds(&analyzed),
+            [Kind::DisciplineMismatch],
+            "{}",
+            analyzed.render(&out)
+        );
+        assert!(contributions(model(&analyzed)).is_empty());
+    }
+}
+
+#[test]
+fn explicit_ground_supplies_a_discipline_even_on_a_canonical_branch() {
+    let ground = "ground voltage g; branch (g,p) b; real x;";
+    for access in ["I(p,g)", "I(g,p)", "I(b)"] {
+        let items = format!("{ground} analog I(p) <+ 1; analog x = {access};");
+        assert_eq!(
+            reported(&two_nets(&items)),
+            [Kind::DisciplineMismatch],
+            "{access}"
+        );
+    }
+    let items = format!("{ground} analog x = V(g,p); analog I(p) <+ 1;");
+    let (out, _, analyzed) = lower("m.va", &two_nets(&items));
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    assert_eq!(probes(module)[0].branch, contributions(module)[0].0.branch);
+    assert_ne!(
+        probes(module)[0].orientation,
+        contributions(module)[0].0.orientation
+    );
+
+    let items = format!("{ground} analog x = V(p) + V(g,p) + V(b);");
+    let (out, _, analyzed) = lower("m.va", &two_nets(&items));
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let found = probes(module);
+    assert_eq!(found[0].branch, found[1].branch);
+    assert_ne!(found[0].orientation, found[1].orientation);
+    assert_eq!(Some(found[2].branch), module.branch("b"));
+    assert_ne!(found[0].branch, found[2].branch);
+}
+
+#[test]
+fn all_names_of_a_port_flow_resolve_to_the_same_branch() {
+    for items in [
+        "analog x = I(<p>); branch (<p>) a,b; analog x = I(a) + I(b);",
+        "branch (<p>) a; branch (<p>) b; analog x = I(a) + I(<p>) + I(b);",
+    ] {
+        let (out, _, analyzed) = lower("m.va", &two_nets(&format!("real x; {items}")));
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let module = model(&analyzed);
+        let id = module.branch("a").unwrap();
+        assert_eq!(module.branch("b"), Some(id));
+        assert_eq!(module.branches.len(), 1);
+        let found = probes(module);
+        assert_eq!(found.len(), 3);
+        assert!(found
+            .iter()
+            .all(|p| p.branch == id && p.orientation == Orientation::Forward));
+    }
+}
+
+#[test]
+fn a_later_module_declaration_hides_an_accessor_in_every_access_form() {
+    for (body, declaration) in [
+        ("x = V(p);", "real V;"),
+        ("V(p) <+ 1;", "parameter integer V = 1;"),
+        ("x = I(<p>);", "branch (n) I;"),
+        ("x = V(p);", "electrical V;"),
+        ("x = V(p);", "analog begin : V ; end"),
+    ] {
+        let items = format!("real x; analog {body} {declaration}");
+        assert_eq!(reported(&two_nets(&items)), [Kind::InvalidCall], "{items}");
+    }
+}
+
+#[test]
+fn nature_attributes_have_typed_values_and_related_overrides() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "nature Quantity; access=ReadQ; units=3; abstol=missing; endnature\n",
+        "nature A : Voltage; idt_nature=Power; endnature\n",
+        "nature B : Flux; ddt_nature=Power; endnature\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    let spans: Vec<_> = analyzed
+        .diagnostics()
+        .iter()
+        .map(|d| out.source_map().snippet(d.span.unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        spans,
+        ["3", "missing", "Power", "Power"],
+        "{}",
+        analyzed.render(&out)
+    );
+    assert_eq!(
+        analyzed[analyzed.nature("A").unwrap()].idt_nature,
+        analyzed.nature("Flux")
+    );
+    assert_eq!(
+        analyzed[analyzed.nature("B").unwrap()].ddt_nature,
+        analyzed.nature("Voltage")
+    );
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "nature A : Voltage; abstol=abs(-2.0)*1e-6; idt_nature=OtherFlux; endnature\n",
+        "nature B : electrical.potential; idt_nature=Flux; endnature\n",
+        "nature OtherFlux : Flux; endnature\n",
+        "nature Child : A; endnature\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    for name in ["A", "Child"] {
+        assert_eq!(analyzed[analyzed.nature(name).unwrap()].abstol, Some(2e-6));
+    }
+    assert_eq!(
+        analyzed[analyzed.nature("A").unwrap()].idt_nature,
+        analyzed.nature("OtherFlux")
+    );
+}
+
+#[test]
+fn thermal_voltage_depends_on_its_explicit_temperature() {
+    for (guard, expected) in [
+        ("$vt(tnom)", None),
+        ("$vt(2 * tnom)", None),
+        ("$vt(V(n))", Some(Kind::InvalidContext)),
+        ("$vt()", Some(Kind::InvalidContext)),
+    ] {
+        let items =
+            format!("parameter real tnom = 300.0; analog if ({guard} > 0.0) I(p) <+ ddt(V(p));");
+        assert_eq!(reported(&two_nets(&items)), expected.as_slice(), "{guard}");
+    }
+}
+
+#[test]
+fn infinity_is_only_a_complete_range_endpoint() {
+    for item in [
+        "parameter real gain = inf - inf;",
+        "parameter real gain = 0 exclude inf;",
+        "parameter real gain = 0 from (-inf:inf+1);",
+        "parameter real gain = 0 from (-inf:abs(inf));",
+        "real x; analog x = -inf;",
+    ] {
+        let (out, _, analyzed) = lower("m.va", &two_nets(item));
+        assert!(analyzed.has_errors(), "{item}");
+        for d in analyzed.diagnostics().iter() {
+            assert_eq!(
+                out.source_map().snippet(d.span.unwrap()),
+                Some("inf"),
+                "{d:?}"
+            );
+        }
+        if item.contains("= inf") {
+            assert_eq!(param_value(model(&analyzed), "gain").1, None);
+        }
+    }
+    let (out, _, analyzed) = lower(
+        "m.va",
+        &two_nets("parameter real gain = 0 from (-inf:inf);"),
+    );
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
 }
