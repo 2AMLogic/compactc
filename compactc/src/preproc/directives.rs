@@ -1851,6 +1851,15 @@ mod tests {
     }
 
     #[test]
+    fn an_included_file_can_close_its_callers_conditional() {
+        let temp = Scratch::new("cond-closed-in-header");
+        temp.write("close.va", "selected\n`else\nskipped\n`endif\n");
+        let top = temp.write("top.va", "`ifndef DISABLED\n`include \"close.va\"\nafter\n");
+        let out = preprocess(&top, &Options::default()).expect("balanced");
+        assert_eq!(words(&out), ["selected", "after"]);
+    }
+
+    #[test]
     fn definitions_are_shared_across_included_files() {
         let temp = Scratch::new("shared");
         temp.write(
