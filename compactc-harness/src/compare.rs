@@ -393,10 +393,11 @@ impl Compare {
         reference: &RawData,
         candidate: &RawData,
     ) -> Result<Comparison, CompareError> {
+        let sweep = reference.sweep_variable();
         let names: Vec<&str> = reference
             .variables()
             .iter()
-            .filter(|variable| Some(*variable) != reference.sweep_variable())
+            .filter(|variable| Some(*variable) != sweep)
             .map(|variable| variable.name.as_str())
             .collect();
         if names.is_empty() {
@@ -449,9 +450,13 @@ mod tests {
     }
 
     fn plot(variables: &[&str], columns: &[&[f64]]) -> RawData {
+        named_plot("Transient Analysis", variables, columns)
+    }
+
+    fn named_plot(plot_name: &str, variables: &[&str], columns: &[&[f64]]) -> RawData {
         let points = columns[0].len();
         let mut text = format!(
-            "Title: fixture\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: {}\nNo. Points: {points}\nVariables:\n",
+            "Title: fixture\nPlotname: {plot_name}\nFlags: real\nNo. Variables: {}\nNo. Points: {points}\nVariables:\n",
             variables.len()
         );
         for (index, name) in variables.iter().enumerate() {
@@ -842,6 +847,27 @@ mod tests {
             .plots(&reference, &reference)
             .unwrap_err();
         assert_eq!(err, CompareError::EmptySelection);
+    }
+
+    #[test]
+    fn an_operating_point_reference_compares_every_vector_in_order() {
+        let reference = named_plot(
+            "Operating Point",
+            &["v(out)", "v(dd)", "i(v1)"],
+            &[&[0.5], &[1.5], &[-5e-4]],
+        );
+        let candidate = named_plot(
+            "operating point",
+            &["i(v1)", "v(dd)", "v(out)"],
+            &[&[-5e-4], &[1.5], &[0.5]],
+        );
+        let result = Compare::new(Tolerance::new(1e-12, 1e-12))
+            .plots(&reference, &candidate)
+            .unwrap();
+        let names: Vec<&str> = result.signals.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["v(out)", "v(dd)", "i(v1)"]);
+        assert!(result.passes());
+        assert_eq!(result.mismatch_count(), 0);
     }
 
     #[test]
