@@ -73,9 +73,10 @@
 //! commas inside nested parentheses, brackets, braces, comments, strings and
 //! escaped identifiers stay in the argument. Each identifier token that
 //! matches a formal parameter gives way to its argument, including an
-//! identifier used as the name of another macro. Replacement text is
-//! rescanned with the remaining caller text, so an alias for a function-like
-//! macro can take its argument list from the caller. The use of a macro
+//! identifier used as the name of another macro. An escaped identifier keeps
+//! its leading backslash when the name after it is substituted. Replacement
+//! text is rescanned with the remaining caller text, so an alias for a
+//! function-like macro can take its argument list from the caller. The use of a macro
 //! is expanded as the macro is defined at that moment, and only where the
 //! text it stands in is reached, so a macro used in a branch
 //! that a conditional directive leaves out is never expanded and never
@@ -103,9 +104,10 @@
 //! The text of a macro is its `define` from after the macro name, or after
 //! the parameter list, to the end of its last continued line, without the
 //! white space at either end. Each line continuation in it becomes one space.
-//! Block comments and string literals are part of it. A line comment stays out
-//! of the replacement; one that ends in a backslash continues the definition
-//! on the next line.
+//! Block comments and string literals are part of it. An unclosed block comment
+//! is reported when a definition is read in an active branch. A line comment
+//! stays out of the replacement. One that ends in a backslash continues the
+//! definition on the next line.
 //!
 //! ```
 //! use compactc::preproc::{preprocess_source, Options};

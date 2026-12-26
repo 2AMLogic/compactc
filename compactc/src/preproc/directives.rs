@@ -187,12 +187,34 @@ impl Pass<'_> {
         }
     }
 
+    /// Read a definition as a unit, even in an inactive branch, so directives
+    /// in its replacement text are only seen when the macro is expanded.
+    pub(super) fn read_definition(&mut self, keyword: Span, index: usize) {
+        let piece = self.inputs[index].clone();
+        let start = piece.range.start;
+        let limit = piece.range.end;
+        let end = define_end(&piece.text.as_bytes()[..limit], start);
+        self.inputs[index].range.start = end.unwrap_or(limit);
+        if !self.active() {
+            return;
+        }
+        match end {
+            Ok(end) => self.define(keyword, piece.part(start..end)),
+            Err(open) => {
+                let start = piece.base.0 + open;
+                self.error(
+                    Kind::UnterminatedComment,
+                    Span::new(BytePos(start), BytePos(start + 2)),
+                    "the block comment is never closed with `*/`",
+                );
+            }
+        }
+    }
+
     /// Defines the macro from its operand after substituting any formals
     /// of the macro that produced the directive.
-    pub(super) fn define(&mut self, found: Directive<'_>, fragment: &Fragment) {
-        let Some(operand) =
-            self.definition_operand(fragment.part(fragment.range_of(found.operand)))
-        else {
+    fn define(&mut self, keyword: Span, operand: Fragment) {
+        let Some(operand) = self.definition_operand(operand) else {
             return;
         };
         let text = operand.remaining();
@@ -206,7 +228,7 @@ impl Pass<'_> {
         let Some((name, name_end)) = macro_name(bytes, skip_trivia(bytes, 0)) else {
             self.error(
                 Kind::MalformedDefine,
-                found.keyword,
+                keyword,
                 "`define is not followed by a macro name",
             );
             return;
@@ -422,21 +444,7 @@ impl Pass<'_> {
             );
             return;
         }
-        let piece = self.inputs[index].clone();
-        let end = define_end(&piece.text.as_bytes()[..piece.range.end], piece.range.start);
-        self.inputs[index].range.start = end;
-        let operand = Span::new(
-            BytePos(piece.base.0 + piece.range.start),
-            BytePos(piece.base.0 + end),
-        );
-        self.define(
-            Directive {
-                name: "define",
-                keyword,
-                operand,
-            },
-            &piece,
-        );
+        self.read_definition(keyword, index);
     }
 
     pub(super) fn expand_named(&mut self, name: &str, keyword: Span, fragment: &Fragment) {
@@ -618,12 +626,12 @@ impl Pass<'_> {
                 copied = i;
                 continue;
             }
-            let (end, identifier) = macro_text_token(bytes, i);
-            if identifier {
-                let word = &fragment.text[i..end];
+            let (end, name_start) = macro_text_token(bytes, i);
+            if let Some(name_start) = name_start {
+                let word = &fragment.text[name_start..end];
                 if let Some(argument) = fragment.binding(word).cloned() {
                     if self.active() {
-                        self.emit(fragment, copied..i);
+                        self.emit(fragment, copied..name_start);
                     }
                     // An argument can open or close a branch. Rescan it
                     // even while inactive so its conditionals can take effect.
@@ -667,12 +675,12 @@ fn definition_bindings(fragment: &Fragment) -> impl Iterator<Item = (Range<usize
         fragment.env.as_ref()?;
         while i < bytes.len() {
             let start = i;
-            let (end, identifier) = macro_text_token(bytes, start);
+            let (end, name_start) = macro_text_token(bytes, start);
             i = end;
-            if identifier {
-                let word = &fragment.text[start..end];
+            if let Some(name_start) = name_start {
+                let word = &fragment.text[name_start..end];
                 if let Some(argument) = fragment.binding(word) {
-                    return Some((start..end, argument));
+                    return Some((name_start..end, argument));
                 }
             }
         }
@@ -680,21 +688,25 @@ fn definition_bindings(fragment: &Fragment) -> impl Iterator<Item = (Range<usize
     })
 }
 
-/// Advance through replacement text and identify standalone names. A digit
-/// or dollar can start a larger token containing what looks like a formal.
-fn macro_text_token(bytes: &[u8], start: usize) -> (usize, bool) {
+/// Return the token's end and the start of its name, after the backslash
+/// in an escaped identifier. A digit or dollar can start a larger token
+/// containing what looks like a formal.
+fn macro_text_token(bytes: &[u8], start: usize) -> (usize, Option<usize>) {
+    if let Some((name, end)) = macro_name(bytes, start) {
+        return (end, Some(name));
+    }
     if let Some(end) = non_code_at(bytes, start) {
-        return (end, false);
+        return (end, None);
     }
     if bytes[start] == b'\'' {
         if let Some(end) = based_number_end(bytes, start) {
-            return (end, false);
+            return (end, None);
         }
     }
     if is_ident_continue(bytes[start]) {
-        return (ident_end(bytes, start), is_ident_start(bytes[start]));
+        return (ident_end(bytes, start), None);
     }
-    (start + 1, false)
+    (start + 1, None)
 }
 
 /// Follow the bodies containing a use, skipping calls that merely
@@ -1027,12 +1039,12 @@ mod tests {
     #[test]
     fn a_parameter_is_replaced_only_as_a_whole_identifier() {
         let out = output(concat!(
-            "`define F(a) a + aa + a1 + \"a\" + /* a */ \\a + `\"a`\"\n",
+            "`define F(a) a + aa + a1 + \"a\" + /* a */ \\a + \\a.b + `\"a`\"\n",
             "b = `F(x);\n",
         ));
         assert_eq!(
             out.text(),
-            "\nb = x + aa + a1 + \"a\" + /* a */ \\a + `\"a`\";\n"
+            "\nb = x + aa + a1 + \"a\" + /* a */ \\x + \\a.b + `\"a`\";\n"
         );
         let out = output("`define F(e) 1e-3 + 1.5e+2 + 8'h e + $e + e\n`F(2)\n");
         assert_eq!(out.text(), "\n1e-3 + 1.5e+2 + 8'h 2 + $e + 2\n");

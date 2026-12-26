@@ -561,9 +561,19 @@ impl<'o> Pass<'o> {
 
     fn walk_piece(&mut self, fragment: &Fragment) {
         while !self.stopped() {
+            let operands = if self.mode == Mode::Includes {
+                scan::Operands::All
+            } else {
+                scan::Operands::Expansion {
+                    active: self.active(),
+                }
+            };
             let cursor = self.inputs.last_mut().unwrap();
-            let Some(item) = scan::next(&fragment.text[cursor.range.clone()], cursor.start())
-            else {
+            let Some(item) = scan::next(
+                &fragment.text[cursor.range.clone()],
+                cursor.start(),
+                operands,
+            ) else {
                 break;
             };
             let range = fragment.range_of(item.span());
@@ -711,10 +721,11 @@ impl<'o> Pass<'o> {
         };
         if let Some(kind) = Conditional::of(keyword) {
             self.conditional(kind, directive, fragment);
+        } else if keyword == "define" {
+            self.read_definition(directive.keyword, self.inputs.len() - 1);
         } else if self.active() {
             match keyword {
                 "include" => self.include(directive, fragment),
-                "define" => self.define(directive, fragment),
                 "undef" => self.undef(directive, fragment),
                 word if STANDING.contains(&word) => {
                     self.emit(fragment, fragment.range_of(directive.span()));
@@ -794,7 +805,8 @@ impl<'o> Pass<'o> {
                 break;
             };
             let piece = self.inputs[index].clone();
-            let Some(item) = scan::next(piece.remaining(), piece.start()) else {
+            let Some(item) = scan::next(piece.remaining(), piece.start(), scan::Operands::All)
+            else {
                 break;
             };
             match item {

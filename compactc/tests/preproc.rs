@@ -1411,6 +1411,103 @@ fn a_skipped_include_leaves_the_conditionals_after_it_on_its_line() {
 }
 
 #[test]
+fn a_skipped_include_leaves_the_fallback_argument_on_the_stream() {
+    let temp = Scratch::new("skipped-include-argument");
+    temp.write("values.vh", "+ 7\n");
+    let source = concat!(
+        "`define SELECT(file,fallback) `ifdef HAVE_HEADER `include file fallback `endif\n",
+        "`define FORWARD(file,fallback) `SELECT(file, fallback)\n",
+        "module m;\n",
+        "  parameter real p = 2 `FORWARD(\"values.vh\", `else + 5);\n",
+        "endmodule\n",
+    );
+    let with_header = format!("`define HAVE_HEADER\n{source}");
+    for (source, expected, files) in [(source, 5, 1), (&with_header, 7, 2)] {
+        let top = temp.write("model.va", source);
+        let out = preprocess(&top, &Options::default()).unwrap();
+        assert_eq!(out.source_map().files().len(), files);
+        let parsed = syntax::parse(&out, &syntax::Options::default());
+        assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("expected a module")
+        };
+        let [ModuleItem::Parameter(param)] = &module.items[..] else {
+            panic!("expected a parameter")
+        };
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            lhs,
+            rhs,
+        } = &param.params[0].default.kind
+        else {
+            panic!("expected a sum, got {}", out.text())
+        };
+        assert_eq!(lhs.kind, ExprKind::Number(Number::Int(2)));
+        assert_eq!(rhs.kind, ExprKind::Number(Number::Int(expected)));
+    }
+}
+
+#[test]
+fn an_escaped_formal_substitutes_its_identifier_in_replacement_text() {
+    let source = concat!(
+        "`define VALUE(name) \\name + 1\n",
+        "`define CAPTURE(name) `define SAVED \\name + 1\n",
+        "`CAPTURE(gain)\n",
+        "module m;\n",
+        "  parameter integer name=2, gain=7;\n",
+        "  parameter integer p=`VALUE(gain);\n",
+        "  parameter integer q=`SAVED;\n",
+        "endmodule\n",
+    );
+    let out = preprocess_source("escaped.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [_, ModuleItem::Parameter(p), ModuleItem::Parameter(q)] = &module.items[..] else {
+        panic!("expected the parameter declarations")
+    };
+    for param in [p, q] {
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            lhs,
+            rhs,
+        } = &param.params[0].default.kind
+        else {
+            panic!("expected a sum")
+        };
+        let ExprKind::Ident(ident) = &lhs.kind else {
+            panic!("expected an identifier")
+        };
+        assert_eq!(&*ident.name, "gain");
+        assert_eq!(rhs.kind, ExprKind::Number(Number::Int(1)));
+    }
+    assert_eq!(out.text().matches("\\gain + 1").count(), 2);
+}
+
+#[test]
+fn an_unclosed_comment_in_an_unused_definition_is_reported_at_its_opening() {
+    for tail in [
+        "/* nominal\nmodule m; parameter real p=7; endmodule\n",
+        "/*/",
+    ] {
+        let source = format!("`define GAIN 7 {tail}");
+        let failure = preprocess_source("definition.va", &source, &Options::default()).unwrap_err();
+        let [diagnostic] = failure.diagnostics().iter().collect::<Vec<_>>()[..] else {
+            panic!("expected one diagnostic: {failure}")
+        };
+        assert_eq!(diagnostic.kind, Kind::UnterminatedComment);
+        let span = diagnostic.span.unwrap();
+        assert_eq!(failure.source_map().snippet(span), Some("/*"));
+        let loc = failure.source_map().lookup(span.lo).unwrap();
+        assert_eq!((loc.line, loc.column), (1, 16));
+    }
+    let closed = "`define GAIN 7 /* nominal */";
+    assert!(preprocess_source("definition.va", closed, &Options::default()).is_ok());
+}
+
+#[test]
 fn a_directive_reads_its_macro_name_past_a_block_comment() {
     for body in [
         "`ifdef /* selector */ flag yes `else no `endif",

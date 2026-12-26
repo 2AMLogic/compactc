@@ -74,20 +74,31 @@ impl Directive<'_> {
 pub fn scan<'a>(text: &'a str, base: BytePos) -> Vec<Item<'a>> {
     let mut offset = 0;
     std::iter::from_fn(|| {
-        let item = next(&text[offset..], BytePos(base.0 + offset))?;
+        let item = next(&text[offset..], BytePos(base.0 + offset), Operands::All)?;
         offset = item.span().hi.0 - base.0;
         Some(item)
     })
     .collect()
 }
 
+pub(super) enum Operands {
+    All,
+    /// The expansion pass reads definitions itself and does not read an
+    /// include operand in an inactive branch. The rescan needs to see any
+    /// conditionals that follow the filename, including through formals.
+    Expansion {
+        active: bool,
+    },
+}
+
 /// Read one item so expansion can resume at the first byte left after a
 /// call, including when its arguments consumed text from another piece.
-pub(super) fn next(text: &str, base: BytePos) -> Option<Item<'_>> {
+pub(super) fn next(text: &str, base: BytePos, operands: Operands) -> Option<Item<'_>> {
     Scanner {
         text,
         bytes: text.as_bytes(),
         base,
+        operands,
     }
     .first()
 }
@@ -96,6 +107,7 @@ struct Scanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
     base: BytePos,
+    operands: Operands,
 }
 
 /// Whether `byte` may begin an identifier (Accellera Verilog-AMS LRM,
@@ -160,17 +172,16 @@ fn line_end(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Where the block comment that starts at `i` ends, at the end of the text
-/// when it is never closed.
-fn block_comment(bytes: &[u8], i: usize) -> usize {
+/// The end of the block comment that starts at `i`, if it has a closing delimiter.
+fn block_comment(bytes: &[u8], i: usize) -> Option<usize> {
     let mut j = i + 2;
     while j < bytes.len() {
         if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
-            return j + 2;
+            return Some(j + 2);
         }
         j += 1;
     }
-    bytes.len()
+    None
 }
 
 /// Where the string literal whose opening quote is at `i` ends, and whether a
@@ -215,12 +226,14 @@ fn escaped_identifier(bytes: &[u8], i: usize) -> usize {
 
 /// Where the construct at `i` that holds no directive ends, when `i` is at
 /// one: a comment (2.4), a string literal (2.7), a `" string, or an escaped
-/// identifier (2.8.1). Such text is skipped whole wherever a directive could
-/// hide, so nothing in it is read as a directive, a parameter or a bracket.
+/// identifier (2.8.1). Such text is skipped whole wherever a directive or
+/// bracket could hide.
 pub(super) fn non_code_at(bytes: &[u8], i: usize) -> Option<usize> {
     match bytes.get(i) {
         Some(b'/') if bytes.get(i + 1) == Some(&b'/') => Some(line_end(bytes, i)),
-        Some(b'/') if bytes.get(i + 1) == Some(&b'*') => Some(block_comment(bytes, i)),
+        Some(b'/') if bytes.get(i + 1) == Some(&b'*') => {
+            Some(block_comment(bytes, i).unwrap_or(bytes.len()))
+        }
         Some(b'"') => Some(string(bytes, i).0),
         Some(b'`') if bytes.get(i + 1) == Some(&b'"') => Some(macro_string(bytes, i)),
         Some(b'\\') => Some(escaped_identifier(bytes, i)),
@@ -234,7 +247,9 @@ pub(super) fn skip_trivia(bytes: &[u8], mut i: usize) -> usize {
         match bytes[i] {
             byte if is_space(byte) => i += 1,
             b'/' if bytes.get(i + 1) == Some(&b'/') => i = line_end(bytes, i),
-            b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = block_comment(bytes, i).unwrap_or(bytes.len());
+            }
             b'\\' if line_break(bytes, i + 1) != 0 => i += 1 + line_break(bytes, i + 1),
             _ => break,
         }
@@ -265,8 +280,7 @@ pub(super) fn include_operand(bytes: &[u8], from: usize) -> (usize, usize) {
 }
 
 /// A malformed `include, or one whose file name follows a comment or comes
-/// from a formal, takes the rest of its line. It stops short of a conditional
-/// directive, which has to be followed in an inactive branch too.
+/// from a formal, takes the rest of its line up to any conditional directive.
 fn malformed_include_end(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && line_break(bytes, i) == 0 {
         if let Some(end) = non_code_at(bytes, i) {
@@ -319,8 +333,9 @@ fn include_macro_end(bytes: &[u8], name_end: usize) -> usize {
 }
 
 /// Where the operand of a `define` that is read from `from` ends: at the
-/// first line break that no backslash precedes.
-pub(super) fn define_end(bytes: &[u8], from: usize) -> usize {
+/// first line break that no backslash precedes. An unterminated block comment
+/// returns the position of its opening delimiter as an error.
+pub(super) fn define_end(bytes: &[u8], from: usize) -> Result<usize, usize> {
     let mut i = from;
     while i < bytes.len() {
         let break_len = line_break(bytes, i);
@@ -329,20 +344,20 @@ pub(super) fn define_end(bytes: &[u8], from: usize) -> usize {
             // The whole name, which can hold what looks like a comment.
             b'\\' => escaped_identifier(bytes, i),
             _ if break_len > 0 && i > 0 && bytes[i - 1] == b'\\' => i + break_len,
-            _ if break_len > 0 => return i,
+            _ if break_len > 0 => return Ok(i),
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
                 let end = line_end(bytes, i);
                 match comment_continuation(bytes, end) {
                     Some(backslash) => backslash,
-                    None => return end,
+                    None => return Ok(end),
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => block_comment(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => block_comment(bytes, i).ok_or(i)?,
             b'"' => string(bytes, i).0,
             _ => i + 1,
         };
     }
-    bytes.len()
+    Ok(bytes.len())
 }
 
 impl<'a> Scanner<'a> {
@@ -378,7 +393,9 @@ impl<'a> Scanner<'a> {
         loop {
             i = match self.bytes.get(i) {
                 Some(b' ' | b'\t') => i + 1,
-                Some(b'/') if self.bytes.get(i + 1) == Some(&b'*') => block_comment(self.bytes, i),
+                Some(b'/') if self.bytes.get(i + 1) == Some(&b'*') => {
+                    block_comment(self.bytes, i).unwrap_or(self.bytes.len())
+                }
                 Some(b'\\') if line_break(self.bytes, i + 1) > 0 => {
                     i + 1 + line_break(self.bytes, i + 1)
                 }
@@ -395,8 +412,13 @@ impl<'a> Scanner<'a> {
         let name = &self.text[name_start..name_end];
         let keyword_name = if name_start == 1 { name } else { "" };
         let (operand_start, end) = match keyword_name {
-            "include" => include_operand(self.bytes, name_end),
-            "define" => (name_end, define_end(self.bytes, name_end)),
+            "include" if !matches!(self.operands, Operands::Expansion { active: false }) => {
+                include_operand(self.bytes, name_end)
+            }
+            "define" if matches!(self.operands, Operands::All) => (
+                name_end,
+                define_end(self.bytes, name_end).unwrap_or(self.bytes.len()),
+            ),
             "ifdef" | "ifndef" | "elsif" | "undef" => self.name_operand(name_end),
             _ => (name_end, name_end),
         };
