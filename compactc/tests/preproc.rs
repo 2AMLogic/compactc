@@ -1847,6 +1847,46 @@ fn joins_past_argument_comments_and_into_macro_uses_parse_as_written() {
 }
 
 #[test]
+fn joins_in_escaped_identifiers_preserve_names_and_suffix_origins() {
+    let source = concat!(
+        "`define PIN(n) \\sense.``n\n",
+        "`define INSTALL(name, n) `define name \\sense.``n\n",
+        "`INSTALL(GATE, gate)\n",
+        "`INSTALL(BULK, bulk)\n",
+        "module m;\n",
+        "  parameter real `PIN(drain) = 7, `PIN(source) = 2;\n",
+        "  parameter real `GATE = 3, `BULK = 4;\n",
+        "endmodule\n",
+    );
+    let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module");
+    };
+    let [ModuleItem::Parameter(direct), ModuleItem::Parameter(generated)] = &module.items[..]
+    else {
+        panic!("expected two parameter declarations");
+    };
+    assert_eq!(direct.params.len(), 2);
+    assert_eq!(generated.params.len(), 2);
+    let sites = [
+        ("drain", "PIN(drain)"),
+        ("source", "PIN(source)"),
+        ("gate", "INSTALL(GATE, gate)"),
+        ("bulk", "INSTALL(BULK, bulk)"),
+    ];
+    for (param, (suffix, call)) in direct.params.iter().chain(&generated.params).zip(sites) {
+        assert_eq!(param.name.name, format!("sense.{suffix}"));
+        let expanded = out.text().find(&format!("\\sense.{suffix} ")).unwrap() + "\\sense.".len();
+        let written = source.find(call).unwrap() + call.find(suffix).unwrap();
+        for offset in 0..suffix.len() {
+            assert_eq!(out.origin(expanded + offset).unwrap().0, written + offset);
+        }
+    }
+}
+
+#[test]
 fn a_macro_name_is_rescanned_at_each_join() {
     let source = concat!(
         "`define SCALE2 5\n",

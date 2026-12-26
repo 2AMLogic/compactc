@@ -86,7 +86,8 @@
 //! Two consecutive grave accents in replacement text or an actual argument
 //! separate tokens for substitution and contribute no bytes to the output. A macro
 //! `PIN(n)` with the body ```sense_``n``_dc``` expands `` `PIN(out) ``
-//! to `sense_out_dc`. The letters of the result retain their individual
+//! to `sense_out_dc`. An escaped replacement such as ```\sense.``n```
+//! expands to `\sense.out`. The letters of the result retain their individual
 //! source locations. A bare name next to the separator stays a bare name,
 //! even when a macro of that name exists. In a conditional or `undef`
 //! operand, a join collects identifier characters. A separate grave-accented
@@ -96,6 +97,9 @@
 //! `a`, is rescanned as a use of that macro or as that directive. In a macro
 //! use with several joins, each new name is looked up before joining the next
 //! token. A defined prefix expands with the rest of the input still available.
+//! Preprocessing recognizes comments before joining tokens. Macro and
+//! directive processing continues after a delimiter formed by a join. The
+//! lexer recognizes that delimiter in the preprocessed text.
 //!
 //! Macro stringification is unsupported. A macro-quoted string delimited by
 //! `` `" `` passes through verbatim, including formal parameter names and

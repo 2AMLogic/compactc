@@ -137,7 +137,7 @@ pub(super) fn macro_name(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     match bytes.get(i) {
         Some(&byte) if is_ident_start(byte) => Some((i, ident_end(bytes, i))),
         Some(b'\\') if bytes.get(i + 1).is_some_and(|&byte| !is_space(byte)) => {
-            Some((i + 1, escaped_identifier(bytes, i)))
+            Some((i + 1, escaped_identifier(bytes, i, false)))
         }
         _ => None,
     }
@@ -212,11 +212,14 @@ fn macro_string(bytes: &[u8], i: usize) -> usize {
     bytes.len()
 }
 
-/// Where the escaped identifier that starts at `i` ends: at the white space
-/// that terminates it.
-fn escaped_identifier(bytes: &[u8], i: usize) -> usize {
+/// Where the escaped identifier that starts at `i` ends. In replacement text,
+/// a token separator also ends the run so the next token can be substituted.
+fn escaped_identifier(bytes: &[u8], i: usize, replacement: bool) -> usize {
     let mut j = i + 1;
     while j < bytes.len() && !is_space(bytes[j]) {
+        if replacement && bytes[j..].starts_with(b"``") {
+            break;
+        }
         j += 1;
     }
     j
@@ -236,7 +239,7 @@ pub(super) fn non_code_at(bytes: &[u8], i: usize) -> Option<usize> {
         Some(b'"') => Some(string(bytes, i).0),
         Some(b'`') if bytes.get(i + 1) == Some(&b'`') => Some(i + 2),
         Some(b'`') if bytes.get(i + 1) == Some(&b'"') => Some(macro_string(bytes, i)),
-        Some(b'\\') => Some(escaped_identifier(bytes, i)),
+        Some(b'\\') => Some(escaped_identifier(bytes, i, false)),
         _ => None,
     }
 }
@@ -244,9 +247,15 @@ pub(super) fn non_code_at(bytes: &[u8], i: usize) -> Option<usize> {
 /// Return the token's end and the start of its name, after the backslash
 /// in an escaped identifier. A digit or dollar can start a larger token
 /// containing what looks like a formal.
-pub(super) fn macro_text_token(bytes: &[u8], start: usize) -> (usize, Option<usize>) {
-    if let Some((name, end)) = macro_name(bytes, start) {
-        return (end, Some(name));
+pub(super) fn macro_text_token(
+    bytes: &[u8],
+    start: usize,
+    replacement: bool,
+) -> (usize, Option<usize>) {
+    if bytes[start] == b'\\' {
+        let name = start + 1;
+        let end = escaped_identifier(bytes, start, replacement);
+        return (end, (name < end).then_some(name));
     }
     if let Some(end) = non_code_at(bytes, start) {
         return (end, None);
@@ -257,7 +266,8 @@ pub(super) fn macro_text_token(bytes: &[u8], start: usize) -> (usize, Option<usi
         }
     }
     if is_ident_continue(bytes[start]) {
-        return (ident_end(bytes, start), None);
+        let name = is_ident_start(bytes[start]).then_some(start);
+        return (ident_end(bytes, start), name);
     }
     (start + 1, None)
 }
@@ -419,7 +429,7 @@ pub(super) fn escaped_name_chunk(
 ) -> ChunkEnd {
     let mut i = from;
     while i < bytes.len() && !is_space(bytes[i]) {
-        let (end, name) = macro_text_token(bytes, i);
+        let (end, name) = macro_text_token(bytes, i, false);
         if let Some(word) = name.map(|start| start..end).filter(&is_bound) {
             return ChunkEnd::Binding(word);
         }
@@ -455,7 +465,7 @@ pub(super) fn definition_chunk(
         } else if replacement && bytes[i..].starts_with(b"``") {
             return ChunkEnd::Separator(i);
         } else {
-            let (end, name) = macro_text_token(bytes, i);
+            let (end, name) = macro_text_token(bytes, i, replacement);
             if let Some(word) = name.map(|start| start..end).filter(&is_bound) {
                 return ChunkEnd::Binding(word);
             }

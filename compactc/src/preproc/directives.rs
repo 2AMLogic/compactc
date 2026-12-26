@@ -766,7 +766,7 @@ impl Pass<'_> {
                 }
                 self.inputs.last_mut().unwrap().range.start = range.end;
             }
-            let (end, name_start) = macro_text_token(bytes, i);
+            let (end, name_start) = macro_text_token(bytes, i, true);
             if let Some(name_start) = name_start {
                 let word = &fragment.text[name_start..end];
                 if let Some(argument) = fragment.binding(word) {
@@ -1161,11 +1161,12 @@ mod tests {
     }
 
     #[test]
-    fn macro_quotes_and_literal_separators_keep_their_spelling() {
-        let replacement = r#"`"port`\`"port``dc`" "port``dc" /* port``dc */ \port``dc "#;
-        let source = format!("`define DESCRIBE(port) {replacement}\n`DESCRIBE(a)\n");
+    fn joins_preserve_quotes_comments_and_literal_source_identifiers() {
+        let quoted = r#"`"port`\`"port``dc`" "port``dc" /* port``dc */"#;
+        let source =
+            format!("`define DESCRIBE(port) {quoted} \\port``dc\n`DESCRIBE(a)\n\\port``dc\n");
         let out = output(&source);
-        assert_eq!(out.text().trim(), replacement.trim());
+        assert_eq!(out.text().trim(), format!("{quoted} \\adc\n\\port``dc"));
     }
 
     #[test]
