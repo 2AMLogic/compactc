@@ -19,9 +19,8 @@ pub struct Options {
     pub max_include_depth: usize,
     /// The greatest number of diagnostics one pass records.
     pub max_diagnostics: usize,
-    /// The greatest number of bytes the text of one pass may hold. Macro
-    /// expansion can multiply the text it is given, so a pass that would
-    /// write more fails instead of exhausting memory.
+    /// The maximum bytes of output and, separately, the cumulative bytes
+    /// assembled for generated macro definitions in one pass.
     pub max_output_bytes: usize,
     /// The greatest number of macro uses one preprocessing pass expands. A
     /// chain of macros that is not recursive can still grow at every level,

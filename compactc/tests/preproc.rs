@@ -774,6 +774,110 @@ fn line_comments_in_arguments_end_before_the_caller_resumes() {
 }
 
 #[test]
+fn a_generated_macro_binds_its_substituted_body_at_its_own_call() {
+    let temp = Scratch::new("generated-macro");
+    temp.write(
+        "defs.vh",
+        "`define DEF(name, value) `define name(x) value\n",
+    );
+    let path = temp.write(
+        "model.va",
+        concat!(
+            "`include \"defs.vh\"\n",
+            "`DEF(ADD_ONE, x+1)\n",
+            "module m;\n",
+            "parameter integer x = 2;\n",
+            "parameter integer p = `ADD_ONE(7);\n",
+            "endmodule\n",
+        ),
+    );
+    let out = preprocess(&path, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [_, ModuleItem::Parameter(param)] = &module.items[..] else {
+        panic!("expected two parameter declarations")
+    };
+    let expr = &param.params[0].default;
+    let ExprKind::Binary {
+        op: BinaryOp::Add,
+        lhs,
+        rhs,
+    } = &expr.kind
+    else {
+        panic!("expected a sum")
+    };
+    assert_eq!(lhs.kind, ExprKind::Number(Number::Int(7)));
+    assert_eq!(rhs.kind, ExprKind::Number(Number::Int(1)));
+    assert_eq!(out.source_map().snippet(expr.span), Some("`ADD_ONE(7)"));
+    let expanded = out.text().find("7+1").unwrap();
+    assert_eq!(out.locate(expanded).unwrap().line, 5);
+    assert_eq!(out.locate(expanded + 2).unwrap().line, 2);
+}
+
+#[test]
+fn an_argument_can_select_a_branch_from_inactive_replacement_text() {
+    let source = concat!(
+        "`define CHOOSE(alternative) `ifdef FAST parameter integer p=2; alternative `endif\n",
+        "module m;\n",
+        "`CHOOSE(`else parameter integer p=7;)\n",
+        "endmodule\n",
+    );
+    let fast = format!("`define FAST\n{source}");
+    for (source, expected) in [(source, 7), (&fast, 2)] {
+        let out = preprocess_source("model.va", source, &Options::default()).unwrap();
+        let parsed = syntax::parse(&out, &syntax::Options::default());
+        assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("expected a module")
+        };
+        let [ModuleItem::Parameter(param)] = &module.items[..] else {
+            panic!("expected one parameter declaration")
+        };
+        assert_eq!(
+            param.params[0].default.kind,
+            ExprKind::Number(Number::Int(expected))
+        );
+    }
+}
+
+#[test]
+fn an_expanded_include_reads_its_filename_after_comments_and_maps_the_tail() {
+    let temp = Scratch::new("include-operand-trivia");
+    temp.write("pars.vh", "parameter integer p=7;\n");
+    let path = temp.write(
+        "model.va",
+        concat!(
+            "`define ID(x) x\n",
+            "module m;\n",
+            "`include `ID(/* fake filename: \"wrong.vh\" */ \"pars.vh\" parameter integer q=9;)\n",
+            "endmodule\n",
+        ),
+    );
+    let out = preprocess(&path, &Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [Item::Module(module)] = parsed.items() else {
+        panic!("expected a module")
+    };
+    let [ModuleItem::Parameter(p), ModuleItem::Parameter(q)] = &module.items[..] else {
+        panic!("expected two parameter declarations")
+    };
+    assert_eq!(p.params[0].default.kind, ExprKind::Number(Number::Int(7)));
+    assert_eq!(q.params[0].default.kind, ExprKind::Number(Number::Int(9)));
+    let header = out.locate(out.text().find("p=7").unwrap()).unwrap();
+    let tail = out.locate(out.text().find("q=9").unwrap()).unwrap();
+    assert_eq!(
+        out.source_map().file(header.file).name(),
+        shown(&temp.path().join("pars.vh"))
+    );
+    assert_eq!(out.source_map().file(tail.file).name(), shown(&path));
+    assert_eq!(tail.line, 3);
+}
+
+#[test]
 fn composite_macro_expressions_locate_the_call_and_each_operand() {
     let temp = Scratch::new("macro-expression-spans");
     temp.write(

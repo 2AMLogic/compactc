@@ -49,9 +49,9 @@ struct Expansion {
     call: Span,
 }
 
-/// Mapped text, either the pass output or an expanded include operand.
+/// Mapped text assembled from source runs.
 #[derive(Default)]
-struct Output {
+pub(super) struct Output {
     text: String,
     anchors: Vec<Anchor>,
     open: Option<BytePos>,
@@ -68,6 +68,39 @@ impl Output {
         self.text.push_str(piece);
         self.open = Some(BytePos(start.0 + piece.len()));
     }
+
+    pub(super) fn into_fragment(self) -> Fragment {
+        let end = self.text.len();
+        Fragment {
+            text: self.text.into(),
+            base: BytePos(0),
+            range: 0..end,
+            env: None,
+            whole_file: false,
+            anchors: Some(self.anchors.into()),
+        }
+    }
+}
+
+fn mapped_runs<'a>(
+    text: &'a str,
+    anchors: &'a [Anchor],
+    range: Range<usize>,
+) -> impl Iterator<Item = (&'a str, BytePos)> {
+    let first = anchors
+        .partition_point(|anchor| anchor.out <= range.start)
+        .saturating_sub(1);
+    anchors[first..]
+        .iter()
+        .enumerate()
+        .take_while(move |(_, anchor)| anchor.out < range.end)
+        .filter_map(move |(i, anchor)| {
+            let from = range.start.max(anchor.out);
+            let to = anchors
+                .get(first + i + 1)
+                .map_or(range.end, |next| range.end.min(next.out));
+            (from < to).then(|| (&text[from..to], BytePos(anchor.src.0 + from - anchor.out)))
+        })
 }
 
 impl Preprocessed {
@@ -236,14 +269,12 @@ enum Mode {
 }
 
 /// One piece of source text the pass walks: a whole file, the text of a
-/// macro, or a part of either that a macro use or an `include` names. The
-/// pass never holds the text of a piece apart from its file, so every byte
-/// it writes is a byte of a file and is located there.
+/// macro, or a part of either that a macro use or an `include` names.
 #[derive(Clone)]
 pub(super) struct Fragment {
-    /// The text of the file the piece is in.
+    /// The text of the source file or a substituted definition.
     pub(super) text: Arc<str>,
-    /// Where `text` begins in the source map.
+    /// Where `text` begins in the source map for a file-backed piece.
     pub(super) base: BytePos,
     /// The bytes of `text` the piece covers.
     pub(super) range: Range<usize>,
@@ -252,6 +283,9 @@ pub(super) struct Fragment {
     pub(super) env: Option<Arc<Frame>>,
     /// Whether the piece is a whole file.
     pub(super) whole_file: bool,
+    /// Source origins for a definition assembled from several pieces.
+    /// Its scanner uses local offsets, and diagnostics use the invocation.
+    anchors: Option<Arc<[Anchor]>>,
 }
 
 impl Fragment {
@@ -263,6 +297,38 @@ impl Fragment {
         let bytes = self.remaining().as_bytes();
         scan::is_ident_start(*bytes.first()?)
             .then(|| self.range.start..self.range.start + scan::ident_end(bytes, 0))
+    }
+
+    pub(super) fn binding(&self, name: &str) -> Option<&Argument> {
+        let frame = self.env.as_deref()?;
+        frame
+            .params
+            .as_deref()?
+            .iter()
+            .zip(&frame.arguments)
+            .find(|(param, _)| param.as_ref() == name)
+            .map(|(_, argument)| argument)
+    }
+
+    fn runs(&self, range: Range<usize>) -> impl Iterator<Item = (&str, BytePos)> {
+        let file_run = (self.anchors.is_none() && !range.is_empty()).then(|| {
+            (
+                &self.text[range.clone()],
+                BytePos(self.base.0 + range.start),
+            )
+        });
+        file_run.into_iter().chain(
+            self.anchors
+                .iter()
+                .flat_map(move |anchors| mapped_runs(&self.text, anchors, range.clone())),
+        )
+    }
+
+    /// The closing offset of an argument list when it ends in file text.
+    pub(super) fn file_position(&self, offset: usize) -> Option<BytePos> {
+        self.anchors
+            .is_none()
+            .then(|| BytePos(self.base.0 + offset))
     }
 
     /// The byte of source the piece begins at.
@@ -289,35 +355,17 @@ impl Fragment {
 /// A macro as a `define leaves it.
 #[derive(Clone)]
 pub(super) struct Macro {
-    /// The text of the file the macro was defined in, and where it begins in
-    /// the source map.
-    pub(super) text: Arc<str>,
-    pub(super) base: BytePos,
-    /// The formal parameters, by their ranges in `text`. `None` for a macro
-    /// without a parameter list; `Some([])` for one with an empty list.
-    pub(super) params: Option<Vec<Range<usize>>>,
-    /// The text of the macro, by its range in `text`.
-    pub(super) body: Range<usize>,
-    /// The arguments of the macro that produced this definition, when its
-    /// text names that macro's formal parameters. Their ranges are in `text`.
-    pub(super) captured: Option<Arc<Frame>>,
+    /// `None` for a macro without a parameter list, `Some([])` for an empty list.
+    pub(super) params: Option<Arc<[Box<str>]>>,
+    /// Replacement text after resolving the arguments of a generated definition.
+    pub(super) body: Fragment,
 }
 
 /// Compare definitions independently of the source map position assigned to
 /// each inclusion of the same file.
 impl PartialEq for Macro {
     fn eq(&self, other: &Self) -> bool {
-        let captured = match (&self.captured, &other.captured) {
-            (None, None) => true,
-            // Arguments are not compared; the include depth limit still ends
-            // a file that keeps capturing new ones.
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
-        captured
-            && self.body == other.body
-            && self.params == other.params
-            && self.text == other.text
+        self.params == other.params && self.body.remaining() == other.body.remaining()
     }
 }
 
@@ -330,7 +378,8 @@ pub(super) type Argument = Vec<Fragment>;
 pub(super) struct Frame {
     pub(super) name: Box<str>,
     pub(super) parent: Option<Arc<Frame>>,
-    pub(super) bindings: Vec<(Range<usize>, Argument)>,
+    pub(super) params: Option<Arc<[Box<str>]>>,
+    pub(super) arguments: Vec<Argument>,
     /// The longest chain of frames this one keeps alive, itself included.
     pub(super) depth: usize,
 }
@@ -365,6 +414,8 @@ pub(super) struct Pass<'o> {
     pub(super) expansions: usize,
     /// Whether the pass has given up writing, the output being too large.
     overflowed: bool,
+    /// Bytes assembled for definitions whose bodies substitute arguments.
+    definition_bytes: usize,
     /// Whether the pass has given up expanding, there having been too many.
     pub(super) exhausted: bool,
     /// Text the pass writes into instead of its output, innermost last: the
@@ -398,6 +449,7 @@ impl<'o> Pass<'o> {
             invocation: None,
             expansions: 0,
             overflowed: false,
+            definition_bytes: 0,
             exhausted: false,
             collectors: Vec::new(),
         }
@@ -424,16 +476,9 @@ impl<'o> Pass<'o> {
         self.output.append("", start);
         if self.mode == Mode::All {
             // VAMS-2023 10.5 specifies presence, with no replacement text.
-            Arc::make_mut(&mut self.macros).insert(
-                VAMS_ENABLE.into(),
-                Macro {
-                    text: self.map.file(root).share(),
-                    base: start,
-                    params: None,
-                    body: 0..0,
-                    captured: None,
-                },
-            );
+            let body = self.file_fragment(root).part(0..0);
+            Arc::make_mut(&mut self.macros)
+                .insert(VAMS_ENABLE.into(), Macro { params: None, body });
         }
         self.stack.push(ActiveFile {
             id: root,
@@ -453,19 +498,23 @@ impl<'o> Pass<'o> {
         self.finish()
     }
 
-    /// Start a file in its own scope for recursion checks and diagnostics.
-    fn walk_file(&mut self, id: FileId) {
+    fn file_fragment(&self, id: FileId) -> Fragment {
         let file = self.map.file(id);
-        let fragment = Fragment {
+        Fragment {
             text: file.share(),
             base: file.span().lo,
             range: 0..file.text().len(),
             env: None,
             whole_file: true,
-        };
+            anchors: None,
+        }
+    }
+
+    /// Start a file in its own scope for recursion checks and diagnostics.
+    fn walk_file(&mut self, id: FileId) {
         let invocation = self.invocation.take();
         let argument_of = self.argument_of.take();
-        self.walk_isolated(fragment);
+        self.walk_isolated(self.file_fragment(id));
         self.argument_of = argument_of;
         self.invocation = invocation;
     }
@@ -518,9 +567,10 @@ impl<'o> Pass<'o> {
             let range = fragment.range_of(item.span());
             cursor.range.start = range.end;
             match item {
-                Item::Text { .. } if self.active() => {
-                    self.emit_text(fragment, range);
+                Item::Text { .. } if fragment.env.is_some() => {
+                    self.emit_macro_text(fragment, range);
                 }
+                Item::Text { .. } if self.active() => self.emit(fragment, range),
                 Item::Text { .. } => {}
                 Item::Directive(directive) if self.mode == Mode::Includes => {
                     if directive.name == "include" && !directive.is_escaped() {
@@ -540,21 +590,14 @@ impl<'o> Pass<'o> {
         self.conds.last().is_none_or(|cond| cond.active)
     }
 
-    /// The text of a run of ordinary source, as the mode makes of it: the
-    /// run as it is, unless it is the text of a macro or names its
-    /// parameters.
-    pub(super) fn emit_text(&mut self, fragment: &Fragment, range: Range<usize>) {
-        if fragment.env.is_some() {
-            self.emit_macro_text(fragment, range);
-        } else {
-            self.emit(fragment, range);
-        }
-    }
-
-    /// Appends a range of the file of `fragment` to the output.
+    /// Appends a range of `fragment` with its source origins.
     pub(super) fn emit(&mut self, fragment: &Fragment, range: Range<usize>) {
-        let start = BytePos(fragment.base.0 + range.start);
-        self.emit_piece(&fragment.text[range], start);
+        for (text, start) in fragment.runs(range) {
+            if self.stopped() {
+                break;
+            }
+            self.emit_piece(text, start);
+        }
     }
 
     /// Appends `piece`, which begins at the byte `start` of a file.
@@ -568,8 +611,34 @@ impl<'o> Pass<'o> {
 
     /// Appends one space for the line continuation whose backslash is the
     /// byte `at` of the text of a macro.
-    pub(super) fn emit_continuation(&mut self, at: BytePos) {
-        self.emit_piece(" ", at);
+    pub(super) fn emit_continuation(&mut self, fragment: &Fragment, at: usize) {
+        for (_, start) in fragment.runs(at..at + 1) {
+            self.emit_piece(" ", start);
+        }
+    }
+
+    /// Bound the total spelling assembled for substituted definitions.
+    pub(super) fn append_definition(
+        &mut self,
+        output: &mut Output,
+        fragment: &Fragment,
+        range: Range<usize>,
+    ) -> Option<()> {
+        let limit = self.options.max_output_bytes;
+        if range.len() > limit - self.definition_bytes {
+            self.overflowed = true;
+            self.error(
+                Kind::OutputTooLarge,
+                Span::new(fragment.start(), fragment.start()),
+                format!("substituted macro definitions would pass {limit} bytes"),
+            );
+            return None;
+        }
+        self.definition_bytes += range.len();
+        for (text, start) in fragment.runs(range) {
+            output.append(text, start);
+        }
+        Some(())
     }
 
     /// Charges `bytes` against the size of the output. `false` when the pass
@@ -602,10 +671,7 @@ impl<'o> Pass<'o> {
 
     /// Handles one directive with the cursor just past its operand.
     fn directive(&mut self, directive: Directive<'_>, fragment: &Fragment) {
-        let formal = self.binding(fragment, directive.name).cloned();
-        // In a branch left out, only a conditional directive still counts.
-        let formal = formal.filter(|actual| self.active() || self.names_conditional(actual));
-        if let Some(actual) = formal {
+        if let Some(actual) = fragment.binding(directive.name).cloned() {
             // A formal can itself be spelled like a directive. Its literal
             // spelling cannot determine how much of the caller to consume.
             self.inputs.last_mut().unwrap().range.start = fragment.range_of(directive.keyword).end;
@@ -704,7 +770,7 @@ impl<'o> Pass<'o> {
             && self
                 .collectors
                 .last()
-                .is_some_and(|c| c.text.trim().is_empty())
+                .is_some_and(|c| scan::skip_trivia(c.text.as_bytes(), 0) == c.text.len())
         {
             let Some(index) = self.next_token(0) else {
                 break;
@@ -742,7 +808,8 @@ impl<'o> Pass<'o> {
     }
 
     fn include_collected(&mut self, expanded: &Output, span: Span) {
-        let Some((name, tail)) = self.quoted_name(&expanded.text, span) else {
+        let operand = &expanded.text[scan::skip_trivia(expanded.text.as_bytes(), 0)..];
+        let Some((name, tail)) = self.quoted_name(operand, span) else {
             return;
         };
         self.include_file(name, span);
@@ -752,18 +819,12 @@ impl<'o> Pass<'o> {
         if !self.active() {
             return;
         }
-        for (i, anchor) in expanded.anchors.iter().enumerate() {
-            let end = expanded
-                .anchors
-                .get(i + 1)
-                .map_or(expanded.text.len(), |a| a.out);
-            let from = start.max(anchor.out);
-            if from < end {
-                self.emit_piece(
-                    &expanded.text[from..end],
-                    BytePos(anchor.src.0 + from - anchor.out),
-                );
-            }
+        for (text, origin) in mapped_runs(
+            &expanded.text,
+            &expanded.anchors,
+            start..expanded.text.len(),
+        ) {
+            self.emit_piece(text, origin);
         }
     }
 

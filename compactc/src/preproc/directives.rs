@@ -2,13 +2,11 @@
 //! uses, and the conditional directives `ifdef, `ifndef, `elsif, `else and
 //! `endif, as the Accellera Verilog-AMS LRM defines them (2.8.4).
 //!
-//! A macro is never copied into the output. Its text is a piece of the file
-//! that defines it, and the pass walks that piece where the macro is used,
-//! as it walks a file that is included: each formal parameter it meets in
-//! the text leads to the argument the use supplies, which is a piece of the
-//! file the use is in. What a use writes is therefore located in the one
-//! file and in the other, byte for byte, and what goes wrong inside a use is
-//! reported at the use.
+//! The pass walks a macro's replacement text where the macro is used. Each
+//! formal parameter leads to the argument the use supplies. A definition
+//! made by a macro stores the substituted spelling and its source origins,
+//! ready to bind the new macro's own parameters when it is called. Output
+//! bytes keep their source locations and errors are reported at the use.
 //!
 //! A macro can use another macro. The uses are expanded when the text they
 //! stand in is reached, and only there: a use in a branch that a conditional
@@ -29,7 +27,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::diag::Kind;
-use super::expand::{Argument, Fragment, Frame, Macro, Pass, MAX_MACRO_DEPTH, STANDING};
+use super::expand::{Argument, Fragment, Frame, Macro, Output, Pass, MAX_MACRO_DEPTH, STANDING};
 use super::scan::{
     comment_continuation, define_end, ident_end, is_ident_continue, is_ident_start, is_space,
     line_break, macro_name, non_code_at, skip_trivia, Directive,
@@ -192,7 +190,8 @@ impl Pass<'_> {
     /// Defines the macro a `define directive names, as it is written.
     pub(super) fn define(&mut self, found: Directive<'_>, fragment: &Fragment) {
         let operand = fragment.range_of(found.operand);
-        let bytes = &fragment.text.as_bytes()[operand.clone()];
+        let text = &fragment.text[operand.clone()];
+        let bytes = text.as_bytes();
         let at = |range: Range<usize>| {
             Span::new(
                 BytePos(fragment.base.0 + operand.start + range.start),
@@ -211,8 +210,8 @@ impl Pass<'_> {
             );
             return;
         };
-        let written = &fragment.text[operand.start + name..operand.start + name_end];
-        let defined: Box<str> = match self.binding(fragment, written).cloned() {
+        let written = &text[name..name_end];
+        let defined: Box<str> = match fragment.binding(written).cloned() {
             None => written.into(),
             Some(actual) => {
                 let depth = self.inputs.len();
@@ -232,10 +231,9 @@ impl Pass<'_> {
             }
         };
         let (params, after) = if bytes.get(name_end) == Some(&b'(') {
-            match parse_parameters(bytes, name_end) {
-                Ok(found) => (Some(found.0), found.1),
+            match parse_parameters(text, name_end) {
+                Ok((params, after)) => (Some(params.into()), after),
                 Err(where_) => {
-                    let word = &fragment.text[operand.start + name..operand.start + name_end];
                     // The list, through the character that is out of place.
                     let mut end = (where_ + 1).min(bytes.len());
                     while bytes.get(end).is_some_and(|byte| byte & 0xc0 == 0x80) {
@@ -244,7 +242,7 @@ impl Pass<'_> {
                     self.error(
                         Kind::MalformedDefine,
                         at(name_end..end),
-                        format!("the parameter list of macro `{word} is malformed"),
+                        format!("the parameter list of macro `{written} is malformed"),
                     );
                     return;
                 }
@@ -253,37 +251,44 @@ impl Pass<'_> {
             (None, name_end)
         };
         let body = body_range(bytes, after);
-        let body = operand.start + body.start..operand.start + body.end;
-        let captured = fragment
-            .env
-            .clone()
-            .filter(|_| self.uses_formal(fragment, body.clone()));
-        if captured
-            .as_ref()
-            .is_some_and(|frame| frame.depth >= MAX_MACRO_DEPTH)
-        {
-            self.error(
-                Kind::MacroDepthExceeded,
-                found.keyword,
-                format!("definitions capture arguments deeper than {MAX_MACRO_DEPTH} levels"),
-            );
+        let body = fragment.part(operand.start + body.start..operand.start + body.end);
+        let Some(body) = self.definition_body(body, params.as_deref().unwrap_or_default()) else {
             return;
+        };
+        Arc::make_mut(&mut self.macros).insert(defined, Macro { params, body });
+    }
+
+    /// Substitute the producer's parameters without executing any macro uses
+    /// or directives in the replacement text. The new parameters shadow the
+    /// producer's in the definition and bind throughout the result on use.
+    fn definition_body(&mut self, mut body: Fragment, params: &[Box<str>]) -> Option<Fragment> {
+        {
+            let mut bindings = definition_bindings(&body, params).peekable();
+            if bindings.peek().is_some() {
+                let mut output = Output::default();
+                self.capture_replacement(&body, bindings, &mut output)?;
+                return Some(output.into_fragment());
+            }
         }
-        Arc::make_mut(&mut self.macros).insert(
-            defined,
-            Macro {
-                text: fragment.text.clone(),
-                base: fragment.base,
-                params: params.map(|params| {
-                    params
-                        .iter()
-                        .map(|range| operand.start + range.start..operand.start + range.end)
-                        .collect()
-                }),
-                body,
-                captured,
-            },
-        );
+        body.env = None;
+        Some(body)
+    }
+
+    fn capture_replacement<'a>(
+        &mut self,
+        fragment: &Fragment,
+        bindings: impl Iterator<Item = (Range<usize>, &'a Argument)>,
+        output: &mut Output,
+    ) -> Option<()> {
+        let mut start = fragment.range.start;
+        for (word, argument) in bindings {
+            self.append_definition(output, fragment, start..word.start)?;
+            for piece in argument {
+                self.capture_replacement(piece, definition_bindings(piece, &[]), output)?;
+            }
+            start = word.end;
+        }
+        self.append_definition(output, fragment, start..fragment.range.end)
     }
 
     /// Removes the macro an `undef` directive names, when it is defined.
@@ -314,7 +319,7 @@ impl Pass<'_> {
     fn named_operand(&mut self, found: Directive<'_>, fragment: &Fragment) -> (String, usize) {
         let written = &fragment.text[fragment.range_of(found.operand)];
         let depth = self.inputs.len();
-        let Some(actual) = self.binding(fragment, written).cloned() else {
+        let Some(actual) = fragment.binding(written).cloned() else {
             return (written.to_owned(), depth);
         };
         self.inputs.extend(actual.into_iter().rev());
@@ -330,45 +335,6 @@ impl Pass<'_> {
         let name = piece.remaining()[lo..hi].to_owned();
         piece.range.start += hi;
         Some(name)
-    }
-
-    /// Whether an argument begins with the name of a conditional directive.
-    pub(super) fn names_conditional(&mut self, actual: &Argument) -> bool {
-        let depth = self.inputs.len();
-        self.inputs.extend(actual.iter().rev().cloned());
-        let name = self.take_name(depth);
-        self.inputs.truncate(depth);
-        name.is_some_and(|name| Conditional::of(&name).is_some())
-    }
-
-    /// Whether an identifier in `range` is a formal parameter in scope.
-    fn uses_formal(&self, fragment: &Fragment, range: Range<usize>) -> bool {
-        let bytes = &fragment.text.as_bytes()[..range.end];
-        let mut i = range.start;
-        while i < range.end {
-            if let Some(end) = non_code_at(bytes, i) {
-                i = end;
-            } else if is_ident_continue(bytes[i]) {
-                let end = ident_end(bytes, i);
-                if self.binding(fragment, &fragment.text[i..end]).is_some() {
-                    return true;
-                }
-                i = end;
-            } else {
-                i += 1;
-            }
-        }
-        false
-    }
-
-    pub(super) fn binding<'a>(&self, fragment: &'a Fragment, name: &str) -> Option<&'a Argument> {
-        fragment
-            .env
-            .as_deref()?
-            .bindings
-            .iter()
-            .find(|(param, _)| &fragment.text[param.clone()] == name)
-            .map(|(_, argument)| argument)
     }
 
     /// The topmost unread piece that holds more than trivia.
@@ -392,7 +358,7 @@ impl Pass<'_> {
                 return Some(index);
             };
             let end = word.end;
-            let Some(actual) = self.binding(piece, &piece.text[word]).cloned() else {
+            let Some(actual) = piece.binding(&piece.text[word]).cloned() else {
                 return Some(index);
             };
             self.inputs[index].range.start = end;
@@ -415,19 +381,20 @@ impl Pass<'_> {
             let (lo, hi) = macro_name(piece.remaining().as_bytes(), 0)?;
             let word = piece.range.start + lo..piece.range.start + hi;
             piece.range.start = word.end;
-            Some(piece.part(word))
+            Some((piece.part(word), lo != 0))
         });
-        if let Some(spelling) = name {
+        if let Some((spelling, escaped)) = name {
             let word = spelling.remaining();
             let keyword = found.keyword;
-            if let Some(kind) = Conditional::of(word) {
+            let directive = if escaped { "" } else { word };
+            if let Some(kind) = Conditional::of(directive) {
                 // The operand follows on the stream, in the argument or
                 // after the formal.
                 let named = !matches!(kind, Conditional::Else | Conditional::Endif);
                 let operand = named.then(|| self.take_name(0)).flatten();
                 self.apply_conditional(kind, word, keyword, &operand.unwrap_or_default());
-            } else {
-                match word {
+            } else if self.active() {
+                match directive {
                     "include" => self.include_at_cursor(keyword),
                     "define" => self.define_at_cursor(keyword, depth),
                     "undef" => {
@@ -439,10 +406,10 @@ impl Pass<'_> {
                         self.emit(fragment, tick..tick + 1);
                         self.emit(&spelling, spelling.range.clone());
                     }
-                    word => self.expand_named(word, keyword, fragment),
+                    _ => self.expand_named(word, keyword, fragment),
                 }
             }
-        } else {
+        } else if self.active() {
             self.error(
                 Kind::MalformedMacroUse,
                 found.keyword,
@@ -528,7 +495,12 @@ impl Pass<'_> {
                 );
                 return;
             };
-            if close >= keyword.hi && close.0 <= fragment.base.0 + fragment.range.end {
+            if let Some(close) = close.filter(|&close| {
+                close >= keyword.hi
+                    && fragment
+                        .file_position(fragment.range.end)
+                        .is_some_and(|end| close <= end)
+            }) {
                 invocation.hi = close;
             }
             let given = actuals.len();
@@ -592,15 +564,9 @@ impl Pass<'_> {
             );
             return;
         }
-        let params = defined.params.as_deref().unwrap_or_default();
-        // The macro's own formals come first, so they shadow captured ones.
-        let mut bindings: Vec<_> = params.iter().cloned().zip(arguments).collect();
-        if let Some(captured) = &defined.captured {
-            bindings.extend(captured.bindings.iter().cloned());
-        }
-        let depth = 1 + bindings
+        let depth = 1 + arguments
             .iter()
-            .flat_map(|(_, argument)| argument)
+            .flatten()
             .filter_map(|piece| piece.env.as_ref())
             .chain(&parent)
             .map(|frame| frame.depth)
@@ -617,17 +583,13 @@ impl Pass<'_> {
         let env = Arc::new(Frame {
             name: name.into(),
             parent,
-            bindings,
+            params: defined.params.clone(),
+            arguments,
             depth,
         });
         self.frames.push(env.clone());
-        let body = Fragment {
-            text: defined.text.clone(),
-            base: defined.base,
-            range: defined.body.clone(),
-            env: Some(env),
-            whole_file: false,
-        };
+        let mut body = defined.body.clone();
+        body.env = Some(env);
         self.expansions += 1;
         let outer = self.invocation;
         if self.invocation.is_none() {
@@ -642,69 +604,52 @@ impl Pass<'_> {
     /// gives way to the argument of the use, and each line continuation
     /// becomes one space, located at its backslash.
     pub(super) fn emit_macro_text(&mut self, fragment: &Fragment, range: Range<usize>) {
-        let bytes = fragment.text.as_bytes();
-        let base = fragment.base.0;
+        let bytes = &fragment.text.as_bytes()[..range.end];
         let mut i = range.start;
         let mut copied = i;
         while i < range.end && !self.stopped() {
             if bytes[i] == b'\\' {
                 let continued = line_break(bytes, i + 1);
                 if continued > 0 {
-                    self.emit(fragment, copied..i);
-                    self.emit_continuation(BytePos(base + i));
+                    if self.active() {
+                        self.emit(fragment, copied..i);
+                        self.emit_continuation(fragment, i);
+                    }
                     i += 1 + continued;
                     copied = i;
                     continue;
                 }
             }
             if bytes[i..range.end].starts_with(b"//") {
-                self.emit(fragment, copied..i);
+                if self.active() {
+                    self.emit(fragment, copied..i);
+                }
                 let end = non_code_at(bytes, i).unwrap_or(range.end).min(range.end);
                 i = comment_continuation(bytes, end).unwrap_or(end);
                 copied = i;
                 continue;
             }
-            if let Some(end) = non_code_at(bytes, i) {
-                i = end.min(range.end);
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                if let Some(end) = based_number_end(&bytes[..range.end], i) {
-                    i = end;
-                    continue;
-                }
-            }
-            if is_ident_continue(bytes[i]) {
-                let end = ident_end(&bytes[..range.end], i);
-                // Consume the whole run even when it starts with a digit
-                // or dollar. In particular, 1e-3, 2m and $e contain no
-                // separate identifier for a formal to match.
-                if !is_ident_start(bytes[i]) {
-                    i = end;
-                    continue;
-                }
+            let (end, identifier) = macro_text_token(bytes, i);
+            if identifier {
                 let word = &fragment.text[i..end];
-                if let Some(argument) = self.binding(fragment, word).cloned() {
-                    self.emit(fragment, copied..i);
+                if let Some(argument) = fragment.binding(word).cloned() {
+                    if self.active() {
+                        self.emit(fragment, copied..i);
+                    }
+                    // An argument can open or close a branch. Rescan it
+                    // even while inactive so its conditionals can take effect.
                     self.inputs.last_mut().unwrap().range.start = end;
                     let depth = self.inputs.len();
                     self.inputs.extend(argument.into_iter().rev());
                     self.walk_inputs(depth);
                     i = self.inputs.last().unwrap().range.start;
                     copied = i;
-                    // The argument can have opened a branch left out.
-                    if !self.active() {
-                        copied = range.end;
-                        break;
-                    }
                     continue;
                 }
-                i = end;
-                continue;
             }
-            i += 1;
+            i = end;
         }
-        if copied < range.end {
+        if copied < range.end && self.active() {
             self.emit(fragment, copied..range.end);
         }
         let cursor = self.inputs.last_mut().unwrap();
@@ -725,6 +670,49 @@ impl Pass<'_> {
     }
 }
 
+/// The formals to resolve in the producer's scope before storing a definition.
+fn definition_bindings<'a>(
+    fragment: &'a Fragment,
+    params: &'a [Box<str>],
+) -> impl Iterator<Item = (Range<usize>, &'a Argument)> + 'a {
+    let bytes = &fragment.text.as_bytes()[..fragment.range.end];
+    let mut i = fragment.range.start;
+    std::iter::from_fn(move || {
+        fragment.env.as_ref()?;
+        while i < bytes.len() {
+            let start = i;
+            let (end, identifier) = macro_text_token(bytes, start);
+            i = end;
+            if identifier {
+                let word = &fragment.text[start..end];
+                if let Some(argument) = fragment.binding(word) {
+                    if !params.iter().any(|param| param.as_ref() == word) {
+                        return Some((start..end, argument));
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Advance through replacement text and identify standalone names. A digit
+/// or dollar can start a larger token containing what looks like a formal.
+fn macro_text_token(bytes: &[u8], start: usize) -> (usize, bool) {
+    if let Some(end) = non_code_at(bytes, start) {
+        return (end, false);
+    }
+    if bytes[start] == b'\'' {
+        if let Some(end) = based_number_end(bytes, start) {
+            return (end, false);
+        }
+    }
+    if is_ident_continue(bytes[start]) {
+        return (ident_end(bytes, start), is_ident_start(bytes[start]));
+    }
+    (start + 1, false)
+}
+
 /// Follow the bodies containing a use, skipping calls that merely
 /// substitute the argument in which it was written.
 fn ancestors(env: Option<&Frame>) -> impl Iterator<Item = &str> {
@@ -736,7 +724,7 @@ fn read_arguments(
     inputs: &mut [Fragment],
     open: usize,
     count: usize,
-) -> Option<(Vec<Argument>, BytePos)> {
+) -> Option<(Vec<Argument>, Option<BytePos>)> {
     let mut arguments = Vec::new();
     let mut argument = Vec::new();
     let mut closers = vec![b')'];
@@ -773,7 +761,7 @@ fn read_arguments(
                         {
                             arguments.push(last);
                         }
-                        let close = BytePos(piece.base.0 + i + 1);
+                        let close = piece.file_position(i + 1);
                         inputs[index].range.start = i + 1;
                         for consumed in &mut inputs[index + 1..] {
                             consumed.range.start = consumed.range.end;
@@ -865,7 +853,8 @@ fn based_number_end(bytes: &[u8], quote: usize) -> Option<usize> {
 /// The formal parameters of a macro whose parameter list opens at `open`,
 /// and where the list ends. `Err` is where the list departs from
 /// `( )` or `( identifier { , identifier } )`.
-fn parse_parameters(bytes: &[u8], open: usize) -> Result<(Vec<Range<usize>>, usize), usize> {
+fn parse_parameters(text: &str, open: usize) -> Result<(Vec<Box<str>>, usize), usize> {
+    let bytes = text.as_bytes();
     let mut params = Vec::new();
     let mut i = open + 1;
     loop {
@@ -878,7 +867,7 @@ fn parse_parameters(bytes: &[u8], open: usize) -> Result<(Vec<Range<usize>>, usi
         if i == start || !is_ident_start(bytes[start]) {
             return Err(start);
         }
-        params.push(start..i);
+        params.push(text[start..i].into());
         i = skip_trivia(bytes, i);
         match bytes.get(i) {
             Some(b',') => i += 1,
@@ -2115,6 +2104,48 @@ mod tests {
     }
 
     #[test]
+    fn a_generated_definition_resolves_forwarded_formals_and_defers_macro_calls() {
+        let out = output(concat!(
+            "`define CREATE(name, value) `define F(x) value + `name\n",
+            "`define FORWARD(n) `CREATE(OFFSET, x + n)\n",
+            "`FORWARD(2)\n",
+            "`define OFFSET 5\n",
+            "`F(7)\n",
+        ));
+        assert_eq!(words(&out), ["7", "+", "2", "+", "5"]);
+        assert_eq!(line_column(&out, "7"), (5, 4));
+        assert_eq!(line_column(&out, "2"), (3, 10));
+        assert_eq!(line_column(&out, "5"), (4, 16));
+    }
+
+    #[test]
+    fn assembled_definitions_obey_the_byte_limit() {
+        let failure = preprocess_source(
+            "top.va",
+            "`define MAKE(value) `define F value value\n`MAKE(1234567890)\n",
+            &Options {
+                max_output_bytes: 16,
+                ..Options::default()
+            },
+        )
+        .expect_err("substituted body exceeds the limit");
+        assert_eq!(kinds(&failure), [Kind::OutputTooLarge]);
+        assert_eq!(snippets(&failure), ["`MAKE(1234567890)"]);
+    }
+
+    #[test]
+    fn arguments_change_branch_activity_without_running_disabled_macros_or_includes() {
+        let out = output(concat!(
+            "`define PICK(hidden, fallback) `ifdef UNSET hidden fallback `endif tail\n",
+            "`PICK(`include \"missing.vh\" `MISSING, `else kept)\n",
+            "`define PAIR(open, close) open suppressed close shown\n",
+            "`PAIR(`ifdef UNSET, `endif)\n",
+        ));
+        assert_eq!(words(&out), ["kept", "tail", "shown"]);
+        assert_eq!(out.source_map().files().len(), 1);
+    }
+
+    #[test]
     fn a_directive_name_supplied_by_an_argument_takes_effect() {
         let code = "`define CODE(op, key) `op key\n";
         let out = output(&format!(
@@ -2154,6 +2185,18 @@ mod tests {
         );
         let out = preprocess(&top, &Options::default()).expect("loads");
         assert_eq!(words(&out), ["loaded", "//", "c", "after"]);
+    }
+
+    #[test]
+    fn a_comment_only_expansion_can_precede_the_include_filename() {
+        let temp = TempDir::new("include-comment-expansion");
+        temp.write("values.vh", "loaded\n");
+        let top = temp.write(
+            "top.va",
+            "`define COMMENT /* \"ignored.vh\" */\n`include `COMMENT \"values.vh\"\n",
+        );
+        let out = preprocess(&top, &Options::default()).expect("loads");
+        assert_eq!(words(&out), ["loaded"]);
     }
 
     #[test]
