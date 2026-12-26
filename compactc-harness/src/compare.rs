@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::raw::{RawData, Signal};
+use crate::raw::{RawData, Sample, Signal};
 
 /// A pair of absolute and relative tolerances.
 ///
@@ -286,6 +286,61 @@ fn optional(value: Option<f64>) -> String {
 
 impl std::error::Error for CompareError {}
 
+/// One vector as the comparator reads it: a sample and a sweep value per
+/// point, in place.
+trait Column {
+    /// The number of points.
+    fn points(&self) -> usize;
+    /// The sample at `point`, which is below [`Self::points`].
+    fn sample_at(&self, point: usize) -> Sample;
+    /// The sweep value at `point`; `None` where there is no sweep.
+    fn sweep_at(&self, point: usize) -> Option<f64>;
+}
+
+impl Column for Signal {
+    fn points(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn sample_at(&self, point: usize) -> Sample {
+        self.samples[point]
+    }
+
+    fn sweep_at(&self, point: usize) -> Option<f64> {
+        self.sweep.get(point).copied()
+    }
+}
+
+/// One vector of a parsed plot, read where the plot holds it.
+struct PlotColumn<'a> {
+    plot: &'a RawData,
+    variable: usize,
+}
+
+impl<'a> PlotColumn<'a> {
+    /// The vector of `plot` named `name`; `None` when the plot has none.
+    fn new(plot: &'a RawData, name: &str) -> Option<Self> {
+        Some(Self {
+            plot,
+            variable: plot.variable_index(name)?,
+        })
+    }
+}
+
+impl Column for PlotColumn<'_> {
+    fn points(&self) -> usize {
+        self.plot.points()
+    }
+
+    fn sample_at(&self, point: usize) -> Sample {
+        self.plot.value(self.variable, point)
+    }
+
+    fn sweep_at(&self, point: usize) -> Option<f64> {
+        self.plot.sweep_at(point)
+    }
+}
+
 /// Compares vectors and plots under one tolerance, reporting at most
 /// `max_reported` mismatches per vector.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -316,25 +371,35 @@ impl Compare {
         reference: &Signal,
         candidate: &Signal,
     ) -> Result<SignalComparison, CompareError> {
+        self.columns(&reference.name, reference, candidate)
+    }
+
+    /// [`Self::signals`] over any two columns, named as the reference is.
+    fn columns(
+        &self,
+        name: &str,
+        reference: &impl Column,
+        candidate: &impl Column,
+    ) -> Result<SignalComparison, CompareError> {
         if !self.tolerance.is_valid() {
             return Err(CompareError::InvalidTolerance(self.tolerance));
         }
-        let points = reference.samples.len();
-        if points != candidate.samples.len() {
+        let points = reference.points();
+        if points != candidate.points() {
             return Err(CompareError::PointCount {
-                name: reference.name.clone(),
+                name: name.to_owned(),
                 reference: points,
-                candidate: candidate.samples.len(),
+                candidate: candidate.points(),
             });
         }
         if points == 0 {
             return Err(CompareError::EmptySignal {
-                name: reference.name.clone(),
+                name: name.to_owned(),
             });
         }
         for index in 0..points {
-            let expected = reference.sweep.get(index).copied();
-            let found = candidate.sweep.get(index).copied();
+            let expected = reference.sweep_at(index);
+            let found = candidate.sweep_at(index);
             let agrees = match (expected, found) {
                 (None, None) => true,
                 (Some(expected), Some(found)) => self.tolerance.allows(found, expected),
@@ -342,7 +407,7 @@ impl Compare {
             };
             if !agrees {
                 return Err(CompareError::Sweep {
-                    name: reference.name.clone(),
+                    name: name.to_owned(),
                     index,
                     reference: expected,
                     candidate: found,
@@ -352,9 +417,9 @@ impl Compare {
         let mut mismatches = Vec::new();
         let mut mismatch_count = 0;
         let mut max_abs_diff = 0.0f64;
-        for (index, (expected, found)) in
-            reference.samples.iter().zip(&candidate.samples).enumerate()
-        {
+        for index in 0..points {
+            let expected = reference.sample_at(index);
+            let found = candidate.sample_at(index);
             for (component, expected, found) in [
                 (Component::Re, expected.re, found.re),
                 (Component::Im, expected.im, found.im),
@@ -368,7 +433,7 @@ impl Compare {
                 if mismatches.len() < self.max_reported {
                     mismatches.push(Mismatch {
                         index,
-                        sweep: reference.sweep.get(index).copied(),
+                        sweep: reference.sweep_at(index),
                         component,
                         reference: expected,
                         candidate: found,
@@ -379,7 +444,7 @@ impl Compare {
             }
         }
         Ok(SignalComparison {
-            name: reference.name.clone(),
+            name: name.to_owned(),
             points,
             mismatch_count,
             mismatches,
@@ -417,16 +482,15 @@ impl Compare {
         }
         let mut signals = Vec::with_capacity(names.len());
         for name in names {
-            let name = (*name).to_owned();
-            let expected = reference.signal(&name).ok_or(CompareError::MissingSignal {
-                name: name.clone(),
+            let expected = PlotColumn::new(reference, name).ok_or(CompareError::MissingSignal {
+                name: (*name).to_owned(),
                 side: Side::Reference,
             })?;
-            let found = candidate.signal(&name).ok_or(CompareError::MissingSignal {
-                name: name.clone(),
+            let found = PlotColumn::new(candidate, name).ok_or(CompareError::MissingSignal {
+                name: (*name).to_owned(),
                 side: Side::Candidate,
             })?;
-            signals.push(self.signals(&expected, &found)?);
+            signals.push(self.columns(name, &expected, &found)?);
         }
         Ok(Comparison {
             tolerance: self.tolerance,
@@ -449,9 +513,24 @@ mod tests {
     }
 
     fn plot(variables: &[&str], columns: &[&[f64]]) -> RawData {
+        let real: Vec<Vec<Sample>> = columns
+            .iter()
+            .map(|column| column.iter().map(|&re| Sample::real(re)).collect())
+            .collect();
+        let columns: Vec<&[Sample]> = real.iter().map(Vec::as_slice).collect();
+        plot_of("Transient Analysis", false, variables, &columns)
+    }
+
+    fn plot_of(
+        plot_name: &str,
+        complex: bool,
+        variables: &[&str],
+        columns: &[&[Sample]],
+    ) -> RawData {
         let points = columns[0].len();
         let mut text = format!(
-            "Title: fixture\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: {}\nNo. Points: {points}\nVariables:\n",
+            "Title: fixture\nPlotname: {plot_name}\nFlags: {}\nNo. Variables: {}\nNo. Points: {points}\nVariables:\n",
+            if complex { "complex" } else { "real" },
             variables.len()
         );
         for (index, name) in variables.iter().enumerate() {
@@ -465,7 +544,13 @@ mod tests {
                 } else {
                     "\t".to_owned()
                 };
-                text += &format!("{lead}{}\n", column[point]);
+                let sample = column[point];
+                let value = if complex {
+                    format!("{},{}", sample.re, sample.im)
+                } else {
+                    sample.re.to_string()
+                };
+                text += &format!("{lead}{value}\n");
             }
         }
         RawData::parse(text.as_bytes()).unwrap()
@@ -833,6 +918,262 @@ mod tests {
         let err = compare.selected(&reference, &candidate, &[]).unwrap_err();
         assert_eq!(err, CompareError::EmptySelection);
         assert_eq!(err.to_string(), "no vectors selected");
+    }
+
+    #[test]
+    fn a_selection_stops_at_the_first_failing_vector_in_selection_order() {
+        let reference = plot(
+            &["time", "v(out)", "i(v1)"],
+            &[&[0.0, 1.0], &[1.0, 2.0], &[0.5, 1.0]],
+        );
+        let candidate = plot(
+            &["time", "i(v1)", "v(out)"],
+            &[&[0.0, 1.0], &[0.5, 1.0], &[1.0, 2.0]],
+        );
+        let compare = Compare::new(Tolerance::new(0.1, 0.0));
+        let result = compare
+            .selected(&reference, &candidate, &["i(v1)", "v(out)"])
+            .unwrap();
+        let names: Vec<&str> = result.signals.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["i(v1)", "v(out)"]);
+        assert!(result.passes());
+
+        let short = plot(&["time", "v(out)"], &[&[0.0, 1.0], &[1.0, 2.0]]);
+        let err = compare
+            .selected(&reference, &short, &["v(out)", "i(v1)", "v(dd)"])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CompareError::MissingSignal {
+                name: "i(v1)".to_owned(),
+                side: Side::Candidate
+            }
+        );
+        let err = compare
+            .selected(&short, &reference, &["v(out)", "i(v1)", "v(dd)"])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CompareError::MissingSignal {
+                name: "i(v1)".to_owned(),
+                side: Side::Reference
+            }
+        );
+    }
+
+    #[test]
+    fn a_selection_reports_a_missing_vector_then_the_tolerance_then_the_points() {
+        let reference = plot(&["time", "v(out)"], &[&[0.0, 1.0], &[1.0, 2.0]]);
+        let short = plot(&["time", "v(out)"], &[&[0.0], &[1.0]]);
+        let invalid = Compare::new(Tolerance::new(-1.0, 0.0));
+
+        let err = invalid
+            .selected(&reference, &short, &["v(dd)", "v(out)"])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CompareError::MissingSignal {
+                name: "v(dd)".to_owned(),
+                side: Side::Reference
+            }
+        );
+        let err = invalid
+            .selected(&reference, &short, &["v(out)", "v(dd)"])
+            .unwrap_err();
+        assert_eq!(err, CompareError::InvalidTolerance(invalid.tolerance));
+
+        let err = Compare::new(Tolerance::new(0.1, 0.0))
+            .selected(&reference, &short, &["v(out)"])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CompareError::PointCount {
+                name: "v(out)".to_owned(),
+                reference: 2,
+                candidate: 1
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_vector_is_reported_once_the_point_counts_agree() {
+        let empty = plot(&["time", "v(out)"], &[&[], &[]]);
+        let one = plot(&["time", "v(out)"], &[&[0.0], &[1.0]]);
+        let compare = Compare::new(Tolerance::new(0.1, 0.0));
+        for (reference, candidate) in [(&empty, &one), (&one, &empty)] {
+            let err = compare
+                .selected(reference, candidate, &["v(out)"])
+                .unwrap_err();
+            assert_eq!(
+                err,
+                CompareError::PointCount {
+                    name: "v(out)".to_owned(),
+                    reference: reference.points(),
+                    candidate: candidate.points()
+                }
+            );
+        }
+        let err = compare.selected(&empty, &empty, &["v(out)"]).unwrap_err();
+        assert_eq!(
+            err,
+            CompareError::EmptySignal {
+                name: "v(out)".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_selection_reads_the_first_vector_of_a_duplicated_name_in_each_plot() {
+        let reference = plot(
+            &["time", "v(out)", "v(out)"],
+            &[&[0.0, 1.0], &[1.0, 2.0], &[10.0, 20.0]],
+        );
+        let candidate = plot(
+            &["time", "v(out)", "v(out)"],
+            &[&[0.0, 1.0], &[1.0, 2.5], &[10.0, 25.0]],
+        );
+        let compare = Compare::new(Tolerance::new(0.1, 0.0));
+        // A name selected twice is compared twice, each time against the
+        // first vector of that name in each plot.
+        let result = compare
+            .selected(&reference, &candidate, &["v(out)", "v(out)"])
+            .unwrap();
+        assert_eq!(result.signals.len(), 2);
+        for signal in &result.signals {
+            assert_eq!(signal.name, "v(out)");
+            assert_eq!(signal.points, 2);
+            assert_eq!(signal.mismatch_count, 1);
+            assert_eq!(signal.max_abs_diff, 0.5);
+            assert_eq!(
+                signal.mismatches,
+                [Mismatch {
+                    index: 1,
+                    sweep: Some(1.0),
+                    component: Component::Re,
+                    reference: 2.0,
+                    candidate: 2.5,
+                    abs_diff: 0.5,
+                    allowed: 0.1,
+                }]
+            );
+        }
+        let err = compare
+            .selected(&reference, &candidate, &["V(OUT)"])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CompareError::MissingSignal {
+                name: "V(OUT)".to_owned(),
+                side: Side::Reference
+            }
+        );
+    }
+
+    #[test]
+    fn a_selection_from_plots_agrees_with_the_owned_signals() {
+        let compare = Compare::new(Tolerance::new(0.1, 0.0));
+        let sweep = [Sample::new(1e3, 0.0), Sample::new(1e4, 0.0)];
+        let current = [Sample::new(-1e-3, 2e-3), Sample::new(-5e-4, 1e-3)];
+        let reference = plot_of(
+            "AC Analysis",
+            true,
+            &["frequency", "v(out)", "i(v1)"],
+            &[
+                &sweep,
+                &[Sample::new(1.0, -2.0), Sample::new(0.5, -1.0)],
+                &current,
+            ],
+        );
+        let candidate = plot_of(
+            "AC Analysis",
+            true,
+            &["frequency", "i(v1)", "v(out)"],
+            &[
+                &sweep,
+                &current,
+                &[Sample::new(1.0, -2.0), Sample::new(0.5, -3.0)],
+            ],
+        );
+        let point = plot_of(
+            "Operating Point",
+            false,
+            &["v(out)", "i(v1)"],
+            &[&[Sample::real(0.5)], &[Sample::real(-0.5)]],
+        );
+        let moved = plot_of(
+            "Operating Point",
+            false,
+            &["v(out)", "i(v1)"],
+            &[&[Sample::real(0.5)], &[Sample::real(-0.25)]],
+        );
+        let swept = plot(&["time", "v(out)"], &[&[0.0, 1.0], &[1.0, 2.0]]);
+        let shifted = plot(&["time", "v(out)"], &[&[0.0, 1.5], &[1.0, 2.0]]);
+
+        let pairs: [(&RawData, &RawData, &[&str]); 7] = [
+            (&reference, &candidate, &["v(out)", "i(v1)", "frequency"]),
+            (&candidate, &reference, &["v(out)"]),
+            (&point, &moved, &["v(out)", "i(v1)"]),
+            (&reference, &point, &["v(out)"]),
+            (&swept, &shifted, &["v(out)"]),
+            (&swept, &point, &["v(out)"]),
+            (&point, &point, &["i(v1)", "v(out)"]),
+        ];
+        for (reference, candidate, names) in pairs {
+            let direct = compare.selected(reference, candidate, names);
+            let owned = names
+                .iter()
+                .map(|name| {
+                    compare.signals(
+                        &reference.signal(name).unwrap(),
+                        &candidate.signal(name).unwrap(),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|signals| Comparison {
+                    tolerance: compare.tolerance,
+                    signals,
+                });
+            assert_eq!(direct, owned, "{names:?}");
+        }
+
+        let report = compare
+            .selected(&reference, &candidate, &["v(out)", "i(v1)"])
+            .unwrap();
+        assert_eq!(
+            report.signals[0].mismatches,
+            [Mismatch {
+                index: 1,
+                sweep: Some(1e4),
+                component: Component::Im,
+                reference: -1.0,
+                candidate: -3.0,
+                abs_diff: 2.0,
+                allowed: 0.1,
+            }]
+        );
+        assert!(report.signals[1].passes());
+        let report = compare.selected(&point, &moved, &["i(v1)"]).unwrap();
+        assert_eq!(
+            report.signals[0].mismatches,
+            [Mismatch {
+                index: 0,
+                sweep: None,
+                component: Component::Re,
+                reference: -0.5,
+                candidate: -0.25,
+                abs_diff: 0.25,
+                allowed: 0.1,
+            }]
+        );
+        assert_eq!(
+            compare.selected(&swept, &shifted, &["v(out)"]),
+            Err(CompareError::Sweep {
+                name: "v(out)".to_owned(),
+                index: 1,
+                reference: Some(1.0),
+                candidate: Some(1.5)
+            })
+        );
     }
 
     #[test]

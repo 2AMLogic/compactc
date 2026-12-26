@@ -196,30 +196,48 @@ impl RawData {
         if variable >= self.variables.len() || point >= self.points {
             return None;
         }
+        Some(self.value(variable, point))
+    }
+
+    /// The vector named `name` with the sweep values of the plot.
+    pub fn signal(&self, name: &str) -> Option<Signal> {
+        let variable = self.variable_index(name)?;
+        let sweep = self.sweep().unwrap_or_default();
+        let samples = (0..self.points)
+            .map(|point| self.value(variable, point))
+            .collect();
+        Some(Signal {
+            name: name.to_owned(),
+            sweep,
+            samples,
+        })
+    }
+
+    /// The index of the first vector named `name`; `None` when there is
+    /// none. The match is case-sensitive.
+    pub(crate) fn variable_index(&self, name: &str) -> Option<usize> {
+        self.variables.iter().position(|v| v.name == name)
+    }
+
+    /// The sweep value of `point`, or `None` when the plot has no sweep or
+    /// `point` is out of range.
+    pub(crate) fn sweep_at(&self, point: usize) -> Option<f64> {
+        self.sweep_variable()?;
+        self.sample(0, point).map(|s| s.re)
+    }
+
+    /// [`Self::sample`] for indices the caller has checked.
+    pub(crate) fn value(&self, variable: usize, point: usize) -> Sample {
         let width = 1 + usize::from(self.complex);
         let base = (point * self.variables.len() + variable) * width;
-        Some(Sample {
+        Sample {
             re: self.data[base],
             im: if self.complex {
                 self.data[base + 1]
             } else {
                 0.0
             },
-        })
-    }
-
-    /// The vector named `name` with the sweep values of the plot.
-    pub fn signal(&self, name: &str) -> Option<Signal> {
-        let variable = self.variables.iter().position(|v| v.name == name)?;
-        let sweep = self.sweep().unwrap_or_default();
-        let samples = (0..self.points)
-            .map(|point| self.sample(variable, point))
-            .collect::<Option<Vec<_>>>()?;
-        Some(Signal {
-            name: name.to_owned(),
-            sweep,
-            samples,
-        })
+        }
     }
 }
 
@@ -642,6 +660,34 @@ mod tests {
             plot.signal("i(v1)").map(|s| s.samples),
             Some(vec![Sample::real(-0.0005)])
         );
+    }
+
+    #[test]
+    fn a_signal_reads_the_first_vector_of_a_duplicated_name() {
+        let mut header = REAL_HEADER.to_vec();
+        header[5] = "No. Variables: 4";
+        header.push("\t3\tv(out)\tcurrent");
+        let plot = RawData::parse(&binary(
+            &header,
+            &[
+                0.0,
+                1.0,
+                0.0,
+                7.0,
+                0.001,
+                0.632_120_558_828_557_7,
+                -0.000_367_879_441_171_442_3,
+                8.0,
+            ],
+        ))
+        .unwrap();
+        let signal = plot.signal("v(out)").unwrap();
+        assert_eq!(
+            signal.samples,
+            [Sample::real(1.0), Sample::real(0.632_120_558_828_557_7)]
+        );
+        assert_eq!(signal.sweep, [0.0, 0.001]);
+        assert_eq!(plot.signal("V(out)"), None);
     }
 
     #[test]
