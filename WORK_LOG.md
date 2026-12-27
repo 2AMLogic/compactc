@@ -10,8 +10,28 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #64**: feat(codegen): compile Verilog-A modules to OSDI v0.3 libraries in standalone C
+- **PR #62**: feat(ad): differentiate the DAGs and extract sparse node Jacobian stamps
+- **PR #63**: refactor(sema): collect parameter range diagnostics as they are found
+- **PR #61**: feat(ad): lower contributions to static and charge expression DAGs with CSE
+- **Issue #13** (closed): Compile Verilog-A resistor, capacitor and diode models to native OSDI libraries
+- **Issue #11** (closed): Differentiate static and dynamic DAGs and extract sparse node Jacobian stamps
+- **Issue #60** (closed): Remove the temporary buffer for parameter-range diagnostics
+- **Issue #10** (closed): Lower analog contributions to static and dynamic expression DAGs with CSE
+
 ### 2026-12-26
 
+- **PR #59**: refactor(preproc): resolve each include location once and borrow file names
+- **PR #57**: feat(sema): resolve and type-check the analog behavior into a typed HIR
+- **PR #56**: feat(syntax): parse analog blocks, statements and contributions
+- **PR #42**: feat: expand macros and conditional directives in the preprocessor
+- **Issue #2** (closed): Implement Verilog-AMS analog preprocessor, lexer, parser, and AST type-checker for disciplines, parameters, and branch contributions
+- **Issue #58** (closed): Resolve each include location once and borrow file names when rendering diagnostics
+- **Issue #9** (closed): Resolve and type-check Verilog-A into a typed HIR with branch orientation
+- **Issue #8** (closed): Parse Verilog-A analog statements, branch contributions and expressions
+- **Issue #5** (closed): Expand Verilog-A macros and nested conditional directives
 - **PR #53**: refactor: compare ngspice plot columns without building temporary signals
 - **PR #52**: refactor(harness): read the plot metadata from the parsed header
 - **PR #50**: test: run the parser unit tests through the public syntax entry point
