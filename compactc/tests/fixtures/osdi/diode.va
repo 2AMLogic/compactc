@@ -1,0 +1,46 @@
+// compactc test fixture: a junction diode with a series resistance.
+//
+// The anode a meets the internal node mid through the resistance rs, and
+// between mid and the cathode c sits the junction of diode.va: the current is
+// Shockley's equation, written with the limited exponential so that it stays
+// finite at a high forward bias (4.5.13), and the stored charge has a
+// diffusion part proportional to that current and a depletion part that
+// closes at the built-in potential phi, which an if statement decides. The
+// series resistance is an instance parameter, marked with the `type`
+// attribute, so that each instance of one model has its own; it stays above
+// zero through its range, and the internal node never collapses into the
+// anode. The tests compile this file to an OSDI library and evaluate it
+// in-process. Written from scratch for the compactc tests.
+
+`include "disciplines.vams"
+`include "constants.vams"
+
+module diode(a, c);
+  inout a, c;
+  electrical a, c;
+  electrical mid;
+  branch (mid, c) junction, capacitance;
+  (* type = "instance", units = "Ohm" *)
+  parameter real rs = 1.0 from (0:inf);
+  (* desc = "saturation current", units = "A" *)
+  parameter real is = 1e-14 from (0:inf);
+  parameter real n = 1.0 from (0:inf);
+  (* units = "F" *) parameter real cjo = 0.0 from [0:inf);
+  (* units = "V" *) parameter real phi = 0.7 from (0:inf);
+  (* units = "s" *) parameter real tt = 0.0 from [0:inf);
+
+  real vd, id, qd;
+
+  analog begin
+    I(a, mid) <+ V(a, mid) / rs;
+    vd = V(mid, c);
+    id = is * (limexp(vd / (n * $vt)) - 1.0);
+    if (vd < phi) begin
+      qd = tt * id + 2.0 * cjo * phi * (1.0 - sqrt(1.0 - vd / phi));
+    end else begin
+      qd = tt * id + 2.0 * cjo * phi;
+    end
+    I(junction) <+ id;
+    I(capacitance) <+ ddt(qd);
+  end
+endmodule

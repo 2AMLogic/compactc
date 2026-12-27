@@ -1,0 +1,2034 @@
+//! The C source of an OSDI v0.3 device library.
+//!
+//! [`library`] writes one library from the [`Model`]s the code generation
+//! made of the modules of a compilation unit: the declarations of the
+//! interface (OSDI v0.3 §5), and for each module its data, its descriptor
+//! and the routines §3 asks for, all in standalone C99 that needs nothing
+//! but the platform C runtime and libm.
+//!
+//! The analog behavior is the expression DAG of [`crate::ad`], differentiated
+//! and stamped. [`Model::lower`] runs that pass, then adds the default of
+//! every parameter and the bound of every one of its ranges to the DAG, as a
+//! simulator evaluates those when it sets a model or an instance up. Every
+//! node of the DAG the library reads becomes one C variable, computed in the
+//! order of the DAG, with the nodes under an arm of a selection written
+//! under an `if` that states the arm was chosen ([`super::dag`]). The
+//! mathematical functions are those of libm, which give the values the Rust
+//! evaluation does; `limexp` has a helper of its own.
+//!
+//! The residual of a node is the current that leaves it through the branches
+//! of the module, plus the charge whose time derivative leaves it, and the
+//! Jacobian entry `(k, m)` is the derivative of that residual with respect
+//! to the voltage of `m` (OSDI v0.3 §2.4). The SPICE right-hand side loads
+//! give `J x` minus the stored current.
+//!
+//! [`crate::ad`]: crate::ad
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use crate::ad::{self, Differentiated, Input, Lowered, NodeId, NodeKind, Residual};
+use crate::preproc::{Diagnostic, Kind, Span};
+use crate::sema::{
+    BinaryOp, Exclusion, MathFunction, Module, NodeId as CircuitNode, NodeKind as CircuitNodeKind,
+    ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
+};
+use crate::syntax as ast;
+
+use super::dag::{self, Arm, Schedule};
+
+/// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
+/// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
+/// clause 9); it is the constant [`crate::ad`] evaluates `$vt` with.
+const P_K: f64 = 1.380649e-23;
+
+/// The elementary charge, in C: `P_Q` of `constants.vams`, exact in the SI.
+/// `$vt` divides by it.
+const P_Q: f64 = 1.602176634e-19;
+
+/// Whether a parameter is set on a model line or on an instance line
+/// (OSDI v0.3 §6.2.6-6.2.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    /// A model parameter (§6.2.6).
+    Model,
+    /// An instance parameter (§6.2.7).
+    Instance,
+}
+
+/// One range of a parameter, or one exclusion, as nodes of the DAG
+/// (Accellera Verilog-AMS LRM, 3.4.2).
+#[derive(Debug)]
+enum Bound {
+    /// `from lo:hi`, with whether each end belongs to the range.
+    From {
+        /// The lower end.
+        lo: NodeId,
+        /// Whether `lo` belongs to the range.
+        lo_inclusive: bool,
+        /// The upper end.
+        hi: NodeId,
+        /// Whether `hi` belongs to the range.
+        hi_inclusive: bool,
+    },
+    /// `exclude value`.
+    Value(NodeId),
+    /// `exclude lo:hi`, with whether each end belongs to it.
+    Range {
+        /// The lower end.
+        lo: NodeId,
+        /// Whether `lo` belongs to the range.
+        lo_inclusive: bool,
+        /// The upper end.
+        hi: NodeId,
+        /// Whether `hi` belongs to the range.
+        hi_inclusive: bool,
+    },
+}
+
+/// A parameter of a module, as the library needs it.
+#[derive(Debug)]
+struct Parameter {
+    /// The parameter.
+    id: ParamId,
+    /// The type it is declared with.
+    ty: Type,
+    /// The base of its C name: `p_<base>` holds the value, `given_<base>`
+    /// whether it was set from outside the module.
+    c_name: String,
+    /// Whether it is set on a model line or on an instance line.
+    scope: Scope,
+    /// Its default, as a node of the DAG.
+    default: NodeId,
+    /// Its ranges and exclusions, in the order they are written.
+    bounds: Vec<Bound>,
+    /// The `desc` attribute, when it has one.
+    description: Option<String>,
+    /// The `units` attribute, when it has one.
+    units: Option<String>,
+}
+
+/// One module, lowered, differentiated and stamped, ready to be written.
+#[derive(Debug)]
+pub(super) struct Model<'a> {
+    /// The module of the HIR.
+    source: &'a Module,
+    /// Its DAG with the derivatives, the defaults and the bounds.
+    dag: Differentiated,
+    /// Its parameters, in the order they are declared.
+    params: Vec<Parameter>,
+    /// Its parameters in the order of the descriptor's table: the instance
+    /// parameters, then the model parameters (OSDI v0.3 §5.1.15).
+    table: Vec<ParamId>,
+    /// For each terminal of the module, its index among the unknowns of the
+    /// descriptor, or `None` for a ground: the ground is no unknown.
+    nodes: Vec<Option<usize>>,
+}
+
+/// The scope the `type` attribute of `param` gives it: a model parameter
+/// unless it says `instance`. Another value, or one that is not a string,
+/// is reported where the attribute is written.
+fn scope(param: &crate::sema::Param) -> Result<Scope, Diagnostic> {
+    let Some(attribute) = param
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name.name == "type")
+    else {
+        return Ok(Scope::Model);
+    };
+    let found = match attribute.value.as_ref().map(|value| &value.kind) {
+        Some(ast::ExprKind::Str(found)) => found.clone(),
+        _ => String::new(),
+    };
+    match found.as_str() {
+        "model" => Ok(Scope::Model),
+        "instance" => Ok(Scope::Instance),
+        _ => Err(Diagnostic::error(
+            Kind::Unsupported,
+            Some(attribute.span),
+            format!(
+                "the attribute `type` of the parameter `{}` is `{found}`, and the code generation writes `model` and `instance` parameters",
+                param.name.name
+            ),
+        )),
+    }
+}
+
+/// The `desc` and `units` attributes of `param`, the first of each. A value
+/// that is not a string is reported where the attribute is written.
+fn attributes(
+    param: &crate::sema::Param,
+    reported: &mut Vec<Diagnostic>,
+) -> (Option<String>, Option<String>) {
+    let mut text = |name: &str| {
+        param
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name.name == name)
+            .map(
+                |attribute| match attribute.value.as_ref().map(|value| &value.kind) {
+                    Some(ast::ExprKind::Str(found)) => found.clone(),
+                    _ => {
+                        reported.push(Diagnostic::error(
+                            Kind::Unsupported,
+                            Some(attribute.span),
+                            format!(
+                                "the attribute `{name}` of the parameter `{}` is not a string",
+                                param.name.name
+                            ),
+                        ));
+                        String::new()
+                    }
+                },
+            )
+    };
+    (text("desc"), text("units"))
+}
+
+/// The base of the C name of a parameter: its name when that is a C
+/// identifier, and its position in the source otherwise.
+fn c_name(param: &crate::sema::Param) -> String {
+    let name = &param.name.name;
+    let plain = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        name.clone()
+    } else {
+        param.name.span.lo.0.to_string()
+    }
+}
+
+/// Whether the terminal is a ground (Accellera Verilog-AMS LRM, 3.6.4),
+/// which no unknown stands for.
+fn is_ground(node: &crate::sema::Node) -> bool {
+    node.ground.is_some() || matches!(node.kind, CircuitNodeKind::Ground)
+}
+
+/// The diagnostics of a pass that reported errors.
+fn collect(diags: &crate::preproc::Diagnostics, reported: &mut Vec<Diagnostic>) {
+    if diags.has_errors() {
+        reported.extend(diags.iter().cloned());
+    }
+}
+
+impl<'a> Model<'a> {
+    /// Lowers, differentiates and stamps `source`, and gathers what the
+    /// library needs of its parameters. What a pass reports, or what the code
+    /// generation cannot write, is the error, in the order it was found.
+    pub(super) fn lower(
+        source: &'a Module,
+        options: &ad::Options,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        let mut reported = Vec::new();
+        let lowered = ad::lower(source, options);
+        collect(lowered.diagnostics(), &mut reported);
+        let dag = lowered.differentiate(source, options);
+        collect(dag.jacobian().diagnostics(), &mut reported);
+
+        // A port the model declares as ground has no voltage to solve for,
+        // and the interface has no terminal for it (§5.1.3, §5.1.4).
+        for node in &source.nodes {
+            if let Some(ground) = node.ground {
+                if matches!(node.kind, CircuitNodeKind::Port { .. }) {
+                    reported.push(Diagnostic::error(
+                        Kind::Unsupported,
+                        Some(ground),
+                        format!(
+                            "the port `{}` is declared as ground, and the code generation does not write a terminal the reference node stands for yet",
+                            node.name.name
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // The default of every parameter, then the bound of every one of its
+        // ranges: a default or a bound may name the parameters declared
+        // before it, which the setup evaluates first.
+        let mut expressions = Vec::new();
+        let mut scopes = Vec::new();
+        for param in &source.params {
+            scopes.push(match scope(param) {
+                Ok(scope) => scope,
+                Err(diagnostic) => {
+                    reported.push(diagnostic);
+                    Scope::Model
+                }
+            });
+            expressions.push(&param.default);
+            for range in &param.ranges {
+                match range {
+                    ValueRange::From(range) => {
+                        expressions.push(&range.lo.value);
+                        expressions.push(&range.hi.value);
+                    }
+                    ValueRange::Exclude(Exclusion::Value(value)) => expressions.push(value),
+                    ValueRange::Exclude(Exclusion::Range(range)) => {
+                        expressions.push(&range.lo.value);
+                        expressions.push(&range.hi.value);
+                    }
+                }
+            }
+        }
+        if !reported.is_empty() {
+            return Err(reported);
+        }
+        let (dag, nodes) = dag.with_expressions(source, &expressions);
+        collect(dag.lowered().diagnostics(), &mut reported);
+        if !reported.is_empty() {
+            return Err(reported);
+        }
+
+        // Take the node of each expression back, in the order they were given.
+        let mut nodes = nodes.into_iter();
+        let params: Vec<Parameter> = source
+            .params
+            .iter()
+            .zip(scopes)
+            .enumerate()
+            .map(|(index, (param, scope))| {
+                let (description, units) = attributes(param, &mut reported);
+                let mut next = || nodes.next().expect("the node of the expression");
+                // The default came first, then the bounds: take them back in
+                // that order.
+                let default = next();
+                let bounds = param
+                    .ranges
+                    .iter()
+                    .map(|range| match range {
+                        ValueRange::From(range) => Bound::From {
+                            lo: next(),
+                            lo_inclusive: range.lo.inclusive,
+                            hi: next(),
+                            hi_inclusive: range.hi.inclusive,
+                        },
+                        ValueRange::Exclude(Exclusion::Value(_)) => Bound::Value(next()),
+                        ValueRange::Exclude(Exclusion::Range(range)) => Bound::Range {
+                            lo: next(),
+                            lo_inclusive: range.lo.inclusive,
+                            hi: next(),
+                            hi_inclusive: range.hi.inclusive,
+                        },
+                    })
+                    .collect();
+                Parameter {
+                    id: ParamId(index),
+                    ty: param.ty,
+                    c_name: c_name(param),
+                    scope,
+                    default,
+                    bounds,
+                    description,
+                    units,
+                }
+            })
+            .collect();
+        if !reported.is_empty() {
+            return Err(reported);
+        }
+        let table = params
+            .iter()
+            .filter(|param| param.scope == Scope::Instance)
+            .map(|param| param.id)
+            .chain(
+                params
+                    .iter()
+                    .filter(|param| param.scope == Scope::Model)
+                    .map(|param| param.id),
+            )
+            .collect();
+        // The unknowns of the descriptor: the terminals first, in the order
+        // of the source, then the internal nodes (§5.1.4); a ground is none.
+        let mut next = 0;
+        let nodes = source
+            .nodes
+            .iter()
+            .map(|node| (!is_ground(node)).then_some(next).inspect(|_| next += 1))
+            .collect();
+        Ok(Self {
+            source,
+            dag,
+            params,
+            table,
+            nodes,
+        })
+    }
+
+    /// The name of the module.
+    pub(super) fn name(&self) -> &str {
+        &self.source.name.name
+    }
+
+    /// The parameter of the module.
+    fn param(&self, id: ParamId) -> &Parameter {
+        &self.params[id.0]
+    }
+
+    /// The index of the parameter in the descriptor's table (§5.1.15).
+    fn table_id(&self, id: ParamId) -> usize {
+        self.table
+            .iter()
+            .position(|&entry| entry == id)
+            .expect("in the table")
+    }
+
+    /// The unknowns of the descriptor with the terminals of the HIR they
+    /// stand for, in their order: the ports first, then the internal nodes
+    /// (§5.1.4).
+    fn unknowns(&self) -> impl Iterator<Item = (usize, CircuitNode)> + '_ {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(node, unknown)| unknown.map(|unknown| (unknown, CircuitNode(node))))
+    }
+
+    /// How many of the unknowns are terminals (§5.1.3).
+    fn terminals(&self) -> usize {
+        self.unknowns()
+            .filter(|(_, node)| matches!(self.source[*node].kind, CircuitNodeKind::Port { .. }))
+            .count()
+    }
+
+    /// The unknown a terminal of the HIR stands for, or `None` for a ground.
+    fn unknown(&self, node: CircuitNode) -> Option<usize> {
+        self.nodes[node.0]
+    }
+
+    /// The DAG of the module.
+    fn lowered(&self) -> &Lowered {
+        self.dag.lowered()
+    }
+}
+
+/// The text of a C string literal, with its content escaped.
+fn c_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for byte in text.bytes() {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(byte as char),
+            _ => {
+                let _ = write!(out, "\\{byte:03o}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A real as a C literal: the shortest decimal that reads back to it, and
+/// the macros of `<math.h>` for the values that have none.
+fn literal(value: f64) -> String {
+    if value.is_nan() {
+        "NAN".to_owned()
+    } else if value == f64::INFINITY {
+        "INFINITY".to_owned()
+    } else if value == f64::NEG_INFINITY {
+        "-INFINITY".to_owned()
+    } else {
+        format!("{value:?}")
+    }
+}
+
+/// The declarations of the interface (OSDI v0.3 §5, §6) and the helpers,
+/// as standalone C.
+fn prelude() -> String {
+    format!(
+        r#"/* The OSDI v0.3 interface: Open Source Device Interface, Specification,
+   Working Draft, Version 0.3 (SemiMod GmbH, July 27, 2022), sections 5 and 6. */
+
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* §6.1 */
+#define OSDI_VERSION_MAJOR_CURR 0u
+#define OSDI_VERSION_MINOR_CURR 3u
+/* §5.1.20, §5.4.4-5.4.7, §5.5.2: an offset that is present but unused. */
+#define OSDI_NO_OFFSET UINT32_MAX
+
+/* §6.2 */
+#define OSDI_PARAM_TY_REAL 0u
+#define OSDI_PARAM_TY_INT 1u
+#define OSDI_PARAM_KIND_MODEL 0u
+#define OSDI_PARAM_KIND_INSTANCE 0x40000000u
+
+/* §6.3 */
+#define OSDI_ACCESS_SET 1u
+#define OSDI_ACCESS_INSTANCE 4u
+
+/* §6.4 */
+#define OSDI_JACOBIAN_RESIST_CONST 1u
+#define OSDI_JACOBIAN_REACT_CONST 2u
+#define OSDI_JACOBIAN_RESIST 4u
+#define OSDI_JACOBIAN_REACT 8u
+
+/* §6.5 */
+#define OSDI_CALC_RESIST_RESIDUAL 1u
+#define OSDI_CALC_REACT_RESIDUAL 2u
+#define OSDI_CALC_RESIST_JACOBIAN 4u
+#define OSDI_CALC_REACT_JACOBIAN 8u
+
+/* §6.6, §6.8 */
+#define OSDI_EVAL_FATAL 2u
+#define OSDI_INIT_OUT_OF_BOUNDS 1u
+
+/* §5.6 */
+typedef struct OsdiNodePair {{
+    uint32_t node_1;
+    uint32_t node_2;
+}} OsdiNodePair;
+
+/* §5.2 */
+typedef struct OsdiNoiseSource {{
+    const char *name;
+    OsdiNodePair nodes;
+}} OsdiNoiseSource;
+
+/* §5.4 */
+typedef struct OsdiNode {{
+    const char *name;
+    const char *units;
+    const char *residual_units;
+    uint32_t resist_residual_off;
+    uint32_t react_residual_off;
+    uint32_t resist_limit_rhs_off;
+    uint32_t react_limit_rhs_off;
+    bool is_flow;
+}} OsdiNode;
+
+/* §5.5 */
+typedef struct OsdiJacobianEntry {{
+    OsdiNodePair nodes;
+    uint32_t react_ptr_off;
+    uint32_t flags;
+}} OsdiJacobianEntry;
+
+/* §5.3 */
+typedef struct OsdiParamOpvar {{
+    const char *const *name;
+    uint32_t num_alias;
+    const char *description;
+    const char *units;
+    uint32_t flags;
+    uint32_t len;
+}} OsdiParamOpvar;
+
+/* §5.9 */
+typedef union OsdiInitErrorPayload {{
+    uint32_t parameter_id;
+}} OsdiInitErrorPayload;
+
+/* §5.8 */
+typedef struct OsdiInitError {{
+    uint32_t code;
+    OsdiInitErrorPayload payload;
+}} OsdiInitError;
+
+/* §5.7 */
+typedef struct OsdiInitInfo {{
+    uint32_t flags;
+    uint32_t num_errors;
+    OsdiInitError *errors;
+}} OsdiInitInfo;
+
+/* §5.11 */
+typedef struct OsdiSimParas {{
+    char **names;
+    double *vals;
+    char **names_str;
+    char **vals_str;
+}} OsdiSimParas;
+
+/* §5.10 */
+typedef struct OsdiSimInfo {{
+    OsdiSimParas paras;
+    double abstime;
+    double *prev_solve;
+    double *prev_state;
+    double *next_state;
+    uint32_t flags;
+}} OsdiSimInfo;
+
+/* §5.1, in the order of its fields. */
+typedef struct OsdiDescriptor {{
+    const char *name;
+    uint32_t num_nodes;
+    uint32_t num_terminals;
+    const OsdiNode *nodes;
+    uint32_t num_jacobian_entries;
+    const OsdiJacobianEntry *jacobian_entries;
+    uint32_t num_collapsible;
+    const OsdiNodePair *collapsible;
+    uint32_t collapsed_offset;
+    const OsdiNoiseSource *noise_sources;
+    uint32_t num_noise_src;
+    uint32_t num_params;
+    uint32_t num_instance_params;
+    uint32_t num_opvars;
+    const OsdiParamOpvar *param_opvar;
+    uint32_t node_mapping_offset;
+    uint32_t jacobian_ptr_resist_offset;
+    uint32_t num_states;
+    uint32_t state_idx_off;
+    uint32_t bound_step_offset;
+    uint32_t instance_size;
+    uint32_t model_size;
+    void *(*access)(void *inst, void *model, uint32_t id, uint32_t flags);
+    void (*setup_model)(void *handle, void *model, OsdiSimParas *sim_params, OsdiInitInfo *res);
+    void (*setup_instance)(void *handle, void *inst, void *model, double temperature,
+        uint32_t num_terminals, OsdiSimParas *sim_params, OsdiInitInfo *res);
+    uint32_t (*eval)(void *handle, void *inst, void *model, OsdiSimInfo *info);
+    void (*load_noise)(void *inst, void *model, double freq, double *noise_dens,
+        double *ln_noise_dens);
+    void (*load_residual_resist)(void *inst, void *model, double *dst);
+    void (*load_residual_react)(void *inst, void *model, double *dst);
+    void (*load_limit_rhs_resist)(void *inst, void *model, double *dst);
+    void (*load_limit_rhs_react)(void *inst, void *model, double *dst);
+    void (*load_spice_rhs_dc)(void *inst, void *model, double *dst, const double *prev_solve);
+    void (*load_spice_rhs_tran)(void *inst, void *model, double *dst, const double *prev_solve,
+        double alpha);
+    void (*load_jacobian_resist)(void *inst, void *model);
+    void (*load_jacobian_react)(void *inst, void *model, double alpha);
+    void (*load_jacobian_tran)(void *inst, void *model, double alpha);
+}} OsdiDescriptor;
+
+/* Fills `res` with `count` errors, in an array the simulator frees (§5.7.3).
+   An array that cannot be had is fatal (§6.6.2). */
+static void compactc_report(OsdiInitInfo *res, const OsdiInitError *errors, uint32_t count) {{
+    res->flags = 0u;
+    res->num_errors = count;
+    res->errors = 0;
+    if (count == 0u) {{
+        return;
+    }}
+    res->errors = calloc(count, sizeof(OsdiInitError));
+    if (res->errors == 0) {{
+        res->flags = OSDI_EVAL_FATAL;
+        res->num_errors = 0u;
+        return;
+    }}
+    memcpy(res->errors, errors, (size_t)count * sizeof(OsdiInitError));
+}}
+
+/* limexp: the exponential up to the logarithm of the largest finite real,
+   and beyond it a line of the slope the exponential has there, so that it
+   stays finite where exp overflows (Accellera Verilog-AMS LRM, 4.5.13). */
+static inline double compactc_limexp(double x) {{
+    const double limit = {limit};
+    return (x < limit) ? exp(x) : (x - limit + 1.0) * {slope};
+}}
+
+/* A real of the language converted to an integer of 32 bits, which saturates
+   where the value has no such integer (Accellera Verilog-AMS LRM, 3.2). */
+static inline int32_t compactc_to_int(double value) {{
+    if (!(value > -2147483649.0)) {{
+        return INT32_MIN;
+    }}
+    if (!(value < 2147483648.0)) {{
+        return INT32_MAX;
+    }}
+    return (int32_t)round(value);
+}}
+"#,
+        limit = literal(f64::MAX.ln()),
+        slope = literal(f64::MAX.ln().exp()),
+    )
+}
+
+/// What a block of the DAG read while it was written.
+#[derive(Debug, Default)]
+struct Used {
+    /// The unknowns whose voltage the block reads.
+    nodes: BTreeSet<usize>,
+    /// Whether the block reads the data of the model.
+    model: bool,
+}
+
+/// A run of consecutive nodes of a schedule computed under the same arms.
+struct Run {
+    /// The arms, empty for a run computed unconditionally.
+    arms: Vec<Arm>,
+    /// The nodes, in the order of the DAG.
+    nodes: Vec<NodeId>,
+}
+
+/// The nodes of `roots` that need code, grouped into runs of consecutive
+/// nodes under the same arms.
+fn runs(lowered: &Lowered, schedule: &Schedule, roots: &[NodeId]) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for &node in &schedule.nodes {
+        // A constant or an input is written where it is read, unless a root.
+        let inline = matches!(lowered[node].kind, NodeKind::Const(_) | NodeKind::Input(_))
+            && !roots.contains(&node);
+        if inline {
+            continue;
+        }
+        let arms = schedule.arms(node).to_vec();
+        match runs.last_mut() {
+            Some(run) if run.arms == arms => run.nodes.push(node),
+            _ => runs.push(Run {
+                arms,
+                nodes: vec![node],
+            }),
+        }
+    }
+    runs
+}
+
+/// Writes one block of the DAG: the nodes a set of roots reaches, as C.
+struct Block<'a> {
+    /// The module.
+    model: &'a Model<'a>,
+    /// Whether the block reads the parameters of the model or of the instance.
+    scope: Scope,
+    /// The prefix of the C names of the nodes.
+    prefix: &'static str,
+    /// The indentation of every line.
+    indent: String,
+    /// What the block read.
+    used: Used,
+}
+
+impl<'a> Block<'a> {
+    /// The text of the block and what it read.
+    fn write(mut self, roots: &[NodeId]) -> Result<(String, Used), Diagnostic> {
+        let lowered = self.model.lowered();
+        let schedule = dag::schedule(lowered, roots);
+        let mut out = String::new();
+        for run in runs(lowered, &schedule, roots) {
+            if run.arms.is_empty() {
+                for node in run.nodes {
+                    let expression = self.expression(node)?;
+                    let _ = writeln!(
+                        out,
+                        "{}double {}{} = {};",
+                        self.indent, self.prefix, node.0, expression
+                    );
+                }
+                continue;
+            }
+            // The arm may not be chosen, so the variable starts at zero: it
+            // is read only under the arm that computes it.
+            for node in &run.nodes {
+                let _ = writeln!(
+                    out,
+                    "{}double {}{} = 0.0;",
+                    self.indent, self.prefix, node.0
+                );
+            }
+            let condition = self.condition(&run.arms)?;
+            let _ = writeln!(out, "{}if ({condition}) {{", self.indent);
+            for node in run.nodes {
+                let expression = self.expression(node)?;
+                let _ = writeln!(
+                    out,
+                    "    {}{}{} = {};",
+                    self.indent, self.prefix, node.0, expression
+                );
+            }
+            let _ = writeln!(out, "{}}}", self.indent);
+        }
+        Ok((out, self.used))
+    }
+
+    /// The C name of the value of `node`.
+    fn name(&self, node: NodeId) -> String {
+        format!("{}{}", self.prefix, node.0)
+    }
+
+    /// Whether `node` is written where it is read rather than in a variable.
+    fn inline(&self, node: NodeId) -> bool {
+        matches!(
+            self.model.lowered()[node].kind,
+            NodeKind::Const(_) | NodeKind::Input(_)
+        )
+    }
+
+    /// The value of `node` as written where it is read: the node itself for
+    /// a constant or an input, and its variable otherwise.
+    fn value(&mut self, node: NodeId) -> Result<String, Diagnostic> {
+        if self.inline(node) {
+            self.expression(node)
+        } else {
+            Ok(self.name(node))
+        }
+    }
+
+    /// The condition that every arm of `arms` was chosen: each condition is
+    /// not zero for its `then`, and zero for its `otherwise`.
+    fn condition(&mut self, arms: &[Arm]) -> Result<String, Diagnostic> {
+        let parts = arms
+            .iter()
+            .map(|arm| {
+                let condition = self.value(arm.condition)?;
+                Ok(format!(
+                    "({condition} {} 0.0)",
+                    if arm.then { "!=" } else { "==" }
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(parts.join(" && "))
+    }
+
+    /// The home of parameter `id` in this block: the data that holds it, and
+    /// whether that is the model's.
+    fn home(&mut self, id: ParamId) -> &'static str {
+        match (self.scope, self.model.param(id).scope) {
+            (Scope::Model, _) | (Scope::Instance, Scope::Model) => {
+                self.used.model = true;
+                "m"
+            }
+            (Scope::Instance, Scope::Instance) => "in",
+        }
+    }
+
+    /// The value of an input of the DAG, as C.
+    fn input(&mut self, input: &Input, span: Span) -> Result<String, Diagnostic> {
+        match input {
+            Input::Probe { branch, side } => {
+                if *side != Side::Potential {
+                    return Err(Diagnostic::error(
+                        Kind::Unsupported,
+                        Some(span),
+                        "the flow of a branch is read, and a branch current is an unknown of its own rather than a node voltage, which the generated library does not stamp",
+                    ));
+                }
+                if self.scope == Scope::Model {
+                    return Err(Diagnostic::error(
+                        Kind::Unsupported,
+                        Some(span),
+                        "a branch signal is read where the parameters are set up, which no constant expression does",
+                    ));
+                }
+                let branch = &self.model.source.branches[branch.0];
+                let voltage = |this: &mut Self, terminal: &Terminal| match terminal {
+                    Terminal::Ground => Ok("0.0".to_owned()),
+                    Terminal::Node(node) => match this.model.unknown(*node) {
+                        Some(index) => {
+                            this.used.nodes.insert(index);
+                            Ok(format!("n{index}"))
+                        }
+                        None => Err(Diagnostic::error(
+                            Kind::Unsupported,
+                            Some(span),
+                            "a branch runs to a terminal that is no unknown of the device",
+                        )),
+                    },
+                };
+                let (from, to) = (voltage(self, &branch.from)?, voltage(self, &branch.to)?);
+                Ok(match (&branch.from, &branch.to) {
+                    (Terminal::Ground, _) => format!("(-{to})"),
+                    (_, Terminal::Ground) => from,
+                    _ => format!("({from} - {to})"),
+                })
+            }
+            Input::Param(id) => {
+                let home = self.home(*id);
+                let name = &self.model.param(*id).c_name;
+                Ok(match self.model.param(*id).ty {
+                    Type::Integer => format!("(double)({home}->p_{name})"),
+                    Type::Real => format!("{home}->p_{name}"),
+                })
+            }
+            Input::Given(id) => {
+                let home = self.home(*id);
+                let name = &self.model.param(*id).c_name;
+                Ok(format!("(double)({home}->given_{name})"))
+            }
+            Input::Temperature => match self.scope {
+                Scope::Instance => Ok("in->temperature".to_owned()),
+                Scope::Model => Err(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(span),
+                    "the temperature is read where the parameters are set up, which no constant expression does",
+                )),
+            },
+        }
+    }
+
+    /// The operation of `node` over the values of the nodes it reads, as C.
+    fn expression(&mut self, node: NodeId) -> Result<String, Diagnostic> {
+        let lowered = self.model.lowered();
+        let kind = &lowered[node].kind;
+        let span = lowered[node].span;
+        let unsupported =
+            |message: String| Err(Diagnostic::error(Kind::Unsupported, Some(span), message));
+        match kind {
+            NodeKind::Const(value) => Ok(literal(*value)),
+            NodeKind::Input(input) => self.input(input, span),
+            NodeKind::Unary { op, operand } => match op {
+                UnaryOp::Minus => Ok(format!("(-{})", self.value(*operand)?)),
+                UnaryOp::LogicalNot => Ok(format!("((double)({} == 0.0))", self.value(*operand)?)),
+                _ => unsupported(format!(
+                    "the unary `{}` operator is not written to C",
+                    unary_word(*op)
+                )),
+            },
+            NodeKind::Binary { op, lhs, rhs } => {
+                let (lhs, rhs) = (self.value(*lhs)?, self.value(*rhs)?);
+                let word = match op {
+                    BinaryOp::Add => Some("+"),
+                    BinaryOp::Sub => Some("-"),
+                    BinaryOp::Mul => Some("*"),
+                    BinaryOp::Div => Some("/"),
+                    BinaryOp::Lt => Some("<"),
+                    BinaryOp::Le => Some("<="),
+                    BinaryOp::Gt => Some(">"),
+                    BinaryOp::Ge => Some(">="),
+                    BinaryOp::Eq => Some("=="),
+                    BinaryOp::Ne => Some("!="),
+                    _ => None,
+                };
+                match (op, word) {
+                    (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div, Some(word)) => {
+                        Ok(format!("({lhs} {word} {rhs})"))
+                    }
+                    (BinaryOp::Rem, _) => Ok(format!("fmod({lhs}, {rhs})")),
+                    (BinaryOp::Pow, _) => Ok(format!("pow({lhs}, {rhs})")),
+                    (_, Some(word)) => Ok(format!("((double)({lhs} {word} {rhs}))")),
+                    _ => unsupported(format!(
+                        "the binary `{}` operator is not written to C",
+                        binary_word(*op)
+                    )),
+                }
+            }
+            NodeKind::Select {
+                condition,
+                then,
+                otherwise,
+            } => Ok(format!(
+                "(({} != 0.0) ? {} : {})",
+                self.value(*condition)?,
+                self.value(*then)?,
+                self.value(*otherwise)?
+            )),
+            NodeKind::Function { function, args } => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.value(*arg))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(", ");
+                Ok(format!("{}({args})", c_function(*function)))
+            }
+            NodeKind::Limexp(operand) => Ok(format!("compactc_limexp({})", self.value(*operand)?)),
+            NodeKind::Vt { temp } => {
+                let temperature = match temp {
+                    Some(temp) => self.value(*temp)?,
+                    None => self.input(&Input::Temperature, span)?,
+                };
+                Ok(format!(
+                    "(({} * {temperature}) / {})",
+                    literal(P_K),
+                    literal(P_Q)
+                ))
+            }
+            NodeKind::Round(operand) => Ok(format!("round({})", self.value(*operand)?)),
+            NodeKind::Trunc(operand) => Ok(format!("trunc({})", self.value(*operand)?)),
+        }
+    }
+}
+
+/// The operator symbols of the unary and binary operators the lowering
+/// writes, for a message.
+fn unary_word(op: UnaryOp) -> &'static str {
+    match op {
+        UnaryOp::Plus => "+",
+        UnaryOp::Minus => "-",
+        UnaryOp::LogicalNot => "!",
+        UnaryOp::BitNot => "~",
+        UnaryOp::ReduceAnd => "&",
+        UnaryOp::Nand => "~&",
+        UnaryOp::ReduceOr => "|",
+        UnaryOp::Nor => "~|",
+        UnaryOp::ReduceXor => "^",
+        UnaryOp::Xnor => "~^",
+    }
+}
+
+fn binary_word(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Rem => "%",
+        BinaryOp::Pow => "**",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::Ashl => "<<<",
+        BinaryOp::Ashr => ">>>",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        BinaryOp::Eq => "==",
+        BinaryOp::Ne => "!=",
+        BinaryOp::CaseEq => "===",
+        BinaryOp::CaseNe => "!==",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitXor => "^",
+        BinaryOp::BitXnor => "~^",
+        BinaryOp::BitOr => "|",
+        BinaryOp::LogAnd => "&&",
+        BinaryOp::LogOr => "||",
+    }
+}
+
+/// The C names of the mathematical functions (Accellera Verilog-AMS LRM,
+/// 4.3), which are those of libm.
+fn c_function(function: MathFunction) -> &'static str {
+    match function {
+        MathFunction::Ln => "log",
+        MathFunction::Ln1p => "log1p",
+        MathFunction::Log => "log10",
+        MathFunction::Exp => "exp",
+        MathFunction::Expm1 => "expm1",
+        MathFunction::Sqrt => "sqrt",
+        MathFunction::Abs => "fabs",
+        MathFunction::Floor => "floor",
+        MathFunction::Ceil => "ceil",
+        MathFunction::Min => "fmin",
+        MathFunction::Max => "fmax",
+        MathFunction::Pow => "pow",
+        MathFunction::Sin => "sin",
+        MathFunction::Cos => "cos",
+        MathFunction::Tan => "tan",
+        MathFunction::Asin => "asin",
+        MathFunction::Acos => "acos",
+        MathFunction::Atan => "atan",
+        MathFunction::Atan2 => "atan2",
+        MathFunction::Hypot => "hypot",
+        MathFunction::Sinh => "sinh",
+        MathFunction::Cosh => "cosh",
+        MathFunction::Tanh => "tanh",
+        MathFunction::Asinh => "asinh",
+        MathFunction::Acosh => "acosh",
+        MathFunction::Atanh => "atanh",
+    }
+}
+
+/// The C type of the value of a parameter of the HIR.
+fn c_type(ty: Type) -> &'static str {
+    match ty {
+        Type::Integer => "int32_t",
+        Type::Real => "double",
+    }
+}
+
+/// The C text of the library: the modules of `models`, compiled from `source`.
+pub(super) fn library(models: &[Model<'_>], source: &str) -> Result<String, Vec<Diagnostic>> {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "/* Generated by compactc from {}. Do not edit: change the model and compile it again. */",
+        source.replace("*/", "* /")
+    );
+    let _ = writeln!(out);
+    out.push_str(&prelude());
+    for (index, model) in models.iter().enumerate() {
+        model.write(index, &mut out)?;
+    }
+    exports(&mut out, models);
+    Ok(out)
+}
+
+/// Writes the exported symbols: the version, the count and the descriptors
+/// of the modules (§2.1), in the order of the source, and the message slot
+/// of §4.1.1. The library emits no message and never calls the slot; it
+/// exports it because ngspice 47 refuses to instantiate a device of a
+/// library that lacks it (measured, 2026-12-27), although the interface
+/// leaves it optional.
+fn exports(out: &mut String, models: &[Model<'_>]) {
+    let _ = writeln!(out);
+    let _ = writeln!(out, "/* §2.1 */");
+    let _ = writeln!(
+        out,
+        "uint32_t OSDI_VERSION_MAJOR = OSDI_VERSION_MAJOR_CURR;"
+    );
+    let _ = writeln!(
+        out,
+        "uint32_t OSDI_VERSION_MINOR = OSDI_VERSION_MINOR_CURR;"
+    );
+    let _ = writeln!(out, "uint32_t OSDI_NUM_DESCRIPTORS = {}u;", models.len());
+    let _ = writeln!(
+        out,
+        "OsdiDescriptor OSDI_DESCRIPTORS[{}] = {{",
+        models.len()
+    );
+    for (index, model) in models.iter().enumerate() {
+        let p = format!("m{index}_");
+        let nodes = model.unknowns().count();
+        let entries = model.dag.jacobian().entries().len();
+        let offset = |field: &str, count: usize| {
+            if count == 0 {
+                "OSDI_NO_OFFSET".to_owned()
+            } else {
+                format!("(uint32_t)offsetof({p}Instance, {field})")
+            }
+        };
+        let list = |name: &str, count: usize, ty: &str| {
+            if count == 0 {
+                format!("(const {ty} *)0")
+            } else {
+                format!("{p}{name}")
+            }
+        };
+        let _ = writeln!(out, "    /* {} */", model.name());
+        let _ = writeln!(out, "    {{");
+        let _ = writeln!(out, "        {}, /* §5.1.1 */", c_string(model.name()));
+        let _ = writeln!(
+            out,
+            "        {nodes}u, {}u, /* §5.1.2, §5.1.3 */",
+            model.terminals()
+        );
+        let _ = writeln!(
+            out,
+            "        {}, /* §5.1.4 */",
+            list("nodes", nodes, "OsdiNode")
+        );
+        let _ = writeln!(out, "        {entries}u, /* §5.1.5 */");
+        let _ = writeln!(
+            out,
+            "        {}, /* §5.1.6 */",
+            list("jacobian", entries, "OsdiJacobianEntry")
+        );
+        let _ = writeln!(
+            out,
+            "        0u, (const OsdiNodePair *)0, OSDI_NO_OFFSET, /* §5.1.7-5.1.9: no pair collapses */"
+        );
+        let _ = writeln!(
+            out,
+            "        (const OsdiNoiseSource *)0, 0u, /* §5.1.10, §5.1.11 */"
+        );
+        let _ = writeln!(
+            out,
+            "        {}u, {}u, 0u, /* §5.1.12-5.1.14 */",
+            model.params.len(),
+            model
+                .table
+                .iter()
+                .filter(|id| model.param(**id).scope == Scope::Instance)
+                .count(),
+        );
+        let _ = writeln!(
+            out,
+            "        {}, /* §5.1.15 */",
+            list("param_opvar", model.params.len(), "OsdiParamOpvar")
+        );
+        let _ = writeln!(
+            out,
+            "        {}, /* §5.1.16 */",
+            offset("node_mapping", nodes)
+        );
+        let _ = writeln!(
+            out,
+            "        {}, /* §5.1.17 */",
+            offset("jacobian_ptr_resist", entries)
+        );
+        let _ = writeln!(
+            out,
+            "        0u, OSDI_NO_OFFSET, /* §5.1.18, §5.1.19: no state */"
+        );
+        let _ = writeln!(out, "        OSDI_NO_OFFSET, /* §5.1.20: no $bound_step */");
+        let _ = writeln!(
+            out,
+            "        (uint32_t)sizeof({p}Instance), (uint32_t)sizeof({p}Model), /* §5.1.21, §5.1.22 */"
+        );
+        let _ = writeln!(
+            out,
+            "        {p}access, {p}setup_model, {p}setup_instance, {p}eval, /* §5.1.23-5.1.26 */"
+        );
+        let _ = writeln!(
+            out,
+            "        {p}load_noise, {p}load_residual_resist, {p}load_residual_react, /* §5.1.27-5.1.29 */"
+        );
+        let _ = writeln!(
+            out,
+            "        {p}load_limit_rhs_resist, {p}load_limit_rhs_react, /* §5.1.31, §5.1.32 */"
+        );
+        let _ = writeln!(
+            out,
+            "        {p}load_spice_rhs_dc, {p}load_spice_rhs_tran, /* §5.1.30, §5.1.33 */"
+        );
+        let _ = writeln!(
+            out,
+            "        {p}load_jacobian_resist, {p}load_jacobian_react, {p}load_jacobian_tran, /* §5.1.34-5.1.36 */"
+        );
+        let _ = writeln!(out, "    }},");
+    }
+    let _ = writeln!(out, "}};");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/* §4.1.1: the simulator installs its message handler here. */"
+    );
+    let _ = writeln!(
+        out,
+        "void (*osdi_log)(void *handle, char *msg, unsigned int lvl) = 0;"
+    );
+}
+
+impl Model<'_> {
+    /// Writes the module: its data, its tables and its routines.
+    fn write(&self, index: usize, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+        let prefix = format!("m{index}_");
+        self.write_structs(index, &prefix, out);
+        self.write_tables(&prefix, out);
+        self.write_access(&prefix, out);
+        self.write_setup_model(&prefix, out)
+            .and_then(|()| self.write_setup_instance(&prefix, out))
+            .and_then(|()| self.write_eval(&prefix, out))?;
+        self.write_loads(&prefix, out);
+        Ok(())
+    }
+
+    /// Writes the data of the module: what the simulator allocates for a
+    /// model and for an instance, zero-filled (§2.3, §3).
+    fn write_structs(&self, index: usize, p: &str, out: &mut String) {
+        let entries = self.dag.jacobian().entries().len();
+        let nodes = self.unknowns().count();
+        let instances = self
+            .params
+            .iter()
+            .filter(|param| param.scope == Scope::Instance);
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "/* ==== {} ({}): {} unknowns, {} of them terminals; {} Jacobian entries; {} parameters, {} of them set on an instance ==== */",
+            self.name(),
+            index,
+            nodes,
+            self.terminals(),
+            entries,
+            self.params.len(),
+            instances.clone().count(),
+        );
+        let _ = writeln!(out, "typedef struct {p}Model {{");
+        if self.params.is_empty() {
+            let _ = writeln!(out, "    char none;");
+        }
+        for param in &self.params {
+            let _ = writeln!(
+                out,
+                "    {} p_{}; /* {} */",
+                c_type(param.ty),
+                param.c_name,
+                self.source.params[param.id.0].name.name,
+            );
+        }
+        for param in &self.params {
+            let _ = writeln!(out, "    bool given_{};", param.c_name);
+        }
+        let _ = writeln!(out, "}} {p}Model;");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "typedef struct {p}Instance {{");
+        if nodes > 0 {
+            let _ = writeln!(out, "    uint32_t node_mapping[{nodes}]; /* §5.1.16 */");
+        }
+        if entries > 0 {
+            let _ = writeln!(
+                out,
+                "    double *jacobian_ptr_resist[{entries}]; /* §5.1.17 */"
+            );
+            let _ = writeln!(out, "    double *react_ptr[{entries}]; /* §5.5.2 */");
+        }
+        let _ = writeln!(
+            out,
+            "    double temperature; /* $temperature, in kelvin (9.15) */"
+        );
+        for param in instances.clone() {
+            let _ = writeln!(out, "    {} p_{};", c_type(param.ty), param.c_name);
+        }
+        for param in instances {
+            let _ = writeln!(out, "    bool given_{};", param.c_name);
+        }
+        if nodes > 0 {
+            let _ = writeln!(out, "    double resist_residual[{nodes}]; /* §5.4.4 */");
+            let _ = writeln!(out, "    double react_residual[{nodes}]; /* §5.4.5 */");
+        }
+        if entries > 0 {
+            let _ = writeln!(out, "    double jacobian_resist[{entries}]; /* dI/dV */");
+            let _ = writeln!(out, "    double jacobian_react[{entries}]; /* dQ/dV */");
+        }
+        let _ = writeln!(out, "}} {p}Instance;");
+    }
+
+    /// Writes the constant tables of the descriptor: the unknowns, the
+    /// Jacobian entries and the parameters.
+    fn write_tables(&self, p: &str, out: &mut String) {
+        let jacobian = self.dag.jacobian();
+        let nodes = self.unknowns().count();
+        if nodes > 0 {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "static const OsdiNode {p}nodes[{nodes}] = {{");
+            for (index, node) in self.unknowns() {
+                let residual = jacobian.residual(node);
+                let offset = |part: Option<NodeId>, field: &str| match part {
+                    Some(_) => format!(
+                        "(uint32_t)(offsetof({p}Instance, {field}) + {index} * sizeof(double))"
+                    ),
+                    None => "OSDI_NO_OFFSET".to_owned(),
+                };
+                let _ = writeln!(
+                    out,
+                    "    {{ {}, \"V\", \"A\", {}, {}, OSDI_NO_OFFSET, OSDI_NO_OFFSET, false }},",
+                    c_string(&self.source[node].name.name),
+                    offset(residual.and_then(|r| r.static_part), "resist_residual"),
+                    offset(residual.and_then(|r| r.charge), "react_residual"),
+                );
+            }
+            let _ = writeln!(out, "}};");
+        }
+        if !jacobian.entries().is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "static const OsdiJacobianEntry {p}jacobian[{}] = {{",
+                jacobian.entries().len()
+            );
+            let lowered = self.lowered();
+            for (index, entry) in jacobian.entries().iter().enumerate() {
+                let (row, col) = (
+                    self.unknown(entry.row).expect("a row is an unknown"),
+                    self.unknown(entry.col).expect("a column is an unknown"),
+                );
+                let mut flags = Vec::new();
+                if let Some(part) = entry.static_part {
+                    if lowered[part].time_invariant {
+                        flags.push("OSDI_JACOBIAN_RESIST_CONST");
+                    }
+                    flags.push("OSDI_JACOBIAN_RESIST");
+                }
+                if let Some(part) = entry.charge {
+                    if lowered[part].time_invariant {
+                        flags.push("OSDI_JACOBIAN_REACT_CONST");
+                    }
+                    flags.push("OSDI_JACOBIAN_REACT");
+                }
+                let react = match entry.charge {
+                    Some(_) => format!(
+                        "(uint32_t)(offsetof({p}Instance, react_ptr) + {index} * sizeof(double *))"
+                    ),
+                    None => "OSDI_NO_OFFSET".to_owned(),
+                };
+                let _ = writeln!(
+                    out,
+                    "    {{ {{ {row}u, {col}u }}, {react}, {} }}, /* ({}, {}) */",
+                    if flags.is_empty() {
+                        "0u".to_owned()
+                    } else {
+                        flags.join(" | ")
+                    },
+                    self.source[CircuitNode(self.position(row))].name.name,
+                    self.source[CircuitNode(self.position(col))].name.name,
+                );
+            }
+            let _ = writeln!(out, "}};");
+        }
+        if !self.params.is_empty() {
+            let _ = writeln!(out);
+            for (index, id) in self.table.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "static const char *const {p}names_{index}[] = {{ {} }};",
+                    c_string(&self.source.params[id.0].name.name)
+                );
+            }
+            let _ = writeln!(
+                out,
+                "static const OsdiParamOpvar {p}param_opvar[{}] = {{",
+                self.table.len()
+            );
+            for (index, id) in self.table.iter().enumerate() {
+                let param = self.param(*id);
+                let text = |value: &Option<String>| {
+                    value
+                        .as_deref()
+                        .map(c_string)
+                        .unwrap_or_else(|| "(const char *)0".to_owned())
+                };
+                let _ = writeln!(
+                    out,
+                    "    {{ {p}names_{index}, 0u, {}, {}, OSDI_PARAM_KIND_{} | OSDI_PARAM_TY_{}, 0u }},",
+                    text(&param.description),
+                    text(&param.units),
+                    match param.scope {
+                        Scope::Model => "MODEL",
+                        Scope::Instance => "INSTANCE",
+                    },
+                    match param.ty {
+                        Type::Real => "REAL",
+                        Type::Integer => "INT",
+                    },
+                );
+            }
+            let _ = writeln!(out, "}};");
+        }
+    }
+
+    /// The position of the unknown `index` among the terminals of the HIR.
+    fn position(&self, index: usize) -> usize {
+        self.nodes
+            .iter()
+            .position(|&unknown| unknown == Some(index))
+            .expect("the index is an unknown")
+    }
+
+    /// Writes `access` (§3.1): the address of the value of a parameter, in
+    /// the model or in the instance, and the flag that says it was set. Each
+    /// path asks for the one of the two it reads: ngspice 47 sets the value
+    /// an instance parameter takes from the model line through the instance,
+    /// with no model given (measured, 2026-12-27).
+    fn write_access(&self, p: &str, out: &mut String) {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "static void *{p}access(void *inst, void *model, uint32_t id, uint32_t flags) {{"
+        );
+        if self.params.is_empty() {
+            let _ = writeln!(out, "    (void)inst;");
+            let _ = writeln!(out, "    (void)model;");
+            let _ = writeln!(out, "    (void)flags;");
+            let _ = writeln!(out, "    return 0;");
+            let _ = writeln!(out, "}}");
+            return;
+        }
+        let _ = writeln!(out, "    {p}Model *m = model;");
+        let _ = writeln!(out, "    {p}Instance *in = inst;");
+        let _ = writeln!(out, "    (void)in;");
+        let _ = writeln!(out, "    switch (id) {{");
+        for (index, id) in self.table.iter().enumerate() {
+            let param = self.param(*id);
+            let _ = writeln!(
+                out,
+                "    case {index}u: /* {} */",
+                self.source.params[id.0].name.name
+            );
+            if param.scope == Scope::Instance {
+                let _ = writeln!(
+                    out,
+                    "        if ((flags & OSDI_ACCESS_INSTANCE) != 0u) {{ /* §6.3.3: the value of the instance */"
+                );
+                let _ = writeln!(out, "            if (in == 0) {{");
+                let _ = writeln!(out, "                return 0;");
+                let _ = writeln!(out, "            }}");
+                let _ = writeln!(out, "            if ((flags & OSDI_ACCESS_SET) != 0u) {{");
+                let _ = writeln!(out, "                in->given_{} = true;", param.c_name);
+                let _ = writeln!(out, "            }}");
+                let _ = writeln!(out, "            return &in->p_{};", param.c_name);
+                let _ = writeln!(out, "        }}");
+            }
+            // The value of the model, which the default of an instance
+            // parameter is as well.
+            let _ = writeln!(out, "        if (m == 0) {{");
+            let _ = writeln!(out, "            return 0;");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(
+                out,
+                "        if ((flags & OSDI_ACCESS_SET) != 0u) {{ /* §6.3.2 */"
+            );
+            let _ = writeln!(out, "            m->given_{} = true;", param.c_name);
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        return &m->p_{};", param.c_name);
+        }
+        let _ = writeln!(out, "    default:");
+        let _ = writeln!(out, "        return 0;");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+    }
+
+    /// The C expression of the value of the parameter `id`, read from the
+    /// data the `scope` reads: the model's in `setup_model`, the instance's
+    /// for an instance parameter elsewhere.
+    fn value_of(&self, id: ParamId, scope: Scope) -> String {
+        let param = self.param(id);
+        let home = match (scope, param.scope) {
+            (Scope::Model, _) | (Scope::Instance, Scope::Model) => "m",
+            (Scope::Instance, Scope::Instance) => "in",
+        };
+        match param.ty {
+            Type::Integer => format!("(double)({home}->p_{})", param.c_name),
+            Type::Real => format!("{home}->p_{}", param.c_name),
+        }
+    }
+
+    /// Writes the check of the ranges of `param` against `value`, adding an
+    /// out-of-bounds error for the parameter when it is outside (§5.8, §6.8.1).
+    fn write_range(
+        &self,
+        param: &Parameter,
+        scope: Scope,
+        prefix: &'static str,
+        indent: &str,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
+        if param.bounds.is_empty() {
+            return Ok(());
+        }
+        let roots = param
+            .bounds
+            .iter()
+            .flat_map(|bound| match bound {
+                Bound::From { lo, hi, .. } | Bound::Range { lo, hi, .. } => vec![*lo, *hi],
+                Bound::Value(value) => vec![*value],
+            })
+            .collect::<Vec<_>>();
+        let _ = writeln!(out, "{indent}{{");
+        let block = Block {
+            model: self,
+            scope,
+            prefix,
+            indent: format!("{indent}    "),
+            used: Used::default(),
+        };
+        let (text, _) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        out.push_str(&text);
+        let value = self.value_of(param.id, scope);
+        let from = param
+            .bounds
+            .iter()
+            .any(|bound| matches!(bound, Bound::From { .. }));
+        let _ = writeln!(out, "{indent}    int ok = {};", usize::from(!from));
+        let comparison = |inclusive: bool, below: bool| match (inclusive, below) {
+            (true, true) => ">=",
+            (false, true) => ">",
+            (true, false) => "<=",
+            (false, false) => "<",
+        };
+        for bound in &param.bounds {
+            match bound {
+                Bound::From {
+                    lo,
+                    lo_inclusive,
+                    hi,
+                    hi_inclusive,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{indent}    ok = ok || (({value} {} {prefix}{lo}) && ({value} {} {prefix}{hi}));",
+                        comparison(*lo_inclusive, true),
+                        comparison(*hi_inclusive, false),
+                        lo = lo.0,
+                        hi = hi.0,
+                    );
+                }
+                Bound::Value(excluded) => {
+                    let _ = writeln!(
+                        out,
+                        "{indent}    ok = ok && !({value} == {prefix}{});",
+                        excluded.0
+                    );
+                }
+                Bound::Range {
+                    lo,
+                    lo_inclusive,
+                    hi,
+                    hi_inclusive,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{indent}    ok = ok && !(({value} {} {prefix}{lo}) && ({value} {} {prefix}{hi}));",
+                        comparison(*lo_inclusive, true),
+                        comparison(*hi_inclusive, false),
+                        lo = lo.0,
+                        hi = hi.0,
+                    );
+                }
+            }
+        }
+        let _ = writeln!(out, "{indent}    if (!ok) {{");
+        let _ = writeln!(
+            out,
+            "{indent}        errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
+        );
+        let _ = writeln!(
+            out,
+            "{indent}        errors[count].payload.parameter_id = {}u;",
+            self.table_id(param.id)
+        );
+        let _ = writeln!(out, "{indent}        count++;");
+        let _ = writeln!(out, "{indent}    }}");
+        let _ = writeln!(out, "{indent}}}");
+        Ok(())
+    }
+
+    /// Writes `setup_model` (§3.2): the defaults of the parameters the model
+    /// was not given, then the check of their ranges.
+    fn write_setup_model(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "static void {p}setup_model(void *handle, void *model, OsdiSimParas *sim_params, OsdiInitInfo *res) {{"
+        );
+        let _ = writeln!(out, "    {p}Model *m = model;");
+        let _ = writeln!(out, "    (void)handle;");
+        let _ = writeln!(out, "    (void)sim_params;");
+        if self.params.is_empty() {
+            let _ = writeln!(out, "    (void)m;");
+            let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
+            let _ = writeln!(out, "}}");
+            return Ok(());
+        }
+        let _ = writeln!(out, "    OsdiInitError errors[{}];", self.params.len());
+        let _ = writeln!(out, "    uint32_t count = 0u;");
+        let _ = writeln!(
+            out,
+            "    /* The defaults, in the order the parameters are declared: a default may name the parameters before it (3.4). */"
+        );
+        for param in &self.params {
+            let _ = writeln!(out, "    if (!m->given_{}) {{", param.c_name);
+            let block = Block {
+                model: self,
+                scope: Scope::Model,
+                prefix: "d",
+                indent: "        ".to_owned(),
+                used: Used::default(),
+            };
+            let (text, _) = block
+                .write(&[param.default])
+                .map_err(|diagnostic| vec![diagnostic])?;
+            out.push_str(&text);
+            match param.ty {
+                Type::Integer => {
+                    let _ = writeln!(
+                        out,
+                        "        m->p_{} = compactc_to_int(d{});",
+                        param.c_name, param.default.0
+                    );
+                }
+                Type::Real => {
+                    let _ = writeln!(out, "        m->p_{} = d{};", param.c_name, param.default.0);
+                }
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        let _ = writeln!(
+            out,
+            "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
+        );
+        for param in &self.params {
+            self.write_range(param, Scope::Model, "b", "    ", out)?;
+        }
+        let _ = writeln!(out, "    compactc_report(res, errors, count);");
+        let _ = writeln!(out, "}}");
+        Ok(())
+    }
+
+    /// Writes `setup_instance` (§3.3): the temperature, the instance
+    /// parameters the instance was not given, and the check of their ranges.
+    fn write_setup_instance(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+        let instances = self
+            .params
+            .iter()
+            .filter(|param| param.scope == Scope::Instance)
+            .collect::<Vec<_>>();
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "static void {p}setup_instance(void *handle, void *inst, void *model, double temperature, uint32_t num_terminals, OsdiSimParas *sim_params, OsdiInitInfo *res) {{"
+        );
+        let _ = writeln!(out, "    {p}Instance *in = inst;");
+        let _ = writeln!(out, "    (void)handle;");
+        let _ = writeln!(out, "    (void)num_terminals;");
+        let _ = writeln!(out, "    (void)sim_params;");
+        let _ = writeln!(out, "    in->temperature = temperature;");
+        if instances.is_empty() {
+            let _ = writeln!(out, "    (void)model;");
+            let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
+            let _ = writeln!(out, "}}");
+            return Ok(());
+        }
+        let _ = writeln!(out, "    const {p}Model *m = model;");
+        let _ = writeln!(
+            out,
+            "    /* An instance parameter the instance was not given takes the value of the model, and was given when the model gave it (§3.1, §6.3). */"
+        );
+        for param in &instances {
+            let _ = writeln!(out, "    if (!in->given_{}) {{", param.c_name);
+            let _ = writeln!(
+                out,
+                "        in->p_{} = m->p_{};",
+                param.c_name, param.c_name
+            );
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(
+                out,
+                "    in->given_{} = in->given_{} || m->given_{};",
+                param.c_name, param.c_name, param.c_name
+            );
+        }
+        let _ = writeln!(out, "    OsdiInitError errors[{}];", instances.len());
+        let _ = writeln!(out, "    uint32_t count = 0u;");
+        let _ = writeln!(
+            out,
+            "    /* The ranges of the instance parameters as the instance sets them (3.4.2). */"
+        );
+        for param in &instances {
+            self.write_range(param, Scope::Instance, "b", "    ", out)?;
+        }
+        let _ = writeln!(out, "    compactc_report(res, errors, count);");
+        let _ = writeln!(out, "}}");
+        Ok(())
+    }
+
+    /// Writes `eval` (§3.4): the residuals of the unknowns and the entries
+    /// of the Jacobian, those the flags ask for.
+    fn write_eval(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+        let jacobian = self.dag.jacobian();
+        let nodes = self
+            .unknowns()
+            .map(|(index, node)| (index, jacobian.residual(node).cloned()))
+            .collect::<Vec<_>>();
+        let roots = nodes
+            .iter()
+            .filter_map(|(_, residual)| residual.as_ref())
+            .flat_map(|residual| {
+                [residual.static_part, residual.charge]
+                    .into_iter()
+                    .flatten()
+            })
+            .chain(
+                jacobian
+                    .entries()
+                    .iter()
+                    .flat_map(|entry| [entry.static_part, entry.charge].into_iter().flatten()),
+            )
+            .collect::<Vec<_>>();
+        let block = Block {
+            model: self,
+            scope: Scope::Instance,
+            prefix: "v",
+            indent: "    ".to_owned(),
+            used: Used::default(),
+        };
+        let (text, used) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "static uint32_t {p}eval(void *handle, void *inst, void *model, OsdiSimInfo *info) {{"
+        );
+        let _ = writeln!(out, "    {p}Instance *in = inst;");
+        if used.model {
+            let _ = writeln!(out, "    const {p}Model *m = model;");
+        } else {
+            let _ = writeln!(out, "    (void)model;");
+        }
+        let _ = writeln!(out, "    (void)handle;");
+        if used.nodes.is_empty() {
+            let _ = writeln!(out, "    (void)info;");
+        } else {
+            let _ = writeln!(
+                out,
+                "    const double *solve = info->prev_solve; /* §5.10.3 */"
+            );
+            for index in &used.nodes {
+                let _ = writeln!(
+                    out,
+                    "    const double n{index} = solve[in->node_mapping[{index}]];"
+                );
+            }
+        }
+        out.push_str(&text);
+        let value =
+            |part: Option<NodeId>| part.map_or("0.0".to_owned(), |part| format!("v{}", part.0));
+        let stores =
+            |flag: &str, field: &str, part: &dyn Fn(&Option<Residual>) -> Option<NodeId>| {
+                let mut text = String::new();
+                if nodes.iter().any(|(_, residual)| part(residual).is_some()) {
+                    let _ = writeln!(text, "    if ((info->flags & {flag}) != 0u) {{");
+                    for (index, residual) in &nodes {
+                        if part(residual).is_some() {
+                            let _ = writeln!(
+                                text,
+                                "        in->{field}[{index}] = {};",
+                                value(part(residual))
+                            );
+                        }
+                    }
+                    let _ = writeln!(text, "    }}");
+                }
+                text
+            };
+        out.push_str(&stores(
+            "OSDI_CALC_RESIST_RESIDUAL",
+            "resist_residual",
+            &|residual| residual.as_ref().and_then(|r| r.static_part),
+        ));
+        out.push_str(&stores(
+            "OSDI_CALC_REACT_RESIDUAL",
+            "react_residual",
+            &|residual| residual.as_ref().and_then(|r| r.charge),
+        ));
+        if !jacobian.entries().is_empty() {
+            let _ = writeln!(
+                out,
+                "    if ((info->flags & OSDI_CALC_RESIST_JACOBIAN) != 0u) {{"
+            );
+            for (index, entry) in jacobian.entries().iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "        in->jacobian_resist[{index}] = {};",
+                    value(entry.static_part)
+                );
+            }
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(
+                out,
+                "    if ((info->flags & OSDI_CALC_REACT_JACOBIAN) != 0u) {{"
+            );
+            for (index, entry) in jacobian.entries().iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "        in->jacobian_react[{index}] = {};",
+                    value(entry.charge)
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        let _ = writeln!(out, "    return 0u;");
+        let _ = writeln!(out, "}}");
+        Ok(())
+    }
+
+    /// Writes the loads (§3.5-§3.14): the residuals into the right-hand side
+    /// through the node mapping, the SPICE right-hand side, and the entries
+    /// of the Jacobian into the matrices the simulator addresses.
+    fn write_loads(&self, p: &str, out: &mut String) {
+        let jacobian = self.dag.jacobian();
+        let nodes = self
+            .unknowns()
+            .map(|(index, node)| (index, jacobian.residual(node).cloned()))
+            .collect::<Vec<_>>();
+        let entries = jacobian.entries();
+        let row = |index: usize| {
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| self.unknown(entry.row) == Some(index))
+                .collect::<Vec<_>>()
+        };
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "/* The device has no noise source and no $limit function (§3.5, §3.8, §3.9). */"
+        );
+        let _ = writeln!(
+            out,
+            "static void {p}load_noise(void *inst, void *model, double freq, double *noise_dens, double *ln_noise_dens) {{"
+        );
+        let _ = writeln!(out, "    (void)inst;");
+        let _ = writeln!(out, "    (void)model;");
+        let _ = writeln!(out, "    (void)freq;");
+        let _ = writeln!(out, "    (void)noise_dens;");
+        let _ = writeln!(out, "    (void)ln_noise_dens;");
+        let _ = writeln!(out, "}}");
+        for (name, field, reactive) in [
+            ("load_residual_resist", "resist_residual", false),
+            ("load_residual_react", "react_residual", true),
+        ] {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "static void {p}{name}(void *inst, void *model, double *dst) {{"
+            );
+            if nodes.iter().any(|(_, residual)| {
+                residual.as_ref().is_some_and(|r| {
+                    (reactive && r.charge.is_some()) || (!reactive && r.static_part.is_some())
+                })
+            }) {
+                let _ = writeln!(out, "    const {p}Instance *in = inst;");
+                let _ = writeln!(out, "    (void)model;");
+                for (index, residual) in &nodes {
+                    let part =
+                        residual.as_ref().and_then(
+                            |r| {
+                                if reactive {
+                                    r.charge
+                                } else {
+                                    r.static_part
+                                }
+                            },
+                        );
+                    if part.is_some() {
+                        let _ = writeln!(
+                            out,
+                            "    dst[in->node_mapping[{index}]] += in->{field}[{index}];"
+                        );
+                    }
+                }
+            } else {
+                let _ = writeln!(out, "    (void)inst;");
+                let _ = writeln!(out, "    (void)model;");
+                let _ = writeln!(out, "    (void)dst;");
+            }
+            let _ = writeln!(out, "}}");
+        }
+        for name in ["load_limit_rhs_resist", "load_limit_rhs_react"] {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "static void {p}{name}(void *inst, void *model, double *dst) {{"
+            );
+            let _ = writeln!(out, "    (void)inst;");
+            let _ = writeln!(out, "    (void)model;");
+            let _ = writeln!(out, "    (void)dst;");
+            let _ = writeln!(out, "}}");
+        }
+        // The entries with a reactive part, which alone the transient loads
+        // scale by alpha.
+        let reactive = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.charge.is_some())
+            .collect::<Vec<_>>();
+        for (name, transient) in [("load_spice_rhs_dc", false), ("load_spice_rhs_tran", true)] {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "static void {p}{name}(void *inst, void *model, double *dst, const double *prev_solve{}) {{",
+                if transient { ", double alpha" } else { "" }
+            );
+            let rows = nodes
+                .iter()
+                .filter(|(_, residual)| {
+                    residual
+                        .as_ref()
+                        .is_some_and(|r| r.static_part.is_some() || transient)
+                })
+                .collect::<Vec<_>>();
+            if rows.is_empty() {
+                let _ = writeln!(out, "    (void)inst;");
+                let _ = writeln!(out, "    (void)model;");
+                let _ = writeln!(out, "    (void)dst;");
+                let _ = writeln!(out, "    (void)prev_solve;");
+                if transient {
+                    let _ = writeln!(out, "    (void)alpha;");
+                }
+            } else {
+                let _ = writeln!(out, "    const {p}Instance *in = inst;");
+                let _ = writeln!(out, "    (void)model;");
+                if transient && reactive.is_empty() {
+                    let _ = writeln!(out, "    (void)alpha;");
+                }
+                let _ = writeln!(
+                    out,
+                    "    /* J x minus the stored current (§2.4), through the node mapping. */"
+                );
+                for (index, residual) in rows {
+                    let static_residual =
+                        residual.as_ref().is_some_and(|r| r.static_part.is_some());
+                    let mut terms = Vec::new();
+                    for (position, entry) in row(*index) {
+                        let column = self.unknown(entry.col).expect("a column is an unknown");
+                        let solve = format!("prev_solve[in->node_mapping[{column}]]");
+                        let term = match (entry.static_part, entry.charge, transient) {
+                            (Some(_), Some(_), true) => {
+                                format!("(in->jacobian_resist[{position}] + alpha * in->jacobian_react[{position}]) * {solve}")
+                            }
+                            (Some(_), _, _) => {
+                                format!("in->jacobian_resist[{position}] * {solve}")
+                            }
+                            (None, Some(_), true) => {
+                                format!("alpha * in->jacobian_react[{position}] * {solve}")
+                            }
+                            (None, _, _) => continue,
+                        };
+                        terms.push(term);
+                    }
+                    let product = if terms.is_empty() {
+                        "0.0".to_owned()
+                    } else {
+                        terms.join(" + ")
+                    };
+                    let current = if static_residual {
+                        format!(" - in->resist_residual[{index}]")
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    dst[in->node_mapping[{index}]] += {product}{current};"
+                    );
+                }
+            }
+            let _ = writeln!(out, "}}");
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "/* The entries the simulator addresses (§5.1.17, §5.5.2), which the loads add to. */"
+        );
+        let _ = writeln!(
+            out,
+            "static void {p}load_jacobian_resist(void *inst, void *model) {{"
+        );
+        if entries.is_empty() {
+            let _ = writeln!(out, "    (void)inst;");
+            let _ = writeln!(out, "    (void)model;");
+        } else {
+            let _ = writeln!(out, "    const {p}Instance *in = inst;");
+            let _ = writeln!(out, "    (void)model;");
+            for index in 0..entries.len() {
+                let _ = writeln!(
+                    out,
+                    "    *in->jacobian_ptr_resist[{index}] += in->jacobian_resist[{index}];"
+                );
+            }
+        }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "static void {p}load_jacobian_react(void *inst, void *model, double alpha) {{"
+        );
+        if reactive.is_empty() {
+            let _ = writeln!(out, "    (void)inst;");
+            let _ = writeln!(out, "    (void)model;");
+            let _ = writeln!(out, "    (void)alpha;");
+        } else {
+            let _ = writeln!(out, "    const {p}Instance *in = inst;");
+            let _ = writeln!(out, "    (void)model;");
+            for (index, _) in &reactive {
+                let _ = writeln!(
+                    out,
+                    "    *in->react_ptr[{index}] += alpha * in->jacobian_react[{index}];"
+                );
+            }
+        }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "static void {p}load_jacobian_tran(void *inst, void *model, double alpha) {{"
+        );
+        if entries.is_empty() {
+            let _ = writeln!(out, "    (void)inst;");
+            let _ = writeln!(out, "    (void)model;");
+            let _ = writeln!(out, "    (void)alpha;");
+        } else {
+            let _ = writeln!(out, "    const {p}Instance *in = inst;");
+            let _ = writeln!(out, "    (void)model;");
+            if reactive.is_empty() {
+                let _ = writeln!(out, "    (void)alpha;");
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "    *in->jacobian_ptr_resist[{index}] += in->jacobian_resist[{index}]{};",
+                    if entry.charge.is_some() {
+                        format!(" + alpha * in->jacobian_react[{index}]")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        }
+        let _ = writeln!(out, "}}");
+    }
+}

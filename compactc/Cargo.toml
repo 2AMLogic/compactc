@@ -1,6 +1,6 @@
 [package]
 name = "compactc"
-description = "From-scratch MIT Rust Verilog-A to OSDI and batched SIMD compact-model compiler. Early build: OSDI v0.3 ABI declarations and an in-process loader."
+description = "From-scratch MIT Rust Verilog-A to OSDI and batched SIMD compact-model compiler. Early build: front end, analytical Jacobians, OSDI v0.3 code generation, loader and in-process evaluation."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

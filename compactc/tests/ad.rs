@@ -3746,6 +3746,7 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
             default: real(1.0),
             value: Some(Number::Real(1.0)),
             ranges: Vec::new(),
+            attributes: Vec::new(),
         }],
         vars: vec![Var {
             name: ident("x"),

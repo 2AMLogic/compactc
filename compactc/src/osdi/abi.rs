@@ -36,7 +36,10 @@ pub mod symbol {
     pub const NUM_DESCRIPTORS: &str = "OSDI_NUM_DESCRIPTORS";
     /// `OSDI_DESCRIPTORS` (§2.1).
     pub const DESCRIPTORS: &str = "OSDI_DESCRIPTORS";
-    /// `osdi_log` (§4.1.1): a function pointer the simulator writes.
+    /// `osdi_log` (§4.1.1): a function pointer the simulator writes. §4
+    /// leaves it optional, and this loader does without it; ngspice 47
+    /// refuses to instantiate a device of a library that does not export it
+    /// (measured, 2026-12-27), so [`crate::codegen`] exports it.
     pub const LOG: &str = "osdi_log";
     /// `OSDI_LIM_TABLE_LEN` (§4.2.1); absent means 0.
     pub const LIM_TABLE_LEN: &str = "OSDI_LIM_TABLE_LEN";

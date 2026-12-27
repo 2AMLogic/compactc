@@ -1,0 +1,18 @@
+// compactc test fixture: a linear resistor in its current form.
+//
+// Ohm's law as a current contribution: the voltage across the branch over
+// the resistance, so that the flow is the unknown the simulator solves for
+// and the potential is the input. The resistance stays above zero through
+// its range. Written from scratch for the compactc tests from the behaviour
+// the Accellera Verilog-AMS Language Reference Manual defines for
+// contributions (5.6.1) and parameter ranges (3.4.2).
+
+`include "disciplines.vams"
+
+module resistor(p, n);
+  inout p, n;
+  electrical p, n;
+  (* units = "Ohm" *) parameter real r = 1k from (0:inf);
+
+  analog I(p, n) <+ V(p, n) / r;
+endmodule
