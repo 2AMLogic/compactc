@@ -1884,6 +1884,69 @@ fn malformed_defaults_and_bounds_are_reported() {
     }
 }
 
+#[test]
+fn the_range_diagnostics_of_a_parameter_are_bounded_as_they_are_found() {
+    // One parameter: a range it excludes whose two bounds are evaluated
+    // outside their domain, 130 exclusions of its default, and two `from`
+    // ranges that miss it. Every failure is reported where it stands, and
+    // the one about the `from` ranges last, whatever the limit.
+    let exclusion = "exclude 5 ";
+    let text = with_parameters(&format!(
+        "  parameter real q = 5 exclude [ln(-1):ln(-2)] {}from [0:1] from [2:3];\n",
+        exclusion.repeat(130)
+    ));
+    let out = preprocess_source("m.va", &text, &SourceOptions::default()).expect("no include");
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let outside = "a constant function or power is evaluated outside its domain";
+    let (line, first) = place(&text, exclusion);
+    let mut expected = vec![
+        (
+            Kind::InvalidParameter,
+            place(&text, "ln(-1)"),
+            outside.to_owned(),
+        ),
+        (
+            Kind::InvalidParameter,
+            place(&text, "ln(-2)"),
+            outside.to_owned(),
+        ),
+    ];
+    for at in 0..130 {
+        expected.push((
+            Kind::OutOfRange,
+            (line, first + "exclude ".len() + at * exclusion.len()),
+            "the default 5 of `q` is a value it excludes".to_owned(),
+        ));
+    }
+    expected.push((
+        Kind::OutOfRange,
+        place(&text, "[0:1]"),
+        "the default 5 of `q` lies outside its range [0:1] and [2:3]".to_owned(),
+    ));
+    let total = expected.len();
+    assert_eq!(total, 133);
+    for max_diagnostics in [0, 1, 3, 100, 133, 200] {
+        let analyzed = sema::analyze(parsed.items(), &sema::Options { max_diagnostics });
+        let recorded = max_diagnostics.min(total);
+        let found: Vec<_> = analyzed
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| {
+                let (.., line, column) = anchored(&out, diagnostic);
+                (diagnostic.kind, (line, column), diagnostic.message.clone())
+            })
+            .collect();
+        assert_eq!(
+            (found.len(), analyzed.diagnostics().suppressed()),
+            (recorded, total - recorded),
+            "limit {max_diagnostics}"
+        );
+        assert_eq!(found, expected[..recorded], "limit {max_diagnostics}");
+        assert!(analyzed.has_errors(), "limit {max_diagnostics}");
+    }
+}
+
 /// The one-based line and column of the place `offset` characters after the
 /// first `needle` in `text`, which lies on the same line.
 fn place_after(text: &str, needle: &str, offset: usize) -> (usize, usize) {

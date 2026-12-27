@@ -1234,14 +1234,6 @@ struct Usage {
     source: bool,
 }
 
-/// One thing to report about a parameter, found once the parameter is in
-/// the HIR.
-struct Finding {
-    kind: Kind,
-    span: Span,
-    message: String,
-}
-
 impl Expr {
     fn invalid(span: Span) -> Self {
         Self {
@@ -2163,9 +2155,7 @@ impl Analyzer {
                 .last_mut()
                 .expect("a scope")
                 .insert(param.name.name.clone(), Binding::Param(id));
-            for finding in range_findings(&self.module.params, id) {
-                self.error(finding.kind, finding.span, finding.message);
-            }
+            check_ranges(&self.module.params, id, &mut self.diags);
         }
     }
 
@@ -3860,10 +3850,12 @@ fn eval_binary(op: BinaryOp, lhs: Number, rhs: Number) -> Option<Number> {
     }))
 }
 
-fn range_findings(params: &[Param], id: ParamId) -> Vec<Finding> {
+/// Reports what is wrong with the ranges of the parameter `id`, each
+/// failure where it stands and an aggregate one about its `from` ranges
+/// last, recording each in `diags` as it is found.
+fn check_ranges(params: &[Param], id: ParamId, diags: &mut Diagnostics) {
     let param = &params[id.0];
     let name = param.name.name.as_str();
-    let mut findings = Vec::new();
     // The value shall lie in one of the `from` ranges (3.4.2).
     let mut froms = Vec::new();
     let mut inside_one = false;
@@ -3879,16 +3871,17 @@ fn range_findings(params: &[Param], id: ParamId) -> Vec<Finding> {
                 let excluded = match excluded {
                     Ok(excluded) => excluded,
                     Err(outside) => {
-                        findings.push(Finding {
-                            kind: Kind::InvalidParameter,
-                            span: outside.unwrap_or(span),
-                            message: match outside {
-                                Some(_) => OUTSIDE_DOMAIN.to_owned(),
-                                None => format!(
-                                    "the value `{name}` excludes is not a constant expression"
-                                ),
-                            },
-                        });
+                        let message = match outside {
+                            Some(_) => OUTSIDE_DOMAIN.to_owned(),
+                            None => {
+                                format!("the value `{name}` excludes is not a constant expression")
+                            }
+                        };
+                        diags.push(Diagnostic::error(
+                            Kind::InvalidParameter,
+                            Some(outside.unwrap_or(span)),
+                            message,
+                        ));
                         continue;
                     }
                 };
@@ -3896,19 +3889,19 @@ fn range_findings(params: &[Param], id: ParamId) -> Vec<Finding> {
                     continue;
                 };
                 if as_real(value) == as_real(excluded) {
-                    findings.push(Finding {
-                        kind: Kind::OutOfRange,
-                        span,
-                        message: format!(
+                    diags.push(Diagnostic::error(
+                        Kind::OutOfRange,
+                        Some(span),
+                        format!(
                             "the default {} of `{name}` is a value it excludes",
                             show_number(value)
                         ),
-                    });
+                    ));
                 }
                 continue;
             }
         };
-        let Some((lo, hi)) = bounds_of(params, bounds, name, &mut findings) else {
+        let Some((lo, hi)) = bounds_of(params, bounds, name, diags) else {
             continue;
         };
         let Some(value) = param.value else {
@@ -3925,15 +3918,15 @@ fn range_findings(params: &[Param], id: ParamId) -> Vec<Finding> {
             froms.push(bounds);
             inside_one |= inside;
         } else if inside {
-            findings.push(Finding {
-                kind: Kind::OutOfRange,
-                span: bounds.span,
-                message: format!(
+            diags.push(Diagnostic::error(
+                Kind::OutOfRange,
+                Some(bounds.span),
+                format!(
                     "the default {} of `{name}` lies in a range it excludes {}",
                     show_number(value),
                     show_range(bounds, params)
                 ),
-            });
+            ));
         }
     }
     let from_count = param
@@ -3949,18 +3942,17 @@ fn range_findings(params: &[Param], id: ParamId) -> Vec<Finding> {
                 .iter()
                 .map(|range| show_range(range, params))
                 .collect();
-            findings.push(Finding {
-                kind: Kind::OutOfRange,
-                span: first.span,
-                message: format!(
+            diags.push(Diagnostic::error(
+                Kind::OutOfRange,
+                Some(first.span),
+                format!(
                     "the default {} of `{name}` lies outside its range {}",
                     show_number(value),
                     shown.join(" and ")
                 ),
-            });
+            ));
         }
     }
-    findings
 }
 
 /// The values of the two bounds of `range`, when both are constants and the
@@ -3969,21 +3961,19 @@ fn bounds_of(
     params: &[Param],
     range: &Range,
     name: &str,
-    findings: &mut Vec<Finding>,
+    diags: &mut Diagnostics,
 ) -> Option<(f64, f64)> {
-    let lo = bound(params, &range.lo, name, "lower", findings);
-    let hi = bound(params, &range.hi, name, "upper", findings);
+    let lo = bound(params, &range.lo, name, "lower", diags);
+    let hi = bound(params, &range.hi, name, "upper", diags);
     let (Some(lo), Some(hi)) = (lo, hi) else {
         return None;
     };
     if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
-        findings.push(Finding {
-            kind: Kind::InvalidParameter,
-            span: range.span,
-            message: format!(
-                "the lower bound of the range of `{name}` is not below its upper bound"
-            ),
-        });
+        diags.push(Diagnostic::error(
+            Kind::InvalidParameter,
+            Some(range.span),
+            format!("the lower bound of the range of `{name}` is not below its upper bound"),
+        ));
         return None;
     }
     Some((lo, hi))
@@ -3994,7 +3984,7 @@ fn bound(
     bound: &Bound,
     name: &str,
     which: &str,
-    findings: &mut Vec<Finding>,
+    diags: &mut Diagnostics,
 ) -> Option<f64> {
     if bound.value.is_invalid() {
         return None;
@@ -4002,16 +3992,17 @@ fn bound(
     match evaluate(params, &bound.value) {
         Ok(value) => Some(as_real(value)),
         Err(outside) => {
-            findings.push(Finding {
-                kind: Kind::InvalidParameter,
-                span: outside.unwrap_or(bound.value.span),
-                message: match outside {
-                    Some(_) => OUTSIDE_DOMAIN.to_owned(),
-                    None => format!(
-                        "the {which} bound of the range of `{name}` is not a constant expression"
-                    ),
-                },
-            });
+            let message = match outside {
+                Some(_) => OUTSIDE_DOMAIN.to_owned(),
+                None => format!(
+                    "the {which} bound of the range of `{name}` is not a constant expression"
+                ),
+            };
+            diags.push(Diagnostic::error(
+                Kind::InvalidParameter,
+                Some(outside.unwrap_or(bound.value.span)),
+                message,
+            ));
             None
         }
     }
