@@ -50,6 +50,8 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
+      - name: Check that Git ignores the local handoff note
+        run: git check-ignore -q .claude/handoff.md
       - run: rustup show active-toolchain
       - name: Install ngspice
         run: |
