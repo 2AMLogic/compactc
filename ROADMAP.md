@@ -67,6 +67,16 @@ figure exists for the result.
     the parameter table, the setup routines and their range checks, the
     residuals, the exact Jacobians and the loads
     ([`compactc/README.md`](compactc/README.md)).
+  - **Noise sources** (#67): `white_noise` and `flicker_noise` in a
+    contribution to a flow, alone or multiplied by factors, are lowered to
+    nodes of the DAG apart from the residuals
+    ([`compactc/src/sema.rs`](compactc/src/sema.rs),
+    [`compactc/src/ad.rs`](compactc/src/ad.rs)) and written as the noise
+    source table of the descriptor with the densities `load_noise` gives
+    ([`compactc/src/codegen/c.rs`](compactc/src/codegen/c.rs)); the harness
+    runs a noise analysis and ngspice gives a compiled resistor the spectrum
+    of its built-in one
+    ([`compactc/tests/ngspice_noise.rs`](compactc/tests/ngspice_noise.rs)).
   - A two-crate Cargo workspace, `compactc` and `compactc-harness`
     ([`Cargo.toml`](Cargo.toml)), and CI running fmt, strict clippy and
     tests on Linux x86_64 and Linux arm64, and the licence gate on Linux
@@ -114,9 +124,10 @@ models on OSDI v0.3. Parent **#3** waits on #14:
 In the README plan, with no issue filed yet. An Architect proposal here should
 cite the plan item it advances.
 
-- **Noise derivatives and numerical conditioning guards** beyond `limexp`
-  (smooth clamping), from plan item 3. #3 and its children cover `dI/dV` and
-  `dQ/dV` only.
+- **Numerical conditioning guards** beyond `limexp` (smooth clamping), and
+  the noise #67 left out (correlated noise, `noise_table` and
+  `noise_table_log`), from plan item 3. #3 and its children cover `dI/dV`
+  and `dQ/dV` only.
 - **CMC standard models beyond R/C/diode** (EKV, PSP 103, BSIM-CMG 107/111),
   verified in ngspice, from plan item 4.
 - **OSDI v0.4**, named beside v0.3 in plan item 4. Every filed issue targets

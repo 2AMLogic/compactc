@@ -5,9 +5,11 @@
 //! the unknowns of the circuit: a static expression, which stands on its
 //! own, and a charge, whose time derivative the simulator adds. Both share
 //! one directed acyclic graph of nodes, in which equivalent subexpressions
-//! are one node. The clauses cited are those of the published Accellera
-//! Verilog-AMS LRM, with the clause numbers of Accellera Std VAMS-2023 and
-//! of version 2.4, which agree for every clause cited.
+//! are one node. The noise functions a contribution adds (4.6.4) are nodes
+//! of the same DAG, apart from the contributions. The clauses cited are those
+//! of the published Accellera Verilog-AMS LRM, with the clause numbers of
+//! Accellera Std VAMS-2023 and of version 2.4, which agree for every clause
+//! cited.
 //!
 //! ```
 //! use compactc::ad::{self, Input, NodeKind};
@@ -209,14 +211,32 @@
 //! the rest of the DAG, and [`Lowered::evaluate`] reaches them from the
 //! contributions.
 //!
+//! # Noise sources
+//!
+//! The noise functions `white_noise` and `flicker_noise` (4.6.4) add a
+//! noise source to the flow of the branch a contribution writes, and nothing
+//! to the value the contribution adds in every other analysis: so the
+//! residuals and the Jacobian are those of the contribution without them.
+//! Each source is one [`NoiseSource`] over the same DAG. Its argument is the
+//! power times the square of the factor the function is multiplied by, and
+//! the exponent of a flicker source is a node of its own; the density of a
+//! white source is its argument, and that of a flicker source is its
+//! argument over `f^exp`, which [`Evaluated::noise_density`] evaluates. A
+//! contribution under a condition that depends on the bias adds its noise
+//! where the arm runs and nothing elsewhere: the argument is a selection
+//! over zero. A noise source contributed to a potential, and a power or a
+//! factor that holds `ddt`, are reported where they stand.
+//!
 //! # Diagnostics
 //!
 //! What the lowering does not take is reported where it stands: a statement
 //! or an expression the semantic stage left out, `analog initial` (5.2.1),
 //! whose values persist between evaluations; `casex` and `casez`, which
 //! compare bits; the analog operators other than `ddt` and `limexp`; the
-//! integer operators; a branch contributed to on both of its sides; and a
-//! contributed signal read back. The stamp extraction reports its own the
+//! integer operators; a branch contributed to on both of its sides; a
+//! contributed signal read back; and a noise source contributed to a
+//! potential, or one whose power or factor holds `ddt`. The stamp extraction
+//! reports its own the
 //! same way: a contribution to the potential of a branch, which is a branch
 //! equation over the flow of that branch rather than the residual of a node,
 //! and a contribution that reads the flow of a branch, whose unknown is a
@@ -231,6 +251,7 @@ use std::ops::Index;
 
 pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 use crate::sema::NodeId as CircuitNode;
+pub use crate::sema::NoiseFunction;
 use crate::sema::{
     AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, MathFunction,
     Module, Number, Orientation, ParamId, Probe, Side, Stmt, StmtKind, Terminal, Type, UnaryOp,
@@ -430,11 +451,36 @@ pub struct Lowered {
     nodes: Vec<Node>,
     inputs: Vec<Input>,
     contributions: Vec<Option<Contribution>>,
+    /// The noise sources of the module, in the order they are written.
+    noise: Vec<NoiseSource>,
     /// The roots the Jacobian extraction added, which the evaluation reaches
     /// with the contributions: the nodes of its entries and of its residuals.
     /// A lowering pass alone leaves none.
     roots: Vec<NodeId>,
     diags: Diagnostics,
+}
+
+/// A noise source of a module (Accellera Verilog-AMS LRM, 4.6.4): one call
+/// of a noise function in a contribution to the flow of a branch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoiseSource {
+    /// The branch whose flow the source is contributed to.
+    pub branch: BranchId,
+    /// The noise function.
+    pub function: NoiseFunction,
+    /// The name given in Verilog-A, when one was.
+    pub name: Option<String>,
+    /// The argument of the source: its power times the square of the factor
+    /// it is multiplied by, where the conditions that lead to the
+    /// contribution hold and zero elsewhere. The density of a white source
+    /// is its argument; a flicker source has the argument at 1 Hz.
+    pub argument: NodeId,
+    /// The exponent `exp` of a flicker source, which its density varies in
+    /// proportion to `1/f^exp` with; zero where the source contributes
+    /// nothing.
+    pub exponent: Option<NodeId>,
+    /// From the name of the function to the closing parenthesis.
+    pub span: Span,
 }
 
 impl Lowered {
@@ -446,6 +492,11 @@ impl Lowered {
     /// The inputs the DAG reads, in the order they are first met.
     pub fn inputs(&self) -> &[Input] {
         &self.inputs
+    }
+
+    /// The noise sources of the module, in the order they are written.
+    pub fn noise_sources(&self) -> &[NoiseSource] {
+        &self.noise
     }
 
     /// The contributions to the branches of the module, in the order of the
@@ -483,9 +534,10 @@ impl Lowered {
         self.diags.render(source.source_map())
     }
 
-    /// The DAG evaluated at `inputs`, from its contributions and from the
-    /// roots the Jacobian extraction added. A node the evaluation does not
-    /// reach, because a selection passes it over, has no value.
+    /// The DAG evaluated at `inputs`, from its contributions, from the
+    /// noise sources and from the roots the Jacobian extraction added. A
+    /// node the evaluation does not reach, because a selection passes it
+    /// over, has no value.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
         let roots = self
@@ -497,6 +549,11 @@ impl Lowered {
                     .into_iter()
                     .flatten()
             })
+            .chain(self.noise.iter().flat_map(|source| {
+                [Some(source.argument), source.exponent]
+                    .into_iter()
+                    .flatten()
+            }))
             .chain(self.roots.iter().copied());
         let mut stack: Vec<Visit> = roots.map(Visit::Enter).collect();
         while let Some(visit) = stack.pop() {
@@ -810,6 +867,19 @@ impl Evaluated {
             )
         })
     }
+
+    /// The power spectral density that `source` of `lowered` contributes at
+    /// the frequency `freq` hertz (Accellera Verilog-AMS LRM, 4.6.4): the
+    /// argument of a white source, and the argument of a flicker source over
+    /// `freq^exp`. `None` when `source` is no source of `lowered`.
+    pub fn noise_density(&self, lowered: &Lowered, source: usize, freq: f64) -> Option<f64> {
+        let source = lowered.noise.get(source)?;
+        let argument = self.value(source.argument)?;
+        Some(match source.exponent {
+            None => argument,
+            Some(exponent) => argument * freq.powf(-self.value(exponent)?),
+        })
+    }
 }
 
 /// Lowers the analog block of `module` to its static and charge expressions.
@@ -870,6 +940,7 @@ struct Builder<'a> {
     zero: NodeId,
     one: NodeId,
     contributions: Vec<Option<Contribution>>,
+    noise: Vec<NoiseSource>,
     probed: HashMap<(BranchId, Side), Span>,
     guards: Vec<Guard>,
     diags: Diagnostics,
@@ -885,6 +956,7 @@ impl<'a> Builder<'a> {
             zero: NodeId(0),
             one: NodeId(0),
             contributions: vec![None; module.branches.len()],
+            noise: Vec::new(),
             probed: HashMap::new(),
             guards: Vec::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
@@ -938,6 +1010,7 @@ impl<'a> Builder<'a> {
             nodes: self.nodes,
             inputs: self.inputs,
             contributions: self.contributions,
+            noise: self.noise,
             roots,
             diags: self.diags,
         }
@@ -953,6 +1026,7 @@ impl<'a> Builder<'a> {
             nodes,
             inputs,
             contributions,
+            noise,
             diags,
             ..
         } = lowered;
@@ -969,6 +1043,7 @@ impl<'a> Builder<'a> {
             one: NodeId(0),
             nodes,
             contributions,
+            noise,
             probed: HashMap::new(),
             guards: Vec::new(),
             diags,
@@ -1093,9 +1168,18 @@ impl<'a> Builder<'a> {
                 let form = self.expr(value, env);
                 env[target.0] = Some(form);
             }
-            StmtKind::Contribution { target, value } => {
-                let form = self.expr(value, env);
-                self.contribute(target, form, stmt.span);
+            StmtKind::Contribution {
+                target,
+                value,
+                noise,
+            } => {
+                if let Some(value) = value {
+                    let form = self.expr(value, env);
+                    self.contribute(target, form, stmt.span);
+                }
+                for source in noise {
+                    self.noise_source(target, source, env);
+                }
             }
             StmtKind::If { arms, otherwise } => {
                 let mut conditions = Vec::with_capacity(arms.len());
@@ -1328,6 +1412,49 @@ impl<'a> Builder<'a> {
             };
         }
         node
+    }
+
+    /// A noise source contributed to the flow of `target` (Accellera
+    /// Verilog-AMS LRM, 4.6.4). Its argument is the power times the square
+    /// of the factor, under the conditions that lead to the contribution;
+    /// the source has no sign, so the orientation of the target is nothing
+    /// to it.
+    fn noise_source(&mut self, target: &Probe, source: &crate::sema::NoiseSource, env: &Env) {
+        let span = source.span;
+        if target.side != Side::Flow {
+            self.unsupported(
+                span,
+                "a noise source is contributed to the flow of a branch, and this contribution writes its potential",
+            );
+            return;
+        }
+        let power = self.expr(&source.power, env);
+        let Some(mut argument) = self.plain(power, "is the power of a noise source", span) else {
+            return;
+        };
+        if let Some(factor) = &source.factor {
+            let factor = self.expr(factor, env);
+            let Some(factor) = self.plain(factor, "is a factor of a noise source", span) else {
+                return;
+            };
+            let square = self.binary(BinaryOp::Mul, factor, factor, span);
+            argument = self.binary(BinaryOp::Mul, argument, square, span);
+        }
+        let argument = self.guarded(argument, span);
+        let exponent = source
+            .exponent
+            .as_ref()
+            .map(|exponent| self.expr(exponent, env))
+            .and_then(|exponent| self.plain(exponent, "is the exponent of a noise source", span))
+            .map(|exponent| self.guarded(exponent, span));
+        self.noise.push(NoiseSource {
+            branch: target.branch,
+            function: source.function,
+            name: source.name.clone(),
+            argument,
+            exponent,
+            span,
+        });
     }
 
     fn sum(&mut self, a: Option<NodeId>, b: Option<NodeId>, span: Span) -> Option<NodeId> {

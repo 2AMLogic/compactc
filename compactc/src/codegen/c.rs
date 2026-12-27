@@ -22,7 +22,19 @@
 //! to the voltage of `m` (OSDI v0.3 §2.4). The SPICE right-hand side loads
 //! give `J x` minus the stored current.
 //!
+//! A noise source a contribution adds (Accellera Verilog-AMS LRM, 4.6.4) is
+//! one entry of the descriptor's table, attached to the nodes of the branch
+//! (§5.1.10-5.1.11, §5.2). `eval` calculates its argument, the power times
+//! the square of its factor, when the flags ask for the noise sources
+//! (§6.5.5), and `load_noise` writes the density of each source at the
+//! frequency it is given into `noise_dens` (§3.5): the argument of a white
+//! source, and the argument of a flicker source over `freq^exp`. The
+//! natural logarithm of each density goes into `ln_noise_dens` only when
+//! [`Options::log_noise_density`] is set, as ngspice 42 and 47 pass no array
+//! there (measured, 2026-12-27).
+//!
 //! [`crate::ad`]: crate::ad
+//! [`Options::log_noise_density`]: super::Options::log_noise_density
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -123,6 +135,9 @@ pub(super) struct Model<'a> {
     /// For each terminal of the module, its index among the unknowns of the
     /// descriptor, or `None` for a ground: the ground is no unknown.
     nodes: Vec<Option<usize>>,
+    /// Whether `load_noise` writes the logarithm of each density into
+    /// `ln_noise_dens` (§3.5).
+    log_noise_density: bool,
 }
 
 /// The scope the `type` attribute of `param` gives it: a model parameter
@@ -219,6 +234,7 @@ impl<'a> Model<'a> {
     pub(super) fn lower(
         source: &'a Module,
         options: &ad::Options,
+        log_noise_density: bool,
     ) -> Result<Self, Vec<Diagnostic>> {
         let mut reported = Vec::new();
         let lowered = ad::lower(source, options);
@@ -352,6 +368,7 @@ impl<'a> Model<'a> {
             params,
             table,
             nodes,
+            log_noise_density,
         })
     }
 
@@ -393,6 +410,29 @@ impl<'a> Model<'a> {
     /// The unknown a terminal of the HIR stands for, or `None` for a ground.
     fn unknown(&self, node: CircuitNode) -> Option<usize> {
         self.nodes[node.0]
+    }
+
+    /// The noise sources of the module, in the order they are written.
+    fn noise(&self) -> &[ad::NoiseSource] {
+        self.lowered().noise_sources()
+    }
+
+    /// The node of a noise source a terminal of its branch stands for
+    /// (§5.2.2): the index of the unknown, and `UINT32_MAX` for the
+    /// reference node, which is no unknown.
+    fn noise_node(&self, terminal: &Terminal) -> u32 {
+        match terminal {
+            Terminal::Ground => u32::MAX,
+            Terminal::Node(node) => self.unknown(*node).map_or(u32::MAX, |index| index as u32),
+        }
+    }
+
+    /// The name of a terminal of a branch, for a comment.
+    fn terminal_name(&self, terminal: &Terminal) -> &str {
+        match terminal {
+            Terminal::Ground => "<ground>",
+            Terminal::Node(node) => &self.source[*node].name.name,
+        }
     }
 
     /// The DAG of the module.
@@ -473,6 +513,7 @@ fn prelude() -> String {
 #define OSDI_CALC_REACT_RESIDUAL 2u
 #define OSDI_CALC_RESIST_JACOBIAN 4u
 #define OSDI_CALC_REACT_JACOBIAN 8u
+#define OSDI_CALC_NOISE 16u
 
 /* §6.6, §6.8 */
 #define OSDI_EVAL_FATAL 2u
@@ -1065,6 +1106,7 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         let p = format!("m{index}_");
         let nodes = model.unknowns().count();
         let entries = model.dag.jacobian().entries().len();
+        let noise = model.noise().len();
         let offset = |field: &str, count: usize| {
             if count == 0 {
                 "OSDI_NO_OFFSET".to_owned()
@@ -1104,7 +1146,8 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         );
         let _ = writeln!(
             out,
-            "        (const OsdiNoiseSource *)0, 0u, /* §5.1.10, §5.1.11 */"
+            "        {}, {noise}u, /* §5.1.10, §5.1.11 */",
+            list("noise", noise, "OsdiNoiseSource")
         );
         let _ = writeln!(
             out,
@@ -1193,6 +1236,10 @@ impl Model<'_> {
     fn write_structs(&self, index: usize, p: &str, out: &mut String) {
         let entries = self.dag.jacobian().entries().len();
         let nodes = self.unknowns().count();
+        let noise = self.noise();
+        let flicker = noise
+            .iter()
+            .any(|source| source.function == ad::NoiseFunction::Flicker);
         let instances = self
             .params
             .iter()
@@ -1200,12 +1247,13 @@ impl Model<'_> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "/* ==== {} ({}): {} unknowns, {} of them terminals; {} Jacobian entries; {} parameters, {} of them set on an instance ==== */",
+            "/* ==== {} ({}): {} unknowns, {} of them terminals; {} Jacobian entries; {} noise sources; {} parameters, {} of them set on an instance ==== */",
             self.name(),
             index,
             nodes,
             self.terminals(),
             entries,
+            noise.len(),
             self.params.len(),
             instances.clone().count(),
         );
@@ -1255,6 +1303,20 @@ impl Model<'_> {
         if entries > 0 {
             let _ = writeln!(out, "    double jacobian_resist[{entries}]; /* dI/dV */");
             let _ = writeln!(out, "    double jacobian_react[{entries}]; /* dQ/dV */");
+        }
+        if !noise.is_empty() {
+            let _ = writeln!(
+                out,
+                "    double noise_argument[{}]; /* the power of each noise source (§3.4, §6.5.5) */",
+                noise.len()
+            );
+        }
+        if flicker {
+            let _ = writeln!(
+                out,
+                "    double noise_exponent[{}]; /* the exponent of each flicker noise source (4.6.4.2) */",
+                noise.len()
+            );
         }
         let _ = writeln!(out, "}} {p}Instance;");
     }
@@ -1327,6 +1389,38 @@ impl Model<'_> {
                     },
                     self.source[CircuitNode(self.position(row))].name.name,
                     self.source[CircuitNode(self.position(col))].name.name,
+                );
+            }
+            let _ = writeln!(out, "}};");
+        }
+        let noise = self.noise();
+        if !noise.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "/* The noise sources (§5.2), each on the nodes of its branch. */"
+            );
+            let _ = writeln!(
+                out,
+                "static const OsdiNoiseSource {p}noise[{}] = {{",
+                noise.len()
+            );
+            for source in noise {
+                let branch = &self.source.branches[source.branch.0];
+                let name = source
+                    .name
+                    .as_deref()
+                    .map(c_string)
+                    .unwrap_or_else(|| "(const char *)0".to_owned());
+                let _ = writeln!(
+                    out,
+                    "    {{ {}, {{ {}u, {}u }} }}, /* {} ({}, {}) */",
+                    name,
+                    self.noise_node(&branch.from),
+                    self.noise_node(&branch.to),
+                    source.function.as_str(),
+                    self.terminal_name(&branch.from),
+                    self.terminal_name(&branch.to),
                 );
             }
             let _ = writeln!(out, "}};");
@@ -1680,8 +1774,9 @@ impl Model<'_> {
         Ok(())
     }
 
-    /// Writes `eval` (§3.4): the residuals of the unknowns and the entries
-    /// of the Jacobian, those the flags ask for.
+    /// Writes `eval` (§3.4): the residuals of the unknowns, the entries of
+    /// the Jacobian and the arguments of the noise sources, those the flags
+    /// ask for.
     fn write_eval(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         let jacobian = self.dag.jacobian();
         let nodes = self
@@ -1710,7 +1805,35 @@ impl Model<'_> {
             indent: "    ".to_owned(),
             used: Used::default(),
         };
-        let (text, used) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        let (text, mut used) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        // The arguments of the noise sources are computed under their flag
+        // alone, in a block of their own: a noise analysis alone reads them.
+        let noise = self.noise();
+        let noise_roots: Vec<NodeId> = noise
+            .iter()
+            .flat_map(|source| {
+                [Some(source.argument), source.exponent]
+                    .into_iter()
+                    .flatten()
+            })
+            .collect();
+        let noise_text = if noise.is_empty() {
+            String::new()
+        } else {
+            let block = Block {
+                model: self,
+                scope: Scope::Instance,
+                prefix: "z",
+                indent: "        ".to_owned(),
+                used: Used::default(),
+            };
+            let (text, noise_used) = block
+                .write(&noise_roots)
+                .map_err(|diagnostic| vec![diagnostic])?;
+            used.nodes.extend(noise_used.nodes);
+            used.model |= noise_used.model;
+            text
+        };
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -1796,6 +1919,25 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "    }}");
         }
+        if !noise.is_empty() {
+            let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_NOISE) != 0u) {{");
+            out.push_str(&noise_text);
+            for (index, source) in noise.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "        in->noise_argument[{index}] = z{};",
+                    source.argument.0
+                );
+                if let Some(exponent) = source.exponent {
+                    let _ = writeln!(
+                        out,
+                        "        in->noise_exponent[{index}] = z{};",
+                        exponent.0
+                    );
+                }
+            }
+            let _ = writeln!(out, "    }}");
+        }
         let _ = writeln!(out, "    return 0u;");
         let _ = writeln!(out, "}}");
         Ok(())
@@ -1819,20 +1961,7 @@ impl Model<'_> {
                 .collect::<Vec<_>>()
         };
         let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "/* The device has no noise source and no $limit function (§3.5, §3.8, §3.9). */"
-        );
-        let _ = writeln!(
-            out,
-            "static void {p}load_noise(void *inst, void *model, double freq, double *noise_dens, double *ln_noise_dens) {{"
-        );
-        let _ = writeln!(out, "    (void)inst;");
-        let _ = writeln!(out, "    (void)model;");
-        let _ = writeln!(out, "    (void)freq;");
-        let _ = writeln!(out, "    (void)noise_dens;");
-        let _ = writeln!(out, "    (void)ln_noise_dens;");
-        let _ = writeln!(out, "}}");
+        self.write_load_noise(p, out);
         for (name, field, reactive) in [
             ("load_residual_resist", "resist_residual", false),
             ("load_residual_react", "react_residual", true),
@@ -1874,6 +2003,7 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "}}");
         }
+        // The device has no $limit function (§3.8, §3.9).
         for name in ["load_limit_rhs_resist", "load_limit_rhs_react"] {
             let _ = writeln!(out);
             let _ = writeln!(
@@ -2032,6 +2162,70 @@ impl Model<'_> {
                         String::new()
                     }
                 );
+            }
+        }
+        let _ = writeln!(out, "}}");
+    }
+
+    /// Writes `load_noise` (§3.5): the density of each noise source at the
+    /// frequency given, from the argument `eval` stored. A white source has
+    /// its argument for density; a flicker source has its argument over
+    /// `freq^exp` (Accellera Verilog-AMS LRM, 4.6.4.2). The natural
+    /// logarithm of each density goes to `ln_noise_dens` only when the
+    /// compilation asks for it: ngspice 42 and 47 pass no array there
+    /// (measured, 2026-12-27).
+    fn write_load_noise(&self, p: &str, out: &mut String) {
+        let noise = self.noise();
+        let logarithm = self.log_noise_density;
+        let _ = writeln!(
+            out,
+            "/* The noise sources (§3.5): the density of each from the argument eval stored.{} */",
+            if logarithm {
+                ", and its natural logarithm"
+            } else {
+                ""
+            }
+        );
+        let _ = writeln!(
+            out,
+            "static void {p}load_noise(void *inst, void *model, double freq, double *noise_dens, double *ln_noise_dens) {{"
+        );
+        if noise.is_empty() {
+            let _ = writeln!(out, "    (void)inst;");
+            let _ = writeln!(out, "    (void)model;");
+            let _ = writeln!(out, "    (void)freq;");
+            let _ = writeln!(out, "    (void)noise_dens;");
+            let _ = writeln!(out, "    (void)ln_noise_dens;");
+        } else {
+            let _ = writeln!(out, "    const {p}Instance *in = inst;");
+            let _ = writeln!(out, "    (void)model;");
+            if !logarithm {
+                let _ = writeln!(out, "    (void)ln_noise_dens;");
+            }
+            for (index, source) in noise.iter().enumerate() {
+                let name = source.name.as_deref().unwrap_or("");
+                let _ = writeln!(
+                    out,
+                    "    /* {} \"{name}\" (4.6.4) */",
+                    source.function.as_str()
+                );
+                if source.exponent.is_some() {
+                    let _ = writeln!(
+                        out,
+                        "    noise_dens[{index}] = in->noise_argument[{index}] * pow(freq, -in->noise_exponent[{index}]);"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    noise_dens[{index}] = in->noise_argument[{index}];"
+                    );
+                }
+                if logarithm {
+                    let _ = writeln!(
+                        out,
+                        "    ln_noise_dens[{index}] = log(noise_dens[{index}]);"
+                    );
+                }
             }
         }
         let _ = writeln!(out, "}}");

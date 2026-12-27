@@ -66,6 +66,20 @@
 //! of the table of parameters (§5.3.3-5.3.4). Other attributes are kept in
 //! the HIR and not written.
 //!
+//! The noise functions `white_noise` and `flicker_noise` (Accellera
+//! Verilog-AMS LRM, 4.6.4) in a contribution to a flow each make one noise
+//! source of the descriptor (OSDI v0.3 §5.1.10-5.1.11, §5.2), attached to the
+//! nodes of the branch. The density of a source is its power times the
+//! square of the factor it is multiplied by, over `freq^exp` for a flicker
+//! source, and nothing where a conditional statement leaves the
+//! contribution out. `eval` calculates what the density needs of the
+//! operating point when the flags ask for the noise sources (§6.5.5), and
+//! `load_noise` writes the density of each source into `noise_dens` (§3.5).
+//! The logarithm of §3.5 goes into `ln_noise_dens` only with
+//! [`Options::log_noise_density`]: ngspice 42 and 47 pass no array there
+//! (measured, 2026-12-27). The noise adds nothing to the residuals or to
+//! the Jacobian.
+//!
 //! The library exports the message slot of §4.1.1 and emits no message: the
 //! slot is optional in the interface, and ngspice 47 refuses a library
 //! without it (measured, 2026-12-27). What the generated libraries did in
@@ -81,8 +95,11 @@
 //! reports, with the file, line and column of the source. A port declared as
 //! ground is reported too: the interface has no terminal for the reference
 //! node. No node collapses (`rs = 0` would need a branch contributed on both
-//! of its sides, which the lowering rejects), no noise source and no `$limit`
-//! function is written, and the library uses no state.
+//! of its sides, which the lowering rejects), no `$limit` function is
+//! written, and the library uses no state. A noise function anywhere but in
+//! a contribution to a flow, multiplied by factors alone, is reported by the
+//! semantic stage where the call stands; `noise_table` and
+//! `noise_table_log` are not compiled.
 //!
 //! # The host toolchain
 //!
@@ -127,6 +144,13 @@ pub struct Options {
     pub c_flags: Vec<OsString>,
     /// The greatest number of diagnostics one pass records.
     pub max_diagnostics: usize,
+    /// Whether `load_noise` also writes the natural logarithm of each noise
+    /// density into `ln_noise_dens` (OSDI v0.3 §3.5). Off by default:
+    /// ngspice 42 and 47 pass no array of doubles there (measured,
+    /// 2026-12-27), and a library that writes through that pointer crashes
+    /// ngspice 47 and hangs 42; the density in `noise_dens` is enough for
+    /// the simulator to take the logarithm itself.
+    pub log_noise_density: bool,
 }
 
 impl Default for Options {
@@ -136,6 +160,7 @@ impl Default for Options {
             compiler: None,
             c_flags: Vec::new(),
             max_diagnostics: 100,
+            log_noise_density: false,
         }
     }
 }
@@ -263,7 +288,13 @@ fn generate(name: &str, text: &str, options: &Options) -> Result<(String, Vec<St
     let models = analyzed
         .modules()
         .iter()
-        .map(|module| c::Model::lower(module, &ad::Options { max_diagnostics }))
+        .map(|module| {
+            c::Model::lower(
+                module,
+                &ad::Options { max_diagnostics },
+                options.log_noise_density,
+            )
+        })
         .collect::<Result<Vec<_>, Vec<crate::preproc::Diagnostic>>>()
         .and_then(|models| Ok((c::library(&models, name)?, models)))
         .map_err(|reported| {

@@ -13,13 +13,15 @@ use std::sync::OnceLock;
 use common::Scratch;
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
-    init_error, jacobian_entry, param, Descriptor, Device, EvalError, Library, SetupError,
-    Tolerance, Version, NO_OFFSET,
+    init_error, jacobian_entry, param, Descriptor, Device, EvalError, Library, OsdiNodePair,
+    SetupError, Tolerance, Version, NO_OFFSET,
 };
 
 const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
 const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
 const DIODE: &str = include_str!("fixtures/osdi/diode.va");
+const NOISY_RESISTOR: &str = include_str!("fixtures/osdi/noisy_resistor.va");
+const NOISY_DIODE: &str = include_str!("fixtures/osdi/noisy_diode.va");
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI, as `compactc::ad` evaluates `$vt` with it.
@@ -28,13 +30,15 @@ const P_K: f64 = 1.380649e-23;
 /// The elementary charge, in C: `P_Q` of `constants.vams`, exact in the SI.
 const P_Q: f64 = 1.602176634e-19;
 
-/// The libraries of the three fixtures, compiled once for this test binary.
+/// The libraries of the fixtures, compiled once for this test binary.
 struct Libraries {
     // Keeps the directory alive.
     _scratch: Scratch,
     resistor: PathBuf,
     capacitor: PathBuf,
     diode: PathBuf,
+    noisy_resistor: PathBuf,
+    noisy_diode: PathBuf,
 }
 
 fn libraries() -> &'static Libraries {
@@ -60,6 +64,8 @@ fn libraries() -> &'static Libraries {
             resistor: compile("resistor", RESISTOR),
             capacitor: compile("capacitor", CAPACITOR),
             diode: compile("diode", DIODE),
+            noisy_resistor: compile("noisy_resistor", NOISY_RESISTOR),
+            noisy_diode: compile("noisy_diode", NOISY_DIODE),
             _scratch: scratch,
         }
     })
@@ -625,6 +631,216 @@ fn the_diode_matches_its_closed_form_on_both_sides_of_the_barrier_and_at_other_t
 }
 
 #[test]
+fn the_noise_sources_of_the_resistor_give_their_densities_and_leave_the_stamp_alone() {
+    let library = Library::open(&libraries().noisy_resistor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let raw = descriptor.raw();
+    assert_eq!(raw.num_noise_src, 5);
+    assert!(!raw.noise_sources.is_null());
+    // The table: the names given, and the nodes of the branch each source
+    // is attached to, the first node with a positive contribution.
+    let sources: Vec<_> = descriptor.noise_sources().collect();
+    assert_eq!(sources.len(), 5);
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| source.name())
+            .collect::<Vec<_>>(),
+        [
+            Some("thermal"),
+            Some("flicker"),
+            Some("scaled"),
+            None,
+            Some("switched")
+        ]
+    );
+    for (source, named) in sources.iter().zip([true, true, true, false, true]) {
+        // A name given is a string of the library; none is a null pointer.
+        assert_eq!(!source.raw().name.is_null(), named, "{source:?}");
+        assert_eq!(
+            source.nodes(),
+            OsdiNodePair {
+                node_1: 0,
+                node_2: 1
+            },
+            "(p, n)"
+        );
+    }
+    let quiet = Library::open(&libraries().resistor).unwrap();
+    let quiet = quiet.descriptor(0).unwrap();
+    for (temperature, r) in [(300.15, 1.0e3), (350.0, 2.5e3), (273.15, 10.0)] {
+        let (kf, ef, k, c, g) = (1e-12, 1.3, -2.0, 3e-24, 5e-24);
+        let mut device = Device::setup(
+            descriptor,
+            temperature,
+            &[
+                ("r", r),
+                ("kf", kf),
+                ("ef", ef),
+                ("k", k),
+                ("c", c),
+                ("g", g),
+            ],
+            &[],
+        )
+        .unwrap();
+        let mut reference = Device::setup(quiet, temperature, &[("r", r)], &[]).unwrap();
+        for bias in [[0.0, 0.0], [0.25, 0.0], [1.0, -1.0], [-0.75, -0.25]] {
+            let v = bias[0] - bias[1];
+            let mut point = device.evaluate(&bias).unwrap();
+            let mut still = reference.evaluate(&bias).unwrap();
+            // The noise adds nothing to the current or to the conductance:
+            // they are those of the resistor without it, exactly.
+            let residual = point.residuals().unwrap();
+            let expected = still.residuals().unwrap();
+            for node in 0..2 {
+                near(
+                    residual[node].resistive,
+                    expected[node].resistive,
+                    "at {bias:?}: the current is unchanged",
+                );
+                near(residual[node].reactive, 0.0, "no charge");
+            }
+            assert_eq!(
+                point.jacobian().unwrap(),
+                still.jacobian().unwrap(),
+                "at {bias:?}: the Jacobian is unchanged"
+            );
+            for freq in [1.0, 10.0, 1.0e4] {
+                let densities = point.noise_densities(freq).unwrap();
+                assert_eq!(densities.len(), 5);
+                near(
+                    densities[0],
+                    4.0 * P_K * temperature / r,
+                    "at {temperature} K, {r} Ohm: the thermal noise 4 k T / r",
+                );
+                near(
+                    densities[1],
+                    k * k * kf * freq.powf(-ef),
+                    "at {freq} Hz: the flicker noise k^2 kf / f^ef",
+                );
+                near(
+                    densities[2],
+                    k * k * c,
+                    "a negative factor scales the density by its square",
+                );
+                near(
+                    densities[3],
+                    v * v,
+                    "at {bias:?}: a factor that depends on the bias",
+                );
+                near(
+                    densities[4],
+                    if v > 0.5 { g } else { 0.0 },
+                    "at {bias:?}: the arm that does not run contributes nothing",
+                );
+            }
+        }
+    }
+    // A frequency that is no number is refused, and a model without a noise
+    // function has no source and asks the library for nothing.
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    assert_eq!(
+        point.noise_densities(f64::NAN).err(),
+        Some(EvalError::InvalidFrequency)
+    );
+    let mut reference = Device::setup(quiet, 300.15, &[], &[]).unwrap();
+    let mut still = reference.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(still.noise_densities(1.0).unwrap(), Vec::<f64>::new());
+    assert_eq!(quiet.noise_sources().len(), 0);
+    assert_eq!(quiet.raw().num_noise_src, 0);
+}
+
+#[test]
+fn the_shot_noise_of_the_diode_is_2q_times_the_current_of_its_junction() {
+    let library = Library::open(&libraries().noisy_diode).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.raw().num_noise_src, 1);
+    let source = descriptor.noise_sources().next().unwrap();
+    assert_eq!(source.name(), Some("shot"));
+    // The source sits on the junction, between the internal node and the
+    // cathode, and not on the terminals the series resistance separates.
+    assert_eq!(node_names(descriptor), ["a", "c", "mid"]);
+    assert_eq!(
+        source.nodes(),
+        OsdiNodePair {
+            node_1: 2,
+            node_2: 1
+        },
+        "(mid, c)"
+    );
+    let diode = Diode {
+        is: 1e-14,
+        n: 1.2,
+        cjo: 2e-12,
+        phi: 0.65,
+        tt: 5e-10,
+        rs: 3.0,
+    };
+    let plain = Library::open(&libraries().diode).unwrap();
+    let plain = plain.descriptor(0).unwrap();
+    for temperature in [300.15, 350.0] {
+        let model = [
+            ("is", diode.is),
+            ("n", diode.n),
+            ("cjo", diode.cjo),
+            ("phi", diode.phi),
+            ("tt", diode.tt),
+        ];
+        let mut device =
+            Device::setup(descriptor, temperature, &model, &[("rs", diode.rs)]).unwrap();
+        let mut reference = Device::setup(plain, temperature, &model, &[("rs", diode.rs)]).unwrap();
+        for bias in [[0.3, 0.0, 0.299], [0.6, 0.0, 0.585], [0.8, 0.0, 0.76]] {
+            let vd = bias[2] - bias[1];
+            let vt = P_K * temperature / P_Q;
+            let id = diode.is * ((vd / (diode.n * vt)).exp() - 1.0);
+            let mut point = device.evaluate(&bias).unwrap();
+            for freq in [1.0, 1.0e6] {
+                let densities = point.noise_densities(freq).unwrap();
+                assert_eq!(densities.len(), 1);
+                near(
+                    densities[0],
+                    2.0 * P_Q * id,
+                    "at {bias:?}, {temperature} K: the shot noise 2 q id",
+                );
+            }
+            // The residuals and the Jacobian are those of the diode without
+            // the noise, exactly.
+            let mut still = reference.evaluate(&bias).unwrap();
+            for (node, residual) in point.residuals().unwrap().into_iter().enumerate() {
+                let expected = still.residuals().unwrap();
+                near(residual.resistive, expected[node].resistive, "the current");
+                near(residual.reactive, expected[node].reactive, "the charge");
+            }
+            assert_eq!(point.jacobian().unwrap(), still.jacobian().unwrap());
+        }
+    }
+}
+
+#[test]
+fn the_logarithm_of_the_noise_density_is_written_only_when_asked_for() {
+    let options = Options::default();
+    let c = codegen::c_source_text("noisy.va", NOISY_RESISTOR, &options).unwrap();
+    let load = c.find("static void m0_load_noise(").expect("load_noise");
+    let load = c[load..].lines().take(4).collect::<Vec<_>>().join("\n");
+    assert!(load.contains("(void)ln_noise_dens;"), "{load}");
+    assert!(!c.contains("ln_noise_dens[0] ="), "{c}");
+    let options = Options {
+        log_noise_density: true,
+        ..Options::default()
+    };
+    let c = codegen::c_source_text("noisy.va", NOISY_RESISTOR, &options).unwrap();
+    assert!(!c.contains("(void)ln_noise_dens;"), "{c}");
+    for index in 0..5 {
+        let line = format!("ln_noise_dens[{index}] = log(noise_dens[{index}]);");
+        assert!(c.contains(&line), "{line:?} is not in the C:\n{c}");
+    }
+    // The flicker source divides by the frequency through its exponent.
+    assert!(c.contains("pow(freq, -in->noise_exponent[1])"), "{c}");
+}
+
+#[test]
 fn defaults_and_overrides_behave_as_declared_and_a_value_outside_its_range_is_named() {
     // The defaults of the diode: every parameter as declared, and the
     // instance parameter through the model.
@@ -1063,6 +1279,67 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
             .contains("typed.va:5:6: error: the attribute `type` of the parameter `r` is `weird`"),
         "{rendered}"
     );
+
+    // A noise function where no noise source stands: assigned to a variable,
+    // inside `ddt` or another function, multiplied by another noise
+    // function, or contributed to a potential. Each is reported where the
+    // call stands, with the file, line and column.
+    let framed = |body: &str| {
+        format!(
+            "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  parameter real r = 1k;\n  real x;\n  analog begin\n    {}\n  end\nendmodule\n",
+            body
+        )
+    };
+    let place = |text: &str, needle: &str| {
+        let at = text.find(needle).expect("the needle is in the text");
+        let before = &text[..at];
+        format!(
+            "{}:{}:",
+            before.matches('\n').count() + 1,
+            before.rsplit('\n').next().unwrap_or("").chars().count() + 1
+        )
+    };
+    let stray = "`white_noise` is a noise function";
+    for (name, body, needle, message) in [
+        (
+            "assigned.va",
+            "x = white_noise(r);",
+            "white_noise(r)",
+            stray,
+        ),
+        (
+            "derived.va",
+            "I(p, n) <+ V(p, n) / r + ddt(white_noise(r));",
+            "white_noise(r)",
+            stray,
+        ),
+        (
+            "function.va",
+            "I(p, n) <+ V(p, n) / r + sqrt(white_noise(r));",
+            "white_noise(r)",
+            stray,
+        ),
+        (
+            "product.va",
+            "I(p, n) <+ V(p, n) / r + white_noise(r) * flicker_noise(r, 1.0);",
+            "white_noise(r) * flicker_noise(r, 1.0)",
+            "two noise functions are multiplied",
+        ),
+        (
+            "potential.va",
+            "V(p, n) <+ r * I(p, n) + white_noise(r);",
+            "white_noise(r)",
+            "a noise source is contributed to the flow of a branch, not to its potential",
+        ),
+    ] {
+        let text = framed(body);
+        let rendered = compile(name, &text);
+        let at = format!("{} error: {}", place(&text, needle), message);
+        assert!(
+            rendered.contains(&at),
+            "{name}: {at:?} is not in:\n{rendered}"
+        );
+    }
 
     // The path is free again once a good source compiles to it.
     codegen::compile_source("resistor.va", RESISTOR, &output, &Options::default()).unwrap();

@@ -21,6 +21,10 @@ Pass one voltage per `Device::unknowns()` entry to `evaluate`. A collapsed
 group shares one voltage and the global reference is fixed at zero.
 `Evaluation::residuals` and `Evaluation::jacobian` use that same order.
 `Evaluation::bound_step` reads the step bound for that bias, when present.
+`Descriptor::noise_sources` lists the noise sources of a device (§5.2), by
+name and pair of nodes, and `Evaluation::noise_densities` gives the power
+spectral density of each at a frequency, through `load_noise` (§3.5), in
+that order; every evaluation asks `eval` for what the noise needs (§6.5.5).
 `Device::check_jacobian` compares every pair, including absent entries,
 against finite differences at two step sizes. It retries at a larger scale
 when residual rounding obscures the tolerance. An inconclusive result,
@@ -32,8 +36,10 @@ same declarations with `rustc` and a C linker, evaluate it in-process
 (`tests/osdi_loader.rs`), and, when an `ngspice` binary is on
 `PATH` or named by `NGSPICE_BIN`, load it into that simulator with `pre_osdi`
 and compare operating point, AC and transient results with closed forms
-(`tests/ngspice_layout.rs`). The SPICE right-hand side alone cannot establish
-the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
+(`tests/ngspice_layout.rs`). `tests/ngspice_noise.rs` compiles a resistor
+with its thermal noise and compares the `onoise_spectrum` ngspice gives it
+with the one it gives its built-in resistor. The SPICE right-hand side alone
+cannot establish the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
 `cargo test -p compactc --test osdi_loader an_external_v03 -- --nocapture`
 to check the stored current and charge, their positive voltage derivatives
 (OSDI §2.4), and the finite differences on an independent nonlinear RC.
@@ -90,7 +96,15 @@ explicit node for each conversion it inserts, and checks the assignments, the
 contributions, the case statements and the calls of the mathematical
 functions, the analog operators `ddt`, `idt`, `limexp`, `absdelay`,
 `transition`, `slew`, `ddx` and `last_crossing`, and the system functions
-`$vt` and `$param_given`. It then lowers each module to a typed HIR. An access
+`$vt` and `$param_given`, and the noise functions `white_noise` and
+`flicker_noise` where they may stand: as a term of the value of a
+contribution to a flow, alone or multiplied by factors (4.6.4). Each such
+term is one `sema::NoiseSource` of the contribution, with its power, its
+exponent and its factor; the value of the contribution is what the other
+terms add. A noise function anywhere else, in an assignment, in another
+function, multiplied by another noise function, subtracted, negated, divided
+by or contributed to a potential, is reported where the call stands. It then
+lowers each module to a typed HIR. An access
 function applied to a net names the branch from that net to the ground, and
 applied to two nets the branch between them; whichever way round the branch
 is written, the HIR holds the one branch, and the accesses differ in
@@ -123,6 +137,14 @@ signal read back are reported the same way. The tests under `tests/ad.rs`
 lower the models of `tests/fixtures/analog` and evaluate their DAGs at biases
 on both sides of the diode's barrier against values the test computes on its
 own.
+
+The noise sources of a module are nodes of the same DAG, apart from its
+contributions: `Lowered::noise_sources` gives each with the branch it is
+contributed to, its argument (the power times the square of its factor) and
+the exponent of a flicker source, and `Evaluated::noise_density` evaluates
+the density at a frequency. A contribution under a condition that depends on
+the bias adds its noise where the arm runs and nothing elsewhere. Nothing of
+the noise reaches the residuals or the Jacobian.
 
 `Lowered::differentiate` takes that DAG and adds the derivative of every
 contribution with respect to every branch potential it reads, by the chain
@@ -185,9 +207,23 @@ and column of the source: the resistor in its potential form, `V(ab) <+ r *
 I(ab)`, is a branch equation over a flow, so the resistor that compiles is
 the one in its current form, `tests/fixtures/osdi/resistor.va`. A port
 declared as ground is reported too, as the interface has no terminal for the
-reference node. No node collapses, no noise source and no `$limit` function
-is written, and the library uses no state. A diagnostic of any stage is
-`Error::Source`. The host toolchain is the C compiler `Options::compiler`
+reference node. No node collapses and no `$limit` function is written, and
+the library uses no state.
+
+A noise source is one entry of the descriptor's table (§5.1.10-5.1.11,
+§5.2): the name given in Verilog-A, or a null pointer, and the two nodes of
+its branch, the first with a positive contribution. `eval` stores the
+argument of each source when its flags include `CALC_NOISE` (§6.5.5): the
+power times the square of the factor, zero where a conditional statement
+leaves the contribution out; and `load_noise` writes the density of each
+source at the frequency it is given into `noise_dens` (§3.5): the argument
+for a white source, and the argument over `freq^exp` for a flicker one. The
+natural logarithm that §3.5 asks for in `ln_noise_dens` is written only
+when `Options::log_noise_density` is set: ngspice 42 and 47 pass no array
+of doubles for it (measured, 2026-12-27, below), and a library that writes
+through that pointer crashes ngspice 47 and hangs 42.
+
+A diagnostic of any stage is `Error::Source`. The host toolchain is the C compiler `Options::compiler`
 names, else the one `CC` names, else the first of `cc`, `gcc` and `clang`
 that runs, given `-std=c99 -O2 -fPIC -shared -ffp-contract=off -lm`; a
 compiler that is missing or fails is `Error::Toolchain`. A failed
@@ -195,7 +231,8 @@ compilation leaves nothing at the output path: the library is made beside it
 and moved into place once it exists.
 
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
-the capacitor under `tests/fixtures/analog` and `tests/fixtures/osdi/diode.va`
+the capacitor under `tests/fixtures/analog`, `tests/fixtures/osdi/diode.va`
+and the two fixtures with noise, `noisy_resistor.va` and `noisy_diode.va`,
 with the host compiler. That diode has the junction of `diode.va` behind a
 series resistance that is an instance parameter, at an internal node which is
 a row and a column of the Jacobian. The tests open each library with
@@ -207,6 +244,16 @@ computes on its own at biases on both sides of the barrier and at 273.15,
 300.15, 350 and 400 kelvin; `check_jacobian` at those biases; that the
 libraries need only the C runtime and libm; and that a source error and a
 missing or failing compiler leave no file. They need no ngspice.
+
+The noise of the two fixtures is checked through `Evaluation::noise_densities`
+against closed forms: the thermal noise 4 k T / r at three temperatures and
+three resistances, a flicker noise k² kf / f^ef at three frequencies with
+ef = 1.3, a factor that scales the density by its square, a negative one and
+one that depends on the bias, a source under an `if` that contributes nothing
+where the arm does not run, and the shot noise 2 q id of the diode on the
+nodes of its junction; and the residuals and the Jacobian are those of the
+fixtures without the noise. A noise function where no noise source stands
+fails the compilation with the file, line and column of the call.
 
 Measured on 2026-12-27 with `ngspice-47` run strictly as a black box, on an
 Intel Xeon Platinum 8488C under Ubuntu 24.04 with `cc` 13.3.0 building the
@@ -240,6 +287,39 @@ library:
   printf 'osdi probe\n.control\npre_osdi %s/capacitor.osdi\n.endc\nV1 p 0 PULSE(0 1 0 1n 1n 10m 20m)\nN1 p n c\nR1 n 0 1k\n.model c ccapacitor c=1u\n.tran 0.00025 0.001\n.save v(n)\n.end\n' "$PWD" > rc.cir
   ngspice -n -b -r rc.raw rc.cir          # ngspice-47: v(n) at 1 ms = 0.367868 V, e^-1 = 0.367879
   ```
+
+- In a noise analysis, ngspice calls `eval` with `CALC_NOISE` and then
+  `load_noise` once per frequency and instance, and makes the output noise
+  of `noise_dens` alone. The pointer it passes for `ln_noise_dens` is not an
+  array of `num_noise_src` doubles: with ngspice-47 it is a structure of
+  pointers for the first instance and `0x4` for the second, and with
+  ngspice-42 it is ngspice's own analysis data (the frequency, the previous
+  frequency and their difference were read there), so a library that writes
+  `ln_noise_dens[i]` crashes ngspice-47 and makes ngspice-42 loop, writing a
+  plot without end. The generated library leaves it alone unless
+  `Options::log_noise_density` is set. A deck that reproduces the spectrum
+  with the library of `tests/ngspice_noise.rs`:
+
+  ```sh
+  printf 'osdi noise\n.control\npre_osdi %s/noisy_resistor.osdi\nset filetype=ascii\n.endc\nV1 in 0 DC 0 AC 1\nN1 in out r\n.model r noisy_resistor r=1k\n.noise v(out) V1 dec 2 1 100\n.save onoise_spectrum\n.end\n' "$PWD" > noise.cir
+  ngspice -n -b -r noise.raw noise.cir    # onoise_spectrum = 4.071372237219290e-09 V/sqrt(Hz)
+  ```
+
+- A resistor compiled from `I(p, n) <+ V(p, n) / r + white_noise(4.0 * P_K * $temperature / r, "thermal")`
+  with `P_K` of `constants.vams` and r = 1 kΩ, between an input node at
+  ground and the output, gives the `onoise_spectrum` 4.071372237219290e-09
+  V/√Hz at every frequency from 1 Hz to 1 MHz at 27 °C, and the built-in
+  resistor of the same deck gives 4.071371529487329e-09: a relative
+  difference of 1.74e-7, which is what the exact `P_K` against the 2014
+  CODATA value of the Boltzmann constant gives. The same numbers come from
+  the ngspice-42 build of Ubuntu 24.04 (`42+ds-3build1`). A flicker source
+  of power 1e-12 A²/Hz at 1 Hz and exponent 1.2 gives, with 100 Ω to ground,
+  the spectrum the test computes from the thermal one to within 1e-11
+  relative.
+- A noise source on a branch from a terminal to the reference node, which
+  the interface has no unknown for, is written with `UINT32_MAX` as its
+  second node; ngspice-42 and ngspice-47 make it a source between the
+  terminal and the ground (`a_noise_source_to_the_reference_node_is_heard_by_ngspice`).
 
 These are observations of what a generated library needs to load, not the
 DC, AC and transient parity checks of #14, which also cover macOS arm64.

@@ -15,7 +15,7 @@ use libloading::Library as DynamicLibrary;
 
 use super::abi::{
     self, symbol, OsdiDescriptor, OsdiJacobianEntry, OsdiLimFunction, OsdiLogFn, OsdiNode,
-    OsdiNodePair, OsdiParamOpvar, Version,
+    OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, Version,
 };
 
 // Multiple opens of the same file can share a single §4.1.1 callback slot.
@@ -208,6 +208,12 @@ pub struct ParamOpvar<'lib> {
     raw: &'lib OsdiParamOpvar,
 }
 
+/// One uncorrelated noise source of a device (OSDI v0.3 §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoiseSource<'lib> {
+    raw: &'lib OsdiNoiseSource,
+}
+
 /// # Safety
 ///
 /// `ptr` must be null, or address a NUL-terminated string that stays mapped
@@ -273,6 +279,35 @@ impl<'lib> Descriptor<'lib> {
         // entries of the loaded library, which `validate` checked (§5.1.15).
         let params = unsafe { table(self.raw.param_opvar, param_count(self.raw)) };
         params.iter().map(|raw| ParamOpvar { raw })
+    }
+
+    /// The noise sources of the device, in the order `load_noise` writes
+    /// their densities (§5.1.10-5.1.11).
+    pub fn noise_sources(&self) -> impl ExactSizeIterator<Item = NoiseSource<'lib>> + use<'lib> {
+        // SAFETY: `noise_sources` addresses the `num_noise_src` sources of
+        // the loaded library, which `validate` checked (§5.1.11).
+        let sources = unsafe { table(self.raw.noise_sources, self.raw.num_noise_src) };
+        sources.iter().map(|raw| NoiseSource { raw })
+    }
+}
+
+impl<'lib> NoiseSource<'lib> {
+    /// The source as the ABI declares it.
+    pub fn raw(&self) -> &'lib OsdiNoiseSource {
+        self.raw
+    }
+
+    /// The name given in Verilog-A (§5.2.1): `None` when none was, or when
+    /// it is not UTF-8.
+    pub fn name(&self) -> Option<&str> {
+        // SAFETY: the source, and with it its name, belongs to the loaded library.
+        unsafe { text(self.raw.name) }
+    }
+
+    /// The nodes the source is connected to, by index in `nodes` (§5.2.2):
+    /// the one with a positive contribution first.
+    pub fn nodes(&self) -> OsdiNodePair {
+        self.raw.nodes
     }
 }
 

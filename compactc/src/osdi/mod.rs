@@ -9,7 +9,9 @@
 //! [`loader`] opens a compiled shared library in-process, applies the version
 //! rule of §2.1 and hands out its device descriptors. [`Device::setup`] turns
 //! a descriptor and parameter values into a device ready for [`Device::evaluate`]
-//! or [`Device::check_jacobian`].
+//! or [`Device::check_jacobian`]. [`Descriptor::noise_sources`] lists the
+//! noise sources of a device (§5.2), and at a bias [`Evaluation::noise_densities`]
+//! reads the density of each at a frequency through `load_noise` (§3.5).
 //!
 //! This example uses a trusted two-terminal device with two independent voltages.
 //!
@@ -46,4 +48,6 @@ pub use abi::{
     OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, OsdiSimInfo, OsdiSimParas, SetupInstanceFn,
     SetupModelFn, Version, NO_OFFSET, VERSION_MAJOR_CURR, VERSION_MINOR_CURR,
 };
-pub use loader::{Descriptor, DescriptorProblem, Library, LoadError, Node, ParamOpvar};
+pub use loader::{
+    Descriptor, DescriptorProblem, Library, LoadError, Node, NoiseSource, ParamOpvar,
+};

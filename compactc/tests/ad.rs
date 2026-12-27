@@ -18,8 +18,8 @@ use compactc::ad::{self, Input, Inputs, NodeId, NodeKind};
 use compactc::preproc::{preprocess_source, BytePos, Options as SourceOptions, Preprocessed, Span};
 use compactc::sema::{
     self, Analog, AnalogOperator, BinaryOp, Branch, BranchId, BranchKind, Direction, Expr,
-    ExprKind, Function, Ident, IfArm, Kind, MathFunction, Module, NatureId, Node, Number,
-    Orientation, Param, Probe, Side, Stmt, StmtKind, Terminal, Type, UnaryOp, Var,
+    ExprKind, Function, Ident, IfArm, Kind, MathFunction, Module, NatureId, Node, NoiseFunction,
+    Number, Orientation, Param, Probe, Side, Stmt, StmtKind, Terminal, Type, UnaryOp, Var,
 };
 use compactc::syntax;
 
@@ -3686,7 +3686,28 @@ fn contributes(value: Expr) -> Stmt {
     Stmt {
         kind: StmtKind::Contribution {
             target: current(),
-            value,
+            value: Some(value),
+            noise: Vec::new(),
+        },
+        span: at_origin(),
+    }
+}
+
+/// A contribution of a white noise source of `power` to the flow of the
+/// one branch, with no value of its own.
+fn contributes_noise(power: Expr) -> Stmt {
+    Stmt {
+        kind: StmtKind::Contribution {
+            target: current(),
+            value: None,
+            noise: vec![sema::NoiseSource {
+                function: NoiseFunction::White,
+                name: None,
+                power,
+                exponent: None,
+                factor: None,
+                span: at_origin(),
+            }],
         },
         span: at_origin(),
     }
@@ -3860,4 +3881,226 @@ fn a_hir_built_by_hand_is_lowered_or_reported_without_a_panic() {
     let lowered = ad::lower(&module, &options);
     assert_eq!(kinds(&lowered), [Kind::Unsupported]);
     assert_eq!(lowered.contributions().count(), 0);
+}
+
+#[test]
+fn noise_sources_lower_to_arguments_over_the_dag_and_leave_the_stamp_alone() {
+    let declarations = concat!(
+        "  parameter real r = 2.0;\n",
+        "  parameter real kf = 1e-12;\n",
+        "  parameter real ef = 1.3;\n",
+        "  parameter real k = 2.0;\n",
+    );
+    let plain_text = framed(declarations, "    I(a, b) <+ V(a, b) / r;\n");
+    let noisy_text = framed(
+        declarations,
+        concat!(
+            "    I(a, b) <+ V(a, b) / r\n",
+            "      + white_noise(4.0 * $temperature / r, \"thermal\")\n",
+            "      + k * flicker_noise(kf, ef, \"flicker\");\n",
+            "    if (V(a, b) > 0.5) I(a, b) <+ white_noise(r);\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("m.va", &noisy_text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let (plain_out, plain_analyzed, plain) = lower("m.va", &plain_text);
+    assert!(!plain.has_errors(), "{}", plain.render(&plain_out));
+    let module = last_module(&analyzed);
+    let sources = lowered.noise_sources();
+    assert_eq!(sources.len(), 3);
+    for (source, (function, name)) in sources.iter().zip([
+        (NoiseFunction::White, Some("thermal")),
+        (NoiseFunction::Flicker, Some("flicker")),
+        (NoiseFunction::White, None),
+    ]) {
+        assert_eq!((source.function, source.name.as_deref()), (function, name));
+        assert_eq!(source.branch, between(module, "a", "b"));
+        assert!(
+            out.source_map().snippet(source.span).is_some(),
+            "the call is written in the model"
+        );
+    }
+    assert_eq!(sources[0].exponent, None);
+    assert_eq!(sources[2].exponent, None);
+    let exponent = sources[1]
+        .exponent
+        .expect("the exponent of a flicker source");
+    let inputs = |volts: f64| {
+        let mut inputs = Inputs::new();
+        inputs.set(Input::Temperature, 300.15);
+        inputs.set(potential(between(module, "a", "b")), volts);
+        for (name, value) in [("r", 2.0), ("kf", 1e-12), ("ef", 1.3), ("k", 2.0)] {
+            inputs.set(parameter(module, name), value);
+        }
+        inputs
+    };
+    // The argument of a white source is its power; of a flicker source,
+    // its power times the square of its factor; and its exponent is a node
+    // of its own. The density follows from them.
+    let evaluated = lowered.evaluate(&inputs(0.25));
+    close(evaluated.value(sources[0].argument), 4.0 * 300.15 / 2.0);
+    close(evaluated.value(sources[1].argument), 4.0 * 1e-12);
+    close(evaluated.value(exponent), 1.3);
+    for freq in [1.0, 10.0, 1.0e4] {
+        close(
+            evaluated.noise_density(&lowered, 0, freq),
+            4.0 * 300.15 / 2.0,
+        );
+        close(
+            evaluated.noise_density(&lowered, 1, freq),
+            4.0 * 1e-12 * freq.powf(-1.3),
+        );
+        close(evaluated.noise_density(&lowered, 2, freq), 0.0);
+    }
+    assert_eq!(evaluated.noise_density(&lowered, 3, 1.0), None);
+    // The source under the if contributes where the arm runs: its argument
+    // is a selection over zero, and the arm runs above half a volt.
+    let (_, then, otherwise) = selection(&lowered, sources[2].argument);
+    close(evaluated.value(then), 2.0);
+    assert!(matches!(kind(&lowered, otherwise), NodeKind::Const(0.0)));
+    let evaluated = lowered.evaluate(&inputs(1.0));
+    close(evaluated.value(sources[2].argument), 2.0);
+    close(evaluated.noise_density(&lowered, 2, 1.0), 2.0);
+    // The contribution and the stamp are those of the model without the
+    // noise: the same entries and residuals, with the same values.
+    let options = ad::Options::default();
+    let (module, plain_module) = (last_module(&analyzed), last_module(&plain_analyzed));
+    let (noisy, plain) = (
+        lowered.differentiate(module, &options),
+        plain.differentiate(plain_module, &options),
+    );
+    let (noisy_dag, plain_dag) = (noisy.lowered(), plain.lowered());
+    let (noisy, plain) = (noisy.jacobian(), plain.jacobian());
+    assert!(!noisy.has_errors() && !plain.has_errors());
+    let shape = |jacobian: &ad::Jacobian| {
+        jacobian
+            .entries()
+            .iter()
+            .map(|entry| (entry.row, entry.col))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shape(noisy), shape(plain));
+    for volts in [-1.0, 0.25, 1.0] {
+        let inputs = inputs(volts);
+        let noisy_evaluated = noisy_dag.evaluate(&inputs);
+        let plain_evaluated = plain_dag.evaluate(&inputs);
+        let both = |noisy: Option<NodeId>, plain: Option<NodeId>| {
+            if let Some(plain) = plain {
+                close(
+                    noisy.and_then(|node| noisy_evaluated.value(node)),
+                    plain_evaluated.value(plain).unwrap_or(f64::NAN),
+                );
+            } else {
+                assert_eq!(noisy, None, "the same absent part");
+            }
+        };
+        for (entry, plain_entry) in noisy.entries().iter().zip(plain.entries()) {
+            both(entry.static_part, plain_entry.static_part);
+            both(entry.charge, plain_entry.charge);
+        }
+        for (node, residual) in noisy.residuals() {
+            let plain_residual = plain.residual(node).expect("the same residual");
+            both(residual.static_part, plain_residual.static_part);
+            both(residual.charge, plain_residual.charge);
+        }
+    }
+}
+
+#[test]
+fn a_noise_source_takes_the_flow_of_a_branch_and_factors_that_hold_no_ddt() {
+    // Built without the stages before the lowering: a white source with its
+    // power alone is a source whose argument is that power, and nothing of
+    // it reaches the contribution or the inputs of the DAG.
+    let lowered = ad::lower(
+        &hand_made(vec![contributes_noise(the_parameter())]),
+        &ad::Options::default(),
+    );
+    assert!(!lowered.has_errors());
+    let [source] = lowered.noise_sources() else {
+        panic!("one noise source")
+    };
+    assert_eq!(source.branch, BranchId(0));
+    assert_eq!(source.exponent, None);
+    assert_eq!(
+        reachable(&lowered, source.argument)
+            .into_iter()
+            .filter(|&node| matches!(kind(&lowered, node), NodeKind::Input(_)))
+            .collect::<Vec<_>>(),
+        vec![source.argument],
+        "the argument is the parameter alone"
+    );
+    assert!(
+        lowered
+            .contributions()
+            .all(|(_, contribution)| contribution.static_part.is_none()
+                && contribution.charge.is_none()),
+        "a contribution of noise alone adds nothing to the branch"
+    );
+
+    // A source contributed to a potential is reported where the call stands,
+    // and left out.
+    let mut source = sema::NoiseSource {
+        function: NoiseFunction::White,
+        name: None,
+        power: the_parameter(),
+        exponent: None,
+        factor: None,
+        span: at_origin(),
+    };
+    source.span = Span::new(BytePos(3), BytePos(9));
+    let across = Stmt {
+        kind: StmtKind::Contribution {
+            target: Probe {
+                side: Side::Potential,
+                ..current()
+            },
+            value: None,
+            noise: vec![source],
+        },
+        span: at_origin(),
+    };
+    let lowered = ad::lower(&hand_made(vec![across]), &ad::Options::default());
+    assert!(lowered.noise_sources().is_empty());
+    let [diagnostic] = lowered.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("one diagnostic")
+    };
+    assert_eq!(diagnostic.kind, Kind::Unsupported);
+    assert_eq!(diagnostic.span, Some(Span::new(BytePos(3), BytePos(9))));
+    assert!(
+        diagnostic
+            .message
+            .starts_with("a noise source is contributed to the flow of a branch"),
+        "{}",
+        diagnostic.message
+    );
+
+    // A factor that holds `ddt` is reported and leaves no source.
+    let source = sema::NoiseSource {
+        function: NoiseFunction::Flicker,
+        name: Some("flicker".to_owned()),
+        power: the_parameter(),
+        exponent: Some(real(1.0)),
+        factor: Some(ddt(vec![voltage()])),
+        span: at_origin(),
+    };
+    let statement = Stmt {
+        kind: StmtKind::Contribution {
+            target: current(),
+            value: None,
+            noise: vec![source],
+        },
+        span: at_origin(),
+    };
+    let lowered = ad::lower(&hand_made(vec![statement]), &ad::Options::default());
+    assert!(lowered.noise_sources().is_empty());
+    let [diagnostic] = lowered.diagnostics().iter().collect::<Vec<_>>()[..] else {
+        panic!("one diagnostic")
+    };
+    assert!(
+        diagnostic
+            .message
+            .starts_with("an expression that holds `ddt` is a factor of a noise source"),
+        "{}",
+        diagnostic.message
+    );
 }

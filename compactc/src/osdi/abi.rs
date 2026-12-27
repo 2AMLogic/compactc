@@ -152,13 +152,15 @@ pub struct OsdiJacobianEntry {
     pub flags: u32,
 }
 
-/// One uncorrelated noise source (§5.2).
+/// One uncorrelated noise source (§5.2): one call of a noise function of
+/// Verilog-A, connected to a single pair of nodes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OsdiNoiseSource {
     /// The name given in Verilog-A, or null when none was (§5.2.1).
     pub name: *const c_char,
-    /// The nodes the source is connected to (§5.2.2).
+    /// The nodes the source is connected to (§5.2.2), by index in `nodes`:
+    /// `node_1` is the node with a positive contribution.
     pub nodes: OsdiNodePair,
 }
 
@@ -371,7 +373,13 @@ pub type EvalFn = unsafe extern "C" fn(
     info: *mut OsdiSimInfo,
 ) -> u32;
 
-/// `load_noise` (§3.5).
+/// `load_noise` (§3.5): writes into `noise_dens` the density of each noise
+/// source at the frequency `freq`, and into `ln_noise_dens` its natural
+/// logarithm, two arrays of `num_noise_src` doubles, from the arguments
+/// `eval` calculated with [`calc::NOISE`]. ngspice 42 and 47 pass no array
+/// of doubles for `ln_noise_dens` (measured, 2026-12-27): a library that
+/// writes through that pointer crashes ngspice 47 and hangs 42, so
+/// [`crate::codegen`] leaves it alone unless asked to.
 pub type LoadNoiseFn = unsafe extern "C" fn(
     inst: *mut c_void,
     model: *mut c_void,
