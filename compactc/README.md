@@ -103,3 +103,23 @@ out of the HIR; the other analog operators, the initial values of
 declarations and a statement the parser could not read are reported the same
 way. The models under `tests/fixtures/analog` pass through all three stages
 with no diagnostic.
+
+`compactc::ad` takes a module of that HIR and writes every contribution of its
+analog block as a static expression plus the time derivative of a charge, over
+the branch signals the model reads, its parameters, the circuit temperature
+and `$vt`, in one expression DAG where equivalent subexpressions are one node
+and nothing gives way to an algebraic identity. `c * ddt(v)` becomes the
+charge `c * v`, as a parameter passes through `ddt`; a `ddt` multiplied or
+divided by anything that depends on the bias, a `ddt` of a `ddt`, and a
+`ddt` under a condition that depends on the bias are reported where they stand
+and never moved into a charge. Variables follow their assignments through
+`if`, `else if`, `else` and `case`, each merged into a selection over the
+values of the two paths, and a selection evaluates the one alternative it
+chooses and nothing of the other, so the `sqrt` the diode evaluates below its
+built-in potential is not evaluated above it. `analog initial`, `casex` and
+`casez`, the analog operators other than `ddt` and `limexp`, the integer
+operators, a branch contributed to on both of its sides and a contributed
+signal read back are reported the same way. The tests under `tests/ad.rs`
+lower the models of `tests/fixtures/analog` and evaluate their DAGs at biases
+on both sides of the diode's barrier against values the test computes on its
+own.
