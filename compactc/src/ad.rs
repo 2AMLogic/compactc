@@ -466,6 +466,9 @@ pub struct Lowered {
 pub struct NoiseSource {
     /// The branch whose flow the source is contributed to.
     pub branch: BranchId,
+    /// The orientation the contribution names the branch in: the positive
+    /// terminal of the source is the first one written.
+    pub orientation: Orientation,
     /// The noise function.
     pub function: NoiseFunction,
     /// The name given in Verilog-A, when one was.
@@ -1417,8 +1420,8 @@ impl<'a> Builder<'a> {
     /// A noise source contributed to the flow of `target` (Accellera
     /// Verilog-AMS LRM, 4.6.4). Its argument is the power times the square
     /// of the factor, under the conditions that lead to the contribution;
-    /// the source has no sign, so the orientation of the target is nothing
-    /// to it.
+    /// the density has no sign, and the orientation of the target
+    /// orders the terminals of the source.
     fn noise_source(&mut self, target: &Probe, source: &crate::sema::NoiseSource, env: &Env) {
         let span = source.span;
         if target.side != Side::Flow {
@@ -1455,6 +1458,7 @@ impl<'a> Builder<'a> {
         };
         self.noise.push(NoiseSource {
             branch: target.branch,
+            orientation: target.orientation,
             function: source.function,
             name: source.name.clone(),
             argument,

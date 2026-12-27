@@ -392,7 +392,11 @@ impl Deck {
             out.push_str(line);
             out.push('\n');
         }
-        out.push_str(&analysis.card());
+        let card = analysis.card();
+        if let Some(err) = line_break("analysis", &card) {
+            return Err(err);
+        }
+        out.push_str(&card);
         out.push('\n');
         if !self.saves.is_empty() {
             out.push_str(".save ");
@@ -557,6 +561,30 @@ mod tests {
             render(Deck::new("t").saves(["v(out)\n.end"])),
             Err(DeckError::Newline("save"))
         );
+        let noise = |output: &str, source: &str| {
+            let analysis = Analysis::Noise {
+                output: output.to_owned(),
+                source: source.to_owned(),
+                scale: AcScale::Dec,
+                points: 1,
+                start: 1.0,
+                stop: 10.0,
+            };
+            Deck::new("t").render(&analysis, RawFormat::Binary)
+        };
+        assert!(noise("v(out, 0)", "v1").is_ok());
+        for (output, source) in [
+            ("v(out)\n.end", "v1"),
+            ("v(out)\r", "v1"),
+            ("v(out)", "v1\n"),
+            ("v(out)", "\rv1"),
+        ] {
+            assert_eq!(
+                noise(output, source),
+                Err(DeckError::Newline("analysis")),
+                "{output:?} {source:?}"
+            );
+        }
     }
 
     #[test]

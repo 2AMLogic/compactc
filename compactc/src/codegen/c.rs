@@ -43,7 +43,7 @@ use crate::ad::{self, Differentiated, Input, Lowered, NodeId, NodeKind, Residual
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
     BinaryOp, Exclusion, MathFunction, Module, NodeId as CircuitNode, NodeKind as CircuitNodeKind,
-    ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
+    Orientation, ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
 };
 use crate::syntax as ast;
 
@@ -441,6 +441,19 @@ impl<'a> Model<'a> {
     }
 }
 
+/// Model text, such as an identifier, made safe to stand in a C comment:
+/// every character that could end the comment, or start a trigraph or a line
+/// splice, is replaced.
+fn c_comment(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() => c,
+            ' ' | '_' | '.' | '$' | '<' | '>' | '[' | ']' | '-' => c,
+            _ => '_',
+        })
+        .collect()
+}
+
 /// The text of a C string literal, with its content escaped.
 fn c_string(text: &str) -> String {
     let mut out = String::from("\"");
@@ -448,6 +461,8 @@ fn c_string(text: &str) -> String {
         match byte {
             b'"' => out.push_str("\\\""),
             b'\\' => out.push_str("\\\\"),
+            // Two of them would start a C99 trigraph.
+            b'?' => out.push_str("\\?"),
             0x20..=0x7e => out.push(byte as char),
             _ => {
                 let _ = write!(out, "\\{byte:03o}");
@@ -1121,7 +1136,7 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
                 format!("{p}{name}")
             }
         };
-        let _ = writeln!(out, "    /* {} */", model.name());
+        let _ = writeln!(out, "    /* {} */", c_comment(model.name()));
         let _ = writeln!(out, "    {{");
         let _ = writeln!(out, "        {}, /* §5.1.1 */", c_string(model.name()));
         let _ = writeln!(
@@ -1248,7 +1263,7 @@ impl Model<'_> {
         let _ = writeln!(
             out,
             "/* ==== {} ({}): {} unknowns, {} of them terminals; {} Jacobian entries; {} noise sources; {} parameters, {} of them set on an instance ==== */",
-            self.name(),
+            c_comment(self.name()),
             index,
             nodes,
             self.terminals(),
@@ -1267,7 +1282,7 @@ impl Model<'_> {
                 "    {} p_{}; /* {} */",
                 c_type(param.ty),
                 param.c_name,
-                self.source.params[param.id.0].name.name,
+                c_comment(&self.source.params[param.id.0].name.name),
             );
         }
         for param in &self.params {
@@ -1387,8 +1402,8 @@ impl Model<'_> {
                     } else {
                         flags.join(" | ")
                     },
-                    self.source[CircuitNode(self.position(row))].name.name,
-                    self.source[CircuitNode(self.position(col))].name.name,
+                    c_comment(&self.source[CircuitNode(self.position(row))].name.name),
+                    c_comment(&self.source[CircuitNode(self.position(col))].name.name),
                 );
             }
             let _ = writeln!(out, "}};");
@@ -1407,6 +1422,12 @@ impl Model<'_> {
             );
             for source in noise {
                 let branch = &self.source.branches[source.branch.0];
+                // The positive terminal of the source is the one the
+                // contribution names first (§5.2.2).
+                let (from, to) = match source.orientation {
+                    Orientation::Forward => (&branch.from, &branch.to),
+                    Orientation::Reverse => (&branch.to, &branch.from),
+                };
                 let name = source
                     .name
                     .as_deref()
@@ -1416,11 +1437,11 @@ impl Model<'_> {
                     out,
                     "    {{ {}, {{ {}u, {}u }} }}, /* {} ({}, {}) */",
                     name,
-                    self.noise_node(&branch.from),
-                    self.noise_node(&branch.to),
+                    self.noise_node(from),
+                    self.noise_node(to),
                     source.function.as_str(),
-                    self.terminal_name(&branch.from),
-                    self.terminal_name(&branch.to),
+                    c_comment(self.terminal_name(from)),
+                    c_comment(self.terminal_name(to)),
                 );
             }
             let _ = writeln!(out, "}};");
@@ -1502,7 +1523,7 @@ impl Model<'_> {
             let _ = writeln!(
                 out,
                 "    case {index}u: /* {} */",
-                self.source.params[id.0].name.name
+                c_comment(&self.source.params[id.0].name.name)
             );
             if param.scope == Scope::Instance {
                 let _ = writeln!(
@@ -2211,12 +2232,7 @@ impl Model<'_> {
                 let _ = writeln!(out, "    (void)ln_noise_dens;");
             }
             for (index, source) in noise.iter().enumerate() {
-                let name = source.name.as_deref().unwrap_or("");
-                let _ = writeln!(
-                    out,
-                    "    /* {} \"{name}\" (4.6.4) */",
-                    source.function.as_str()
-                );
+                let _ = writeln!(out, "    /* {} (4.6.4) */", source.function.as_str());
                 if source.exponent.is_some() {
                     let _ = writeln!(
                         out,

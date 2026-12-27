@@ -1491,3 +1491,72 @@ fn the_libraries_depend_only_on_the_c_runtime_and_libm() {
         eprintln!("{name} needs {}", needed.join(", "));
     }
 }
+
+#[test]
+fn model_text_stays_out_of_the_c_syntax_and_names_survive_it() {
+    let scratch = Scratch::new("codegen-hostile");
+    let output = scratch.path().join("hostile.osdi");
+    codegen::compile_source(
+        "hostile.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module \\m*/??/ (p, \\n*/x );\n",
+            "  inout p, \\n*/x ;\n",
+            "  electrical p, \\n*/x ;\n",
+            "  parameter real \\r*/??! = 1.0;\n",
+            "  analog begin\n",
+            "    I(p, \\n*/x ) <+ V(p, \\n*/x ) / \\r*/??! ;\n",
+            "    I(p, \\n*/x ) <+ white_noise(1.0, \"a*/ #error x /*\");\n",
+            "    I(p, \\n*/x ) <+ white_noise(2.0, \"drain??!\");\n",
+            "    I(p, \\n*/x ) <+ white_noise(3.0, \"*??/\\n/\");\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.name(), Some("m*/??/"));
+    assert_eq!(node_names(descriptor), ["p", "n*/x"]);
+    assert_eq!(param_names(descriptor), ["r*/??!"]);
+    let sources: Vec<_> = descriptor.noise_sources().collect();
+    let names: Vec<_> = sources.iter().map(|source| source.name()).collect();
+    assert_eq!(
+        names,
+        [Some("a*/ #error x /*"), Some("drain??!"), Some("*??/\n/")]
+    );
+}
+
+#[test]
+fn a_noise_source_keeps_the_positive_terminal_its_contribution_names() {
+    let scratch = Scratch::new("codegen-orientation");
+    let output = scratch.path().join("oriented.osdi");
+    codegen::compile_source(
+        "oriented.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module oriented(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  analog begin\n",
+            "    I(p, n) <+ V(p, n);\n",
+            "    I(p, n) <+ white_noise(1.0, \"forward\");\n",
+            "    I(n, p) <+ white_noise(1.0, \"reverse\");\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let nodes: Vec<_> = descriptor
+        .noise_sources()
+        .map(|source| source.nodes())
+        .collect();
+    let pair = |node_1, node_2| OsdiNodePair { node_1, node_2 };
+    assert_eq!(nodes, [pair(0, 1), pair(1, 0)]);
+}
