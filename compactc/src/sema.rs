@@ -2757,7 +2757,13 @@ impl Analyzer {
                     left.noise.extend(right.noise);
                 }
                 left.value = match (left.value, right.value) {
-                    (None, value) | (value, None) => value,
+                    (value, None) => value,
+                    // Noise terms alone stand on the left: what is
+                    // subtracted from them keeps its sign.
+                    (None, Some(rhs)) if *op == BinaryOp::Sub => {
+                        Some(self.unary(UnaryOp::Minus, rhs, expr.span))
+                    }
+                    (None, value) => value,
                     (Some(lhs), Some(rhs)) => Some(self.joined(*op, lhs, rhs, expr.span)),
                 };
                 left

@@ -4104,3 +4104,42 @@ fn a_noise_source_takes_the_flow_of_a_branch_and_factors_that_hold_no_ddt() {
         diagnostic.message
     );
 }
+
+#[test]
+fn a_term_subtracted_after_a_noise_function_keeps_its_sign() {
+    let declarations = "  parameter real g = 2.0;\n";
+    for (noisy, plain) in [
+        ("white_noise(1.0e-20) - g * V(a, b)", "-(g * V(a, b))"),
+        (
+            "white_noise(1.0e-20) - g * V(a, b) - 1.0",
+            "-(g * V(a, b)) - 1.0",
+        ),
+        (
+            "white_noise(1.0e-20) + 2.0 * white_noise(1.0e-20) - 3 + V(a, b)",
+            "-3 + V(a, b)",
+        ),
+        (
+            "g * V(a, b) + (white_noise(1.0e-20) - V(a, b))",
+            "g * V(a, b) + -V(a, b)",
+        ),
+    ] {
+        let lowered_residuals = |value: &str| {
+            let text = framed(declarations, &format!("    I(a, b) <+ {value};\n"));
+            let (_, analyzed, differentiated) = differentiate("m.va", &text);
+            let module = last_module(&analyzed);
+            let mut inputs = Inputs::new();
+            inputs.set(potential(between(module, "a", "b")), 2.0);
+            inputs.set(parameter(module, "g"), 2.0);
+            residuals(
+                differentiated.jacobian(),
+                &differentiated.lowered().evaluate(&inputs),
+                &[circuit_node(module, "a"), circuit_node(module, "b")],
+            )
+        };
+        assert_eq!(
+            lowered_residuals(noisy),
+            lowered_residuals(plain),
+            "{noisy}"
+        );
+    }
+}

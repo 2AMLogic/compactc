@@ -1735,6 +1735,14 @@ impl Model<'_> {
         let _ = writeln!(out, "    (void)num_terminals;");
         let _ = writeln!(out, "    (void)sim_params;");
         let _ = writeln!(out, "    in->temperature = temperature;");
+        // `load_noise` reads what only `eval` under `CALC_NOISE` writes: a
+        // host calling it early reads no noise, not uninitialised memory.
+        for (index, source) in self.noise().iter().enumerate() {
+            let _ = writeln!(out, "    in->noise_argument[{index}] = 0.0;");
+            if source.exponent.is_some() {
+                let _ = writeln!(out, "    in->noise_exponent[{index}] = 0.0;");
+            }
+        }
         if instances.is_empty() {
             let _ = writeln!(out, "    (void)model;");
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");

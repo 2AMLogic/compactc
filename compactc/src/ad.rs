@@ -1441,12 +1441,18 @@ impl<'a> Builder<'a> {
             argument = self.binary(BinaryOp::Mul, argument, square, span);
         }
         let argument = self.guarded(argument, span);
-        let exponent = source
-            .exponent
-            .as_ref()
-            .map(|exponent| self.expr(exponent, env))
-            .and_then(|exponent| self.plain(exponent, "is the exponent of a noise source", span))
-            .map(|exponent| self.guarded(exponent, span));
+        let exponent = match &source.exponent {
+            Some(exponent) => {
+                let exponent = self.expr(exponent, env);
+                let Some(exponent) =
+                    self.plain(exponent, "is the exponent of a noise source", span)
+                else {
+                    return;
+                };
+                Some(self.guarded(exponent, span))
+            }
+            None => None,
+        };
         self.noise.push(NoiseSource {
             branch: target.branch,
             function: source.function,
