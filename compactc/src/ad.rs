@@ -620,6 +620,38 @@ impl Differentiated {
     pub fn jacobian(&self) -> &Jacobian {
         &self.jacobian
     }
+
+    /// Lowers `expressions` into the DAG: constant expressions of the
+    /// module's parameters, such as the default of a parameter or the bound
+    /// of one of its ranges (Accellera Verilog-AMS LRM, 3.4.2), which a
+    /// stage after this one evaluates when a simulator sets a model or an
+    /// instance up. The DAG gives the node of each expression in order, and
+    /// the evaluation reaches them as it reaches the contributions and the
+    /// entries of the Jacobian. What the lowering does not take is reported
+    /// where it stands, in the diagnostics of the DAG.
+    pub fn with_expressions(
+        mut self,
+        module: &Module,
+        expressions: &[&Expr],
+    ) -> (Self, Vec<NodeId>) {
+        let Lowered { roots, .. } = &self.lowered;
+        let mut roots = roots.clone();
+        let mut builder = Builder::over(module, self.lowered);
+        let env = vec![None; module.vars.len()];
+        let nodes = expressions
+            .iter()
+            .map(|expr| {
+                let form = builder.expr(expr, &env);
+                let node = builder
+                    .plain(form, "stands in a parameter expression", expr.span)
+                    .unwrap_or(builder.zero);
+                roots.push(node);
+                node
+            })
+            .collect();
+        self.lowered = builder.finish_with(roots);
+        (self, nodes)
+    }
 }
 
 /// The node Jacobian of a module: what it stamps into the circuit equations,
