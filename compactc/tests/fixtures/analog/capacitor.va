@@ -1,0 +1,19 @@
+// compactc test fixture: a linear capacitor.
+//
+// The charge is the capacitance times the voltage across the branch, and the
+// current is its time derivative, written with the analog operator ddt
+// scaled by a parameter. The parameter stays constant in time, so it can
+// pass through ddt and the current is the derivative of the charge alone.
+// Written from scratch for the compactc tests from the behaviour the
+// Accellera Verilog-AMS Language Reference Manual defines for contributions
+// (5.6.1) and the time derivative operator (4.5.3).
+
+`include "disciplines.vams"
+
+module capacitor(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real c = 1p from (0:inf);
+
+  analog I(p, n) <+ c * ddt(V(p, n));
+endmodule
