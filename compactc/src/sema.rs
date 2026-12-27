@@ -82,8 +82,9 @@
 //!   retains its direction and its connection to the reference node. All
 //!   names for the flow through that port resolve to one port branch.
 //! - **Parameters** (3.4), with their defaults evaluated and checked against
-//!   their ranges and exclusions (3.4.2), and **variables** (3.2) of the
-//!   module and of its named blocks (5.3.2). A name resolves to the nearest
+//!   their ranges and exclusions (3.4.2), the attributes written before them
+//!   kept as they are written (2.9), and **variables** (3.2) of the module and
+//!   of its named blocks (5.3.2). A name resolves to the nearest
 //!   declaration that precedes it. Accessor imports use the complete module
 //!   namespace (3.13.2).
 //!
@@ -355,6 +356,10 @@ pub struct Param {
     /// The ranges its value shall lie in and the values and intervals it
     /// shall stay out of, in the order they are written, with typed bounds.
     pub ranges: Vec<ValueRange>,
+    /// The attributes written before the declaration the parameter is in,
+    /// as they are written (Accellera Verilog-AMS LRM, 2.9), for the stages
+    /// after this one.
+    pub attributes: Vec<ast::Attribute>,
 }
 
 /// A variable of a module (Accellera Verilog-AMS LRM, 3.2).
@@ -2150,6 +2155,7 @@ impl Analyzer {
                 default,
                 value,
                 ranges,
+                attributes: decl.attributes.clone(),
             });
             self.bindings
                 .last_mut()

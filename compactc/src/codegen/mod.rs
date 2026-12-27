@@ -1,0 +1,349 @@
+//! Code generation: the Verilog-A source of a module to an OSDI v0.3 device
+//! library.
+//!
+//! [`compile`] reads a Verilog-A file, [`compile_source`] text the caller
+//! holds, and both write a loadable `.osdi` shared library: the front end
+//! ([`preproc`], [`syntax`], [`sema`]), the differentiation and the stamp of
+//! [`ad`], and then C that a host C compiler turns into the library. The C
+//! is standalone C99 over the platform C runtime and libm alone, written
+//! from the published OSDI v0.3 specification, and [`c_source`] gives it
+//! without compiling it. [`osdi::Library::open`] loads what they make.
+//!
+//! ```
+//! use compactc::codegen::{self, Options};
+//! use compactc::osdi::{Device, Library};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let dir = std::env::temp_dir().join(format!("compactc-doc-{}", std::process::id()));
+//! std::fs::create_dir_all(&dir)?;
+//! let output = dir.join("resistor.osdi");
+//! let compiled = codegen::compile_source(
+//!     "resistor.va",
+//!     concat!(
+//!         "`include \"disciplines.vams\"\n",
+//!         "module resistor(p, n);\n",
+//!         "  inout p, n;\n",
+//!         "  electrical p, n;\n",
+//!         "  parameter real r = 1k from (0:inf);\n",
+//!         "  analog I(p, n) <+ V(p, n) / r;\n",
+//!         "endmodule\n",
+//!     ),
+//!     &output,
+//!     &Options::default(),
+//! )?;
+//! assert_eq!(compiled.modules, ["resistor"]);
+//!
+//! let library = Library::open(&output)?;
+//! let descriptor = library.descriptor(0).unwrap();
+//! let mut device = Device::setup(descriptor, 300.15, &[("r", 2.0e3)], &[])?;
+//! let mut point = device.evaluate(&[1.0, 0.0])?;
+//! assert_eq!(point.residuals()?[0].resistive, 5.0e-4);
+//! drop(device);
+//! drop(library);
+//! std::fs::remove_dir_all(&dir)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What is compiled
+//!
+//! Every module of the source becomes one descriptor of the library, in the
+//! order of the source. Its unknowns are its terminals, in the order of the
+//! module header, followed by the internal nodes the analog block branches
+//! to; a net declared as ground is no unknown (Accellera Verilog-AMS LRM,
+//! 3.6.4). The residual of an unknown is the current the contributed flows
+//! leave it with, plus the charge whose time derivative does, and each
+//! Jacobian entry is the derivative of that with respect to an unknown's
+//! voltage, as [`ad::Jacobian`] stamps them (OSDI v0.3 §2.4). The `setup`
+//! routines fill in the default of every parameter that was not given and
+//! report a value outside the ranges of its parameter (§3.2, §3.3, §6.8.1);
+//! the default and the bounds are constant expressions of the parameters
+//! declared before them, evaluated as the model is set up.
+//!
+//! A parameter is a model parameter unless the attribute `type` says
+//! `instance` (§6.2.6-6.2.7): `(* type = "instance" *) parameter real w =
+//! 1;`. The `desc` and `units` attributes give the description and the units
+//! of the table of parameters (§5.3.3-5.3.4). Other attributes are kept in
+//! the HIR and not written.
+//!
+//! The library exports the message slot of §4.1.1 and emits no message: the
+//! slot is optional in the interface, and ngspice 47 refuses a library
+//! without it (measured, 2026-12-27). What the generated libraries did in
+//! that simulator is recorded in `compactc/README.md`; the parity checks of
+//! ngspice are #14 and not here.
+//!
+//! # What is not compiled
+//!
+//! A contribution to the potential of a branch, which is a branch equation
+//! over its flow, and a contributed flow read back, whose unknown is a branch
+//! current, are reported by the stamp extraction and fail the compilation,
+//! as does anything the front end, the lowering or the differentiation
+//! reports, with the file, line and column of the source. A port declared as
+//! ground is reported too: the interface has no terminal for the reference
+//! node. No node collapses (`rs = 0` would need a branch contributed on both
+//! of its sides, which the lowering rejects), no noise source and no `$limit`
+//! function is written, and the library uses no state.
+//!
+//! # The host toolchain
+//!
+//! The C compiler is the one [`Options::compiler`] names, else the one `CC`
+//! names, else the first of `cc`, `gcc` and `clang` that runs. It is given
+//! C99, `-O2`, `-fPIC -shared`, `-ffp-contract=off` and `-lm`, then the
+//! flags of [`Options::c_flags`]. A compiler that is missing or fails is an
+//! [`Error::Toolchain`], and nothing is left at the output path: the library
+//! is written beside it and moved into place once it is made.
+//!
+//! [`preproc`]: crate::preproc
+//! [`syntax`]: crate::syntax
+//! [`sema`]: crate::sema
+//! [`ad::Jacobian`]: crate::ad::Jacobian
+//! [`osdi::Library::open`]: crate::osdi::Library::open
+
+mod c;
+mod dag;
+mod toolchain;
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::preproc::{Diagnostics, Options as SourceOptions};
+use crate::{ad, sema, syntax};
+
+/// Settings of a compilation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Directories searched for the file a non-absolute `include` names,
+    /// after the directory of the including file and before the headers
+    /// bundled with compactc
+    /// ([`preproc::Options::search_paths`](crate::preproc::Options)).
+    pub search_paths: Vec<PathBuf>,
+    /// The C compiler, with the name it is run by. `None` takes the one `CC`
+    /// names, else the first of `cc`, `gcc` and `clang` that runs.
+    pub compiler: Option<OsString>,
+    /// Flags given to the C compiler after those of
+    /// [the compilation](self#the-host-toolchain).
+    pub c_flags: Vec<OsString>,
+    /// The greatest number of diagnostics one pass records.
+    pub max_diagnostics: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            search_paths: Vec::new(),
+            compiler: None,
+            c_flags: Vec::new(),
+            max_diagnostics: 100,
+        }
+    }
+}
+
+/// What a compilation made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compiled {
+    /// The library, at the path the compilation was given.
+    pub output: PathBuf,
+    /// The names of the modules the library holds, in the order of the source.
+    pub modules: Vec<String>,
+}
+
+/// Why a compilation made no library.
+#[derive(Debug)]
+pub enum Error {
+    /// The source could not be read.
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// The failure.
+        source: std::io::Error,
+    },
+    /// A stage reported an error in the source: every diagnostic, each with
+    /// the file, line and column it was found at and the line of every
+    /// `include` that led there.
+    Source(String),
+    /// No C compiler could be run, or the one that ran failed: says which,
+    /// and what it printed.
+    Toolchain(String),
+    /// A file of the compilation could not be written or moved.
+    Write {
+        /// The file.
+        path: PathBuf,
+        /// The failure.
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            Self::Source(rendered) => write!(f, "{}", rendered.trim_end()),
+            Self::Toolchain(message) => write!(f, "{message}"),
+            Self::Write { path, source } => {
+                write!(f, "cannot write {}: {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } | Self::Write { source, .. } => Some(source),
+            Self::Source(_) | Self::Toolchain(_) => None,
+        }
+    }
+}
+
+/// Compiles the Verilog-A file `source` into the OSDI v0.3 library `output`.
+///
+/// Every module of the file becomes a descriptor of the library. The
+/// includes are searched for as [`preproc::preprocess`] searches for them.
+///
+/// [`preproc::preprocess`]: crate::preproc::preprocess
+pub fn compile(source: &Path, output: &Path, options: &Options) -> Result<Compiled, Error> {
+    let text = std::fs::read_to_string(source).map_err(|err| Error::Read {
+        path: source.to_path_buf(),
+        source: err,
+    })?;
+    let name = source.display().to_string();
+    compile_text(&name, &text, output, options)
+}
+
+/// Compiles the Verilog-A `text`, a file called `name`, into the OSDI v0.3
+/// library `output`, as [`compile`] does. Relative `include` files are
+/// searched for beside `name`, when it names a directory, and in the search
+/// paths.
+pub fn compile_source(
+    name: &str,
+    text: &str,
+    output: &Path,
+    options: &Options,
+) -> Result<Compiled, Error> {
+    compile_text(name, text, output, options)
+}
+
+/// The C of the Verilog-A file `source`, before the host toolchain compiles
+/// it: what [`compile`] would give the compiler.
+pub fn c_source(source: &Path, options: &Options) -> Result<String, Error> {
+    let text = std::fs::read_to_string(source).map_err(|err| Error::Read {
+        path: source.to_path_buf(),
+        source: err,
+    })?;
+    let (c, _) = generate(&source.display().to_string(), &text, options)?;
+    Ok(c)
+}
+
+/// The C of the Verilog-A `text`, a file called `name`.
+pub fn c_source_text(name: &str, text: &str, options: &Options) -> Result<String, Error> {
+    let (c, _) = generate(name, text, options)?;
+    Ok(c)
+}
+
+/// The C of the modules of `text` and their names.
+fn generate(name: &str, text: &str, options: &Options) -> Result<(String, Vec<String>), Error> {
+    let sources = SourceOptions {
+        search_paths: options.search_paths.clone(),
+        max_diagnostics: options.max_diagnostics,
+        ..SourceOptions::default()
+    };
+    let out = crate::preproc::preprocess_source(name, text, &sources)
+        .map_err(|failure| Error::Source(failure.to_string()))?;
+    let max_diagnostics = options.max_diagnostics;
+    let parsed = syntax::parse(&out, &syntax::Options { max_diagnostics });
+    if parsed.has_errors() {
+        return Err(Error::Source(parsed.render(&out)));
+    }
+    let analyzed = sema::analyze(parsed.items(), &sema::Options { max_diagnostics });
+    if analyzed.has_errors() {
+        return Err(Error::Source(analyzed.render(&out)));
+    }
+    let models = analyzed
+        .modules()
+        .iter()
+        .map(|module| c::Model::lower(module, &ad::Options { max_diagnostics }))
+        .collect::<Result<Vec<_>, Vec<crate::preproc::Diagnostic>>>()
+        .and_then(|models| Ok((c::library(&models, name)?, models)))
+        .map_err(|reported| {
+            let mut diags = Diagnostics::with_limit(max_diagnostics);
+            for diagnostic in reported {
+                diags.push(diagnostic);
+            }
+            Error::Source(diags.render(out.source_map()))
+        })?;
+    let names = models
+        .1
+        .iter()
+        .map(|model| model.name().to_owned())
+        .collect();
+    Ok((models.0, names))
+}
+
+/// A number no other call of this process has used, for a file of the moment.
+fn sequence() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Compiles the Verilog-A `text`, a file called `name`, into the library
+/// `output`.
+fn compile_text(
+    name: &str,
+    text: &str,
+    output: &Path,
+    options: &Options,
+) -> Result<Compiled, Error> {
+    let (c, modules) = generate(name, text, options)?;
+    // The library is made beside the one asked for and moved into place once
+    // it exists, so a failed compilation leaves nothing at that path.
+    let directory = match output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(directory) if !directory.is_dir() => {
+            return Err(Error::Write {
+                path: output.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("the directory {} is not one", directory.display()),
+                ),
+            })
+        }
+        Some(directory) => directory,
+        None => Path::new("."),
+    };
+    let staged = directory.join(format!(
+        ".compactc-{}-{}.osdi",
+        std::process::id(),
+        sequence()
+    ));
+    let compiler = toolchain::compiler(options.compiler.as_ref())
+        .map_err(|error| Error::Toolchain(error.to_string()))?;
+    let source =
+        std::env::temp_dir().join(format!("compactc-{}-{}.c", std::process::id(), sequence()));
+    std::fs::write(&source, c).map_err(|err| Error::Write {
+        path: source.to_path_buf(),
+        source: err,
+    })?;
+    let compiled = toolchain::compile(
+        &compiler,
+        &toolchain::flags(&options.c_flags),
+        &source,
+        &staged,
+    );
+    let _ = std::fs::remove_file(&source);
+    if let Err(error) = compiled {
+        let _ = std::fs::remove_file(&staged);
+        return Err(Error::Toolchain(error.to_string()));
+    }
+    std::fs::rename(&staged, output).map_err(|source| {
+        let _ = std::fs::remove_file(&staged);
+        Error::Write {
+            path: output.to_path_buf(),
+            source,
+        }
+    })?;
+    Ok(Compiled {
+        output: output.to_path_buf(),
+        modules,
+    })
+}

@@ -11,15 +11,19 @@
 //! [`sema`], which resolves every name of those declarations, types every
 //! expression as real or integer, checks the parameters, the assignments,
 //! the contributions and the intrinsic functions, and lowers each module to
-//! a typed HIR; and [`ad`], which writes every contribution of a module as a
+//! a typed HIR; [`ad`], which writes every contribution of a module as a
 //! static expression and a charge over its branch signals, parameters and
 //! temperature, in one expression DAG, and differentiates them into the node
-//! Jacobian of the module.
+//! Jacobian of the module; and [`codegen`], which compiles the modules of a
+//! source to an OSDI v0.3 device library, in standalone C that the host C
+//! compiler builds into the shared object.
 //!
-//! Beside the stages, [`osdi`] holds the OSDI v0.3 binary interface and an
-//! in-process loader for device libraries compiled to it.
+//! Beside the stages, [`osdi`] holds the OSDI v0.3 binary interface, an
+//! in-process loader for device libraries compiled to it, and the evaluation
+//! of a loaded device.
 
 pub mod ad;
+pub mod codegen;
 pub mod osdi;
 pub mod preproc;
 pub mod sema;

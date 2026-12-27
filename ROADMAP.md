@@ -12,8 +12,8 @@ dependency, and toward a structure-of-arrays multi-instance kernel backend for
 cases with known exact answers and differentially against ngspice and OpenVAF
 run strictly as external black-box binaries, sharing no oracle source code.
 
-Status as of 2026-12-25, `main` @ `4947af9`. This file orders the work. It is
-not the plan of record and not the backlog: the plan is
+Status as of 2026-12-27, `main` @ `a39f455` with #13. This file orders the
+work. It is not the plan of record and not the backlog: the plan is
 [`README.md` §The plan](README.md#the-plan), the licence boundary is
 [`CONTRIBUTING.md`](CONTRIBUTING.md), the working rules are
 [`CLAUDE.md`](CLAUDE.md), and acceptance criteria live in the issues linked
@@ -21,8 +21,10 @@ below. `WORK_PLAN.md` is a generated snapshot of tracker labels, not direction.
 
 ## Where it stands
 
-Plan item 1 is on `main`, and so are the first two stages of the front end
-of plan item 2. `compactc` does not compile a model yet.
+Plan items 1 and 2 are on `main`, and so is the first backend of plan item 3:
+`compactc` compiles two-terminal resistor, capacitor and diode models to
+OSDI v0.3 shared libraries and loads them in-process. No speed or accuracy
+figure exists for the result.
 
 - **On `main`:**
   - The five-item plan ([`README.md`](README.md)), the clean-room licence
@@ -36,67 +38,64 @@ of plan item 2. `compactc` does not compile a model yet.
   - **The black-box differential harness**, plan item 1 (**#1**): the
     `compactc-harness` crate, which runs an external ngspice and compares
     the plots it writes
-    ([`compactc-harness/src/lib.rs`](compactc-harness/src/lib.rs)).
-  - **Source mapping, `include` resolution and the clean-room standard
-    headers**, plan item 2 (**#4**, closed by PR #27): the `include` stage
-    of the preprocessor
+    ([`compactc-harness/src/lib.rs`](compactc-harness/src/lib.rs)), with
+    ngspice installed on both CI runners since **#32**.
+  - **The preprocessor**, plan item 2: source mapping and `include`
+    resolution (**#4**, closed by PR #27), then macros and conditional
+    directives (**#5**)
     ([`compactc/src/preproc.rs`](compactc/src/preproc.rs)), with
     `disciplines.vams` and `constants.vams` bundled
     ([`compactc/include/disciplines.vams`](compactc/include/disciplines.vams)).
-  - **The lexer and the declaration parser**, plan item 2 (**#6**, closed
-    by PR #30): tokens, then natures, disciplines and modules as far as
-    their declarations
+  - **The lexer and the parser**: declarations (**#6**, closed by PR #30),
+    then the analog block of a module, its statements, contributions and
+    expressions (**#8**)
     ([`compactc/src/syntax/mod.rs`](compactc/src/syntax/mod.rs)).
-  - **The OSDI v0.3 ABI declarations and an in-process loader** (**#12**,
-    closed by PR #28)
+  - **Resolution and type checking** into a typed HIR with branch
+    orientation (**#9**)
+    ([`compactc/src/sema.rs`](compactc/src/sema.rs)).
+  - **Lowering and differentiation**: contributions as static and charge
+    expression DAGs (**#10**), their analytical derivatives and the sparse
+    node Jacobian stamps (**#11**)
+    ([`compactc/src/ad.rs`](compactc/src/ad.rs)).
+  - **The OSDI v0.3 ABI declarations, an in-process loader and an
+    evaluator** with a finite-difference check of every Jacobian entry
+    (**#12**, closed by PR #28; **#33**)
     ([`compactc/src/osdi/mod.rs`](compactc/src/osdi/mod.rs)).
+  - **Code generation**, plan item 3 (**#13**): standalone C99 that the
+    host C compiler builds into an OSDI v0.3 library
+    ([`compactc/src/codegen/mod.rs`](compactc/src/codegen/mod.rs)), with
+    the parameter table, the setup routines and their range checks, the
+    residuals, the exact Jacobians and the loads
+    ([`compactc/README.md`](compactc/README.md)).
   - A two-crate Cargo workspace, `compactc` and `compactc-harness`
     ([`Cargo.toml`](Cargo.toml)), and CI running fmt, strict clippy and
     tests on Linux x86_64 and Linux arm64, and the licence gate on Linux
     x86_64 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 - **Not on `main`:**
-  - Macro expansion and conditional directives (**#5**).
-  - The analog behavior of a module: analog statements, branch
-    contributions and expressions (**#8**), and resolution and
-    type-checking (**#9**).
-  - Differentiation (**#10**, **#11**) and code generation: no native OSDI
-    backend (**#13**) and no SIMD backend. No model is compiled by
-    `compactc`. The OSDI tests load a synthetic fixture that `rustc`
-    compiles ([`compactc/README.md`](compactc/README.md)), and the harness
-    test that needs a compiled model takes it from an external OpenVAF.
-  - An evaluator for a loaded device in the crate. The one that exists is
-    private to a test
-    ([`compactc/tests/osdi_loader.rs`](compactc/tests/osdi_loader.rs))
-    (**#33**).
-  - ngspice in CI: no job installs it, so every test that needs it skips
-    (**#32**).
-  - A macOS runner in CI (**#14**), and any specification under
-    `docs/specs/` other than its [`README.md`](docs/specs/README.md).
+  - ngspice DC, AC and transient parity of a generated library and its
+    portability, including a macOS arm64 CI job (**#14**).
+  - The batched SIMD kernel backend, plan item 5.
+  - Any specification under `docs/specs/` other than its
+    [`README.md`](docs/specs/README.md).
 - **No speed or accuracy figure exists for `compactc`.** The measurements on
   `main` are of external programs run as black boxes:
   [`compactc-harness/README.md`](compactc-harness/README.md) records which
   ngspice build loads an OSDI v0.4 library and what a transient plot file
-  holds, and
+  holds,
   [`compactc/tests/fixtures/synthetic.rs`](compactc/tests/fixtures/synthetic.rs)
   records the residual sign conventions and the parameter table order that
-  ngspice 42 and 47 accept. A speed or accuracy claim still has to cite the
-  benchmark, hardware, reference version and reproducing command
-  ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
+  ngspice 42 and 47 accept, and
+  [`compactc/README.md`](compactc/README.md) records what ngspice 47 needs
+  of a generated library to instantiate it. A speed or accuracy claim still
+  has to cite the benchmark, hardware, reference version and reproducing
+  command ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
 ## Now
 
-Nothing is held, and three open issues have no blocker that is still open.
-
-- **#5** (`loom:important`): macros and nested conditional directives, which
-  the preprocessor does not interpret yet. Unblocked since #4 closed. See
-  [Blocked and waiting](#blocked-and-waiting) for what waits on it.
-- **#32**: run the ngspice differential tests in CI, where
-  each one skips today. Unblocked. It gives the harness tests and the OSDI
-  layout check their first run in CI.
-- **#33**: an in-process evaluator for a loaded OSDI device,
-  and a check of each Jacobian entry against a finite difference of the
-  residual. Unblocked since #12 closed. Its body names #13 and #14 as the
-  users of that check.
+Nothing is held. **#14** is the one filed issue that waits on #13 alone: the
+DC, AC and transient parity of the resistor, capacitor and diode libraries
+in ngspice, and their portability, with a macOS arm64 CI job. Its bounds are
+open question 3 below.
 
 ## Next
 
@@ -104,24 +103,10 @@ Each of these is filed and parked behind an issue that is still open. They
 are listed in dependency order, which is the order to build them. A blocker
 that has closed is not named.
 
-Plan item 2, the Verilog-AMS analog front end. Parent **#2** waits on #5, #8
-and #9:
-
-1. **#8** analog statements, branch contributions and expressions. Waits on
-   #5.
-2. **#9** resolution and type-checking into a typed HIR with branch
-   orientation. Waits on #8.
-
 Plan items 3 and 4, scoped to two-terminal resistor, capacitor and diode
-models on OSDI v0.3. Parent **#3** waits on #10, #11, #13 and #14:
+models on OSDI v0.3. Parent **#3** waits on #14:
 
-3. **#10** lower contributions to static and dynamic expression DAGs with
-   common-subexpression elimination. Waits on #9.
-4. **#11** differentiate the DAGs and extract sparse Jacobian stamps. Waits
-   on #10.
-5. **#13** compile resistor, capacitor and diode models to native OSDI
-   libraries. Waits on #11.
-6. **#14** native OSDI portability and ngspice DC, AC and transient parity,
+1. **#14** native OSDI portability and ngspice DC, AC and transient parity,
    including a macOS arm64 CI job. Waits on #13.
 
 ## Later
@@ -147,9 +132,8 @@ cite the plan item it advances.
 
 - **Nothing is held.** PR #16 merged on 2026-12-24, and the #15 digest,
   last updated 2026-12-23, lists no held pull request.
-- **#5 holds the chain in Next.** #8 waits on it alone, and #9, #10, #11,
-  #13 and #14 wait on #8 through one another. The other blockers these
-  issues were parked on have closed: #1, #4, #6 and #12.
+- **#14 waits on #13 alone.** The other blockers it was parked on have
+  closed: #11 and #12.
 - **#15** is an auto-maintained digest of held pull requests, not a work item.
 
 ## Not planned

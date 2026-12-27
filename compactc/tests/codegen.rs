@@ -1,0 +1,1216 @@
+//! Compiles models to OSDI v0.3 libraries with the host C toolchain, loads
+//! them with `Library`, and checks what they do through `Device`: the
+//! metadata of their descriptors, their parameters as the setup routines
+//! apply them, and their residuals and Jacobians against closed forms the
+//! test computes on its own.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use common::Scratch;
+use compactc::codegen::{self, Compiled, Error, Options};
+use compactc::osdi::{
+    init_error, jacobian_entry, param, Descriptor, Device, EvalError, Library, SetupError,
+    Tolerance, Version, NO_OFFSET,
+};
+
+const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
+const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
+const DIODE: &str = include_str!("fixtures/osdi/diode.va");
+
+/// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
+/// SI, as `compactc::ad` evaluates `$vt` with it.
+const P_K: f64 = 1.380649e-23;
+
+/// The elementary charge, in C: `P_Q` of `constants.vams`, exact in the SI.
+const P_Q: f64 = 1.602176634e-19;
+
+/// The libraries of the three fixtures, compiled once for this test binary.
+struct Libraries {
+    // Keeps the directory alive.
+    _scratch: Scratch,
+    resistor: PathBuf,
+    capacitor: PathBuf,
+    diode: PathBuf,
+}
+
+fn libraries() -> &'static Libraries {
+    static LIBRARIES: OnceLock<Libraries> = OnceLock::new();
+    LIBRARIES.get_or_init(|| {
+        let scratch = Scratch::new("codegen");
+        let compile = |name: &str, text: &str| {
+            let output = scratch.path().join(format!("{name}.osdi"));
+            let compiled =
+                codegen::compile_source(&format!("{name}.va"), text, &output, &Options::default())
+                    .unwrap_or_else(|err| panic!("{name} compiles: {err}"));
+            assert_eq!(
+                compiled,
+                Compiled {
+                    output: output.clone(),
+                    modules: vec![name.to_owned()],
+                }
+            );
+            assert!(output.is_file(), "{}", output.display());
+            output
+        };
+        Libraries {
+            resistor: compile("resistor", RESISTOR),
+            capacitor: compile("capacitor", CAPACITOR),
+            diode: compile("diode", DIODE),
+            _scratch: scratch,
+        }
+    })
+}
+
+/// Whether `actual` is `expected` to within a relative error of 1e-12, and
+/// exactly zero where zero is expected.
+fn near(actual: f64, expected: f64, what: &str) {
+    let error = (actual - expected).abs();
+    let bound = 1e-12 * expected.abs().max(1e-30);
+    assert!(
+        error <= bound,
+        "{what}: {actual:e} is not {expected:e}, by {error:e} over {bound:e}"
+    );
+}
+
+fn close(actual: f64, expected: f64, tolerance: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{what}: {actual:e} is not within {tolerance:e} of {expected:e}"
+    );
+}
+
+/// The names of the unknowns of `descriptor`, the terminals first.
+fn node_names(descriptor: Descriptor<'_>) -> Vec<String> {
+    descriptor
+        .nodes()
+        .map(|node| node.name().expect("a name").to_owned())
+        .collect()
+}
+
+/// The names of the parameters of `descriptor`, in the order of its table.
+fn param_names(descriptor: Descriptor<'_>) -> Vec<String> {
+    descriptor
+        .param_opvar()
+        .map(|entry| entry.name().expect("a name").to_owned())
+        .collect()
+}
+
+/// The name of the parameter a setup error names by its index in the table.
+fn named(descriptor: Descriptor<'_>, id: u32) -> String {
+    descriptor
+        .param_opvar()
+        .nth(id as usize)
+        .and_then(|entry| entry.name().map(str::to_owned))
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// The out-of-bounds setup error for the parameter at `id` of the table.
+fn out_of_bounds(id: u32) -> EvalError {
+    EvalError::Setup {
+        stage: "setup_model",
+        flags: 0,
+        errors: vec![SetupError {
+            code: init_error::OUT_OF_BOUNDS,
+            parameter_id: Some(id),
+        }],
+    }
+}
+
+#[test]
+fn the_fixtures_compile_to_libraries_that_load_with_their_descriptor_metadata() {
+    // The resistor: two terminals, four constant resistive entries and one
+    // model parameter.
+    let library = Library::open(&libraries().resistor).unwrap();
+    assert_eq!(library.version(), Version::V0_3);
+    assert_eq!(library.len(), 1);
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.name(), Some("resistor"));
+    let raw = descriptor.raw();
+    assert_eq!((raw.num_nodes, raw.num_terminals), (2, 2));
+    assert_eq!(node_names(descriptor), ["p", "n"]);
+    assert_eq!(
+        entries(descriptor),
+        [(0, 0), (0, 1), (1, 0), (1, 1)],
+        "the conductance and the signs of the incidence"
+    );
+    for entry in descriptor.jacobian_entries() {
+        assert_eq!(entry.react_ptr_off, NO_OFFSET);
+        assert_eq!(
+            entry.flags,
+            jacobian_entry::RESIST | jacobian_entry::RESIST_CONST
+        );
+    }
+    // The resistive residual of each node is a double of its own, in the
+    // order of the nodes, and it has no charge.
+    let first = descriptor.nodes().next().unwrap().raw().resist_residual_off;
+    for (index, node) in descriptor.nodes().enumerate() {
+        assert_eq!(node.units(), Some("V"));
+        assert_eq!(node.residual_units(), Some("A"));
+        assert!(!node.raw().is_flow);
+        assert_eq!(node.raw().react_residual_off, NO_OFFSET);
+        assert_eq!(node.raw().resist_limit_rhs_off, NO_OFFSET);
+        assert_eq!(node.raw().react_limit_rhs_off, NO_OFFSET);
+        assert_eq!(node.raw().resist_residual_off, first + 8 * index as u32);
+    }
+    assert_eq!(param_names(descriptor), ["r"]);
+    let r = descriptor.param_opvar().next().unwrap();
+    assert_eq!(r.ty(), param::TY_REAL);
+    assert_eq!(r.kind(), param::KIND_MODEL);
+    assert_eq!(r.units(), Some("Ohm"));
+    assert_eq!(r.description(), None);
+    assert_eq!(r.array_len(), 0);
+    assert_eq!(r.names().count(), 1);
+    assert_eq!(
+        (raw.num_params, raw.num_instance_params, raw.num_opvars),
+        (1, 0, 0)
+    );
+    assert_eq!(raw.num_collapsible, 0);
+    assert_eq!(raw.collapsed_offset, NO_OFFSET);
+    assert_eq!((raw.num_states, raw.state_idx_off), (0, NO_OFFSET));
+    assert_eq!(raw.bound_step_offset, NO_OFFSET);
+    assert_eq!(raw.num_noise_src, 0);
+    for offset in [raw.node_mapping_offset, raw.jacobian_ptr_resist_offset] {
+        assert_ne!(offset, NO_OFFSET);
+        assert!(offset < raw.instance_size);
+    }
+    assert!(raw.model_size > 0);
+    for present in [
+        raw.load_noise.is_some(),
+        raw.load_residual_resist.is_some(),
+        raw.load_residual_react.is_some(),
+        raw.load_limit_rhs_resist.is_some(),
+        raw.load_limit_rhs_react.is_some(),
+        raw.load_spice_rhs_dc.is_some(),
+        raw.load_spice_rhs_tran.is_some(),
+        raw.load_jacobian_resist.is_some(),
+        raw.load_jacobian_react.is_some(),
+        raw.load_jacobian_tran.is_some(),
+    ] {
+        assert!(present);
+    }
+    assert!(library.lim_functions().is_empty());
+
+    // The capacitor: two terminals, four constant reactive entries and no
+    // resistive residual.
+    let library = Library::open(&libraries().capacitor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.name(), Some("capacitor"));
+    let raw = descriptor.raw();
+    assert_eq!((raw.num_nodes, raw.num_terminals), (2, 2));
+    assert_eq!(node_names(descriptor), ["p", "n"]);
+    assert_eq!(entries(descriptor), [(0, 0), (0, 1), (1, 0), (1, 1)]);
+    for entry in descriptor.jacobian_entries() {
+        assert_ne!(entry.react_ptr_off, NO_OFFSET);
+        assert_eq!(
+            entry.flags,
+            jacobian_entry::REACT | jacobian_entry::REACT_CONST
+        );
+    }
+    for node in descriptor.nodes() {
+        assert_eq!(node.raw().resist_residual_off, NO_OFFSET);
+        assert_ne!(node.raw().react_residual_off, NO_OFFSET);
+    }
+    assert_eq!(param_names(descriptor), ["c"]);
+    assert_eq!(
+        descriptor.param_opvar().next().unwrap().ty(),
+        param::TY_REAL
+    );
+    assert_eq!(descriptor.param_opvar().next().unwrap().units(), None);
+
+    // The diode: the anode and the cathode, then the internal node the
+    // series resistance meets the junction at, which is a row and a column
+    // of its own; the instance parameter comes first in the table.
+    let library = Library::open(&libraries().diode).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.name(), Some("diode"));
+    let raw = descriptor.raw();
+    assert_eq!((raw.num_nodes, raw.num_terminals), (3, 2));
+    assert_eq!(node_names(descriptor), ["a", "c", "mid"]);
+    assert_eq!(
+        entries(descriptor),
+        [(0, 0), (0, 2), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]
+    );
+    assert_eq!(
+        flags(descriptor),
+        [
+            "resist const",
+            "resist const",
+            "resist react",
+            "resist react",
+            "resist const",
+            "resist react",
+            "resist react"
+        ]
+    );
+    assert_eq!(
+        param_names(descriptor),
+        ["rs", "is", "n", "cjo", "phi", "tt"]
+    );
+    assert_eq!(
+        (raw.num_params, raw.num_instance_params, raw.num_opvars),
+        (6, 1, 0)
+    );
+    let table: Vec<_> = descriptor.param_opvar().collect();
+    assert_eq!(table[0].kind(), param::KIND_INST);
+    assert_eq!(table[0].units(), Some("Ohm"));
+    assert_eq!(table[1].kind(), param::KIND_MODEL);
+    assert_eq!(table[1].description(), Some("saturation current"));
+    assert_eq!(table[1].units(), Some("A"));
+    for (entry, units) in table.iter().zip([
+        Some("Ohm"),
+        Some("A"),
+        None,
+        Some("F"),
+        Some("V"),
+        Some("s"),
+    ]) {
+        assert_eq!(entry.ty(), param::TY_REAL);
+        assert_eq!(entry.units(), units);
+        assert_eq!(entry.array_len(), 0);
+    }
+    for node in descriptor.nodes() {
+        assert_ne!(node.raw().resist_residual_off, NO_OFFSET);
+        if node.name() == Some("a") {
+            assert_eq!(
+                node.raw().react_residual_off,
+                NO_OFFSET,
+                "no charge leaves the anode"
+            );
+        } else {
+            assert_ne!(node.raw().react_residual_off, NO_OFFSET);
+        }
+    }
+    for entry in descriptor.jacobian_entries() {
+        // No charge leaves the anode: an entry has a reactive part when
+        // neither of its nodes is the anode.
+        let reactive = entry.nodes.node_1 != 0 && entry.nodes.node_2 != 0;
+        assert_eq!(entry.react_ptr_off != NO_OFFSET, reactive);
+        assert_eq!(entry.flags & jacobian_entry::REACT != 0, reactive);
+    }
+
+    // The unknowns, in the order of the descriptor; no node collapses.
+    let device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(device.unknowns(), [0, 1, 2]);
+    assert_eq!(device.index(2), Some(2));
+    assert!(device.collapsed().is_empty());
+}
+
+/// The row and column of each Jacobian entry, as unknowns.
+fn entries(descriptor: Descriptor<'_>) -> Vec<(u32, u32)> {
+    descriptor
+        .jacobian_entries()
+        .iter()
+        .map(|entry| (entry.nodes.node_1, entry.nodes.node_2))
+        .collect()
+}
+
+/// The flags of each Jacobian entry, as words.
+fn flags(descriptor: Descriptor<'_>) -> Vec<&'static str> {
+    descriptor
+        .jacobian_entries()
+        .iter()
+        .map(|entry| {
+            let resist = entry.flags & jacobian_entry::RESIST != 0;
+            let react = entry.flags & jacobian_entry::REACT != 0;
+            let constant =
+                entry.flags & (jacobian_entry::RESIST_CONST | jacobian_entry::REACT_CONST) != 0;
+            match (resist, react, constant) {
+                (true, false, true) => "resist const",
+                (true, true, false) => "resist react",
+                (false, true, true) => "react const",
+                _ => "other",
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn the_resistor_and_the_capacitor_match_their_closed_forms() {
+    let library = Library::open(&libraries().resistor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let r = 2.5e3;
+    let mut device = Device::setup(descriptor, 350.0, &[("r", r)], &[]).unwrap();
+    assert_eq!(device.model_parameter("r").unwrap(), r);
+    for bias in [[1.0, 0.0], [-0.3, 0.9], [0.0, 0.0], [1e3, -1e3]] {
+        let mut point = device.evaluate(&bias).unwrap();
+        let current = (bias[0] - bias[1]) / r;
+        let residual = point.residuals().unwrap();
+        near(residual[0].resistive, current, "the current leaves p");
+        near(residual[1].resistive, -current, "the current enters n");
+        near(residual[0].reactive, 0.0, "no charge");
+        let jacobian = point.jacobian().unwrap();
+        for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let entry = jacobian[&(row, col)];
+            near(
+                entry.resistive,
+                if row == col { 1.0 / r } else { -1.0 / r },
+                "the conductance",
+            );
+            near(entry.reactive, 0.0, "no capacitance");
+        }
+        assert_eq!(jacobian.len(), 4);
+        // J x minus the current is zero for a linear resistor, and the loads
+        // add through the node mapping alone.
+        let mut rhs = vec![0.0; 12];
+        rhs[7] = 4.0;
+        point.load_spice_rhs(&mut rhs, None).unwrap();
+        close(
+            rhs[0],
+            0.0,
+            1e-9 * current.abs().max(1e-30),
+            "the SPICE RHS",
+        );
+        close(
+            rhs[1],
+            0.0,
+            1e-9 * current.abs().max(1e-30),
+            "the SPICE RHS",
+        );
+        assert_eq!(rhs[7], 4.0, "the load leaves other entries alone");
+        let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+        assert!(report.passed(), "{report:?}");
+    }
+
+    let library = Library::open(&libraries().capacitor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let c = 3e-6;
+    let mut device = Device::setup(descriptor, 300.15, &[("c", c)], &[]).unwrap();
+    for bias in [[1.0, 0.0], [0.4, 1.1], [0.0, 0.0]] {
+        let mut point = device.evaluate(&bias).unwrap();
+        let charge = c * (bias[0] - bias[1]);
+        let residual = point.residuals().unwrap();
+        near(residual[0].resistive, 0.0, "nothing resistive");
+        near(residual[1].resistive, 0.0, "nothing resistive");
+        near(residual[0].reactive, charge, "the charge leaves p");
+        near(residual[1].reactive, -charge, "the charge enters n");
+        let stored = point.stored_residuals();
+        near(stored[0].reactive, charge, "the stored charge");
+        for alpha in [0.0, 1.0, std::f64::consts::TAU * 1e3] {
+            let entries = point.jacobian_entries(alpha).unwrap();
+            assert_eq!(entries.len(), 4);
+            for (index, entry) in entries.iter().enumerate() {
+                let same = index == 0 || index == 3;
+                near(entry.resistive, 0.0, "no conductance");
+                near(
+                    entry.reactive,
+                    alpha * if same { c } else { -c },
+                    "the capacitance",
+                );
+            }
+            let transient = point.transient_jacobian(alpha).unwrap();
+            for (index, value) in transient.iter().enumerate() {
+                let same = index == 0 || index == 3;
+                near(
+                    *value,
+                    alpha * if same { c } else { -c },
+                    "the transient entry",
+                );
+            }
+        }
+        // Into the right-hand side through the node mapping.
+        let mut r = vec![0.0; 12];
+        let mut q = vec![0.0; 12];
+        r[5] = 7.0;
+        point.load_residuals(&mut r, &mut q).unwrap();
+        near(r[0] + r[1], 0.0, "no current");
+        near(q[0], charge, "the charge into the right-hand side");
+        near(q[1], -charge, "the charge into the right-hand side");
+        assert_eq!(q[5], 0.0, "unmapped slots stay");
+        assert_eq!(r[5], 7.0, "unmapped slots stay");
+        let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+        assert!(report.passed(), "{report:?}");
+    }
+}
+
+/// The diode with its series resistance, as the test computes it on its own.
+struct Diode {
+    is: f64,
+    n: f64,
+    cjo: f64,
+    phi: f64,
+    tt: f64,
+    rs: f64,
+}
+
+/// The residuals at the voltages of (a, c, mid) and the entries of the
+/// Jacobian, in the order of the descriptor.
+#[derive(Debug)]
+struct DiodeValues {
+    resist: [f64; 3],
+    charge: [f64; 3],
+    jacobian_resist: [f64; 7],
+    jacobian_react: [f64; 7],
+}
+
+impl Diode {
+    fn values(&self, volts: [f64; 3], temperature: f64) -> DiodeValues {
+        let [va, vc, vm] = volts;
+        let vt = P_K * temperature / P_Q;
+        let (vd, vr) = (vm - vc, va - vm);
+        let x = vd / (self.n * vt);
+        // The limited exponential: the exponential, and a line beyond the
+        // logarithm of the largest finite real (4.5.13).
+        let limit = f64::MAX.ln();
+        let (exponential, slope) = if x < limit {
+            (x.exp(), x.exp())
+        } else {
+            ((x - limit + 1.0) * limit.exp(), limit.exp())
+        };
+        let id = self.is * (exponential - 1.0);
+        let conductance = self.is * slope / (self.n * vt);
+        let series = vr / self.rs;
+        let below = vd < self.phi;
+        let root = || (1.0 - vd / self.phi).sqrt();
+        let depletion = if below {
+            2.0 * self.cjo * self.phi * (1.0 - root())
+        } else {
+            2.0 * self.cjo * self.phi
+        };
+        let capacitance = self.tt * conductance + if below { self.cjo / root() } else { 0.0 };
+        let charge = self.tt * id + depletion;
+        let (g, c) = (conductance, capacitance);
+        let r = 1.0 / self.rs;
+        DiodeValues {
+            resist: [series, -id, id - series],
+            charge: [0.0, -charge, charge],
+            jacobian_resist: [r, -r, g, -g, -r, -g, r + g],
+            jacobian_react: [0.0, 0.0, c, -c, 0.0, -c, c],
+        }
+    }
+}
+
+#[test]
+fn the_diode_matches_its_closed_form_on_both_sides_of_the_barrier_and_at_other_temperatures() {
+    let library = Library::open(&libraries().diode).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let diode = Diode {
+        is: 1e-14,
+        n: 1.2,
+        cjo: 2e-12,
+        phi: 0.65,
+        tt: 5e-10,
+        rs: 3.0,
+    };
+    // (a, c, mid): the junction voltage straddles phi, with the series
+    // resistance dropping part of the anode voltage.
+    let biases: [[f64; 3]; 8] = [
+        [-1.5, 0.0, -1.5],
+        [0.0, 0.0, 0.0],
+        [0.3, 0.0, 0.299],
+        [0.6, 0.0, 0.585],
+        [0.8, 0.0, 0.76],
+        [0.9, 0.0, 0.85],
+        [0.2, 0.6, 0.2],
+        [0.5, -0.3, 0.52],
+    ];
+    for temperature in [273.15, 300.15, 350.0, 400.0] {
+        let mut device = Device::setup(
+            descriptor,
+            temperature,
+            &[
+                ("is", diode.is),
+                ("n", diode.n),
+                ("cjo", diode.cjo),
+                ("phi", diode.phi),
+                ("tt", diode.tt),
+            ],
+            &[("rs", diode.rs)],
+        )
+        .unwrap();
+        for bias in biases {
+            let expected = diode.values(bias, temperature);
+            let mut point = device.evaluate(&bias).unwrap();
+            let residual = point.residuals().unwrap();
+            for (node, what) in ["anode", "cathode", "internal node"]
+                .into_iter()
+                .enumerate()
+            {
+                near(
+                    residual[node].resistive,
+                    expected.resist[node],
+                    &format!("at {bias:?}, {temperature} K: the current at the {what}"),
+                );
+                near(
+                    residual[node].reactive,
+                    expected.charge[node],
+                    &format!("at {bias:?}, {temperature} K: the charge at the {what}"),
+                );
+            }
+            let entries = point.jacobian_entries(1.0).unwrap();
+            assert_eq!(entries.len(), 7);
+            for (index, entry) in entries.iter().enumerate() {
+                near(
+                    entry.resistive,
+                    expected.jacobian_resist[index],
+                    &format!("at {bias:?}, {temperature} K: the conductance of entry {index}"),
+                );
+                near(
+                    entry.reactive,
+                    expected.jacobian_react[index],
+                    &format!("at {bias:?}, {temperature} K: the capacitance of entry {index}"),
+                );
+            }
+            // The assembled Jacobian, in independent unknown order, holds
+            // the internal node as a row and a column.
+            let jacobian = point.jacobian().unwrap();
+            assert_eq!(jacobian.len(), 7);
+            let dense = |row: usize, col: usize| jacobian[&(row, col)];
+            near(
+                dense(2, 2).resistive,
+                expected.jacobian_resist[6],
+                "d(mid)/d(mid)",
+            );
+            near(
+                dense(1, 2).reactive,
+                expected.jacobian_react[3],
+                "d(c)/d(mid)",
+            );
+            near(
+                dense(0, 2).resistive,
+                expected.jacobian_resist[1],
+                "d(a)/d(mid)",
+            );
+            // The SPICE right-hand side of each row is J x minus the current.
+            let mut rhs = vec![0.0; 12];
+            point.load_spice_rhs(&mut rhs, None).unwrap();
+            let rows: [(usize, &[usize], &[usize], f64); 3] = [
+                (0, &[0, 2], &[0, 1], expected.resist[0]),
+                (1, &[1, 2], &[2, 3], expected.resist[1]),
+                (2, &[0, 1, 2], &[4, 5, 6], expected.resist[2]),
+            ];
+            for (row, columns, positions, current) in rows {
+                let product: f64 = columns
+                    .iter()
+                    .zip(positions)
+                    .map(|(&col, &position)| expected.jacobian_resist[position] * bias[col])
+                    .sum();
+                near(rhs[row], product - current, "the SPICE right-hand side");
+            }
+            let alpha = 2.5e6;
+            let mut rhs = vec![0.0; 12];
+            point.load_spice_rhs(&mut rhs, Some(alpha)).unwrap();
+            for (row, columns, positions, current) in rows {
+                let product: f64 = columns
+                    .iter()
+                    .zip(positions)
+                    .map(|(&col, &position)| {
+                        (expected.jacobian_resist[position]
+                            + alpha * expected.jacobian_react[position])
+                            * bias[col]
+                    })
+                    .sum();
+                near(
+                    rhs[row],
+                    product - current,
+                    "the transient SPICE right-hand side",
+                );
+            }
+            // The finite differences agree with the stamp at smooth biases,
+            // away from the kink at vd = phi, which none of these is. On the
+            // high-current branch the default absolute tolerance is below the
+            // resolution of a perturbation of a zero stamp.
+            let tolerance = Tolerance {
+                absolute: 1e-13,
+                ..Tolerance::default()
+            };
+            let report = device.check_jacobian(&bias, tolerance).unwrap();
+            assert!(report.passed(), "at {bias:?}, {temperature} K: {report:?}");
+            assert_eq!(report.checked, 18);
+        }
+    }
+}
+
+#[test]
+fn defaults_and_overrides_behave_as_declared_and_a_value_outside_its_range_is_named() {
+    // The defaults of the diode: every parameter as declared, and the
+    // instance parameter through the model.
+    let library = Library::open(&libraries().diode).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (name, value) in [
+        ("rs", 1.0),
+        ("is", 1e-14),
+        ("n", 1.0),
+        ("cjo", 0.0),
+        ("phi", 0.7),
+        ("tt", 0.0),
+    ] {
+        assert_eq!(device.model_parameter(name).unwrap(), value, "{name}");
+    }
+    assert_eq!(device.instance_parameter("rs").unwrap(), 1.0);
+    // The instance parameter follows the model line when the instance gives
+    // none, and the instance line when it gives one.
+    let mut device = Device::setup(descriptor, 300.15, &[("rs", 3.0)], &[]).unwrap();
+    assert_eq!(device.model_parameter("rs").unwrap(), 3.0);
+    assert_eq!(device.instance_parameter("rs").unwrap(), 3.0);
+    let mut device = Device::setup(descriptor, 300.15, &[("rs", 3.0)], &[("rs", 5.0)]).unwrap();
+    assert_eq!(device.model_parameter("rs").unwrap(), 3.0);
+    assert_eq!(device.instance_parameter("rs").unwrap(), 5.0);
+
+    // A value outside the range of its parameter fails the setup, naming it
+    // by its index in the table: the instance parameter in setup_instance,
+    // a model parameter in setup_model.
+    let error = Device::setup(descriptor, 300.15, &[], &[("rs", 0.0)])
+        .err()
+        .unwrap();
+    assert_eq!(
+        error,
+        EvalError::Setup {
+            stage: "setup_instance",
+            flags: 0,
+            errors: vec![SetupError {
+                code: init_error::OUT_OF_BOUNDS,
+                parameter_id: Some(0),
+            }],
+        }
+    );
+    assert_eq!(named(descriptor, 0), "rs");
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[], &[("rs", -1.0)]).err(),
+        Some(error)
+    );
+    for (name, value, id) in [
+        ("rs", 0.0, 0),
+        ("is", 0.0, 1),
+        ("n", -1.0, 2),
+        ("n", f64::INFINITY, 2),
+        ("cjo", -1e-12, 3),
+        ("phi", 0.0, 4),
+        ("tt", -1.0, 5),
+    ] {
+        let error = Device::setup(descriptor, 300.15, &[(name, value)], &[])
+            .err()
+            .unwrap_or_else(|| panic!("{name} = {value} is outside its range"));
+        assert_eq!(error, out_of_bounds(id as u32), "{name} = {value}");
+        assert_eq!(named(descriptor, id as u32), name);
+    }
+    // The closed ends belong to their ranges.
+    Device::setup(descriptor, 300.15, &[("cjo", 0.0), ("tt", 0.0)], &[]).unwrap();
+    // Every error is reported, in the order of the table.
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("is", 0.0), ("tt", -1.0)], &[]).err(),
+        Some(EvalError::Setup {
+            stage: "setup_model",
+            flags: 0,
+            errors: vec![
+                SetupError {
+                    code: init_error::OUT_OF_BOUNDS,
+                    parameter_id: Some(1),
+                },
+                SetupError {
+                    code: init_error::OUT_OF_BOUNDS,
+                    parameter_id: Some(5),
+                },
+            ],
+        })
+    );
+    // An unknown name is not a parameter of the device.
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("r", 1.0)], &[]).err(),
+        Some(EvalError::UnknownParameter("r".into()))
+    );
+}
+
+#[test]
+fn exclusions_integer_parameters_and_bounds_over_other_parameters_are_checked() {
+    let scratch = Scratch::new("codegen-ranges");
+    let output = scratch.path().join("ranges.osdi");
+    codegen::compile_source(
+        "ranges.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module ranges(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  parameter integer law = 1 from [1:3] exclude 2;\n",
+            "  parameter real lo = 0.5;\n",
+            "  parameter real hi = 2.5;\n",
+            "  parameter real w = 1.0 from [lo:hi] exclude (1.5:2.0);\n",
+            "  parameter real g = 1.0 / w from (0:inf);\n",
+            "  analog I(p, n) <+ law * g * V(p, n);\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(param_names(descriptor), ["law", "lo", "hi", "w", "g"]);
+    let table: Vec<_> = descriptor.param_opvar().collect();
+    assert_eq!(table[0].ty(), param::TY_INT);
+    assert_eq!(table[1].ty(), param::TY_REAL);
+
+    // The defaults: law is 1 and g follows w, which the defaults give.
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(device.model_parameter("law").unwrap(), 1.0);
+    assert_eq!(device.model_parameter("g").unwrap(), 1.0);
+    // A default that names another parameter takes the value that parameter
+    // was given, not the one it declares.
+    let mut device = Device::setup(descriptor, 300.15, &[("w", 0.5)], &[]).unwrap();
+    assert_eq!(device.model_parameter("g").unwrap(), 2.0);
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    near(
+        point.residuals().unwrap()[0].resistive,
+        2.0,
+        "the conductance is law * g",
+    );
+    let mut device = Device::setup(descriptor, 300.15, &[("law", 3.0), ("w", 2.5)], &[]).unwrap();
+    assert_eq!(device.model_parameter("law").unwrap(), 3.0);
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    near(
+        point.residuals().unwrap()[0].resistive,
+        1.2,
+        "the conductance follows law and w",
+    );
+
+    // An integer parameter takes whole numbers alone.
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("law", 2.5)], &[]).err(),
+        Some(EvalError::InvalidParameter("law".into()))
+    );
+    // The ends of [1:3] belong to it, and 2 is excluded.
+    for law in [1.0, 3.0] {
+        Device::setup(descriptor, 300.15, &[("law", law)], &[]).unwrap();
+    }
+    for (name, value, id) in [
+        ("law", 2.0, 0),
+        ("law", 4.0, 0),
+        ("law", 0.0, 0),
+        ("w", 1.75, 3),
+        ("w", 0.49, 3),
+        ("w", 2.51, 3),
+    ] {
+        let error = Device::setup(descriptor, 300.15, &[(name, value)], &[])
+            .err()
+            .unwrap_or_else(|| panic!("{name} = {value} is outside its range"));
+        assert_eq!(error, out_of_bounds(id as u32), "{name} = {value}");
+    }
+    // The excluded range leaves its ends out, and the bounds are parameters:
+    // a hi below the value makes it out of range.
+    Device::setup(descriptor, 300.15, &[("w", 2.0), ("law", 1.0)], &[]).unwrap();
+    Device::setup(descriptor, 300.15, &[("w", 1.5)], &[]).unwrap();
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("w", 1.0), ("hi", 0.75)], &[]).err(),
+        Some(out_of_bounds(3))
+    );
+}
+
+#[test]
+fn exclusions_apply_wherever_they_are_written_among_the_ranges() {
+    let scratch = Scratch::new("codegen-range-order");
+    let output = scratch.path().join("order.osdi");
+    codegen::compile_source(
+        "order.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module order(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  parameter real first = 1.0 exclude 2.0 from (0:inf);\n",
+            "  parameter real between = 0.5 from (0:1) exclude 2.5 from (2:3);\n",
+            "  parameter real span = 1.0 exclude (1.5:2.0) from (0:inf);\n",
+            "  analog I(p, n) <+ (first + between + span) * V(p, n);\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    for (name, value) in [("first", 3.0), ("between", 2.25), ("span", 1.5)] {
+        Device::setup(descriptor, 300.15, &[(name, value)], &[]).unwrap();
+    }
+    for (name, value, id) in [
+        ("first", 2.0, 0),
+        ("first", -1.0, 0),
+        ("between", 2.5, 1),
+        ("between", 1.5, 1),
+        ("span", 1.75, 2),
+    ] {
+        assert_eq!(
+            Device::setup(descriptor, 300.15, &[(name, value)], &[]).err(),
+            Some(out_of_bounds(id)),
+            "{name} = {value}"
+        );
+    }
+}
+
+#[test]
+fn a_value_assigned_before_the_selection_that_reads_it_is_guarded_after_its_condition() {
+    let scratch = Scratch::new("codegen-guard-order");
+    let output = scratch.path().join("guard.osdi");
+    // `x` is built before the condition of the selection, and only the
+    // selection reads it, so its `if` must wait for the condition.
+    codegen::compile_source(
+        "guard.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module guard(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  real x;\n",
+            "  analog begin\n",
+            "    x = sqrt(V(p, n) * V(p, n) + 1.0);\n",
+            "    I(p, n) <+ (V(p, n) > 0.0) ? x : 0.0;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for (v, current) in [(2.0, 5f64.sqrt()), (-2.0, 0.0)] {
+        let mut point = device.evaluate(&[v, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            "the current of the chosen arm",
+        );
+    }
+}
+
+#[test]
+fn param_given_and_the_scope_of_a_parameter_are_kept() {
+    let scratch = Scratch::new("codegen-given");
+    let output = scratch.path().join("given.osdi");
+    codegen::compile_source(
+        "given.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module given(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  parameter real r = 500 from (0:inf);\n",
+            "  (* type = \"instance\" *) parameter real w = 2.0 from (0:inf);\n",
+            "  analog I(p, n) <+ V(p, n) * ($param_given(r) / r + $param_given(w) * w);\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(param_names(descriptor), ["w", "r"]);
+    let conductance = |model: &[(&str, f64)], instance: &[(&str, f64)]| {
+        let mut device = Device::setup(descriptor, 300.15, model, instance).unwrap();
+        let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+        point.residuals().unwrap()[0].resistive
+    };
+    // Nothing given: neither parameter counts.
+    near(conductance(&[], &[]), 0.0, "nothing given");
+    // Given on the model line, or on the instance line.
+    near(conductance(&[("r", 250.0)], &[]), 1.0 / 250.0, "r given");
+    near(
+        conductance(&[("w", 4.0)], &[]),
+        4.0,
+        "the default of w given on the model",
+    );
+    near(
+        conductance(&[], &[("w", 4.0)]),
+        4.0,
+        "w given on the instance",
+    );
+    near(
+        conductance(&[("r", 500.0)], &[("w", 2.0)]),
+        1.0 / 500.0 + 2.0,
+        "both given",
+    );
+    // A parameter of the instance cannot be set as a model parameter of
+    // another scope than its own through the instance without the flag.
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[], &[("r", 1.0)]).err(),
+        Some(EvalError::InvalidParameter("r".into()))
+    );
+}
+
+#[test]
+fn every_module_of_a_file_becomes_a_descriptor() {
+    let scratch = Scratch::new("codegen-modules");
+    let output = scratch.path().join("pair.osdi");
+    let compiled = codegen::compile_source(
+        "pair.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module first(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  parameter real g = 1m;\n",
+            "  analog I(p, n) <+ g * V(p, n);\n",
+            "endmodule\n",
+            "module second(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  parameter real c = 1p;\n",
+            "  analog I(p, n) <+ c * ddt(V(p, n));\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(compiled.modules, ["first", "second"]);
+    let library = Library::open(&output).unwrap();
+    assert_eq!(library.len(), 2);
+    let first = library.descriptor(0).unwrap();
+    assert_eq!(first.name(), Some("first"));
+    assert_eq!(param_names(first), ["g"]);
+    assert_eq!(flags(first), ["resist const"; 4]);
+    let second = library.descriptor(1).unwrap();
+    assert_eq!(second.name(), Some("second"));
+    assert_eq!(param_names(second), ["c"]);
+    assert_eq!(flags(second), ["react const"; 4]);
+    // Each descriptor drives its own data: the same instance storage is not
+    // shared, and each evaluates as it declares.
+    let mut device = Device::setup(first, 300.15, &[("g", 2e-3)], &[]).unwrap();
+    let mut point = device.evaluate(&[1.5, 0.0]).unwrap();
+    near(
+        point.residuals().unwrap()[0].resistive,
+        3e-3,
+        "the conductance of the first",
+    );
+    let mut device = Device::setup(second, 300.15, &[("c", 2e-12)], &[]).unwrap();
+    let mut point = device.evaluate(&[1.5, 0.0]).unwrap();
+    near(
+        point.residuals().unwrap()[0].reactive,
+        3e-12,
+        "the charge of the second",
+    );
+}
+
+#[test]
+fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library() {
+    let scratch = Scratch::new("codegen-errors");
+    let output = scratch.path().join("model.osdi");
+    let compile = |name: &str, text: &str| {
+        let result = codegen::compile_source(name, text, &output, &Options::default());
+        assert!(
+            !output.exists(),
+            "a failed compilation leaves nothing at {}",
+            output.display()
+        );
+        let Err(Error::Source(rendered)) = &result else {
+            panic!("{name} does not compile: {result:?}");
+        };
+        let c = codegen::c_source_text(name, text, &Options::default());
+        assert!(
+            matches!(c, Err(Error::Source(_))),
+            "{name}: the C alone reports it too"
+        );
+        rendered.clone()
+    };
+
+    // The resistor in its potential form is a branch equation over a flow,
+    // which the stamp does not cover: reported where the branch is declared.
+    let resistor = include_str!("fixtures/analog/resistor.va");
+    let rendered = compile("resistor.va", resistor);
+    assert!(
+        rendered.contains("resistor.va:14:3: error: the branch is contributed to on its potential"),
+        "{rendered}"
+    );
+
+    // Each stage of the front end, with the file, line and column.
+    let rendered = compile(
+        "syntax.va",
+        "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  analog I(p, n) <+ ;\nendmodule\n",
+    );
+    assert!(
+        rendered.contains("syntax.va:5:21: error: expected the value contributed to the branch"),
+        "{rendered}"
+    );
+    let rendered = compile(
+        "undeclared.va",
+        "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  analog I(p, n) <+ V(p, n) / r;\nendmodule\n",
+    );
+    assert!(
+        rendered.contains("undeclared.va:5:31: error:"),
+        "{rendered}"
+    );
+    let rendered = compile(
+        "missing.va",
+        "`include \"disciplines.vams\"\n`include \"no_such_header.vams\"\nmodule m(p, n);\nendmodule\n",
+    );
+    assert!(
+        rendered
+            .contains("missing.va:2:1: error: cannot find include file \"no_such_header.vams\""),
+        "{rendered}"
+    );
+
+    // What the code generation does not write: a port declared as ground,
+    // and an attribute value it does not know.
+    let rendered = compile(
+        "grounded.va",
+        "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  ground p;\n  analog I(p, n) <+ V(p, n) / 1k;\nendmodule\n",
+    );
+    assert!(
+        rendered.contains("grounded.va:5:10: error: the port `p` is declared as ground"),
+        "{rendered}"
+    );
+    let rendered = compile(
+        "typed.va",
+        "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  (* type = \"weird\" *) parameter real r = 1k;\n  analog I(p, n) <+ V(p, n) / r;\nendmodule\n",
+    );
+    assert!(
+        rendered
+            .contains("typed.va:5:6: error: the attribute `type` of the parameter `r` is `weird`"),
+        "{rendered}"
+    );
+
+    // The path is free again once a good source compiles to it.
+    codegen::compile_source("resistor.va", RESISTOR, &output, &Options::default()).unwrap();
+    assert!(output.is_file());
+}
+
+#[test]
+fn a_missing_or_failing_toolchain_fails_with_a_useful_error_and_leaves_no_library() {
+    let scratch = Scratch::new("codegen-toolchain");
+    let output = scratch.path().join("model.osdi");
+
+    let options = Options {
+        compiler: Some("compactc-no-such-compiler".into()),
+        ..Options::default()
+    };
+    let error = codegen::compile_source("resistor.va", RESISTOR, &output, &options)
+        .err()
+        .unwrap();
+    let Error::Toolchain(message) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        message.contains("no C compiler could be run (tried compactc-no-such-compiler)"),
+        "{message}"
+    );
+    assert!(message.contains("set CC or Options::compiler"), "{message}");
+    assert_eq!(error.to_string(), message.clone());
+    assert!(!output.exists());
+
+    // A compiler that runs and fails: its own words are the error.
+    let options = Options {
+        compiler: Some("false".into()),
+        ..Options::default()
+    };
+    let error = codegen::compile_source("resistor.va", RESISTOR, &output, &options)
+        .err()
+        .unwrap();
+    let Error::Toolchain(message) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        message.contains("the C compiler false failed (exit status 1)"),
+        "{message}"
+    );
+    assert!(message.contains(" -o "), "the command is named: {message}");
+    assert!(!output.exists());
+    // Nothing of the compilation is left beside the output either.
+    let left: Vec<_> = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // An output in a directory that is not, named as such.
+    let output = scratch.path().join("no-such-dir").join("model.osdi");
+    let error = codegen::compile_source("resistor.va", RESISTOR, &output, &Options::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, Error::Write { path, source } if path == &output
+            && source.kind() == std::io::ErrorKind::NotFound),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("no-such-dir"),
+        "{}",
+        error.to_string()
+    );
+}
+
+#[test]
+fn the_c_source_alone_names_the_model_and_its_routines() {
+    let c = codegen::c_source_text("resistor.va", RESISTOR, &Options::default()).unwrap();
+    assert!(
+        c.starts_with("/* Generated by compactc from resistor.va."),
+        "{c}"
+    );
+    for text in [
+        "#include <math.h>",
+        "typedef struct m0_Model {",
+        "typedef struct m0_Instance {",
+        "static void *m0_access(",
+        "static void m0_setup_model(",
+        "static void m0_setup_instance(",
+        "static uint32_t m0_eval(",
+        "static void m0_load_jacobian_tran(",
+        "OsdiDescriptor OSDI_DESCRIPTORS[1] = {",
+        // The message slot of §4.1.1, which ngspice needs of a library.
+        "void (*osdi_log)(void *handle, char *msg, unsigned int lvl) = 0;",
+        "compactc_limexp",
+    ] {
+        assert!(c.contains(text), "{text:?} is not in the C:\n{c}");
+    }
+    assert!(!c.contains("sqrt("), "the resistor calls no function:\n{c}");
+    // The diode keeps its selection as an if over the arm that runs.
+    let c = codegen::c_source_text("diode.va", DIODE, &Options::default()).unwrap();
+    let guard = c.find("if ((").expect("a guard");
+    let sqrt = c.find("sqrt(").expect("the sqrt");
+    assert!(guard < sqrt, "the sqrt stands under an arm:\n{c}");
+    assert!(c.contains("? v"), "the selections are ternaries:\n{c}");
+}
+
+/// The shared libraries the generated library needs, as the platform's
+/// toolchain lists them: none when the platform has no tool for it.
+fn needed(path: &Path) -> Option<Vec<String>> {
+    let readelf = Command::new("readelf").arg("-d").arg(path).output().ok()?;
+    if !readelf.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&readelf.stdout);
+    Some(
+        text.lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("0x")?;
+                let (_tag, needed) = rest.split_once("(NEEDED)")?;
+                let needed = needed.trim();
+                needed
+                    .strip_prefix("Shared library:")
+                    .map(|name| name.trim().trim_matches(['[', ']']).to_owned())
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn the_libraries_depend_only_on_the_c_runtime_and_libm() {
+    let libraries = libraries();
+    let Some(first) = needed(&libraries.resistor) else {
+        eprintln!("skipping: no readelf lists the shared libraries on this platform");
+        return;
+    };
+    assert!(!first.is_empty(), "the resistor needs the C runtime");
+    for (name, path) in [
+        ("resistor", &libraries.resistor),
+        ("capacitor", &libraries.capacitor),
+        ("diode", &libraries.diode),
+    ] {
+        let needed = needed(path).unwrap();
+        assert!(!needed.is_empty(), "{name} needs the C runtime");
+        for library in &needed {
+            let runtime = ["libc.so", "libm.so", "ld-linux", "linux-vdso", "linux-gnu"]
+                .iter()
+                .any(|prefix| library.starts_with(prefix));
+            assert!(
+                runtime,
+                "{name} needs {library}, which is not the C runtime or libm"
+            );
+        }
+        eprintln!("{name} needs {}", needed.join(", "));
+    }
+}

@@ -145,3 +145,101 @@ rather than stamped. The tests under `tests/ad.rs` check every entry of the
 stamp against closed forms, against a dual-number oracle written from the
 formulas of the models at seeded random biases to within 1e-11, and against a
 fourth-order central difference of the residuals.
+
+## Code generation
+
+`compactc::codegen` compiles Verilog-A source to an OSDI v0.3 shared
+library. `codegen::compile` reads a file and `codegen::compile_source` text
+the caller holds; both run the front end, the differentiation and the stamp
+of `compactc::ad`, write C, and compile that C with the host C compiler into
+the `.osdi` file asked for, which `compactc::osdi::Library::open` loads.
+`codegen::c_source` gives the C without compiling it. Every module of the
+source becomes one descriptor of the library, in the order of the source.
+
+The C is standalone C99 written from the published specification, and needs
+nothing but the platform C runtime and libm. Each node of the expression DAG
+becomes one `double` computed in the order of the DAG; the nodes under an
+arm of a selection stand under an `if` that states the arm was chosen, so
+the `sqrt` of the diode is not evaluated above the barrier where its argument
+is negative. The mathematical functions are those of libm, and `limexp` has
+one helper of its own. The unknowns of the descriptor are the terminals, in
+the order of the module header, then the internal nodes the analog block
+branches to; a net declared as ground is no unknown. The residual of an
+unknown is the current the contributed flows leave it with, plus the charge
+whose time derivative does, and each Jacobian entry is the derivative of that
+with respect to an unknown's voltage (OSDI v0.3 §2.4), as `ad::Jacobian`
+stamps it. `setup_model` and `setup_instance` fill in the default of every
+parameter that was not given and report a value outside the ranges of its
+parameter by its index in the table (§5.8, §6.8.1). A default and a bound
+are constant expressions evaluated as the model is set up, so a default may
+name the parameters declared before it and takes the values they were given.
+A parameter is a model parameter unless the attribute `type` marks it an
+instance parameter, `(* type = "instance" *) parameter real rs = 1;`
+(§6.2.7), and `$param_given` says whether the model line or the instance
+line gave it. The `desc` and `units` attributes give the description and the
+units of the table (§5.3.3-5.3.4); other attributes are kept in the HIR and
+not written.
+
+What the stamp extraction reports fails the compilation, with the file, line
+and column of the source: the resistor in its potential form, `V(ab) <+ r *
+I(ab)`, is a branch equation over a flow, so the resistor that compiles is
+the one in its current form, `tests/fixtures/osdi/resistor.va`. A port
+declared as ground is reported too, as the interface has no terminal for the
+reference node. No node collapses, no noise source and no `$limit` function
+is written, and the library uses no state. A diagnostic of any stage is
+`Error::Source`. The host toolchain is the C compiler `Options::compiler`
+names, else the one `CC` names, else the first of `cc`, `gcc` and `clang`
+that runs, given `-std=c99 -O2 -fPIC -shared -ffp-contract=off -lm`; a
+compiler that is missing or fails is `Error::Toolchain`. A failed
+compilation leaves nothing at the output path: the library is made beside it
+and moved into place once it exists.
+
+The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
+the capacitor under `tests/fixtures/analog` and `tests/fixtures/osdi/diode.va`
+with the host compiler. That diode has the junction of `diode.va` behind a
+series resistance that is an instance parameter, at an internal node which is
+a row and a column of the Jacobian. The tests open each library with
+`Library` and check the names, the unknowns, the entries and the parameters
+of the descriptor; through `Device`, the defaults, the overrides on the model
+line and on the instance line, and a value outside the range of its
+parameter; the residuals and the Jacobians against closed forms the test
+computes on its own at biases on both sides of the barrier and at 273.15,
+300.15, 350 and 400 kelvin; `check_jacobian` at those biases; that the
+libraries need only the C runtime and libm; and that a source error and a
+missing or failing compiler leave no file. They need no ngspice.
+
+Measured on 2026-12-27 with `ngspice-47` run strictly as a black box, on an
+Intel Xeon Platinum 8488C under Ubuntu 24.04 with `cc` 13.3.0 building the
+library:
+
+- ngspice instantiates a device of a library only when the library exports
+  the message slot of §4.1.1, `osdi_log`, although the interface leaves it
+  optional; the generated library exports it and never calls it.
+- A value of an instance parameter given on a model line is set through
+  `access` with the instance flag and no model pointer, so the generated
+  `access` asks for the model only where it reads it.
+- The diode of `tests/fixtures/osdi/diode.va`, its module renamed `cdiode`
+  as `diode` names a model type ngspice builds in, gave the current of a
+  0.6 V source in series with it to within 6e-13 relative of the closed
+  form with `rs` on the instance line, on the model line, and on both, the
+  instance line winning. The library was compiled with
+  `codegen::compile_source` from a copy of the fixture with its module
+  renamed, and the deck that loads it into ngspice is:
+
+  ```sh
+  printf 'osdi probe\n.control\npre_osdi %s/diode.osdi\n.endc\nV1 a 0 0.6\nN1 a 0 d rs=2\n.model d cdiode is=1e-14 n=1\n.op\n.save i(v1)\n.end\n' "$PWD" > deck.cir
+  ngspice -n -b -r plot.raw deck.cir      # ngspice-47: i(v1) = -1.176436348e-4 A
+  ```
+
+- A capacitor of 1 µF between a 1 V step and 1 kΩ to ground, its module
+  renamed `ccapacitor` for the same reason, brought the resistor's node to
+  within 1.2e-5 of `e^(-t/1 ms)` at every point from 0.25 ms to 1 ms, which
+  is the solution of the circuit:
+
+  ```sh
+  printf 'osdi probe\n.control\npre_osdi %s/capacitor.osdi\n.endc\nV1 p 0 PULSE(0 1 0 1n 1n 10m 20m)\nN1 p n c\nR1 n 0 1k\n.model c ccapacitor c=1u\n.tran 0.00025 0.001\n.save v(n)\n.end\n' "$PWD" > rc.cir
+  ngspice -n -b -r rc.raw rc.cir          # ngspice-47: v(n) at 1 ms = 0.367868 V, e^-1 = 0.367879
+  ```
+
+These are observations of what a generated library needs to load, not the
+DC, AC and transient parity checks of #14, which also cover macOS arm64.
