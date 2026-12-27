@@ -131,9 +131,11 @@
 //! `d(sqrt(x))/dx` divides by twice the node of `sqrt(x)`. The derivative of
 //! a selection is the selection of the two alternatives' derivatives over the
 //! same condition, so it gives the derivative of the arm that runs and never
-//! evaluates the other, whatever its domain. The comparisons, the logical
-//! operators, `%`, `floor`, `ceil` and the integer conversions are constant
-//! between their jumps, and their derivative is zero.
+//! evaluates the other, whatever its domain. A remainder `u % v` is
+//! `u - n v` between its jumps, with `n` the whole quotient, so its
+//! derivative is `u' - n v'`. The comparisons, the logical operators,
+//! `floor`, `ceil` and the integer conversions are constant between their
+//! jumps, and their derivative is zero.
 //!
 //! ```
 //! use compactc::ad::{self, Inputs};
@@ -1909,6 +1911,11 @@ impl<'a> Differentiator<'a> {
                 rhs,
                 ..
             } => self.quotient(node, rhs, d[0], d[1], span),
+            NodeKind::Binary {
+                op: BinaryOp::Rem,
+                lhs,
+                rhs,
+            } => self.remainder(node, lhs, rhs, d[0], d[1], span),
             NodeKind::Binary { .. } => None,
             NodeKind::Select { condition, .. } => self.chosen(condition, d[1], d[2], span),
             NodeKind::Function { function, args } => self.function(node, function, &args, &d, span),
@@ -1968,6 +1975,30 @@ impl<'a> Differentiator<'a> {
             }
         };
         self.divided(numerator, denominator, span)
+    }
+
+    /// `(u % v)' = u' - n v'`, with `n` the whole quotient the remainder
+    /// `node` leaves out. `n` is read back from `node` as `(u - u % v) / v`,
+    /// rounded: the quotient `u / v` can round up to the next whole number
+    /// where the remainder does not (`1.0 % 0.1` is just under `0.1`, while
+    /// `1.0 / 0.1` is `10.0`).
+    fn remainder(
+        &mut self,
+        node: NodeId,
+        lhs: NodeId,
+        rhs: NodeId,
+        of_lhs: Option<NodeId>,
+        of_rhs: Option<NodeId>,
+        span: Span,
+    ) -> Option<NodeId> {
+        let Some(of_rhs) = of_rhs else {
+            return of_lhs;
+        };
+        let multiple = self.dag.binary(BinaryOp::Sub, lhs, node, span);
+        let quotient = self.dag.binary(BinaryOp::Div, multiple, rhs, span);
+        let whole = self.dag.rounded(quotient, span);
+        let of_multiple = self.scaled(whole, Some(of_rhs), span);
+        self.dag.difference(of_lhs, of_multiple, span)
     }
 
     /// The derivative of the mathematical function `function` of `args`,

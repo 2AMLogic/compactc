@@ -2503,7 +2503,21 @@ fn the_derivative_of_every_function_matches_its_closed_form() {
             |v| if v > 0.5 { v } else { 0.0 },
             |v| if v > 0.5 { 1.0 } else { 0.0 },
         ),
-        ("v % 2.0", |v| v % 2.0, |_| 0.0),
+        ("v % 2.0", |v| v % 2.0, |_| 1.0),
+        ("(-v) % 0.25", |v| (-v) % 0.25, |_| -1.0),
+        ("k % v", |v| K % v, |v| -(K / v).trunc()),
+        (
+            "v % (0.1 + 0.25 * v)",
+            |v| v % (0.1 + 0.25 * v),
+            |v| 1.0 - 0.25 * (v / (0.1 + 0.25 * v)).trunc(),
+        ),
+        // The divisor is exactly 0.1 at v = 0.3, where the whole quotient
+        // is 9 although 1.0 / 0.1 rounds to 10.
+        (
+            "1.0 % (0.1 + (v - 0.3))",
+            |v| 1.0 % (0.1 + (v - 0.3)),
+            |v| if v < 0.5 { -9.0 } else { -1.0 },
+        ),
     ];
     for (index, (expression, value, derivative)) in cases.into_iter().enumerate() {
         let name = format!("closed{index}.va");
