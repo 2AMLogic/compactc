@@ -8,24 +8,24 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-26T17:55:53Z (snapshot; compare against live labels)_
+_Generated: 2026-12-27T18:52:14Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#65**: Bump Repo Skills 0.29.29 -> 0.31.2 *(held: champion merge-risk hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#14**: Verify native OSDI portability and ngspice DC, AC and transient parity *(held)*
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#5**: Expand Verilog-A macros and nested conditional directives
+_None._
 
 ## Ready
 
@@ -43,29 +43,31 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#5**: Expand Verilog-A macros and nested conditional directives
+- **#67**: Emit noise sources from Verilog-A into the compiled device library
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#42**: feat: expand macros and conditional directives in the preprocessor
+- **#68**: feat: emit white_noise and flicker_noise as OSDI noise sources
 
 ## Approved (Awaiting Merge)
 
-PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
+PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-_None._
+- **#65**: Bump Repo Skills 0.29.29 -> 0.31.2 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#5**: Expand Verilog-A macros and nested conditional directives *(curated)*
+- **#67**: Emit noise sources from Verilog-A into the compiled device library *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#46**: Remove the uncalled Library::set_log_callback and the read lock it requires *(hermit)* *(held)*
+- **#55**: Remove redundant error counters from front-end diagnostics *(hermit)* *(held)*
+- **#66**: Emit shared no-op OSDI callbacks once per generated library *(hermit)*
 
 ## Epics
 
@@ -75,15 +77,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
-| Very important | 0 |
-| Important | 1 |
+| Operator merge-risk holds | 1 |
+| Very important | 1 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 9 |
+| Held, no other bucket | 2 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 0 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 1 |
-| Architect / Hermit proposals | 1 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
