@@ -123,3 +123,25 @@ signal read back are reported the same way. The tests under `tests/ad.rs`
 lower the models of `tests/fixtures/analog` and evaluate their DAGs at biases
 on both sides of the diode's barrier against values the test computes on its
 own.
+
+`Lowered::differentiate` takes that DAG and adds the derivative of every
+contribution with respect to every branch potential it reads, by the chain
+rule over each node and in the same DAG, so a derivative shares its
+subexpressions with the expressions it came from: `d(exp(x))/dx` is the node
+of `exp(x)` itself. The derivative of a selection is the selection of the two
+alternatives' derivatives over the same condition, so it gives the derivative
+of the arm that runs and never evaluates the other, whatever its domain, and
+the stamp is the same structure at every bias. It then gathers the node
+Jacobian: a flow contributed to a branch leaves the node the branch starts
+from and enters the one it ends at, and a branch potential is the difference
+of two node voltages, so for `I(p, n) = g * V(p, n)` the stamp is
+`[[g, -g], [-g, g]]` in `(p, n)` order, with the ground neither a row nor a
+column. The entries hold the derivative of the static part and of the charge,
+the resistive and the reactive Jacobian, and what every branch meeting two
+nodes contributes to a pair adds. A contribution to the potential of a branch,
+which is a branch equation over its flow, and a contribution reading the flow
+of a branch, whose unknown is a branch current, are reported where they stand
+rather than stamped. The tests under `tests/ad.rs` check every entry of the
+stamp against closed forms, against a dual-number oracle written from the
+formulas of the models at seeded random biases to within 1e-11, and against a
+fourth-order central difference of the residuals.

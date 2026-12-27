@@ -8,7 +8,8 @@ the `include` stage of the preprocessor, the lexer and the parser for nature,
 discipline and module declarations and for the analog block of a module
 (`compactc::syntax`), the semantic stage that resolves and type-checks them
 into a typed HIR with branch orientation (`compactc::sema`), the lowering of
-contributions to static and charge expression DAGs (`compactc::ad`), the OSDI
+contributions to static and charge expression DAGs and their analytical
+differentiation into sparse node Jacobian stamps (`compactc::ad`), the OSDI
 v0.3 ABI declarations with an in-process loader, and a black-box ngspice test
 harness
 ([`compactc-harness`](compactc-harness/README.md)).

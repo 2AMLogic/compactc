@@ -3,9 +3,16 @@
 //! reversed access; what can and cannot pass through `ddt`; the sharing of
 //! equivalent subexpressions; the values of variables after conditional
 //! statements; the alternative an arm that does not run never evaluates; and
-//! what is reported of what the lowering does not take.
+//! what is reported of what the lowering does not take. The Jacobian tests
+//! differentiate the same DAGs: the stamps of linear, grounded, shared-node,
+//! internal-node and control branches with the signs of the incidence; the
+//! closed form of the derivative of every function; the arm a selection runs
+//! and never the other; the sharing of the derivative nodes; a dual-number
+//! oracle at seeded random biases and a central-difference cross-check; and
+//! what the stamp extraction does not take.
 
 use std::collections::HashSet;
+use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use compactc::ad::{self, Input, Inputs, NodeId, NodeKind};
 use compactc::preproc::{preprocess_source, BytePos, Options as SourceOptions, Preprocessed, Span};
@@ -1772,6 +1779,1823 @@ fn the_analog_blocks_of_a_module_act_as_one() {
             .0,
         3.0,
     );
+}
+
+// ---- The Jacobian ----
+
+/// The model `name` lowered and differentiated: what the stages before the
+/// lowering make of it, and the DAG with its derivative nodes and its node
+/// Jacobian.
+fn differentiate(name: &str, text: &str) -> (Preprocessed, sema::Analyzed, ad::Differentiated) {
+    let out = preprocess_source(name, text, &SourceOptions::default())
+        .expect("the preprocessor succeeds");
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    let analyzed = sema::analyze(parsed.items(), &sema::Options::default());
+    let lowered = ad::lower(last_module(&analyzed), &ad::Options::default());
+    assert!(
+        !lowered.has_errors(),
+        "the lowering succeeds: {}",
+        lowered.render(&out)
+    );
+    let differentiated = lowered.differentiate(last_module(&analyzed), &ad::Options::default());
+    (out, analyzed, differentiated)
+}
+
+fn circuit_node(module: &Module, name: &str) -> sema::NodeId {
+    module
+        .node(name)
+        .unwrap_or_else(|| panic!("the terminal {name}"))
+}
+
+/// The negation of `node`: the one node `-x` over it.
+fn negation(lowered: &ad::Lowered, node: NodeId) -> NodeId {
+    find(
+        lowered,
+        |kind| matches!(kind, NodeKind::Unary { op: UnaryOp::Minus, operand } if *operand == node),
+    )
+}
+
+type Stamp = Vec<Vec<(f64, f64)>>;
+
+/// A dense matrix of static and reactive parts, for a stamp to be compared
+/// with.
+fn matrix<const M: usize, const N: usize>(rows: [[(f64, f64); N]; M]) -> Stamp {
+    rows.into_iter().map(|row| row.to_vec()).collect()
+}
+
+/// The value of a node of the stamp at `evaluated`, zero where there is
+/// none.
+fn stamped(evaluated: &ad::Evaluated, part: Option<NodeId>) -> f64 {
+    part.and_then(|node| evaluated.value(node)).unwrap_or(0.0)
+}
+
+/// The stamp as a dense matrix over `nodes`, in their order: the derivative
+/// of the static part and of the charge of each row with respect to each
+/// column, zero where there is no entry.
+fn dense(jacobian: &ad::Jacobian, evaluated: &ad::Evaluated, nodes: &[sema::NodeId]) -> Stamp {
+    nodes
+        .iter()
+        .map(|row| {
+            nodes
+                .iter()
+                .map(|col| {
+                    let entry = jacobian.entry(*row, *col);
+                    (
+                        stamped(evaluated, entry.and_then(|entry| entry.static_part)),
+                        stamped(evaluated, entry.and_then(|entry| entry.charge)),
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The residuals over `nodes`, in their order: the static part and the
+/// charge of each, zero where a node has no residual.
+fn residuals(
+    jacobian: &ad::Jacobian,
+    evaluated: &ad::Evaluated,
+    nodes: &[sema::NodeId],
+) -> Vec<(f64, f64)> {
+    nodes
+        .iter()
+        .map(|node| {
+            let residual = jacobian.residual(*node);
+            (
+                stamped(
+                    evaluated,
+                    residual.and_then(|residual| residual.static_part),
+                ),
+                stamped(evaluated, residual.and_then(|residual| residual.charge)),
+            )
+        })
+        .collect()
+}
+
+/// Whether `actual` is `expected` to within 1e-11: relative when `expected`
+/// is not zero, and absolute when it is. No entry is zero.
+fn near(actual: Option<f64>, expected: f64, what: &str) {
+    let actual = actual.unwrap_or(0.0);
+    let error = (actual - expected).abs();
+    let bound = if expected == 0.0 {
+        1e-11
+    } else {
+        1e-11 * expected.abs()
+    };
+    assert!(
+        error <= bound,
+        "{what}: {actual:e} is not {expected:e}, by {error:e} over {bound:e}"
+    );
+}
+
+/// A closed form: an expression over `v`, its value and its derivative.
+type ClosedForm = (&'static str, fn(f64) -> f64, fn(f64) -> f64);
+
+/// The parameters the Jacobian tests give their models.
+const G: f64 = 2.0;
+const K: f64 = 0.7;
+const TEMPERATURE: f64 = 300.15;
+
+/// The model `I(a, b) <+ expression` over `v = V(a, b)`, with the
+/// parameters `g` and `k`.
+fn over_voltage(expression: &str) -> String {
+    framed(
+        "  parameter real g = 2.0;\n  parameter real k = 0.7;\n  real v;\n",
+        &format!("    v = V(a, b);\n    I(a, b) <+ {expression};\n"),
+    )
+}
+
+/// The inputs of a model over `v = V(a, b)` at the voltage `v`, with the
+/// parameters `g` and `k` where it declares them.
+fn voltage_inputs(module: &Module, v: f64) -> Inputs {
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Temperature, TEMPERATURE);
+    inputs.set(potential(between(module, "a", "b")), v);
+    for (name, value) in [("g", G), ("k", K)] {
+        if let Some(id) = module.param(name) {
+            inputs.set(Input::Param(id), value);
+        }
+    }
+    inputs
+}
+
+/// The static part of the `(a, a)` entry at the voltage `v`, zero where
+/// there is no entry, and the static residual of `a` there.
+fn slope_at(differentiated: &ad::Differentiated, module: &Module, v: f64) -> (f64, f64) {
+    let evaluated = differentiated
+        .lowered()
+        .evaluate(&voltage_inputs(module, v));
+    let a = circuit_node(module, "a");
+    let entry = differentiated
+        .jacobian()
+        .entry(a, a)
+        .and_then(|entry| entry.static_part);
+    let residual = differentiated
+        .jacobian()
+        .residual(a)
+        .and_then(|residual| residual.static_part);
+    (stamped(&evaluated, entry), stamped(&evaluated, residual))
+}
+
+/// The three-node model, with `c` an internal node: `v = V(a, b)`,
+/// `w = V(c, b)`, a current from a to b that reads both, and one from c to
+/// b, each with a charge.
+fn three_node_text() -> String {
+    concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b, c;\n",
+        "  parameter real g = 2.0;\n",
+        "  parameter real k = 0.7;\n",
+        "  real v, w, out, q;\n",
+        "  analog begin\n",
+        "    v = V(a, b);\n",
+        "    w = V(c, b);\n",
+        "    out = g * v + k * w * w + sqrt(1.0 + v) + ln(2.0 + w) + limexp(v) + pow(w, 3.0)",
+        " + exp(v * w) * k + tanh(v) + hypot(w, 1.0) + abs(w) + $vt * v + w / (2.0 + v * v);\n",
+        "    q = k * v * w + w / (1.0 + v * v) + atan(v) + sinh(w) * 0.1 + v * v * v;\n",
+        "    I(a, b) <+ out + 2.0 * ddt(q);\n",
+        "    I(c, b) <+ w / (2.0 + v * v) + ddt(v * v * k);\n",
+        "  end\n",
+        "endmodule\n",
+    )
+    .to_owned()
+}
+
+/// The inputs of the three-node model at the node voltages `[a, b, c]` and
+/// the temperature `temperature`.
+fn three_node_inputs(module: &Module, volts: [f64; 3], temperature: f64) -> Inputs {
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Temperature, temperature);
+    inputs.set(potential(between(module, "a", "b")), volts[0] - volts[1]);
+    inputs.set(potential(between(module, "c", "b")), volts[2] - volts[1]);
+    inputs.set(parameter(module, "g"), G);
+    inputs.set(parameter(module, "k"), K);
+    inputs
+}
+
+#[test]
+fn a_linear_conductance_and_a_linear_capacitance_stamp_four_entries_with_the_signs_of_the_incidence(
+) {
+    let text = framed(
+        "  parameter real g = 2.0;\n  parameter real c = 0.5;\n",
+        "    I(a, b) <+ g * V(a, b) + c * ddt(V(a, b));\n",
+    );
+    let (out, analyzed, differentiated) = differentiate("linear.va", &text);
+    let (_, _, plain) = lower("linear.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
+    let g = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "g"))
+    });
+    let c = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "c"))
+    });
+
+    // [[g, -g], [-g, g]] for the current and [[c, -c], [-c, c]] for the
+    // charge: the parameter where the row and the column agree in sign, and
+    // one negation of it where they do not.
+    assert_eq!(jacobian.entries().len(), 4);
+    for (row, col, positive) in [(a, a, true), (a, b, false), (b, a, false), (b, b, true)] {
+        let entry = jacobian.entry(row, col).expect("the entry");
+        assert_eq!(
+            (entry.static_part, entry.charge),
+            (
+                Some(if positive { g } else { negation(lowered, g) }),
+                Some(if positive { c } else { negation(lowered, c) }),
+            )
+        );
+    }
+    assert_eq!(
+        jacobian
+            .entries()
+            .iter()
+            .map(|entry| (entry.row, entry.col))
+            .collect::<Vec<_>>(),
+        [(a, a), (a, b), (b, a), (b, b)]
+    );
+    // The current leaves a and enters b: the residual of b is the negation
+    // of what the branch accumulates.
+    let contribution = lowered.contribution(between(module, "a", "b")).unwrap();
+    assert_eq!(
+        jacobian.residual(a),
+        Some(&ad::Residual {
+            static_part: contribution.static_part,
+            charge: contribution.charge,
+        })
+    );
+    let at_b = jacobian.residual(b).unwrap();
+    assert_eq!(
+        (
+            kind(lowered, at_b.static_part.unwrap()).clone(),
+            kind(lowered, at_b.charge.unwrap()).clone(),
+        ),
+        (
+            NodeKind::Unary {
+                op: UnaryOp::Minus,
+                operand: contribution.static_part.unwrap(),
+            },
+            NodeKind::Unary {
+                op: UnaryOp::Minus,
+                operand: contribution.charge.unwrap(),
+            },
+        )
+    );
+    // The derivatives of g * V and c * V are g and c, which the DAG holds
+    // already: the stamp adds the negation of each for the entries, the
+    // negation of each contribution for the residual of b, and nothing else.
+    assert_eq!(lowered.nodes().len(), plain.nodes().len() + 4);
+
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "a", "b")), 1.5);
+    inputs.set(parameter(module, "g"), G);
+    inputs.set(parameter(module, "c"), 0.5);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        dense(jacobian, &evaluated, &[a, b]),
+        matrix([[(G, 0.5), (-G, -0.5)], [(-G, -0.5), (G, 0.5)]])
+    );
+    // I = g v and Q = c v, and their negatives at b.
+    assert_eq!(
+        residuals(jacobian, &evaluated, &[a, b]),
+        [(3.0, 0.75), (-3.0, -0.75)]
+    );
+
+    // The same through the fixture, with the conductance written v / r.
+    let (out, analyzed, differentiated) = differentiate("parallel_rc.va", PARALLEL_RC);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (p, n) = (circuit_node(module, "p"), circuit_node(module, "n"));
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "p", "n")), 2.0);
+    inputs.set(parameter(module, "r"), 4.0);
+    inputs.set(parameter(module, "c"), 0.5);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        dense(jacobian, &evaluated, &[p, n]),
+        matrix([[(0.25, 0.5), (-0.25, -0.5)], [(-0.25, -0.5), (0.25, 0.5)]])
+    );
+    assert_eq!(
+        residuals(jacobian, &evaluated, &[p, n]),
+        [(0.5, 1.0), (-0.5, -1.0)]
+    );
+}
+
+#[test]
+fn grounding_the_second_terminal_leaves_the_one_entry_of_the_first() {
+    let declarations = "  parameter real g = 2.0;\n  parameter real c = 0.5;\n";
+    let body = "    I(a, b) <+ g * V(a, b) + c * ddt(V(a, b));\n";
+    let (_, _, floating) = differentiate("floating.va", &framed(declarations, body));
+    assert_eq!(floating.jacobian().entries().len(), 4);
+
+    // With b grounded the branch runs from a to the ground: the ground has
+    // no residual, and is neither a row nor a column.
+    let text = framed(&format!("{declarations}  ground b;\n"), body);
+    let (_, analyzed, grounded) = differentiate("grounded.va", &text);
+    assert!(!grounded.jacobian().has_errors());
+    let module = last_module(&analyzed);
+    let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
+    let to_ground = module
+        .branches
+        .iter()
+        .position(|branch| branch.from == Terminal::Node(a) && branch.to == Terminal::Ground)
+        .map(BranchId)
+        .expect("the branch from a to the ground");
+    let (lowered, jacobian) = (grounded.lowered(), grounded.jacobian());
+    assert_eq!(jacobian.entries().len(), 1);
+    assert!(jacobian.residual(b).is_none());
+    let entry = jacobian.entry(a, a).expect("the entry");
+    assert_eq!(
+        (
+            jacobian.entry(a, b),
+            jacobian.entry(b, a),
+            jacobian.entry(b, b)
+        ),
+        (None, None, None)
+    );
+    // The one entry is the conductance and the capacitance, as they were.
+    assert_eq!(
+        (entry.static_part, entry.charge),
+        (
+            Some(find(lowered, |kind| {
+                *kind == NodeKind::Input(parameter(module, "g"))
+            })),
+            Some(find(lowered, |kind| {
+                *kind == NodeKind::Input(parameter(module, "c"))
+            })),
+        )
+    );
+    let mut inputs = Inputs::new();
+    inputs.set(potential(to_ground), 1.5);
+    inputs.set(parameter(module, "g"), G);
+    inputs.set(parameter(module, "c"), 0.5);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(dense(jacobian, &evaluated, &[a]), matrix([[(G, 0.5)]]));
+    assert_eq!(
+        residuals(jacobian, &evaluated, &[a, b]),
+        [(3.0, 0.75), (0.0, 0.0)]
+    );
+}
+
+#[test]
+fn branches_that_share_a_node_add_their_derivatives_to_its_entry() {
+    let text = framed(
+        "  electrical c;\n  parameter real g = 2.0;\n  parameter real k = 3.0;\n",
+        concat!(
+            "    I(a, b) <+ g * V(a, b);\n",
+            "    I(b, c) <+ k * V(b, c);\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("shared_node.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let nodes = [
+        circuit_node(module, "a"),
+        circuit_node(module, "b"),
+        circuit_node(module, "c"),
+    ];
+    let g = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "g"))
+    });
+    let k = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "k"))
+    });
+
+    // Two conductances in series: seven entries, none between a and c, and
+    // the entry of b with itself the sum of what each branch adds to it.
+    assert_eq!(jacobian.entries().len(), 7);
+    let static_part = |row, col| jacobian.entry(row, col).and_then(|entry| entry.static_part);
+    assert_eq!(static_part(nodes[0], nodes[0]), Some(g));
+    assert_eq!(static_part(nodes[0], nodes[1]), Some(negation(lowered, g)));
+    assert_eq!(static_part(nodes[1], nodes[0]), Some(negation(lowered, g)));
+    assert_eq!(static_part(nodes[1], nodes[2]), Some(negation(lowered, k)));
+    assert_eq!(static_part(nodes[2], nodes[1]), Some(negation(lowered, k)));
+    assert_eq!(static_part(nodes[2], nodes[2]), Some(k));
+    assert_eq!(
+        static_part(nodes[1], nodes[1]),
+        Some(find(lowered, |kind| matches!(
+            kind,
+            NodeKind::Binary { op: BinaryOp::Add, lhs, rhs } if sorted([*lhs, *rhs]) == sorted([g, k])
+        )))
+    );
+    for (row, col) in [(nodes[0], nodes[2]), (nodes[2], nodes[0])] {
+        assert!(jacobian.entry(row, col).is_none());
+    }
+    assert_eq!(jacobian.residuals().count(), 3);
+
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "a", "b")), 1.0);
+    inputs.set(potential(between(module, "b", "c")), 1.0);
+    inputs.set(parameter(module, "g"), G);
+    inputs.set(parameter(module, "k"), 3.0);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        dense(jacobian, &evaluated, &nodes),
+        matrix([
+            [(G, 0.0), (-G, 0.0), (0.0, 0.0)],
+            [(-G, 0.0), (5.0, 0.0), (-3.0, 0.0)],
+            [(0.0, 0.0), (-3.0, 0.0), (3.0, 0.0)]
+        ])
+    );
+    assert_eq!(
+        residuals(jacobian, &evaluated, &nodes),
+        [(G, 0.0), (1.0, 0.0), (-3.0, 0.0)]
+    );
+}
+
+#[test]
+fn an_internal_node_is_a_row_and_a_column_as_a_port_is() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  electrical int;\n",
+        "  parameter real g = 2.0;\n",
+        "  parameter real s = 3.0;\n",
+        "  analog begin\n",
+        "    I(int, b) <+ g * V(a, int);\n",
+        "    I(a, int) <+ s;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, differentiated) = differentiate("internal.va", text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let nodes = [
+        circuit_node(module, "a"),
+        circuit_node(module, "b"),
+        circuit_node(module, "int"),
+    ];
+    let g = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "g"))
+    });
+
+    // g * V(a, int) reads a potential from a to int, +1 at a and -1 at int,
+    // and its current leaves int and enters b. The constant current of the
+    // second branch gives a its residual and no entry.
+    assert_eq!(jacobian.entries().len(), 4);
+    let static_part = |row, col| jacobian.entry(row, col).and_then(|entry| entry.static_part);
+    assert_eq!(static_part(nodes[2], nodes[0]), Some(g));
+    assert_eq!(static_part(nodes[2], nodes[2]), Some(negation(lowered, g)));
+    assert_eq!(static_part(nodes[1], nodes[0]), Some(negation(lowered, g)));
+    assert_eq!(static_part(nodes[1], nodes[2]), Some(g));
+    assert_eq!(
+        jacobian
+            .entries()
+            .iter()
+            .map(|entry| (entry.row, entry.col))
+            .collect::<Vec<_>>(),
+        [
+            (nodes[1], nodes[0]),
+            (nodes[1], nodes[2]),
+            (nodes[2], nodes[0]),
+            (nodes[2], nodes[2])
+        ]
+    );
+    assert_eq!(
+        jacobian.residual(nodes[0]).unwrap().static_part,
+        Some(find(lowered, |kind| {
+            *kind == NodeKind::Input(parameter(module, "s"))
+        }))
+    );
+
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "a", "int")), 0.5);
+    inputs.set(parameter(module, "g"), G);
+    inputs.set(parameter(module, "s"), 3.0);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        dense(jacobian, &evaluated, &nodes),
+        matrix([
+            [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            [(-G, 0.0), (0.0, 0.0), (G, 0.0)],
+            [(G, 0.0), (0.0, 0.0), (-G, 0.0)]
+        ])
+    );
+    assert_eq!(
+        residuals(jacobian, &evaluated, &nodes),
+        [(3.0, 0.0), (-1.0, 0.0), (-2.0, 0.0)]
+    );
+}
+
+#[test]
+fn a_control_potential_stamps_columns_its_own_nodes_never_do_and_no_residual() {
+    let text = framed(
+        "  electrical cp, cn;\n  parameter real gm = 1m;\n",
+        "    I(a, b) <+ gm * V(cp, cn);\n",
+    );
+    let (out, analyzed, differentiated) = differentiate("control.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
+    let (cp, cn) = (circuit_node(module, "cp"), circuit_node(module, "cn"));
+    let nodes = [cp, cn, a, b];
+    let gm = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "gm"))
+    });
+
+    // The current leaves a and enters b, and follows the control potential,
+    // +1 at cp and -1 at cn: four entries, and none in the rows or the
+    // columns of the output nodes themselves.
+    assert_eq!(jacobian.entries().len(), 4);
+    for (row, col, positive) in [(a, cp, true), (a, cn, false), (b, cp, false), (b, cn, true)] {
+        let entry = jacobian.entry(row, col).expect("the entry");
+        assert_eq!(
+            (entry.static_part, entry.charge),
+            (
+                Some(if positive { gm } else { negation(lowered, gm) }),
+                None,
+            )
+        );
+    }
+    for (row, col) in [
+        (a, a),
+        (a, b),
+        (b, a),
+        (b, b),
+        (cp, cp),
+        (cp, a),
+        (cn, a),
+        (cn, cp),
+    ] {
+        assert!(jacobian.entry(row, col).is_none(), "{row:?} {col:?}");
+    }
+    assert!(jacobian.residual(cp).is_none() && jacobian.residual(cn).is_none());
+    assert!(jacobian.residual(a).is_some() && jacobian.residual(b).is_some());
+
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "cp", "cn")), 0.7);
+    inputs.set(parameter(module, "gm"), 1e-3);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        dense(jacobian, &evaluated, &nodes),
+        matrix([
+            [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            [(1e-3, 0.0), (-1e-3, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            [(-1e-3, 0.0), (1e-3, 0.0), (0.0, 0.0), (0.0, 0.0)]
+        ])
+    );
+    assert_eq!(
+        residuals(jacobian, &evaluated, &nodes),
+        [(0.0, 0.0), (0.0, 0.0), (7e-4, 0.0), (-7e-4, 0.0)]
+    );
+}
+
+#[test]
+fn the_vccs_keeps_its_law_in_one_selection_whose_derivative_is_that_of_the_law_chosen() {
+    let (out, analyzed, differentiated) = differentiate("vccs.va", VCCS);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (p, n) = (circuit_node(module, "p"), circuit_node(module, "n"));
+    let (cp, cn) = (circuit_node(module, "cp"), circuit_node(module, "cn"));
+    let (pn, control) = (between(module, "p", "n"), between(module, "cp", "cn"));
+    let gm = 1e-3;
+
+    // Four entries whatever the law, the same derivative with the signs of
+    // the incidence, each a chain of selections over the law as the current
+    // is: the first condition is the current's own.
+    assert_eq!(jacobian.entries().len(), 4);
+    let slope = jacobian.entry(p, cp).unwrap().static_part.unwrap();
+    let (first, _, _) = selection(lowered, slope);
+    let (of_current, _, _) = selection(
+        lowered,
+        lowered.contribution(pn).unwrap().static_part.unwrap(),
+    );
+    assert_eq!(first, of_current);
+    for (row, col, positive) in [(p, cn, false), (n, cp, false), (n, cn, true)] {
+        assert_eq!(
+            jacobian.entry(row, col).unwrap().static_part,
+            Some(if positive {
+                slope
+            } else {
+                negation(lowered, slope)
+            })
+        );
+    }
+
+    // The derivative of each law at vc = 0.7, computed here.
+    let vc = 0.7f64;
+    for (law, derivative) in [
+        (1.0, gm),
+        (2.0, gm / vc.cosh().powi(2)),
+        (3.0, gm * vc.exp() / (1.0 + vc.exp())),
+        (4.0, gm * vc / vc.hypot(1.0)),
+    ] {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(control), vc);
+        inputs.set(parameter(module, "gm"), gm);
+        inputs.set(parameter(module, "law"), law);
+        let evaluated = lowered.evaluate(&inputs);
+        close(evaluated.value(slope), derivative);
+        for (row, col, positive) in [(p, cp, true), (p, cn, false), (n, cp, false), (n, cn, true)] {
+            let entry = jacobian.entry(row, col).unwrap().static_part;
+            close(
+                entry.and_then(|node| evaluated.value(node)),
+                if positive { derivative } else { -derivative },
+            );
+        }
+    }
+}
+
+#[test]
+fn the_derivative_of_every_function_matches_its_closed_form() {
+    const VT: f64 = P_K * TEMPERATURE / P_Q;
+    const VT350: f64 = P_K * 350.0 / P_Q;
+    // The expression over v, its value, and its derivative: the known
+    // analytical results of the arithmetic and of each mathematical
+    // function, of limexp and of the three forms of $vt.
+    let cases: Vec<ClosedForm> = vec![
+        ("g * v + k", |v| G * v + K, |_| G),
+        ("-v", |v| -v, |_| -1.0),
+        ("3.0 - v", |v| 3.0 - v, |_| -1.0),
+        ("v / k", |v| v / K, |_| 1.0 / K),
+        ("k / v", |v| K / v, |v| -K / (v * v)),
+        (
+            "(g * v) / (k + v)",
+            |v| G * v / (K + v),
+            |v| G * K / ((K + v) * (K + v)),
+        ),
+        ("v * v * k", |v| v * v * K, |v| 2.0 * K * v),
+        (
+            "sqrt(1.0 + v)",
+            |v| (1.0 + v).sqrt(),
+            |v| 1.0 / (2.0 * (1.0 + v).sqrt()),
+        ),
+        ("ln(2.0 + v)", |v| (2.0 + v).ln(), |v| 1.0 / (2.0 + v)),
+        ("ln1p(v)", |v| v.ln_1p(), |v| 1.0 / (1.0 + v)),
+        (
+            "log(2.0 + v)",
+            |v| (2.0 + v).log10(),
+            |v| 1.0 / ((2.0 + v) * 10.0f64.ln()),
+        ),
+        ("exp(v)", |v| v.exp(), |v| v.exp()),
+        ("expm1(v)", |v| v.exp_m1(), |v| v.exp()),
+        ("limexp(v)", |v| v.exp(), |v| v.exp()),
+        ("pow(v, 3.0)", |v| v.powf(3.0), |v| 3.0 * v * v),
+        ("v ** 2", |v| v * v, |v| 2.0 * v),
+        ("pow(v, k)", |v| v.powf(K), |v| K * v.powf(K - 1.0)),
+        ("pow(v, 1.0)", |v| v, |_| 1.0),
+        ("pow(v, 0.0)", |_| 1.0, |_| 0.0),
+        ("pow(v, v)", |v| v.powf(v), |v| v.powf(v) * (v.ln() + 1.0)),
+        ("abs(v)", |v| v.abs(), |_| 1.0),
+        (
+            "abs(v - 0.5)",
+            |v| (v - 0.5).abs(),
+            |v| if v < 0.5 { -1.0 } else { 1.0 },
+        ),
+        ("floor(v)", |v| v.floor(), |_| 0.0),
+        ("ceil(v)", |v| v.ceil(), |_| 0.0),
+        (
+            "min(v, k)",
+            |v| v.min(K),
+            |v| if v <= K { 1.0 } else { 0.0 },
+        ),
+        (
+            "max(v, k)",
+            |v| v.max(K),
+            |v| if v >= K { 1.0 } else { 0.0 },
+        ),
+        ("sin(v)", |v| v.sin(), |v| v.cos()),
+        ("cos(v)", |v| v.cos(), |v| -v.sin()),
+        ("tan(v)", |v| v.tan(), |v| 1.0 / (v.cos() * v.cos())),
+        (
+            "asin(0.5 * v)",
+            |v| (0.5 * v).asin(),
+            |v| 0.5 / (1.0 - 0.25 * v * v).sqrt(),
+        ),
+        (
+            "acos(0.5 * v)",
+            |v| (0.5 * v).acos(),
+            |v| -0.5 / (1.0 - 0.25 * v * v).sqrt(),
+        ),
+        ("atan(v)", |v| v.atan(), |v| 1.0 / (1.0 + v * v)),
+        ("atan2(v, 2.0)", |v| v.atan2(2.0), |v| 2.0 / (4.0 + v * v)),
+        ("hypot(v, 2.0)", |v| v.hypot(2.0), |v| v / v.hypot(2.0)),
+        ("sinh(v)", |v| v.sinh(), |v| v.cosh()),
+        ("cosh(v)", |v| v.cosh(), |v| v.sinh()),
+        ("tanh(v)", |v| v.tanh(), |v| 1.0 / (v.cosh() * v.cosh())),
+        ("asinh(v)", |v| v.asinh(), |v| 1.0 / (v * v + 1.0).sqrt()),
+        (
+            "acosh(1.0 + v)",
+            |v| (1.0 + v).acosh(),
+            |v| 1.0 / ((1.0 + v) * (1.0 + v) - 1.0).sqrt(),
+        ),
+        (
+            "atanh(0.5 * v)",
+            |v| (0.5 * v).atanh(),
+            |v| 0.5 / (1.0 - 0.25 * v * v),
+        ),
+        ("$vt * v", |v| VT * v, |_| VT),
+        ("$vt(350.0) * v", |v| VT350 * v, |_| VT350),
+        ("$vt(v)", |v| P_K * v / P_Q, |_| P_K / P_Q),
+        (
+            "(v > 0.5) * v",
+            |v| if v > 0.5 { v } else { 0.0 },
+            |v| if v > 0.5 { 1.0 } else { 0.0 },
+        ),
+        ("v % 2.0", |v| v % 2.0, |_| 1.0),
+        ("(-v) % 0.25", |v| (-v) % 0.25, |_| -1.0),
+        ("k % v", |v| K % v, |v| -(K / v).trunc()),
+        (
+            "v % (0.1 + 0.25 * v)",
+            |v| v % (0.1 + 0.25 * v),
+            |v| 1.0 - 0.25 * (v / (0.1 + 0.25 * v)).trunc(),
+        ),
+        // The divisor is exactly 0.1 at v = 0.3, where the whole quotient
+        // is 9 although 1.0 / 0.1 rounds to 10.
+        (
+            "1.0 % (0.1 + (v - 0.3))",
+            |v| 1.0 % (0.1 + (v - 0.3)),
+            |v| if v < 0.5 { -9.0 } else { -1.0 },
+        ),
+    ];
+    for (index, (expression, value, derivative)) in cases.into_iter().enumerate() {
+        let name = format!("closed{index}.va");
+        let (out, analyzed, differentiated) = differentiate(&name, &over_voltage(expression));
+        assert!(
+            !differentiated.jacobian().has_errors(),
+            "{expression}: {}",
+            differentiated.jacobian().render(&out)
+        );
+        let module = last_module(&analyzed);
+        for v in [0.3, 1.1] {
+            let (slope, residual) = slope_at(&differentiated, module, v);
+            near(
+                Some(slope),
+                derivative(v),
+                &format!("{expression} at v = {v}: the derivative"),
+            );
+            close(Some(residual), value(v));
+        }
+    }
+}
+
+#[test]
+fn a_selection_gives_the_derivative_of_the_arm_that_runs_and_never_evaluates_the_other() {
+    let text = framed(
+        "  parameter real k = 3.0;\n  real v, x;\n",
+        concat!(
+            "    v = V(a, b);\n",
+            "    if (v < 0.0) x = sqrt(-v); else x = k * v * v;\n",
+            "    I(a, b) <+ x;\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("arm_derivative.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
+    let ab = between(module, "a", "b");
+
+    // One entry over both arms, whatever the bias: the selection of the
+    // current, over the derivatives of the two arms.
+    assert_eq!(jacobian.entries().len(), 4);
+    let entry = jacobian.entry(a, a).unwrap();
+    assert_eq!(entry.charge, None);
+    let (condition, then, otherwise) = selection(lowered, entry.static_part.unwrap());
+    let (of_current, current_then, _) = selection(
+        lowered,
+        lowered.contribution(ab).unwrap().static_part.unwrap(),
+    );
+    assert_eq!(condition, of_current);
+    let sqrt = find(lowered, |kind| {
+        matches!(
+            kind,
+            NodeKind::Function {
+                function: MathFunction::Sqrt,
+                ..
+            }
+        )
+    });
+    assert!(reachable(lowered, then).contains(&sqrt));
+    assert!(!reachable(lowered, otherwise).contains(&sqrt));
+    assert!(reachable(lowered, current_then).contains(&sqrt));
+
+    // The arm that runs gives the derivative: -1 / (2 sqrt(-v)) below zero
+    // and 2 k v from zero on, where the condition is false. Above zero the
+    // sqrt of a negative number is never evaluated, and the derivative
+    // stays finite and right.
+    let k = 3.0;
+    for (v, expected, below) in [
+        (-0.5, -1.0 / (2.0 * 0.5f64.sqrt()), true),
+        (0.5, 2.0 * k * 0.5, false),
+        (0.0, 0.0, false),
+    ] {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(ab), v);
+        inputs.set(parameter(module, "k"), k);
+        let evaluated = lowered.evaluate(&inputs);
+        assert_eq!(evaluated.value(then).is_some(), below, "v = {v}");
+        assert_eq!(evaluated.value(otherwise).is_some(), !below, "v = {v}");
+        assert_eq!(evaluated.value(sqrt).is_some(), below, "v = {v}");
+        let part = |entry: &ad::Entry| entry.static_part.and_then(|node| evaluated.value(node));
+        near(part(entry), expected, &format!("v = {v}: the entry at a"));
+        near(
+            part(jacobian.entry(b, a).unwrap()),
+            -expected,
+            &format!("v = {v}: the entry at b"),
+        );
+        if below {
+            assert!(evaluated.value(current_then).unwrap().is_finite());
+        } else {
+            assert!(evaluated.value(current_then).is_none());
+        }
+    }
+}
+
+#[test]
+fn at_a_switching_boundary_the_derivative_is_that_of_the_arm_the_condition_chooses() {
+    // A condition is true when it is not zero, so at the boundary itself
+    // the arm that runs is the one the comparison selects there, and the
+    // derivative is its arm's.
+    let truth = |comparison: &str, v: f64| match comparison {
+        "<" => v < 0.0,
+        "<=" => v <= 0.0,
+        ">" => v > 0.0,
+        ">=" => v >= 0.0,
+        "==" => v == 0.0,
+        _ => v != 0.0,
+    };
+    for comparison in ["<", "<=", ">", ">=", "==", "!="] {
+        let body = format!(
+            concat!(
+                "    v = V(a, b);\n",
+                "    if (v {comparison} 0.0) I(a, b) <+ k * v; else I(a, b) <+ -k * v;\n",
+            ),
+            comparison = comparison,
+        );
+        let text = framed(
+            "  parameter real g = 2.0;\n  parameter real k = 0.7;\n  real v;\n",
+            &body,
+        );
+        let (out, analyzed, differentiated) = differentiate("boundary.va", &text);
+        assert!(
+            !differentiated.jacobian().has_errors(),
+            "{comparison}: {}",
+            differentiated.jacobian().render(&out)
+        );
+        let module = last_module(&analyzed);
+        // The same four entries on both sides of the boundary and at it.
+        assert_eq!(differentiated.jacobian().entries().len(), 4, "{comparison}");
+        for v in [-0.5, 0.0, 0.5] {
+            let (slope, residual) = slope_at(&differentiated, module, v);
+            near(
+                Some(slope),
+                if truth(comparison, v) { K } else { -K },
+                &format!("{comparison} at v = {v}"),
+            );
+            close(
+                Some(residual),
+                if truth(comparison, v) { K * v } else { -K * v },
+            );
+        }
+    }
+}
+
+#[test]
+fn the_stamp_holds_the_entries_of_both_arms_of_a_conditional_whichever_runs() {
+    let text = framed(
+        "  electrical c, d;\n  parameter real g = 2.0;\n  parameter real k = 3.0;\n",
+        "    if (V(a, b) > 0.5) I(a, b) <+ g * V(a, b); else I(a, b) <+ k * V(c, d);\n",
+    );
+    let (out, analyzed, differentiated) = differentiate("both_arms.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let nodes = [
+        circuit_node(module, "a"),
+        circuit_node(module, "b"),
+        circuit_node(module, "c"),
+        circuit_node(module, "d"),
+    ];
+    let g = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "g"))
+    });
+    let k = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "k"))
+    });
+    let zero = find(lowered, |kind| *kind == NodeKind::Const(0.0));
+
+    // Eight entries, four from each arm, at every bias: each is a selection
+    // over the condition, with nothing where its arm does not run.
+    assert_eq!(jacobian.entries().len(), 8);
+    let condition = comparison(lowered, BinaryOp::Gt, 0.5);
+    let first = jacobian
+        .entry(nodes[0], nodes[0])
+        .unwrap()
+        .static_part
+        .unwrap();
+    let (chosen, taken, skipped) = selection(lowered, first);
+    assert_eq!(chosen, condition);
+    assert_eq!((taken, skipped), (g, zero));
+    let second = jacobian
+        .entry(nodes[0], nodes[2])
+        .unwrap()
+        .static_part
+        .unwrap();
+    let (chosen, skipped, taken) = selection(lowered, second);
+    assert_eq!(chosen, condition);
+    assert_eq!((skipped, taken), (zero, k));
+    for (row, col, positive) in [
+        (nodes[0], nodes[0], true),
+        (nodes[0], nodes[1], false),
+        (nodes[1], nodes[0], false),
+        (nodes[1], nodes[1], true),
+    ] {
+        assert_eq!(
+            jacobian.entry(row, col).unwrap().static_part,
+            Some(if positive {
+                first
+            } else {
+                negation(lowered, first)
+            })
+        );
+    }
+    for (row, col, positive) in [
+        (nodes[0], nodes[2], true),
+        (nodes[0], nodes[3], false),
+        (nodes[1], nodes[2], false),
+        (nodes[1], nodes[3], true),
+    ] {
+        assert_eq!(
+            jacobian.entry(row, col).unwrap().static_part,
+            Some(if positive {
+                second
+            } else {
+                negation(lowered, second)
+            })
+        );
+    }
+
+    // Above the boundary the first arm runs and the second's entries are
+    // zero; at it and below, the other way round.
+    for (v, takes_first) in [(1.0, true), (0.5, false), (0.0, false)] {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(between(module, "a", "b")), v);
+        inputs.set(potential(between(module, "c", "d")), 0.25);
+        inputs.set(parameter(module, "g"), G);
+        inputs.set(parameter(module, "k"), 3.0);
+        let evaluated = lowered.evaluate(&inputs);
+        let (first, second) = if takes_first { (G, 0.0) } else { (0.0, 3.0) };
+        let current = if takes_first { G * v } else { 3.0 * 0.25 };
+        assert_eq!(
+            dense(jacobian, &evaluated, &nodes),
+            matrix([
+                [(first, 0.0), (-first, 0.0), (second, 0.0), (-second, 0.0)],
+                [(-first, 0.0), (first, 0.0), (-second, 0.0), (second, 0.0)],
+                [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+                [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+            ]),
+            "v = {v}"
+        );
+        assert_eq!(
+            residuals(jacobian, &evaluated, &nodes),
+            [(current, 0.0), (-current, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            "v = {v}"
+        );
+    }
+}
+
+#[test]
+fn the_diode_stamps_its_conductance_and_its_junction_capacitance_on_both_sides_of_the_barrier() {
+    let (out, analyzed, differentiated) = differentiate("diode.va", DIODE);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let a = circuit_node(module, "a");
+    let c = circuit_node(module, "c");
+    let (is, n, cjo, phi, tt) = (1e-14, 1.0, 1e-12, 0.7, 1e-9);
+    let vt = P_K * TEMPERATURE / P_Q;
+
+    // Both named branches run from a to c: four entries, the conductance
+    // and the capacitance with the signs of the incidence.
+    assert_eq!(jacobian.entries().len(), 4);
+    let (conductance, capacitance) = (jacobian.entry(a, a).unwrap(), jacobian.entry(a, c).unwrap());
+    assert_eq!(
+        (
+            kind(lowered, capacitance.static_part.unwrap()).clone(),
+            kind(lowered, capacitance.charge.unwrap()).clone(),
+        ),
+        (
+            NodeKind::Unary {
+                op: UnaryOp::Minus,
+                operand: conductance.static_part.unwrap(),
+            },
+            NodeKind::Unary {
+                op: UnaryOp::Minus,
+                operand: conductance.charge.unwrap(),
+            },
+        )
+    );
+    assert_eq!(
+        jacobian.entry(c, a).unwrap().static_part,
+        capacitance.static_part
+    );
+    assert_eq!(
+        jacobian.entry(c, c).unwrap().static_part,
+        conductance.static_part
+    );
+    assert_eq!(jacobian.entry(c, c).unwrap().charge, conductance.charge);
+    // The derivative of the charge selects over the barrier, as the charge
+    // does: the depletion term, and its sqrt, hang under the arm below it.
+    let (condition, then, otherwise) = selection(lowered, conductance.charge.unwrap());
+    let _ = otherwise;
+    let (of_charge, charge_then, _) = selection(
+        lowered,
+        lowered
+            .contribution(named(module, "capacitance"))
+            .unwrap()
+            .charge
+            .unwrap(),
+    );
+    assert_eq!(condition, of_charge);
+    let sqrt = find(lowered, |kind| {
+        matches!(
+            kind,
+            NodeKind::Function {
+                function: MathFunction::Sqrt,
+                ..
+            }
+        )
+    });
+    assert!(reachable(lowered, then).contains(&sqrt));
+    assert!(!reachable(lowered, otherwise).contains(&sqrt));
+    assert!(reachable(lowered, charge_then).contains(&sqrt));
+
+    // is * (limexp(vd / (n vt)) - 1) differentiates to is exp(vd / n vt) /
+    // (n vt), and the charge adds the depletion capacitance
+    // cjo / sqrt(1 - vd / phi) below the barrier and nothing above it. At
+    // the barrier itself the arm that runs is the one above it.
+    for (vd, below) in [(0.3, true), (0.65, true), (0.7, false), (0.8, false)] {
+        let evaluated = lowered.evaluate(&diode_inputs(module, vd));
+        // Above the barrier the arm below it is not evaluated, which the
+        // sqrt shows: it hangs under that arm alone.
+        assert_eq!(evaluated.value(then).is_some(), below, "vd = {vd}");
+        assert_eq!(evaluated.value(sqrt).is_some(), below, "vd = {vd}");
+        let slope = is * (vd / (n * vt)).exp() / (n * vt);
+        let stored = tt * slope
+            + if below {
+                cjo / (1.0 - vd / phi).sqrt()
+            } else {
+                0.0
+            };
+        for (entry, at) in [(&conductance, "a"), (&capacitance, "c")] {
+            let sign = if at == "a" { 1.0 } else { -1.0 };
+            let value = |part: Option<NodeId>| part.and_then(|node| evaluated.value(node));
+            near(
+                value(entry.static_part),
+                sign * slope,
+                &format!("vd = {vd}: the conductance at {at}"),
+            );
+            near(
+                value(entry.charge),
+                sign * stored,
+                &format!("vd = {vd}: the capacitance at {at}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn the_derivatives_share_subexpressions_with_the_expressions_and_with_one_another() {
+    // d(exp(v))/dv is exp(v) itself, and d(exp(v) * 2)/dv is exp(v) * 2, the
+    // node the model already has: over eight entries and four residuals,
+    // the stamp adds the two negations the incidence asks for and nothing
+    // else.
+    let text = framed(
+        "  electrical c, d;\n  real v;\n",
+        concat!(
+            "    v = V(a, b);\n",
+            "    I(a, b) <+ exp(v);\n",
+            "    I(c, d) <+ exp(v) * 2.0;\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("shared.va", &text);
+    let (_, _, plain) = lower("shared.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let exponential = find(lowered, |kind| {
+        matches!(
+            kind,
+            NodeKind::Function {
+                function: MathFunction::Exp,
+                ..
+            }
+        )
+    });
+    let twice = product_of(
+        lowered,
+        exponential,
+        find(lowered, |kind| *kind == NodeKind::Const(2.0)),
+    );
+    let module = last_module(&analyzed);
+    let nodes = [
+        circuit_node(module, "a"),
+        circuit_node(module, "b"),
+        circuit_node(module, "c"),
+        circuit_node(module, "d"),
+    ];
+    assert_eq!(jacobian.entries().len(), 8);
+    let static_part = |row, col| jacobian.entry(row, col).and_then(|entry| entry.static_part);
+    // Both currents read V(a, b), so both are stamped in the columns of a
+    // and b: the first in the rows of a and b, the second in those of c and d.
+    let (a, b, c, d) = (nodes[0], nodes[1], nodes[2], nodes[3]);
+    assert_eq!(static_part(a, a), Some(exponential));
+    assert_eq!(static_part(b, b), Some(exponential));
+    assert_eq!(static_part(a, b), Some(negation(lowered, exponential)));
+    assert_eq!(static_part(b, a), Some(negation(lowered, exponential)));
+    assert_eq!(static_part(c, a), Some(twice));
+    assert_eq!(static_part(d, b), Some(twice));
+    assert_eq!(static_part(c, b), Some(negation(lowered, twice)));
+    assert_eq!(static_part(d, a), Some(negation(lowered, twice)));
+    for (row, col) in [(c, c), (c, d), (d, c), (d, d), (a, c), (b, d), (c, c)] {
+        assert!(jacobian.entry(row, col).is_none());
+    }
+    assert_eq!(lowered.nodes().len(), plain.nodes().len() + 2);
+
+    // The derivative of w * v over w = exp(v) is w * v + w, which is the
+    // current I = w + w * v itself; so the slope of I is w + I, one new sum,
+    // shared by the four entries and negated once, and the residual of b
+    // negates the current once more.
+    let text = framed(
+        "  real v, w;\n",
+        concat!(
+            "    v = V(a, b);\n",
+            "    w = exp(v);\n",
+            "    I(a, b) <+ w + w * v;\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("sums.va", &text);
+    let (_, _, plain) = lower("sums.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
+    let ab = between(module, "a", "b");
+    let w = find(lowered, |kind| {
+        matches!(
+            kind,
+            NodeKind::Function {
+                function: MathFunction::Exp,
+                ..
+            }
+        )
+    });
+    let current = lowered.contribution(ab).unwrap().static_part.unwrap();
+    let slope = jacobian.entry(a, a).unwrap().static_part.unwrap();
+    assert_eq!(binary(lowered, slope), (BinaryOp::Add, w, current));
+    let negated = negation(lowered, slope);
+    assert_eq!(jacobian.entry(a, b).unwrap().static_part, Some(negated));
+    assert_eq!(jacobian.entry(b, a).unwrap().static_part, Some(negated));
+    assert_eq!(jacobian.entry(b, b).unwrap().static_part, Some(slope));
+    assert_eq!(
+        jacobian.residual(b).unwrap().static_part,
+        Some(negation(lowered, current))
+    );
+    assert_eq!(lowered.nodes().len(), plain.nodes().len() + 3);
+
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "a", "b")), 0.7);
+    let evaluated = lowered.evaluate(&inputs);
+    close(evaluated.value(slope), 0.7f64.exp() * (2.0 + 0.7));
+    close(evaluated.value(negated), -0.7f64.exp() * (2.0 + 0.7));
+}
+
+#[test]
+fn the_slope_of_limexp_is_the_exponential_below_the_limit_and_a_constant_above_it() {
+    let text = framed(
+        "  real x;\n",
+        concat!("    x = 700.0 + V(a, b);\n", "    I(a, b) <+ limexp(x);\n",),
+    );
+    let (out, analyzed, differentiated) = differentiate("slope.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let a = circuit_node(module, "a");
+    let limit = f64::MAX.ln();
+
+    // The entry is the selection over x < ln(max) that limexp is, with the
+    // exponential in one arm and the constant slope of the line in the
+    // other: the derivative of x itself is one.
+    let slope = jacobian.entry(a, a).unwrap().static_part.unwrap();
+    let (condition, then, otherwise) = selection(lowered, slope);
+    let x = lowered[then].kind.operands().into_iter().next().unwrap();
+    assert_eq!(
+        binary(lowered, condition),
+        (
+            BinaryOp::Lt,
+            x,
+            find(lowered, |kind| *kind == NodeKind::Const(limit))
+        )
+    );
+    assert!(matches!(
+        kind(lowered, then),
+        NodeKind::Function {
+            function: MathFunction::Exp,
+            args
+        } if args.as_slice() == [x].as_slice()
+    ));
+    assert_eq!(kind(lowered, otherwise), &NodeKind::Const(limit.exp()));
+    for (v, below) in [(5.0, true), (10.5, false)] {
+        let evaluated = lowered.evaluate(&voltage_inputs(module, v));
+        assert_eq!(evaluated.value(then).is_some(), below);
+        assert_eq!(evaluated.value(otherwise).is_some(), !below);
+        near(
+            evaluated.value(slope),
+            if below {
+                (700.0 + v).exp()
+            } else {
+                limit.exp()
+            },
+            &format!("x = {}", 700.0 + v),
+        );
+    }
+}
+
+#[test]
+fn a_contribution_to_a_potential_and_a_reading_of_a_flow_are_reported_and_never_stamped() {
+    // The resistor contributes to the potential of its branch: that is a
+    // branch equation over its flow rather than the residual of a node,
+    // reported where the branch is declared, and nothing is stamped.
+    let (out, analyzed, differentiated) = differentiate("resistor.va", RESISTOR);
+    let jacobian = differentiated.jacobian();
+    let module = last_module(&analyzed);
+    let ab = named(module, "ab");
+    assert_eq!(jacobian.diagnostics().iter().count(), 1);
+    let diagnostic = jacobian.diagnostics().iter().next().unwrap();
+    assert_eq!(diagnostic.kind, Kind::Unsupported);
+    assert!(diagnostic
+        .message
+        .contains("contributed to on its potential"));
+    let declaration = place(RESISTOR, "branch (p, n) ab");
+    assert_eq!(
+        anchored(&out, diagnostic),
+        ("resistor.va", declaration.0, declaration.1)
+    );
+    assert_eq!(module[ab].from, Terminal::Node(circuit_node(module, "p")));
+    assert!(jacobian.has_errors());
+    assert!(jacobian.entries().is_empty());
+    assert!(jacobian.residuals().next().is_none());
+    // The lowering itself is clean, and the DAG still evaluates.
+    assert!(!differentiated.lowered().has_errors());
+    assert_eq!(
+        differentiated.lowered().nodes().len(),
+        lower("resistor.va", RESISTOR).2.nodes().len()
+    );
+
+    // A current that reads the flow of a branch reads an unknown of its own:
+    // reported where it is read, while the rest of the stamp stands.
+    let text = framed(
+        "  branch (a, b) ab;\n  parameter real g = 2.0;\n  parameter real r = 1.0;\n",
+        concat!(
+            "    V(ab) <+ r * I(ab);\n",
+            "    I(a, b) <+ g * V(a, b) + 0.5 * I(ab);\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("reads_flow.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    let module = last_module(&analyzed);
+    let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
+    let found: Vec<(&str, usize, usize, Kind, &str)> = jacobian
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let (file, line, column) = anchored(&out, diagnostic);
+            (
+                file,
+                line,
+                column,
+                diagnostic.kind,
+                diagnostic.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(found.len(), 2);
+    let declaration = place(&text, "branch (a, b) ab");
+    assert_eq!(
+        (found[0].0, found[0].1, found[0].2, found[0].3),
+        (
+            "reads_flow.va",
+            declaration.0,
+            declaration.1,
+            Kind::Unsupported
+        )
+    );
+    assert!(found[0].4.contains("contributed to on its potential"));
+    let reading = place(&text, "I(ab)");
+    assert_eq!(
+        (found[1].1, found[1].2, found[1].3),
+        (reading.0, reading.1, Kind::Unsupported)
+    );
+    assert!(found[1].4.contains("flow of a branch is read"));
+    // The current that depends on no flow is stamped as it would be alone.
+    assert_eq!(jacobian.entries().len(), 4);
+    let g = find(lowered, |kind| {
+        *kind == NodeKind::Input(parameter(module, "g"))
+    });
+    assert_eq!(jacobian.entry(a, a).unwrap().static_part, Some(g));
+    assert_eq!(jacobian.entry(b, b).unwrap().static_part, Some(g));
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "a", "b")), 1.0);
+    inputs.set(flow(ab), 3.0);
+    inputs.set(parameter(module, "g"), G);
+    inputs.set(parameter(module, "r"), 1.0);
+    let evaluated = lowered.evaluate(&inputs);
+    // I(a, b) = g V + 0.5 I(ab) = 2 + 1.5.
+    assert_eq!(
+        residuals(jacobian, &evaluated, &[a, b]),
+        [(3.5, 0.0), (-3.5, 0.0)]
+    );
+    assert_eq!(
+        dense(jacobian, &evaluated, &[a, b]),
+        matrix([[(G, 0.0), (-G, 0.0)], [(-G, 0.0), (G, 0.0)]])
+    );
+}
+
+#[test]
+fn a_deep_dag_is_differentiated_without_a_recursion() {
+    // A chain of sums 2000 deep: the differentiation follows it without a
+    // recursion, and so does the evaluation.
+    let depth = 2000;
+    let mut body = String::from("    x = V(a, b);\n");
+    for _ in 0..depth {
+        body.push_str("    x = x + V(a, b) * 1.0;\n");
+    }
+    body.push_str("    I(a, b) <+ x;\n");
+    let text = framed("  real x;\n", &body);
+    let (out, analyzed, differentiated) = differentiate("deep.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let a = circuit_node(module, "a");
+    let b = circuit_node(module, "b");
+    // Each of the 2001 terms reads V(a, b) once: the derivative is 2001.
+    assert_eq!(jacobian.entries().len(), 4);
+    let entry = jacobian.entry(a, a).expect("the entry");
+    let negated = jacobian.entry(a, b).unwrap();
+    assert_eq!(
+        negated.static_part,
+        Some(negation(lowered, entry.static_part.unwrap()))
+    );
+    for v in [0.5, -2.0, 1e3] {
+        let evaluated = lowered.evaluate(&voltage_inputs(module, v));
+        assert_eq!(
+            entry.static_part.and_then(|node| evaluated.value(node)),
+            Some((depth + 1) as f64),
+            "v = {v}"
+        );
+        close(
+            jacobian
+                .residual(a)
+                .and_then(|residual| residual.static_part)
+                .and_then(|node| evaluated.value(node)),
+            (depth + 1) as f64 * v,
+        );
+    }
+
+    // A chain of 2000 arms over constants differentiates to no entry at
+    // all, as no arm reads the bias in its value.
+    let arms = 2000;
+    let mut body = String::from("    x = -1.0;\n");
+    for index in 0..arms {
+        let keyword = if index == 0 { "if" } else { "else if" };
+        body.push_str(&format!(
+            "    {keyword} (V(a, b) < {}.0) x = {}.0;\n",
+            index + 1,
+            f64::from(index as u16) + 10.0
+        ));
+    }
+    body.push_str("    I(a, b) <+ x;\n");
+    let text = framed("  real x;\n", &body);
+    let (out, _, differentiated) = differentiate("chain.va", &text);
+    assert!(
+        !differentiated.jacobian().has_errors(),
+        "{}",
+        differentiated.jacobian().render(&out)
+    );
+    assert!(differentiated.jacobian().entries().is_empty());
+    assert_eq!(differentiated.jacobian().residuals().count(), 2);
+}
+
+// ---- Dual numbers ----
+
+/// A dual number, `value + slope ε`: the oracle of a derivative, written
+/// from the formulas of the model and the chain rule alone, and sharing
+/// nothing with the DAG.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Dual {
+    value: f64,
+    slope: f64,
+}
+
+impl Dual {
+    const fn constant(value: f64) -> Self {
+        Self { value, slope: 0.0 }
+    }
+
+    fn variable(value: f64) -> Self {
+        Self { value, slope: 1.0 }
+    }
+}
+
+impl Add for Dual {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            value: self.value + rhs.value,
+            slope: self.slope + rhs.slope,
+        }
+    }
+}
+
+impl Sub for Dual {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            value: self.value - rhs.value,
+            slope: self.slope - rhs.slope,
+        }
+    }
+}
+
+impl Mul for Dual {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            value: self.value * rhs.value,
+            slope: self.slope * rhs.value + self.value * rhs.slope,
+        }
+    }
+}
+
+impl Mul<f64> for Dual {
+    type Output = Self;
+
+    fn mul(self, rhs: f64) -> Self {
+        Self {
+            value: self.value * rhs,
+            slope: self.slope * rhs,
+        }
+    }
+}
+
+impl Div for Dual {
+    type Output = Self;
+
+    fn div(self, rhs: Self) -> Self {
+        let value = self.value / rhs.value;
+        Self {
+            value,
+            slope: (self.slope - value * rhs.slope) / rhs.value,
+        }
+    }
+}
+
+impl Neg for Dual {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        Self {
+            value: -self.value,
+            slope: -self.slope,
+        }
+    }
+}
+
+fn d_sqrt(x: Dual) -> Dual {
+    let root = x.value.sqrt();
+    Dual {
+        value: root,
+        slope: x.slope / (2.0 * root),
+    }
+}
+
+fn d_exp(x: Dual) -> Dual {
+    let exponential = x.value.exp();
+    Dual {
+        value: exponential,
+        slope: exponential * x.slope,
+    }
+}
+
+fn d_ln(x: Dual) -> Dual {
+    Dual {
+        value: x.value.ln(),
+        slope: x.slope / x.value,
+    }
+}
+
+fn d_powf(x: Dual, exponent: f64) -> Dual {
+    Dual {
+        value: x.value.powf(exponent),
+        slope: exponent * x.value.powf(exponent - 1.0) * x.slope,
+    }
+}
+
+fn d_limexp(x: Dual) -> Dual {
+    let limit = f64::MAX.ln();
+    if x.value < limit {
+        d_exp(x)
+    } else {
+        Dual {
+            value: (x.value - limit + 1.0) * limit.exp(),
+            slope: limit.exp() * x.slope,
+        }
+    }
+}
+
+fn d_abs(x: Dual) -> Dual {
+    Dual {
+        value: x.value.abs(),
+        slope: if x.value >= 0.0 { x.slope } else { -x.slope },
+    }
+}
+
+fn d_tanh(x: Dual) -> Dual {
+    let cosine = x.value.cosh();
+    Dual {
+        value: x.value.tanh(),
+        slope: x.slope / (cosine * cosine),
+    }
+}
+
+fn d_hypot(x: Dual, y: Dual) -> Dual {
+    let value = x.value.hypot(y.value);
+    Dual {
+        value,
+        slope: (x.value * x.slope + y.value * y.slope) / value,
+    }
+}
+
+fn d_atan(x: Dual) -> Dual {
+    Dual {
+        value: x.value.atan(),
+        slope: x.slope / (1.0 + x.value * x.value),
+    }
+}
+
+fn d_sinh(x: Dual) -> Dual {
+    Dual {
+        value: x.value.sinh(),
+        slope: x.value.cosh() * x.slope,
+    }
+}
+
+/// A seeded generator of uniform reals, a splitmix64 step, so that the
+/// biases are random and the test repeats exactly.
+struct Rng(u64);
+
+impl Rng {
+    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        lo + (hi - lo) * (z >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    /// A magnitude in `[lo, hi)` with a random sign.
+    fn signed(&mut self, lo: f64, hi: f64) -> f64 {
+        let magnitude = self.uniform(lo, hi);
+        if self.uniform(0.0, 1.0) < 0.5 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+}
+
+/// The static part and the charge of the three-node model's two branches,
+/// from the formulas of the model, at `v = V(a, b)` and `w = V(c, b)`.
+fn three_node_oracle(v: Dual, w: Dual, temperature: f64) -> [(Dual, Dual); 2] {
+    let (g, k, one) = (Dual::constant(G), Dual::constant(K), Dual::constant(1.0));
+    let out = g * v
+        + k * w * w
+        + d_sqrt(one + v)
+        + d_ln(Dual::constant(2.0) + w)
+        + d_limexp(v)
+        + d_powf(w, 3.0)
+        + d_exp(v * w) * k
+        + d_tanh(v)
+        + d_hypot(w, one)
+        + d_abs(w)
+        + Dual::constant(P_K * temperature / P_Q) * v
+        + w / (Dual::constant(2.0) + v * v);
+    let q = k * v * w + w / (one + v * v) + d_atan(v) + d_sinh(w) * 0.1 + v * v * v;
+    [
+        (out, q * 2.0),
+        (w / (Dual::constant(2.0) + v * v), v * v * k),
+    ]
+}
+
+/// The residual of each node of the three-node model, `[a, b, c]`, from the
+/// currents of its branches: the current of a branch leaves the node it
+/// starts from and enters the one it ends at.
+fn three_node_residuals(v: Dual, w: Dual, temperature: f64) -> [(Dual, Dual); 3] {
+    let [ab, cb] = three_node_oracle(v, w, temperature);
+    [(ab.0, ab.1), (-ab.0 - cb.0, -ab.1 - cb.1), (cb.0, cb.1)]
+}
+
+/// The fourth-order central difference of `f` around zero with the step
+/// `h`.
+fn central(f: impl Fn(f64) -> f64, h: f64) -> f64 {
+    (f(-2.0 * h) - 8.0 * f(-h) + 8.0 * f(h) - f(2.0 * h)) / (12.0 * h)
+}
+
+#[test]
+fn a_dual_number_oracle_agrees_with_the_stamp_at_seeded_random_biases() {
+    let text = three_node_text();
+    let (out, analyzed, differentiated) = differentiate("three_node.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let nodes = [
+        circuit_node(module, "a"),
+        circuit_node(module, "b"),
+        circuit_node(module, "c"),
+    ];
+    let mut rng = Rng(0x5EED_C0FFEE);
+    // Smooth operating regions: away from the kink of abs at zero, and of
+    // the singularity of sqrt at -1.
+    for sample in 0..256 {
+        let b = rng.uniform(-0.3, 0.3);
+        let v = rng.signed(0.05, 0.8);
+        let w = rng.signed(0.05, 0.8);
+        let temperature = rng.uniform(250.0, 400.0);
+        let volts = [b + v, b, b + w];
+        let evaluated = lowered.evaluate(&three_node_inputs(module, volts, temperature));
+        let what = format!("sample {sample}: volts {volts:?}");
+        // The residuals are the oracle's values.
+        for (row, residual) in
+            three_node_residuals(Dual::constant(v), Dual::constant(w), temperature)
+                .into_iter()
+                .enumerate()
+        {
+            let node = jacobian.residual(nodes[row]);
+            near(
+                node.and_then(|residual| residual.static_part)
+                    .and_then(|node| evaluated.value(node)),
+                residual.0.value,
+                &format!("{what}: the static residual of node {row}"),
+            );
+            near(
+                node.and_then(|residual| residual.charge)
+                    .and_then(|node| evaluated.value(node)),
+                residual.1.value,
+                &format!("{what}: the charge of node {row}"),
+            );
+        }
+        // Each column: the oracle makes one node voltage the variable, and
+        // the slope of each residual is the entry of that column.
+        for column in 0..3 {
+            let voltage = |node: usize| {
+                if node == column {
+                    Dual::variable(volts[node])
+                } else {
+                    Dual::constant(volts[node])
+                }
+            };
+            let (of_v, of_w) = (voltage(0) - voltage(1), voltage(2) - voltage(1));
+            let residuals = three_node_residuals(of_v, of_w, temperature);
+            for (row, residual) in residuals.into_iter().enumerate() {
+                let entry = jacobian.entry(nodes[row], nodes[column]);
+                near(
+                    entry
+                        .and_then(|entry| entry.static_part)
+                        .and_then(|node| evaluated.value(node)),
+                    residual.0.slope,
+                    &format!("{what}: d(static {row})/d(v{column})"),
+                );
+                near(
+                    entry
+                        .and_then(|entry| entry.charge)
+                        .and_then(|node| evaluated.value(node)),
+                    residual.1.slope,
+                    &format!("{what}: d(charge {row})/d(v{column})"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dual_number_oracle_agrees_with_the_diode_stamp_below_the_barrier_at_seeded_random_biases() {
+    let (out, analyzed, differentiated) = differentiate("diode.va", DIODE);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let a = circuit_node(module, "a");
+    let c = circuit_node(module, "c");
+    let (is, n, cjo, phi, tt) = (1e-14, 1.0, 1e-12, 0.7, 1e-9);
+    let vt = P_K * 300.15 / P_Q;
+    let mut rng = Rng(0xD10DE5EE);
+    for sample in 0..256 {
+        // Below the barrier, where the depletion arm runs and is smooth.
+        let vd = rng.uniform(0.01, 0.6);
+        let d = Dual::variable(vd);
+        let id = Dual::constant(is) * (d_limexp(d / Dual::constant(n * vt)) - Dual::constant(1.0));
+        let qd = Dual::constant(tt) * id
+            + Dual::constant(2.0 * cjo * phi)
+                * (Dual::constant(1.0) - d_sqrt(Dual::constant(1.0) - d / Dual::constant(phi)));
+        let evaluated = lowered.evaluate(&diode_inputs(module, vd));
+        for (row, col, sign) in [(a, a, 1.0), (a, c, -1.0), (c, a, -1.0), (c, c, 1.0)] {
+            let entry = jacobian.entry(row, col).expect("the entry");
+            let what = format!("sample {sample}: vd = {vd:e}, ({row:?}, {col:?})");
+            near(
+                entry.static_part.and_then(|node| evaluated.value(node)),
+                sign * id.slope,
+                &format!("{what}: dI/dV"),
+            );
+            near(
+                entry.charge.and_then(|node| evaluated.value(node)),
+                sign * qd.slope,
+                &format!("{what}: dQ/dV"),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fourth_order_central_difference_of_the_residuals_cross_checks_the_stamp() {
+    let text = three_node_text();
+    let (out, analyzed, differentiated) = differentiate("central.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let nodes = [
+        circuit_node(module, "a"),
+        circuit_node(module, "b"),
+        circuit_node(module, "c"),
+    ];
+    // The step balances the truncation of the fourth-order difference
+    // against the rounding of the residuals, which are of order one.
+    let (h, tolerance) = (1e-3, 1e-8);
+    for volts in [[0.3, -0.1, 0.2], [-0.4, 0.25, 0.6], [0.1, 0.0, 0.3]] {
+        let evaluated = lowered.evaluate(&three_node_inputs(module, volts, TEMPERATURE));
+        let residual = |delta: [f64; 3]| -> [(f64, f64); 3] {
+            let volts = [
+                volts[0] + delta[0],
+                volts[1] + delta[1],
+                volts[2] + delta[2],
+            ];
+            let evaluated = lowered.evaluate(&three_node_inputs(module, volts, TEMPERATURE));
+            std::array::from_fn(|row| {
+                let residual = jacobian.residual(nodes[row]);
+                (
+                    stamped(
+                        &evaluated,
+                        residual.and_then(|residual| residual.static_part),
+                    ),
+                    stamped(&evaluated, residual.and_then(|residual| residual.charge)),
+                )
+            })
+        };
+        for column in 0..3 {
+            let part = |delta: f64, row: usize, charge: bool| {
+                let mut step = [0.0; 3];
+                step[column] = delta;
+                let residual = residual(step);
+                if charge {
+                    residual[row].1
+                } else {
+                    residual[row].0
+                }
+            };
+            for row in 0..3 {
+                for charge in [false, true] {
+                    let difference = central(|delta| part(delta, row, charge), h);
+                    let entry = jacobian.entry(nodes[row], nodes[column]);
+                    let node = match charge {
+                        true => entry.and_then(|entry| entry.charge),
+                        false => entry.and_then(|entry| entry.static_part),
+                    };
+                    let slope = stamped(&evaluated, node);
+                    let what = format!(
+                        "volts {volts:?}: d({})/d(v{column}) at row {row}",
+                        if charge { "charge" } else { "static" }
+                    );
+                    assert!(
+                        (slope - difference).abs() <= tolerance * (1.0 + difference.abs()),
+                        "{what}: the stamp gives {slope:e}, the difference {difference:e}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn at_origin() -> Span {
