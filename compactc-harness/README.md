@@ -2,7 +2,8 @@
 
 Black-box differential test harness for `compactc`. It drives an external
 `ngspice` binary, loads compiled `.osdi` shared objects with `pre_osdi`, runs
-operating-point, DC, AC and transient analyses, parses the `.raw` plots
+operating-point, DC, AC, noise and transient analyses, parses the `.raw`
+plots
 ngspice writes, and compares node voltages and branch currents.
 
 See the [workspace README](../README.md) for the architecture and plan.
@@ -110,6 +111,30 @@ let analysis = Analysis::Tran { step: 1e-6, stop: 1e-3 };
 let compare = Compare::new(Tolerance::new(1e-6, 1e-3));
 let report = harness.compare(&reference, &candidate, &analysis, &compare).unwrap();
 assert!(report.passes(), "{report}");
+```
+
+## Noise analysis
+
+`Analysis::Noise` renders `.noise v(out) V1 dec|oct|lin points start stop`,
+the noise spectrum at a voltage for an input source that has an AC value.
+ngspice makes two plots of it, the spectral density curves and the
+integrated noise, and the `.raw` file of a batch run holds the first:
+`onoise_spectrum` and `inoise_spectrum`, in units of the output over the
+square root of a hertz, swept over `frequency` (measured with ngspice 42 and
+47). Save them with `.saves(["onoise_spectrum"])` as any other vector; the
+names carry no `v(` or `i(`.
+
+```rust
+let analysis = Analysis::Noise {
+    output: "v(out)".to_owned(),
+    source: "V1".to_owned(),
+    scale: AcScale::Dec,
+    points: 10,
+    start: 1.0,
+    stop: 1.0e6,
+};
+let plot = harness.run(&deck, &analysis).unwrap();
+let spectrum = plot.signal("onoise_spectrum").unwrap();
 ```
 
 ## Tolerance rule

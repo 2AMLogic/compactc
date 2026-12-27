@@ -1,0 +1,40 @@
+// compactc test fixture: a linear resistor with noise sources.
+//
+// Ohm's law as a current contribution, as resistor.va, and noise sources on
+// the same branch, one for each thing the tests check of them (Accellera
+// Verilog-AMS Language Reference Manual, 4.6.4): the thermal noise of the
+// resistance, white, with the density 4 k T / r that 4.6.4.1 gives for a
+// resistor; a flicker noise of power kf at 1 Hz and exponent ef (4.6.4.2),
+// multiplied by the parameter k, so that its density is k^2 kf / f^ef; a
+// white noise of power c multiplied by k, of density k^2 c, which a negative
+// k leaves as positive; a white noise of unit power multiplied by the
+// voltage of the branch and given no name, whose density is V(p, n)^2 and so
+// depends on the bias; and a white noise of power g contributed inside an if
+// statement, which adds nothing unless the voltage exceeds half a volt. In
+// every other analysis the noise adds nothing to the current. Written from
+// scratch for the compactc tests.
+
+`include "disciplines.vams"
+`include "constants.vams"
+
+module noisy_resistor(p, n);
+  inout p, n;
+  electrical p, n;
+  (* units = "Ohm" *) parameter real r = 1k from (0:inf);
+  parameter real kf = 0.0 from [0:inf);
+  parameter real ef = 1.0;
+  parameter real k = 1.0;
+  parameter real c = 0.0 from [0:inf);
+  parameter real g = 0.0 from [0:inf);
+
+  analog begin
+    I(p, n) <+ V(p, n) / r
+      + white_noise(4.0 * `P_K * $temperature / r, "thermal")
+      + k * flicker_noise(kf, ef, "flicker")
+      + k * white_noise(c, "scaled");
+    I(p, n) <+ V(p, n) * white_noise(1.0);
+    if (V(p, n) > 0.5) begin
+      I(p, n) <+ white_noise(g, "switched");
+    end
+  end
+endmodule

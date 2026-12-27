@@ -50,6 +50,7 @@ pub enum EvalError {
     },
     ShortDestination,
     InvalidBias,
+    InvalidFrequency,
     InvalidTolerance,
     Evaluation(u32),
 }
@@ -80,6 +81,7 @@ impl fmt::Display for EvalError {
             }
             Self::ShortDestination => write!(f, "load destination omits a mapped slot"),
             Self::InvalidBias => write!(f, "voltages must be finite"),
+            Self::InvalidFrequency => write!(f, "frequency must be finite"),
             Self::InvalidTolerance => write!(f, "tolerances must be finite and nonnegative"),
             Self::Evaluation(flags) => write!(f, "eval returned flags {flags:#x}"),
         }
@@ -520,6 +522,8 @@ impl<'lib> Device<'lib> {
     }
 
     /// Evaluate at the given bias, one voltage per [`Self::unknowns`] entry.
+    /// Every evaluation also asks for the arguments of the noise sources
+    /// (§6.5.5), so that [`Evaluation::noise_densities`] may follow it.
     pub fn evaluate(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
         if bias.len() != self.unknowns.len() {
             return Err(EvalError::VoltageCount {
@@ -547,6 +551,7 @@ impl<'lib> Device<'lib> {
                 | calc::RESIST_LIM_RHS
                 | calc::REACT_LIM_RHS
                 | calc::OP
+                | calc::NOISE
                 | calc::ANALYSIS_DC
                 | calc::ANALYSIS_STATIC,
         };
@@ -680,6 +685,40 @@ impl Evaluation<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// The power spectral density each noise source of the device
+    /// contributes at `freq` hertz, in the order of the descriptor's table,
+    /// from the arguments this evaluation asked `eval` for (OSDI v0.3
+    /// §3.5); `ln_noise_dens` of §3.5 is the natural logarithm of each. A
+    /// device without a noise source gives an empty vector without calling
+    /// the library.
+    pub fn noise_densities(&mut self, freq: f64) -> Result<Vec<f64>, EvalError> {
+        let raw = self.device.descriptor.raw();
+        let count = raw.num_noise_src as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if !freq.is_finite() {
+            return Err(EvalError::InvalidFrequency);
+        }
+        let load = raw
+            .load_noise
+            .ok_or(EvalError::MissingCallback("load_noise"))?;
+        let mut densities = vec![0.0; count];
+        let mut logarithms = vec![0.0; count];
+        // SAFETY: §3.5 sets every entry of two arrays of num_noise_src
+        // doubles, given the frequency, after eval calculated the arguments.
+        unsafe {
+            load(
+                self.device.instance_ptr(),
+                self.device.model_ptr(),
+                freq,
+                densities.as_mut_ptr(),
+                logarithms.as_mut_ptr(),
+            );
+        }
+        Ok(densities)
     }
 
     // Each callback adds through pointers in the instance. Reconnect the

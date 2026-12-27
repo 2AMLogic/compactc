@@ -41,6 +41,27 @@ pub enum Analysis {
         /// Last frequency in hertz.
         stop: f64,
     },
+    /// `.noise output source dec|oct|lin points start stop`: the noise
+    /// spectrum at `output`, such as `v(out)`, for the input source
+    /// `source`, which shall have an AC value. ngspice writes two plots,
+    /// the spectral density curves and the integrated noise; the `.raw`
+    /// file of a batch run holds the first, with `onoise_spectrum` and
+    /// `inoise_spectrum` in units of the output over the square root of a
+    /// hertz.
+    Noise {
+        /// The output, such as `v(out)`.
+        output: String,
+        /// The input source, such as `V1`.
+        source: String,
+        /// Spacing of the frequency grid.
+        scale: AcScale,
+        /// Points per decade, per octave, or in total.
+        points: u32,
+        /// First frequency in hertz.
+        start: f64,
+        /// Last frequency in hertz.
+        stop: f64,
+    },
     /// `.tran step stop`, its output placed on the `step` grid.
     Tran {
         /// Output step in seconds.
@@ -74,6 +95,21 @@ impl Analysis {
                 };
                 format!(".ac {scale} {points} {start} {stop}")
             }
+            Self::Noise {
+                output,
+                source,
+                scale,
+                points,
+                start,
+                stop,
+            } => {
+                let scale = match scale {
+                    AcScale::Dec => "dec",
+                    AcScale::Oct => "oct",
+                    AcScale::Lin => "lin",
+                };
+                format!(".noise {output} {source} {scale} {points} {start} {stop}")
+            }
             Self::Tran { step, stop } => format!(".tran {step} {stop}"),
         }
     }
@@ -91,6 +127,17 @@ impl Analysis {
                 .ok_or_else(|| {
                     DeckError::InvalidAnalysis(format!("{card} {name} must be finite and positive"))
                 })
+        };
+        // A sweep over frequencies: at least one point, from a start to a
+        // stop that are both finite and positive.
+        let sweep = |card: &str, points: u32, start: f64, stop: f64| {
+            if points == 0 {
+                return Err(DeckError::InvalidAnalysis(format!(
+                    "{card} points must be at least 1"
+                )));
+            }
+            positive(card, "start", start)?;
+            positive(card, "stop", stop)
         };
         match self {
             Self::Op => Ok(()),
@@ -123,14 +170,26 @@ impl Analysis {
                 start,
                 stop,
                 ..
+            } => sweep(".ac", *points, *start, *stop),
+            Self::Noise {
+                output,
+                source,
+                points,
+                start,
+                stop,
+                ..
             } => {
-                if *points == 0 {
+                if output.trim().is_empty() {
                     return Err(DeckError::InvalidAnalysis(
-                        ".ac points must be at least 1".to_owned(),
+                        ".noise output must name a voltage or a current, as in v(out)".to_owned(),
                     ));
                 }
-                positive(".ac", "start", *start)?;
-                positive(".ac", "stop", *stop)
+                if source.is_empty() || source.split_whitespace().count() != 1 {
+                    return Err(DeckError::InvalidAnalysis(
+                        ".noise source must be a single name".to_owned(),
+                    ));
+                }
+                sweep(".noise", *points, *start, *stop)
             }
             Self::Tran { step, stop } => {
                 positive(".tran", "step", *step)?;
@@ -260,7 +319,11 @@ impl Deck {
             .flat_map(str::split_whitespace)
             .filter(|name| {
                 let name = name.to_ascii_lowercase();
-                (name.starts_with("v(") || name.starts_with("i(")) && name.ends_with(')')
+                // The two vectors of a noise spectrum are named without the
+                // `v(` or `i(` of a node voltage or a branch current.
+                ((name.starts_with("v(") || name.starts_with("i(")) && name.ends_with(')'))
+                    || name == "onoise_spectrum"
+                    || name == "inoise_spectrum"
             })
     }
 
@@ -329,7 +392,11 @@ impl Deck {
             out.push_str(line);
             out.push('\n');
         }
-        out.push_str(&analysis.card());
+        let card = analysis.card();
+        if let Some(err) = line_break("analysis", &card) {
+            return Err(err);
+        }
+        out.push_str(&card);
         out.push('\n');
         if !self.saves.is_empty() {
             out.push_str(".save ");
@@ -404,6 +471,22 @@ mod tests {
         );
         assert_eq!(ac(AcScale::Oct, 4, 1e3, 1e4).card(), ".ac oct 4 1000 10000");
         assert_eq!(ac(AcScale::Lin, 5, 1.0, 5.0).card(), ".ac lin 5 1 5");
+        let noise = |scale, points, start, stop| Analysis::Noise {
+            output: "v(out)".to_owned(),
+            source: "V1".to_owned(),
+            scale,
+            points,
+            start,
+            stop,
+        };
+        assert_eq!(
+            noise(AcScale::Dec, 10, 1.0, 1e6).card(),
+            ".noise v(out) V1 dec 10 1 1000000"
+        );
+        assert_eq!(
+            noise(AcScale::Lin, 5, 1.0, 5.0).card(),
+            ".noise v(out) V1 lin 5 1 5"
+        );
         assert_eq!(
             Analysis::Tran {
                 step: 1e-6,
@@ -478,6 +561,30 @@ mod tests {
             render(Deck::new("t").saves(["v(out)\n.end"])),
             Err(DeckError::Newline("save"))
         );
+        let noise = |output: &str, source: &str| {
+            let analysis = Analysis::Noise {
+                output: output.to_owned(),
+                source: source.to_owned(),
+                scale: AcScale::Dec,
+                points: 1,
+                start: 1.0,
+                stop: 10.0,
+            };
+            Deck::new("t").render(&analysis, RawFormat::Binary)
+        };
+        assert!(noise("v(out, 0)", "v1").is_ok());
+        for (output, source) in [
+            ("v(out)\n.end", "v1"),
+            ("v(out)\r", "v1"),
+            ("v(out)", "v1\n"),
+            ("v(out)", "\rv1"),
+        ] {
+            assert_eq!(
+                noise(output, source),
+                Err(DeckError::Newline("analysis")),
+                "{output:?} {source:?}"
+            );
+        }
     }
 
     #[test]
@@ -569,6 +676,14 @@ mod tests {
             stop,
         };
         let tran = |step, stop| Analysis::Tran { step, stop };
+        let noise = |output: &str, source: &str, points, start, stop| Analysis::Noise {
+            output: output.to_owned(),
+            source: source.to_owned(),
+            scale: AcScale::Dec,
+            points,
+            start,
+            stop,
+        };
 
         for valid in [
             dc("V1", 0.0, 5.0, 1.0),
@@ -576,6 +691,8 @@ mod tests {
             dc("v(in,out)", -5.0, 5.0, 0.5),
             ac(10, 1.0, 1e6),
             tran(1e-6, 1e-3),
+            noise("v(out)", "V1", 10, 1.0, 1e6),
+            noise("v(out, 0)", "v1", 2, 1.0, 100.0),
         ] {
             assert!(render(&valid).is_ok(), "{valid:?}");
         }
@@ -595,6 +712,13 @@ mod tests {
             tran(f64::NAN, 1e-3),
             tran(1e-6, 0.0),
             tran(1e-6, f64::INFINITY),
+            noise("", "V1", 10, 1.0, 1e6),
+            noise("  ", "V1", 10, 1.0, 1e6),
+            noise("v(out)", "", 10, 1.0, 1e6),
+            noise("v(out)", "V 1", 10, 1.0, 1e6),
+            noise("v(out)", "V1", 0, 1.0, 1e6),
+            noise("v(out)", "V1", 10, 0.0, 1e6),
+            noise("v(out)", "V1", 10, 1.0, f64::NAN),
         ] {
             assert!(
                 matches!(render(&invalid), Err(DeckError::InvalidAnalysis(_))),
@@ -605,6 +729,13 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "analysis .tran step must be finite and positive"
+        );
+        let err = render(&noise("v(out)", "V1", 10, 1.0, 1e6)).unwrap();
+        assert_eq!(err, "t\n.noise v(out) V1 dec 10 1 1000000\n.end\n");
+        let err = render(&noise("v(out)", "V 1", 10, 1.0, 1e6)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "analysis .noise source must be a single name"
         );
     }
 

@@ -1,0 +1,42 @@
+// compactc test fixture: a junction diode with a series resistance and shot
+// noise.
+//
+// The diode of diode.va, with the shot noise of its junction (Accellera
+// Verilog-AMS Language Reference Manual, 4.6.4.5): a white noise of density
+// 2 q id, added to the current of the junction branch, whose ends are the
+// internal node and the cathode and not the terminals of the module. The
+// tests compile this file to an OSDI library and evaluate it in-process.
+// Written from scratch for the compactc tests.
+
+`include "disciplines.vams"
+`include "constants.vams"
+
+module noisy_diode(a, c);
+  inout a, c;
+  electrical a, c;
+  electrical mid;
+  branch (mid, c) junction, capacitance;
+  (* type = "instance", units = "Ohm" *)
+  parameter real rs = 1.0 from (0:inf);
+  (* desc = "saturation current", units = "A" *)
+  parameter real is = 1e-14 from (0:inf);
+  parameter real n = 1.0 from (0:inf);
+  (* units = "F" *) parameter real cjo = 0.0 from [0:inf);
+  (* units = "V" *) parameter real phi = 0.7 from (0:inf);
+  (* units = "s" *) parameter real tt = 0.0 from [0:inf);
+
+  real vd, id, qd;
+
+  analog begin
+    I(a, mid) <+ V(a, mid) / rs;
+    vd = V(mid, c);
+    id = is * (limexp(vd / (n * $vt)) - 1.0);
+    if (vd < phi) begin
+      qd = tt * id + 2.0 * cjo * phi * (1.0 - sqrt(1.0 - vd / phi));
+    end else begin
+      qd = tt * id + 2.0 * cjo * phi;
+    end
+    I(junction) <+ id + white_noise(2.0 * `P_Q * id, "shot");
+    I(capacitance) <+ ddt(qd);
+  end
+endmodule

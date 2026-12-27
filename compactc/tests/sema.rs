@@ -11,8 +11,8 @@ use compactc::preproc::preprocess;
 use compactc::preproc::{preprocess_source, Options as SourceOptions, Preprocessed};
 use compactc::sema::{
     self, AnalogOperator, Analyzed, BranchKind, CaseItem, Direction, Exclusion, Expr, ExprKind,
-    Function, Kind, MathFunction, Module, NodeKind, Number, Orientation, Probe, Range, Side, Stmt,
-    StmtKind, Terminal, Type, ValueRange,
+    Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, Number, Orientation, Probe,
+    Range, Side, Stmt, StmtKind, Terminal, Type, ValueRange,
 };
 use compactc::syntax;
 
@@ -144,9 +144,15 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
     let mut found = Vec::new();
     for statement in all_statements(module) {
         let roots: Vec<&Expr> = match &statement.kind {
-            StmtKind::Assignment { value, .. } | StmtKind::Contribution { value, .. } => {
-                vec![value]
-            }
+            StmtKind::Assignment { value, .. } => vec![value],
+            StmtKind::Contribution { value, noise, .. } => value
+                .iter()
+                .chain(noise.iter().flat_map(|source| {
+                    std::iter::once(&source.power)
+                        .chain(source.exponent.iter())
+                        .chain(source.factor.iter())
+                }))
+                .collect(),
             StmtKind::If { arms, .. } => arms.iter().map(|arm| &arm.condition).collect(),
             StmtKind::Case {
                 selector, items, ..
@@ -180,12 +186,27 @@ fn assignments(module: &Module) -> Vec<(sema::VarId, &Expr)> {
         .collect()
 }
 
-/// The contributions of the analog blocks of a module.
+/// The contributions of the analog blocks of a module that add a value,
+/// with the noise sources of each.
 fn contributions(module: &Module) -> Vec<(&Probe, &Expr)> {
     all_statements(module)
         .into_iter()
         .filter_map(|statement| match &statement.kind {
-            StmtKind::Contribution { target, value } => Some((target, value)),
+            StmtKind::Contribution { target, value, .. } => {
+                value.as_ref().map(|value| (target, value))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The noise sources of the contributions of the analog blocks of a module,
+/// in the order they are written, with the value of each contribution.
+fn noise(module: &Module) -> Vec<(Option<&Expr>, &[sema::NoiseSource])> {
+    all_statements(module)
+        .into_iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::Contribution { value, noise, .. } => Some((value.as_ref(), noise.as_slice())),
             _ => None,
         })
         .collect()
@@ -2074,11 +2095,13 @@ fn what_cannot_be_resolved_or_typed_is_reported_at_its_file_line_and_column() {
 #[test]
 fn a_parsed_construct_outside_the_supported_subset_is_reported_with_its_span() {
     // Analog operators the stage does not type: filters over arrays of
-    // coefficients, noise sources, and the generic `potential` and `flow`.
+    // coefficients, noise tables, and the generic `potential` and `flow`.
+    // The noise functions are lowered from contributions, and reported
+    // elsewhere (`a_noise_function_outside_a_contribution_to_a_flow`).
     for (body, needle) in [
         ("x = laplace_nd(x, r, r);", "laplace_nd(x, r, r)"),
         ("x = zi_np(x, r, r);", "zi_np(x, r, r)"),
-        ("x = white_noise(r);", "white_noise(r)"),
+        ("x = noise_table_log(r);", "noise_table_log(r)"),
         ("x = analysis(\"ac\");", "analysis(\"ac\")"),
         ("x = potential(a);", "potential(a)"),
         ("x = flow(a);", "flow(a)"),
@@ -3751,4 +3774,239 @@ fn infinity_is_only_a_complete_range_endpoint() {
         &two_nets("parameter real gain = 0 from (-inf:inf);"),
     );
     assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+}
+
+#[test]
+fn noise_functions_are_lowered_as_the_sources_a_contribution_adds_to_a_flow() {
+    // A sum the Accellera Verilog-AMS LRM gives for a resistor (4.6.4.1),
+    // with a flicker source multiplied by factors before and after it.
+    let text = framed(concat!(
+        "    I(a, b) <+ V(a, b) / r\n",
+        "      + white_noise(4.0 * r, \"thermal\")\n",
+        "      + r * flicker_noise(r, 2, \"flicker\")\n",
+        "      + white_noise(r) * 2;\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    // The value is what the terms without a noise function add, typed as it
+    // would be alone: the voltage over the resistance, a real.
+    let [(probe, value)] = &contributions(module)[..] else {
+        panic!("one contribution with a value")
+    };
+    assert_eq!(probe.side, Side::Flow);
+    assert_eq!(value.ty, Type::Real);
+    assert!(matches!(
+        &value.kind,
+        ExprKind::Binary {
+            op: sema::BinaryOp::Div,
+            ..
+        }
+    ));
+    let [(Some(_), sources)] = &noise(module)[..] else {
+        panic!("one contribution")
+    };
+    assert_eq!(sources.len(), 3);
+    let r = module.param("r").expect("the parameter");
+    let is_r = |expr: &Expr| matches!(expr.kind, ExprKind::Param(id) if id == r);
+    assert_eq!(sources[0].function, NoiseFunction::White);
+    assert_eq!(sources[0].name.as_deref(), Some("thermal"));
+    assert!(matches!(
+        &sources[0].power.kind,
+        ExprKind::Binary {
+            op: sema::BinaryOp::Mul,
+            ..
+        }
+    ));
+    assert_eq!(sources[0].exponent, None);
+    assert_eq!(sources[0].factor, None);
+    assert_eq!(sources[1].function, NoiseFunction::Flicker);
+    assert_eq!(sources[1].name.as_deref(), Some("flicker"));
+    assert!(is_r(&sources[1].power));
+    assert_eq!(sources[1].exponent.as_ref().map(|e| e.ty), Some(Type::Real));
+    assert!(sources[1].factor.as_ref().is_some_and(is_r));
+    assert_eq!(sources[2].function, NoiseFunction::White);
+    assert_eq!(sources[2].name, None);
+    assert!(is_r(&sources[2].power));
+    // An integer factor is converted to a real, as the contribution is.
+    assert!(matches!(
+        &sources[2].factor.as_ref().expect("the factor").kind,
+        ExprKind::Convert { to: Type::Real, .. }
+    ));
+    // Each source keeps the place its call is written in.
+    for (source, call) in sources.iter().zip([
+        "white_noise(4.0 * r, \"thermal\")",
+        "flicker_noise(r, 2, \"flicker\")",
+        "white_noise(r)",
+    ]) {
+        assert_eq!(out.source_map().snippet(source.span), Some(call));
+    }
+    // Every expression of the sources is written in the model file.
+    for expr in all_expressions(module) {
+        assert!(out.source_map().lookup(expr.span.lo).is_some(), "{expr:?}");
+    }
+}
+
+#[test]
+fn a_contribution_of_noise_alone_adds_no_value_and_factors_nest() {
+    let text = framed(concat!(
+        "    I(a, b) <+ white_noise(r);\n",
+        "    I(a, b) <+ r * (2.0 * white_noise(r)) + flicker_noise(r, 1.0);\n",
+        "    I(a, b) <+ V(a, b) / r;\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let found = noise(module);
+    assert_eq!(found.len(), 3);
+    // A contribution that holds noise alone has no value.
+    assert_eq!(found[0].0, None);
+    assert_eq!(found[0].1.len(), 1);
+    // The factors of a source written through parentheses multiply; a sum
+    // of noise sources alone has no value either.
+    assert_eq!(found[1].0, None);
+    let (_, sources) = &found[1];
+    assert_eq!(sources.len(), 2);
+    let factor = sources[0].factor.as_ref().expect("the factor");
+    let ExprKind::Binary { op, lhs, rhs } = &factor.kind else {
+        panic!("a product of the factors: {factor:?}")
+    };
+    assert_eq!((*op, factor.ty), (sema::BinaryOp::Mul, Type::Real));
+    // The parameter outside the parentheses, and the factor within it.
+    let operands = [lhs, rhs];
+    assert_eq!(
+        operands
+            .iter()
+            .filter(|expr| matches!(expr.kind, ExprKind::Param(_)))
+            .count(),
+        1,
+        "{factor:?}"
+    );
+    assert!(
+        operands
+            .iter()
+            .any(|expr| matches!(expr.kind, ExprKind::Const(Number::Real(2.0)))),
+        "{factor:?}"
+    );
+    assert_eq!(sources[1].factor, None);
+    // A contribution without a noise function is as it was: a value, and
+    // no source.
+    let (Some(value), sources) = &found[2] else {
+        panic!("a value")
+    };
+    assert!(matches!(
+        &value.kind,
+        ExprKind::Binary {
+            op: sema::BinaryOp::Div,
+            ..
+        }
+    ));
+    assert!(sources.is_empty());
+    assert_eq!(contributions(module).len(), 1);
+}
+
+#[test]
+fn a_noise_function_outside_a_contribution_to_a_flow_is_reported_where_it_stands() {
+    for (body, needle, kind, message) in [
+        // Assigned to a variable, or an operand of another expression.
+        (
+            "x = white_noise(r);",
+            "white_noise(r)",
+            Kind::InvalidContext,
+            "`white_noise` is a noise function",
+        ),
+        (
+            "I(a, b) <+ ddt(white_noise(r));",
+            "white_noise(r)",
+            Kind::InvalidContext,
+            "`white_noise` is a noise function",
+        ),
+        (
+            "I(a, b) <+ (V(a, b) > 0.0) ? white_noise(r) : 0.0;",
+            "white_noise(r)",
+            Kind::InvalidContext,
+            "`white_noise` is a noise function",
+        ),
+        (
+            "I(a, b) <+ V(a, b) / r + (1.0 + white_noise(r)) * 2.0;",
+            "white_noise(r)",
+            Kind::InvalidContext,
+            "`white_noise` is a noise function",
+        ),
+        (
+            "if (white_noise(r) > 0.0) I(a, b) <+ V(a, b) / r;",
+            "white_noise(r)",
+            Kind::InvalidContext,
+            "`white_noise` is a noise function",
+        ),
+        // Multiplied by another noise function, subtracted, negated, divided.
+        (
+            "I(a, b) <+ white_noise(r) * flicker_noise(r, 1.0);",
+            "white_noise(r) * flicker_noise(r, 1.0)",
+            Kind::InvalidContext,
+            "two noise functions are multiplied",
+        ),
+        (
+            "I(a, b) <+ V(a, b) / r - white_noise(r);",
+            "white_noise(r)",
+            Kind::InvalidContext,
+            "a noise function is added to the flow of a branch and is not subtracted",
+        ),
+        (
+            "I(a, b) <+ -white_noise(r);",
+            "-white_noise(r)",
+            Kind::InvalidContext,
+            "a noise function is negated",
+        ),
+        (
+            "I(a, b) <+ white_noise(r) / 2.0;",
+            "white_noise(r) / 2.0",
+            Kind::InvalidContext,
+            "a noise function is divided by an expression",
+        ),
+        (
+            "I(a, b) <+ 2.0 / white_noise(r);",
+            "2.0 / white_noise(r)",
+            Kind::InvalidContext,
+            "a noise function stands in a denominator",
+        ),
+        // Contributed to a potential.
+        (
+            "V(a, b) <+ r * I(a, b) + white_noise(r);",
+            "white_noise(r)",
+            Kind::InvalidContext,
+            "a noise source is contributed to the flow of a branch, not to its potential",
+        ),
+        // Another number of arguments, or a name that is no string.
+        (
+            "I(a, b) <+ white_noise();",
+            "white_noise()",
+            Kind::InvalidCall,
+            "`white_noise` takes from 1 to 2 arguments, found 0",
+        ),
+        (
+            "I(a, b) <+ white_noise(r, \"a\", \"b\");",
+            "white_noise(r, \"a\", \"b\")",
+            Kind::InvalidCall,
+            "`white_noise` takes from 1 to 2 arguments, found 3",
+        ),
+        (
+            "I(a, b) <+ flicker_noise(r);",
+            "flicker_noise(r)",
+            Kind::InvalidCall,
+            "`flicker_noise` takes from 2 to 3 arguments, found 1",
+        ),
+        (
+            "I(a, b) <+ white_noise(r, r);",
+            "r);",
+            Kind::TypeMismatch,
+            "the last argument of `white_noise` is the name of the noise source, a string",
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.starts_with(message), "{body}: {reported}");
+    }
 }

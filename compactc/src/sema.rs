@@ -39,7 +39,7 @@
 //! let n = module.node("n").expect("the port");
 //! assert_eq!((module[ab].from, module[ab].to), (Terminal::Node(p), Terminal::Node(n)));
 //!
-//! let StmtKind::Contribution { target, value } =
+//! let StmtKind::Contribution { target, value, noise } =
 //!     &module.analog().next().expect("an analog block").statement.kind
 //! else {
 //!     panic!("a contribution")
@@ -48,6 +48,8 @@
 //!     (target.branch, target.side, target.orientation),
 //!     (ab, Side::Potential, Orientation::Forward)
 //! );
+//! assert!(noise.is_empty(), "a contribution to a potential adds no noise");
+//! let value = value.as_ref().expect("the value");
 //! let ExprKind::Binary { op, lhs, rhs } = &value.kind else {
 //!     panic!("a product")
 //! };
@@ -108,7 +110,7 @@
 //! `ddx` is a branch access. `$param_given` (clause 9) takes the name of a
 //! parameter and gives an integer. A call of another number of arguments, or
 //! of no function of the language, is reported. The other analog operators,
-//! which take arrays of coefficients or are noise sources, are reported as
+//! which take arrays of coefficients, are reported as
 //! [`Kind::Unsupported`] where they stand. `casex` and `casez` compare bits,
 //! so what they compare shall be integers (5.8.3). An `analog initial` block
 //! holds no contribution, no access function and no analog operator (5.2.1).
@@ -121,6 +123,18 @@
 //! written (5.2.1, 6.2). An analog operator other than `ddx` shall not stand
 //! under a condition that is not constant (4.5.15, 5.8). `abs`, `min` and
 //! `max` of integers give an integer (4.3.1).
+//!
+//! The noise functions `white_noise(pwr [, name])` and `flicker_noise(pwr,
+//! exp [, name])` (4.6.4) add a noise source to the flow of the branch a
+//! contribution writes, and to nothing else: in every other analysis the
+//! contribution adds its value alone. The value of a contribution is a sum
+//! of terms, and a term is either an expression that holds no noise
+//! function, or one noise function multiplied by factors alone, before it
+//! or after it; its source is the power times the square of the factors. A
+//! noise function anywhere else, in an assignment, in another function,
+//! multiplied by another noise function, subtracted, negated, divided by or
+//! contributed to a potential, is reported where the call stands.
+//! `noise_table` and `noise_table_log` are not lowered.
 //!
 //! An access function gives a real. It applies to a branch whose discipline
 //! binds its nature, as potential or as flow (5.5.1); an access function of
@@ -561,13 +575,17 @@ pub enum StmtKind {
         /// The value assigned to it.
         value: Expr,
     },
-    /// A contribution to a branch (5.6.1), with the value converted to a
-    /// real.
+    /// A contribution to a branch (5.6.1), with its value converted to a
+    /// real and the noise sources it adds in a noise analysis (4.6.4).
     Contribution {
         /// The branch signal contributed to.
         target: Probe,
-        /// What is added to the signal.
-        value: Expr,
+        /// What is added to the signal in every analysis, converted to a
+        /// real; `None` when the contribution holds noise sources alone.
+        value: Option<Expr>,
+        /// The noise sources the contribution adds to the flow of the
+        /// branch in a noise analysis, in the order they are written.
+        noise: Vec<NoiseSource>,
     },
     /// A conditional statement (5.8.1).
     If {
@@ -907,6 +925,69 @@ impl AnalogOperator {
     }
 }
 
+/// A noise function: a source whose power is added to the flow of a branch
+/// in a noise analysis alone (Accellera Verilog-AMS LRM, 4.6.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NoiseFunction {
+    /// `white_noise`: a power spectral density that does not depend on
+    /// frequency (4.6.4.1).
+    White,
+    /// `flicker_noise`: the power given at 1 Hz, varying in proportion to
+    /// `1/f^exp` (4.6.4.2).
+    Flicker,
+}
+
+impl NoiseFunction {
+    fn from_keyword(keyword: Keyword) -> Option<Self> {
+        match keyword {
+            Keyword::WhiteNoise => Some(Self::White),
+            Keyword::FlickerNoise => Some(Self::Flicker),
+            _ => None,
+        }
+    }
+
+    /// The keyword the function is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::White => "white_noise",
+            Self::Flicker => "flicker_noise",
+        }
+    }
+
+    /// The fewest arguments the function takes, and the most: the name of
+    /// the source is the last and may be left out.
+    fn arity(self) -> (usize, usize) {
+        match self {
+            Self::White => (1, 2),
+            Self::Flicker => (2, 3),
+        }
+    }
+}
+
+/// A noise source a contribution adds to the flow of its branch (Accellera
+/// Verilog-AMS LRM, 4.6.4): one call of a noise function, with the factor
+/// the source is multiplied by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoiseSource {
+    /// The noise function.
+    pub function: NoiseFunction,
+    /// The name given to the source, a label for the simulator's noise
+    /// summary (4.6.4.1), when one was given.
+    pub name: Option<String>,
+    /// The power: the power spectral density of a white source, and the one
+    /// at 1 Hz of a flicker source.
+    pub power: Expr,
+    /// The exponent `exp` a flicker source varies in proportion to
+    /// `1/f^exp` with (4.6.4.2).
+    pub exponent: Option<Expr>,
+    /// The factor the source is multiplied by, converted to a real, when
+    /// one is written: the density of the source is its power times the
+    /// square of the factor.
+    pub factor: Option<Expr>,
+    /// From the name of the function to the closing parenthesis.
+    pub span: Span,
+}
+
 /// What type an argument of an intrinsic function takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Argument {
@@ -1237,6 +1318,24 @@ struct Usage {
     potential: Option<Span>,
     flow: Option<Span>,
     source: bool,
+}
+
+/// What the value of a contribution adds (Accellera Verilog-AMS LRM,
+/// 4.6.4): the sum of its terms that hold no noise function, and the noise
+/// sources its other terms are.
+struct Added {
+    value: Option<Expr>,
+    noise: Vec<NoiseSource>,
+}
+
+/// One term of the value of a contribution.
+enum Term<'a> {
+    /// An expression that holds no noise function.
+    Plain(&'a ast::Expr),
+    /// A noise function, with the factors multiplying it.
+    Noise(NoiseTerm<'a>),
+    /// Reported already.
+    Bad,
 }
 
 impl Expr {
@@ -2583,7 +2682,8 @@ impl Analyzer {
         }
     }
 
-    /// A contribution to a branch (Accellera Verilog-AMS LRM, 5.6.1).
+    /// A contribution to a branch (Accellera Verilog-AMS LRM, 5.6.1): its
+    /// value, and the noise sources it adds to a flow (4.6.4).
     fn contribution(&mut self, contribution: &ast::Contribution, span: Span) -> StmtKind {
         if self.in_initial {
             self.error(
@@ -2598,7 +2698,8 @@ impl Analyzer {
             &contribution.target.branch,
             contribution.target.span,
         );
-        let value = convert(Type::Real, self.expr(&contribution.value));
+        let added = self.added(&contribution.value);
+        let value = added.value.map(|value| convert(Type::Real, value));
         let Some(target) = target else {
             return StmtKind::Invalid;
         };
@@ -2610,8 +2711,195 @@ impl Analyzer {
             );
             return StmtKind::Invalid;
         }
+        if !added.noise.is_empty() && target.side != Side::Flow {
+            for source in &added.noise {
+                self.error(
+                    Kind::InvalidContext,
+                    source.span,
+                    format!(
+                        "a noise source is contributed to the flow of a branch, not to its potential: `{}` on the left of `<+` accesses the potential",
+                        contribution.target.function.name
+                    ),
+                );
+            }
+            return StmtKind::Invalid;
+        }
         self.usage.entry(target.branch).or_default().source = true;
-        StmtKind::Contribution { target, value }
+        StmtKind::Contribution {
+            target,
+            value,
+            noise: added.noise,
+        }
+    }
+
+    /// What a contribution adds (Accellera Verilog-AMS LRM, 4.6.4): the sum
+    /// of the terms of its value that hold no noise function, and the noise
+    /// sources its other terms are. A noise function is added, never
+    /// subtracted.
+    fn added(&mut self, expr: &ast::Expr) -> Added {
+        match &expr.kind {
+            ast::ExprKind::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub),
+                lhs,
+                rhs,
+            } => {
+                let mut left = self.added(lhs);
+                let right = self.added(rhs);
+                if *op == BinaryOp::Sub {
+                    for source in &right.noise {
+                        self.error(
+                            Kind::InvalidContext,
+                            source.span,
+                            "a noise function is added to the flow of a branch and is not subtracted from it",
+                        );
+                    }
+                } else {
+                    left.noise.extend(right.noise);
+                }
+                left.value = match (left.value, right.value) {
+                    (value, None) => value,
+                    // Noise terms alone stand on the left: what is
+                    // subtracted from them keeps its sign.
+                    (None, Some(rhs)) if *op == BinaryOp::Sub => {
+                        Some(self.unary(UnaryOp::Minus, rhs, expr.span))
+                    }
+                    (None, value) => value,
+                    (Some(lhs), Some(rhs)) => Some(self.joined(*op, lhs, rhs, expr.span)),
+                };
+                left
+            }
+            _ => match self.term(expr) {
+                Term::Plain(term) => Added {
+                    value: Some(self.expr(term)),
+                    noise: Vec::new(),
+                },
+                Term::Noise(term) => Added {
+                    value: None,
+                    noise: self.noise_source(term).into_iter().collect(),
+                },
+                Term::Bad => Added {
+                    value: None,
+                    noise: Vec::new(),
+                },
+            },
+        }
+    }
+
+    /// One term of the value of a contribution: an expression that holds no
+    /// noise function, a noise function with the factors multiplying it, or
+    /// one already reported.
+    fn term<'a>(&mut self, expr: &'a ast::Expr) -> Term<'a> {
+        use ast::ExprKind::{Binary, Unary};
+        let noise = |expr: &ast::Expr| noise_term(expr).is_some();
+        let reported = match &expr.kind {
+            Binary {
+                op: BinaryOp::Mul,
+                lhs,
+                rhs,
+            } if noise(lhs) && noise(rhs) => {
+                "two noise functions are multiplied: a noise function is multiplied by factors alone"
+            }
+            Binary {
+                op: BinaryOp::Div,
+                rhs,
+                ..
+            } if noise(rhs) => {
+                "a noise function stands in a denominator: it is multiplied by factors alone"
+            }
+            Binary {
+                op: BinaryOp::Div,
+                lhs,
+                ..
+            } if noise(lhs) => {
+                "a noise function is divided by an expression: multiply it by the reciprocal instead, as in `(1.0 / k) * white_noise(p)`"
+            }
+            Unary {
+                op: UnaryOp::Minus,
+                operand,
+            } if noise(operand) => {
+                "a noise function is negated: its density is the same without the `-`"
+            }
+            _ => {
+                return match noise_term(expr) {
+                    Some(term) => Term::Noise(term),
+                    None => Term::Plain(expr),
+                };
+            }
+        };
+        self.error(Kind::InvalidContext, expr.span, reported);
+        Term::Bad
+    }
+
+    /// Types the call of a noise function and the factors multiplying it
+    /// (Accellera Verilog-AMS LRM, 4.6.4), or reports it and gives `None`.
+    fn noise_source(&mut self, term: NoiseTerm<'_>) -> Option<NoiseSource> {
+        let NoiseTerm {
+            factors,
+            function,
+            args,
+            span,
+        } = term;
+        let name = function.as_str();
+        let (least, most) = function.arity();
+        if !(least..=most).contains(&args.len()) {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`{name}` takes from {least} to {most} arguments, found {}",
+                    args.len()
+                ),
+            );
+            return None;
+        }
+        // The last argument a call may have is the name of the source.
+        let (operands, given) = if args.len() == most {
+            let (last, rest) = args.split_last().expect("at least one argument");
+            let ast::ExprKind::Str(text) = &last.kind else {
+                self.error(
+                    Kind::TypeMismatch,
+                    last.span,
+                    format!(
+                        "the last argument of `{name}` is the name of the noise source, a string, as in `white_noise(p, \"thermal\")`"
+                    ),
+                );
+                return None;
+            };
+            (rest, Some(text.clone()))
+        } else {
+            (args, None)
+        };
+        let mut checked = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let operand = convert(Type::Real, self.expr(operand));
+            if operand.is_invalid() {
+                return None;
+            }
+            checked.push(operand);
+        }
+        let mut factor = None;
+        for operand in factors {
+            let operand = convert(Type::Real, self.expr(operand));
+            if operand.is_invalid() {
+                return None;
+            }
+            factor = Some(match factor {
+                None => operand,
+                Some(lhs) => self.joined(BinaryOp::Mul, lhs, operand, span),
+            });
+        }
+        let mut checked = checked.into_iter();
+        let power = checked.next().expect("the arity gives a power");
+        let exponent = checked.next();
+        debug_assert!(checked.next().is_none());
+        Some(NoiseSource {
+            function,
+            name: given,
+            power,
+            exponent,
+            factor,
+            span,
+        })
     }
 
     fn conditional_statement(&mut self, conditional: &ast::IfStmt) -> StmtKind {
@@ -2912,6 +3200,12 @@ impl Analyzer {
     fn binary(&mut self, op: BinaryOp, lhs: &ast::Expr, rhs: &ast::Expr, span: Span) -> Expr {
         let lhs = self.expr(lhs);
         let rhs = self.expr(rhs);
+        self.joined(op, lhs, rhs, span)
+    }
+
+    /// The binary operation `op` over its typed operands `lhs` and `rhs`,
+    /// both of one type.
+    fn joined(&mut self, op: BinaryOp, lhs: Expr, rhs: Expr, span: Span) -> Expr {
         if lhs.is_invalid() || rhs.is_invalid() {
             return Expr::invalid(span);
         }
@@ -3040,6 +3334,17 @@ impl Analyzer {
                 function = Some(Function::Math(found));
             } else if let Some(found) = AnalogOperator::from_keyword(keyword) {
                 function = Some(Function::Operator(found));
+            } else if let Some(found) = NoiseFunction::from_keyword(keyword) {
+                // The contributions take noise functions apart, in `added`.
+                self.error(
+                    Kind::InvalidContext,
+                    span,
+                    format!(
+                        "`{}` is a noise function, which stands in a contribution to a flow alone, added to it or multiplied by factors, as in `I(a, b) <+ k * white_noise(p)`",
+                        found.as_str()
+                    ),
+                );
+                return Expr::invalid(span);
             } else if unread_callee(keyword) {
                 unread = Some(keyword.as_str());
             }
@@ -4100,7 +4405,7 @@ fn unsupported_name(what: ast::Unsupported) -> &'static str {
 }
 
 /// Whether the keyword names an analog operator the stage does not type:
-/// one that takes arrays of coefficients, a noise source, an analysis
+/// one that takes arrays of coefficients, a noise table, an analysis
 /// function, or the generic `potential` and `flow`.
 fn unread_callee(keyword: Keyword) -> bool {
     use Keyword::*;
@@ -4117,13 +4422,58 @@ fn unread_callee(keyword: Keyword) -> bool {
             | ZiZp
             | Analysis
             | AcStim
-            | WhiteNoise
-            | FlickerNoise
             | NoiseTable
             | NoiseTableLog
             | Potential
             | Flow
     )
+}
+
+/// A noise function with the factors multiplying it, in a term of the value
+/// of a contribution (Accellera Verilog-AMS LRM, 4.6.4): `white_noise(p)`,
+/// `k * flicker_noise(a, e)`, `white_noise(p) * k` or `a * (b *
+/// white_noise(p))`.
+struct NoiseTerm<'a> {
+    /// The factors, as they are written from the noise function outward.
+    factors: Vec<&'a ast::Expr>,
+    /// The function.
+    function: NoiseFunction,
+    /// The arguments of the call.
+    args: &'a [ast::Expr],
+    /// From the name of the function to the closing parenthesis.
+    span: Span,
+}
+
+/// The noise function `expr` is, with the factors multiplying it; `None`
+/// when `expr` is not a noise function multiplied by factors alone.
+fn noise_term(expr: &ast::Expr) -> Option<NoiseTerm<'_>> {
+    match &expr.kind {
+        ast::ExprKind::Call { callee, args } => {
+            let function = Keyword::lookup(&callee.name).and_then(NoiseFunction::from_keyword)?;
+            Some(NoiseTerm {
+                factors: Vec::new(),
+                function,
+                args,
+                span: expr.span,
+            })
+        }
+        ast::ExprKind::Binary {
+            op: BinaryOp::Mul,
+            lhs,
+            rhs,
+        } => match (noise_term(lhs), noise_term(rhs)) {
+            (Some(mut term), None) => {
+                term.factors.push(rhs);
+                Some(term)
+            }
+            (None, Some(mut term)) => {
+                term.factors.push(lhs);
+                Some(term)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `a`, `a and b`, or `a, b and c`.
