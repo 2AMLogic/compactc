@@ -801,6 +801,83 @@ fn exclusions_integer_parameters_and_bounds_over_other_parameters_are_checked() 
 }
 
 #[test]
+fn exclusions_apply_wherever_they_are_written_among_the_ranges() {
+    let scratch = Scratch::new("codegen-range-order");
+    let output = scratch.path().join("order.osdi");
+    codegen::compile_source(
+        "order.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module order(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  parameter real first = 1.0 exclude 2.0 from (0:inf);\n",
+            "  parameter real between = 0.5 from (0:1) exclude 2.5 from (2:3);\n",
+            "  parameter real span = 1.0 exclude (1.5:2.0) from (0:inf);\n",
+            "  analog I(p, n) <+ (first + between + span) * V(p, n);\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    for (name, value) in [("first", 3.0), ("between", 2.25), ("span", 1.5)] {
+        Device::setup(descriptor, 300.15, &[(name, value)], &[]).unwrap();
+    }
+    for (name, value, id) in [
+        ("first", 2.0, 0),
+        ("first", -1.0, 0),
+        ("between", 2.5, 1),
+        ("between", 1.5, 1),
+        ("span", 1.75, 2),
+    ] {
+        assert_eq!(
+            Device::setup(descriptor, 300.15, &[(name, value)], &[]).err(),
+            Some(out_of_bounds(id)),
+            "{name} = {value}"
+        );
+    }
+}
+
+#[test]
+fn a_value_assigned_before_the_selection_that_reads_it_is_guarded_after_its_condition() {
+    let scratch = Scratch::new("codegen-guard-order");
+    let output = scratch.path().join("guard.osdi");
+    // `x` is built before the condition of the selection, and only the
+    // selection reads it, so its `if` must wait for the condition.
+    codegen::compile_source(
+        "guard.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module guard(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  real x;\n",
+            "  analog begin\n",
+            "    x = sqrt(V(p, n) * V(p, n) + 1.0);\n",
+            "    I(p, n) <+ (V(p, n) > 0.0) ? x : 0.0;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for (v, current) in [(2.0, 5f64.sqrt()), (-2.0, 0.0)] {
+        let mut point = device.evaluate(&[v, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            "the current of the chosen arm",
+        );
+    }
+}
+
+#[test]
 fn param_given_and_the_scope_of_a_parameter_are_kept() {
     let scratch = Scratch::new("codegen-given");
     let output = scratch.path().join("given.osdi");

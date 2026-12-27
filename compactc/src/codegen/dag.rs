@@ -26,6 +26,13 @@
 //! `d ? f(x) : 0` reach `f(x)`, is computed unconditionally: its value is
 //! pure, so computing it where nothing reads it changes no output.
 //!
+//! The `if` reads its conditions, so they have to be written before it.
+//! The order of the DAG does not give that: the condition of a selection
+//! comes before the selection, but not necessarily before the nodes of its
+//! arms, which may have been built first, as a variable assigned before the
+//! selection that reads it is. The schedule therefore orders each node after
+//! its operands and after the conditions of its arms.
+//!
 //! [`Lowered::evaluate`]: crate::ad::Lowered::evaluate
 
 use crate::ad::{Lowered, NodeId, NodeKind};
@@ -40,11 +47,13 @@ pub(super) struct Arm {
     pub then: bool,
 }
 
-/// The nodes a set of roots reaches, in the order of the DAG, each with the
-/// arms every path from a root to it passes through.
+/// The nodes a set of roots reaches, in the order they are written, each with
+/// the arms every path from a root to it passes through.
 #[derive(Debug)]
 pub(super) struct Schedule {
-    /// The reached nodes, each after every node it reads.
+    /// The reached nodes, each after every node it reads and after the
+    /// condition of every arm of its `if`; in the order of the DAG where
+    /// that allows.
     pub nodes: Vec<NodeId>,
     /// For each node of the DAG, indexed by its id, the arms of its `if`;
     /// empty for a node computed unconditionally, and for one not reached.
@@ -161,9 +170,48 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
         }
     }
     Schedule {
-        nodes: reached_nodes(&reached).collect(),
+        nodes: ordered(lowered, &reached, &arms),
         arms,
     }
+}
+
+/// The reached nodes, each after its operands and after the conditions of its
+/// arms: a depth-first walk in the order of the DAG that writes what a node
+/// needs before the node.
+///
+/// The conditions add no cycle, as a condition does not read a node that is
+/// under its own arm: the path to that node through the condition of the
+/// outermost selection over it passes through no such arm.
+fn ordered(lowered: &Lowered, reached: &[bool], arms: &[Vec<Arm>]) -> Vec<NodeId> {
+    let needs = |node: NodeId| {
+        let conditions = arms[node.0].iter().map(|arm| arm.condition);
+        lowered[node].kind.operands().into_iter().chain(conditions)
+    };
+    let mut order = Vec::new();
+    let mut visited = vec![false; reached.len()];
+    let mut written = vec![false; reached.len()];
+    for root in reached_nodes(reached) {
+        // A node is taken twice: to push what it needs, and to write it.
+        let mut stack = vec![(root, false)];
+        while let Some((node, ready)) = stack.pop() {
+            if ready {
+                debug_assert!(
+                    needs(node).all(|before| written[before.0]),
+                    "{node:?} is written before what it needs"
+                );
+                written[node.0] = true;
+                order.push(node);
+            } else if !visited[node.0] {
+                visited[node.0] = true;
+                stack.push((node, true));
+                let first = stack.len();
+                stack.extend(needs(node).map(|before| (before, false)));
+                // The first of them is taken first.
+                stack[first..].reverse();
+            }
+        }
+    }
+    order
 }
 
 /// The reached nodes, in the order of the DAG.

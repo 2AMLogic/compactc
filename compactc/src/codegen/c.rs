@@ -654,7 +654,7 @@ struct Used {
 struct Run {
     /// The arms, empty for a run computed unconditionally.
     arms: Vec<Arm>,
-    /// The nodes, in the order of the DAG.
+    /// The nodes, in the order of the schedule.
     nodes: Vec<NodeId>,
 }
 
@@ -1494,7 +1494,10 @@ impl Model<'_> {
             .bounds
             .iter()
             .any(|bound| matches!(bound, Bound::From { .. }));
-        let _ = writeln!(out, "{indent}    int ok = {};", usize::from(!from));
+        // `from` and `exclude` may be written in any order, so what the
+        // ranges allow and what is excluded are gathered apart.
+        let _ = writeln!(out, "{indent}    int in_range = {};", usize::from(!from));
+        let _ = writeln!(out, "{indent}    int excluded = 0;");
         let comparison = |inclusive: bool, below: bool| match (inclusive, below) {
             (true, true) => ">=",
             (false, true) => ">",
@@ -1511,7 +1514,7 @@ impl Model<'_> {
                 } => {
                     let _ = writeln!(
                         out,
-                        "{indent}    ok = ok || (({value} {} {prefix}{lo}) && ({value} {} {prefix}{hi}));",
+                        "{indent}    in_range = in_range || (({value} {} {prefix}{lo}) && ({value} {} {prefix}{hi}));",
                         comparison(*lo_inclusive, true),
                         comparison(*hi_inclusive, false),
                         lo = lo.0,
@@ -1521,7 +1524,7 @@ impl Model<'_> {
                 Bound::Value(excluded) => {
                     let _ = writeln!(
                         out,
-                        "{indent}    ok = ok && !({value} == {prefix}{});",
+                        "{indent}    excluded = excluded || ({value} == {prefix}{});",
                         excluded.0
                     );
                 }
@@ -1533,7 +1536,7 @@ impl Model<'_> {
                 } => {
                     let _ = writeln!(
                         out,
-                        "{indent}    ok = ok && !(({value} {} {prefix}{lo}) && ({value} {} {prefix}{hi}));",
+                        "{indent}    excluded = excluded || (({value} {} {prefix}{lo}) && ({value} {} {prefix}{hi}));",
                         comparison(*lo_inclusive, true),
                         comparison(*hi_inclusive, false),
                         lo = lo.0,
@@ -1542,7 +1545,7 @@ impl Model<'_> {
                 }
             }
         }
-        let _ = writeln!(out, "{indent}    if (!ok) {{");
+        let _ = writeln!(out, "{indent}    if (!in_range || excluded) {{");
         let _ = writeln!(
             out,
             "{indent}        errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
@@ -1765,6 +1768,8 @@ impl Model<'_> {
             "react_residual",
             &|residual| residual.as_ref().and_then(|r| r.charge),
         ));
+        // Every entry is stored, zero where it has no resistive part, as
+        // `load_jacobian_tran` adds `jacobian_resist` for all of them.
         if !jacobian.entries().is_empty() {
             let _ = writeln!(
                 out,
