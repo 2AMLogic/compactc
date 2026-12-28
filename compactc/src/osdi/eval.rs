@@ -107,48 +107,23 @@ pub struct Values {
     pub reactive: f64,
 }
 
-/// The simulation parameters a device is given, as the simulator's table of
-/// real parameters (OSDI v0.3 §5.11): the names and values [`Device::setup_with`]
-/// takes, laid out as the null-terminated lists the interface passes. The
-/// string-valued parameters of §5.11.3-5.11.4 are an empty list.
+/// Ordered names and values of the real simulation parameters supplied to
+/// [`Device::setup_with`] (OSDI v0.3 §5.11).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimParams {
     names: Vec<CString>,
     values: Vec<f64>,
-    /// The null-terminated list of the names' pointers.
-    pointers: Vec<*mut c_char>,
-    /// The null-terminated empty list of the string parameters.
-    strings: [*mut c_char; 1],
 }
 
 impl SimParams {
-    /// The parameters `params` names, in order; a name that holds a NUL byte
-    /// is left out, as the interface has no string for it.
+    /// A name containing a NUL byte is omitted along with its value because
+    /// the interface represents names as C strings.
     pub fn new(params: &[(&str, f64)]) -> Self {
-        let mut table = Self {
-            names: Vec::new(),
-            values: Vec::new(),
-            pointers: vec![null_mut()],
-            strings: [null_mut()],
-        };
-        for &(name, value) in params {
-            if let Ok(name) = CString::new(name) {
-                table
-                    .pointers
-                    .insert(table.pointers.len() - 1, name.as_ptr() as *mut c_char);
-                table.names.push(name);
-                table.values.push(value);
-            }
-        }
-        // The names are now owned: the pointers are taken anew, as the first
-        // push may have moved them.
-        table.pointers = table
-            .names
+        let (names, values) = params
             .iter()
-            .map(|name| name.as_ptr() as *mut c_char)
-            .chain(std::iter::once(null_mut()))
-            .collect();
-        table
+            .filter_map(|&(name, value)| Some((CString::new(name).ok()?, value)))
+            .unzip();
+        Self { names, values }
     }
 
     /// Whether no parameter is in the table.
@@ -156,11 +131,35 @@ impl SimParams {
         self.names.is_empty()
     }
 
-    fn table(&self) -> OsdiSimParas {
+    fn into_table(self) -> SimParamTable {
+        let pointers = self
+            .names
+            .iter()
+            .map(|name| name.as_ptr().cast_mut())
+            .chain(std::iter::once(null_mut()))
+            .collect();
+        SimParamTable {
+            params: self,
+            pointers,
+            strings: [null_mut()],
+        }
+    }
+}
+
+// Setup and eval reuse the same null-terminated name list. Its pointers
+// refer to CString allocations owned by this device for the table's lifetime.
+struct SimParamTable {
+    params: SimParams,
+    pointers: Vec<*mut c_char>,
+    strings: [*mut c_char; 1],
+}
+
+impl SimParamTable {
+    fn as_raw(&mut self) -> OsdiSimParas {
         OsdiSimParas {
-            names: self.pointers.as_ptr() as *mut *mut c_char,
-            vals: self.values.as_ptr() as *mut f64,
-            names_str: self.strings.as_ptr() as *mut *mut c_char,
+            names: self.pointers.as_mut_ptr(),
+            vals: self.params.values.as_mut_ptr(),
+            names_str: self.strings.as_mut_ptr(),
             vals_str: null_mut(),
         }
     }
@@ -172,7 +171,7 @@ pub struct Device<'lib> {
     pub(super) descriptor: Descriptor<'lib>,
     model: Vec<MaybeUninit<u128>>,
     instance: Vec<MaybeUninit<u128>>,
-    sim_params: SimParams,
+    sim_params: SimParamTable,
     collapsed: Vec<bool>,
     // One slot per independent unknown, then one for the fixed reference.
     mapping: Vec<usize>,
@@ -413,7 +412,7 @@ impl<'lib> Device<'lib> {
             unknowns: Vec::new(),
             resist: vec![0.0; raw.num_jacobian_entries as usize],
             react: vec![0.0; raw.num_jacobian_entries as usize],
-            sim_params: SimParams::new(sim_params),
+            sim_params: SimParams::new(sim_params).into_table(),
             messages: Vec::new(),
         };
         for (scope, values) in [(param::KIND_MODEL, model), (param::KIND_INST, instance)] {
@@ -421,7 +420,6 @@ impl<'lib> Device<'lib> {
                 device.access(name, scope, Some(value))?;
             }
         }
-        let mut params = device.sim_params.table();
         let empty = OsdiInitInfo {
             flags: 0,
             num_errors: 0,
@@ -430,6 +428,7 @@ impl<'lib> Device<'lib> {
         let mut result = empty;
         let inst = device.instance_ptr();
         let model = device.model_ptr();
+        let mut params = device.sim_params.as_raw();
         // SAFETY: §§3.2–3.3 receive the descriptor's zeroed, populated
         // buffers, valid simulator parameters and fresh outputs.
         // Only run instance setup after model setup has succeeded.
@@ -636,9 +635,10 @@ impl<'lib> Device<'lib> {
         }
         let mut solution = bias.to_vec();
         solution.push(0.0); // global reference
-        let params = self.sim_params.table();
+        let inst = self.instance_ptr();
+        let model = self.model_ptr();
         let mut info = OsdiSimInfo {
-            paras: params,
+            paras: self.sim_params.as_raw(),
             abstime: 0.0,
             prev_solve: solution.as_mut_ptr(),
             prev_state: null_mut(),
@@ -655,8 +655,6 @@ impl<'lib> Device<'lib> {
                 | calc::ANALYSIS_DC
                 | calc::ANALYSIS_STATIC,
         };
-        let inst = self.instance_ptr();
-        let model = self.model_ptr();
         // SAFETY: §§3.4, 5.10. Setup initialized the buffers and mapping,
         // including the reference slot. No states or limiting are enabled.
         let flags = with_log(&mut self.messages, || unsafe {
@@ -920,5 +918,42 @@ impl Evaluation<'_, '_> {
             }
         }
         Ok(matrix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_params_compare_and_format_by_content() {
+        let entries = [("gmin", 1e-12), ("reltol", 0.001)];
+        let left = SimParams::new(&entries);
+        let right = SimParams::new(&entries);
+        assert_eq!(left, right);
+        assert_eq!(format!("{left:?}"), format!("{right:?}"));
+    }
+
+    #[test]
+    fn a_cloned_sim_param_table_owns_its_names_after_the_original_is_dropped() {
+        let cloned = {
+            let original =
+                SimParams::new(&[("gmin", 1e-12), ("bad\0name", 7.0), ("reltol", 0.001)]);
+            original.clone()
+        };
+        let table = cloned.into_table();
+        let names = &table.params.names;
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].as_c_str(), c"gmin");
+        assert_eq!(names[1].as_c_str(), c"reltol");
+        assert_eq!(table.params.values, [1e-12, 0.001]);
+        assert_eq!(
+            table.pointers,
+            [
+                names[0].as_ptr().cast_mut(),
+                names[1].as_ptr().cast_mut(),
+                null_mut()
+            ]
+        );
     }
 }

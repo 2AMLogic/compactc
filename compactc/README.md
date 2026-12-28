@@ -133,10 +133,11 @@ finish number and is not kept; and `$finish` and `$stop` (9.7.1-9.7.2),
 whose number of diagnostics is typed and not kept. A string argument gives
 its text with the escape sequences of 9.4.2, and the format specifications
 `%d`, `%h` and `%o` for an integer and `%e`, `%f` and `%g` for a real, in
-either case, with the flags, width and precision of C, and `%%`; an argument
-no specification precedes is an integer in decimal and a real as `%g`; a
-real under `%d`, `%h` or `%o` is rounded to the nearest integer, as an
-assignment to an integer rounds (5.7). **Still refused**, each reported
+either case, with C flags, width and precision. Width and precision may each
+be at most 4096. Both `%h` and `%H` print lowercase hexadecimal digits, and
+`%%` prints a percent sign. An argument without a specification prints as a
+decimal integer or as `%g` for a real. A real under `%d`, `%h` or `%o` is
+rounded to the nearest integer, as an assignment to an integer rounds (5.7). **Still refused**, each reported
 where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
 `$yposition`, `$angle`, `$hflip` and `$vflip`; `$abstime`; `$debug` and
 `$monitor`; the file tasks `$fopen`, `$fclose`, `$fgets`, `$fdisplay`,

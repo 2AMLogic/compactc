@@ -133,7 +133,7 @@
 //! (9.4.2), and a format specification in it (9.4.3) gives the argument
 //! after the string its format: `%d`, `%h` and `%o` for an integer and
 //! `%e`, `%f` and `%g` for a real, in either case, with the flags, width and
-//! precision of C, which stand in the HIR as the conversion of C. An
+//! precision of C. Width and precision are each limited to 4096. An
 //! argument no specification precedes keeps the default format. A real
 //! format converts an integer argument to a real; an integer format keeps a
 //! real, which the library rounds when it displays it. `$fatal` drops its
@@ -2937,17 +2937,25 @@ impl Analyzer {
                 .chars()
                 .take_while(|c| matches!(c, '-' | '+' | ' ' | '#' | '0'))
                 .count();
-            let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).count();
-            let width = digits(&spec[flags..]);
-            let mut end = flags + width;
-            let precision = if spec[end..].starts_with('.') {
-                let digits = digits(&spec[end + 1..]);
-                end += 1 + digits;
-                true
-            } else {
-                false
+            let (width, suffix) = format_digits(&spec[flags..]);
+            let (precision, suffix) = match suffix.strip_prefix('.') {
+                Some(tail) => format_digits(tail),
+                None => ("", suffix),
             };
-            let Some(conversion) = spec[end..].chars().next() else {
+            // Bound the work of formatting one model-supplied numeric field,
+            // including the sizing pass in vsnprintf.
+            const MAX_FORMAT_FIELD: u32 = 4096;
+            for field in [width, precision] {
+                if !field.is_empty() && !field.parse::<u32>().is_ok_and(|n| n <= MAX_FORMAT_FIELD) {
+                    self.error(
+                        Kind::Unsupported,
+                        span,
+                        format!("message format width and precision must each be at most {MAX_FORMAT_FIELD}"),
+                    );
+                    return false;
+                }
+            }
+            let Some(conversion) = suffix.chars().next() else {
                 self.error(
                     Kind::InvalidCall,
                     span,
@@ -2955,7 +2963,7 @@ impl Analyzer {
                 );
                 return false;
             };
-            let modifiers = &spec[..end];
+            let modifiers = &spec[..spec.len() - suffix.len()];
             let lower = conversion.to_ascii_lowercase();
             let format = match lower {
                 'd' | 'h' | 'o' => Format::Integer(format!(
@@ -2978,7 +2986,6 @@ impl Analyzer {
                     return false;
                 }
             };
-            let _ = precision;
             if !literal.is_empty() {
                 parts.push(Part::Text(std::mem::take(&mut literal)));
             }
@@ -2987,7 +2994,7 @@ impl Analyzer {
                 value: Expr::invalid(span),
                 format,
             });
-            rest = &spec[end + conversion.len_utf8()..];
+            rest = &suffix[conversion.len_utf8()..];
         }
         literal.push_str(rest);
         if !literal.is_empty() {
@@ -4411,6 +4418,12 @@ fn strip_conversion(expr: Expr) -> Expr {
         ExprKind::Convert { operand, .. } => *operand,
         _ => expr,
     }
+}
+
+/// Split the decimal width or precision from the rest of a format specification.
+fn format_digits(text: &str) -> (&str, &str) {
+    let count = text.bytes().take_while(u8::is_ascii_digit).count();
+    text.split_at(count)
 }
 
 /// Whether `expr` is a constant expression (Accellera Verilog-AMS LRM,

@@ -4230,6 +4230,22 @@ fn system_tasks_are_lowered_with_their_message_and_its_formats() {
 }
 
 #[test]
+fn message_format_width_and_precision_are_bounded_before_codegen() {
+    let valid = framed(r#"    $display("%4096.4096f %.f %.000000000000000000001f", r, r, r);"#);
+    let (out, _, analyzed) = lower("m.va", &valid);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+
+    for spec in ["%4097d", "%#.4097g", "%999999999999999999999999d"] {
+        let literal = format!(r#""{spec}""#);
+        let text = framed(&format!("    $display({literal}, r);"));
+        let (kind, at, message) = one_diagnostic(&text);
+        assert_eq!(kind, Kind::Unsupported);
+        assert_eq!(at, place(&text, &literal));
+        assert!(message.contains("at most 4096"), "{message}");
+    }
+}
+
+#[test]
 fn a_system_task_the_stage_does_not_lower_or_a_format_it_does_not_write_is_reported() {
     for (body, kind, needle, message) in [
         (

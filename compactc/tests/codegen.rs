@@ -2886,7 +2886,7 @@ fn an_unconditional_fatal_formats_32_bit_integers_and_logs_once() {
     let library = inline_model(
         &scratch,
         "",
-        r#"$fatal(1, "%h %o %d", -1, -1, -1);"#,
+        r#"$fatal(1, "%h %H %o %d", -1, -1, -1, -1);"#,
         &Options::default(),
     );
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
@@ -2898,7 +2898,10 @@ fn an_unconditional_fatal_formats_32_bit_integers_and_logs_once() {
     }
     assert_eq!(
         device.messages(),
-        [("ffffffff 37777777777 -1\n".to_owned(), log::LVL_FATAL)]
+        [(
+            "ffffffff ffffffff 37777777777 -1\n".to_owned(),
+            log::LVL_FATAL
+        )]
     );
 }
 
