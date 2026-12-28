@@ -5054,6 +5054,7 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
             ty: Type::Real,
             depth: 0,
             initial: None,
+            attributes: Vec::new(),
         }],
         analog: vec![Analog {
             initial: false,

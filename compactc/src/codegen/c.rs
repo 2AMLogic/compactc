@@ -34,6 +34,11 @@
 //! setting the effective parameters and temperature. Each call to `eval`
 //! reads the values stored in that instance.
 //!
+//! An output variable of the module (Accellera Verilog-AMS LRM, 3.2.1) is an
+//! entry of the table after every parameter (§5.1.14-5.1.15), with a field
+//! of the instance data that `access` gives the address of and `eval` writes
+//! under `CALC_OP` (§6.5.6).
+//!
 //! Voltage rows sum the currents leaving each node. A current row enforces
 //! the equation of its branch. Each Jacobian entry is the derivative of a
 //! row with respect to an independent voltage or current (OSDI v0.3 §2.4).
@@ -202,6 +207,43 @@ enum TableEntry {
     /// simulator sets it from the `m=` of the instance line through
     /// `access`, and ngspice 47 reads nothing else into a library.
     Multiplier,
+    /// An output variable of the module, by its position in
+    /// [`Model::opvars`]: these entries follow every parameter (OSDI v0.3
+    /// §5.1.14-5.1.15).
+    Opvar(usize),
+}
+
+/// How the value of an output variable is scaled for reporting, which its
+/// `multiplicity` attribute says (Accellera Verilog-AMS LRM, clause 2,
+/// standard attributes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Multiplicity {
+    /// `"none"`, and a variable without the attribute.
+    None,
+    /// `"multiply"`: by `$mfactor`.
+    Multiply,
+    /// `"divide"`: by `$mfactor`.
+    Divide,
+}
+
+/// An output variable of a module (Accellera Verilog-AMS LRM, 3.2.1), as
+/// the library needs it.
+#[derive(Debug)]
+struct Opvar {
+    /// The type it is declared with.
+    ty: Type,
+    /// The name exposed by the OSDI descriptor.
+    name: String,
+    /// The base of its C name: `op_<base>` in the instance holds the value.
+    c_name: String,
+    /// The value at the end of the analog block, as a node of the DAG.
+    value: NodeId,
+    /// How the value is scaled by the multiplier.
+    multiplicity: Multiplicity,
+    /// The `desc` attribute, when it has one.
+    description: Option<String>,
+    /// The `units` attribute, when it has one.
+    units: Option<String>,
 }
 
 /// One module, lowered, differentiated and stamped, ready to be written.
@@ -214,9 +256,11 @@ pub(super) struct Model<'a> {
     /// Its parameters, in the order they are declared.
     params: Vec<Parameter>,
     /// Its parameters in the order of the descriptor's table: the instance
-    /// parameters, then the multiplier `m`, then the model parameters (OSDI
-    /// v0.3 §5.1.15).
+    /// parameters, then the multiplier `m`, then the model parameters, then
+    /// the output variables (OSDI v0.3 §5.1.15).
     table: Vec<TableEntry>,
+    /// Its output variables, in the order they are declared.
+    opvars: Vec<Opvar>,
     /// Descriptor index of each solver unknown, in the same order as the stamp.
     nodes: BTreeMap<Unknown, usize>,
     /// The units of the flow and of the potential of each branch.
@@ -255,35 +299,108 @@ fn scope(param: &crate::sema::Param) -> Result<Scope, Diagnostic> {
     }
 }
 
-/// The `desc` and `units` attributes of `param`, the first of each. A value
+/// The string value of the first attribute `name` of the `kind` (a
+/// parameter or a variable) called `of`, when it has that attribute. A value
 /// that is not a string is reported where the attribute is written.
-fn attributes(
-    param: &crate::sema::Param,
+fn text_attribute(
+    attributes: &[ast::Attribute],
+    name: &str,
+    kind: &str,
+    of: &str,
     reported: &mut Vec<Diagnostic>,
-) -> (Option<String>, Option<String>) {
-    let mut text = |name: &str| {
-        param
-            .attributes
-            .iter()
-            .find(|attribute| attribute.name.name == name)
-            .map(
-                |attribute| match attribute.value.as_ref().map(|value| &value.kind) {
-                    Some(ast::ExprKind::Str(found)) => found.clone(),
-                    _ => {
-                        reported.push(Diagnostic::error(
-                            Kind::Unsupported,
-                            Some(attribute.span),
-                            format!(
-                                "the attribute `{name}` of the parameter `{}` is not a string",
-                                param.name.name
-                            ),
-                        ));
-                        String::new()
-                    }
-                },
-            )
+) -> Option<String> {
+    let attribute = attributes
+        .iter()
+        .find(|attribute| attribute.name.name == name)?;
+    Some(match attribute.value.as_ref().map(|value| &value.kind) {
+        Some(ast::ExprKind::Str(found)) => found.clone(),
+        _ => {
+            reported.push(Diagnostic::error(
+                Kind::Unsupported,
+                Some(attribute.span),
+                format!("the attribute `{name}` of the {kind} `{of}` is not a string"),
+            ));
+            String::new()
+        }
+    })
+}
+
+/// The `multiplicity` attribute of the output variable `var`. A value that
+/// is none of the three is reported where the attribute is written.
+fn multiplicity(var: &crate::sema::Var, reported: &mut Vec<Diagnostic>) -> Multiplicity {
+    let Some(attribute) = var
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name.name == "multiplicity")
+    else {
+        return Multiplicity::None;
     };
-    (text("desc"), text("units"))
+    match attribute.value.as_ref().map(|value| &value.kind) {
+        Some(ast::ExprKind::Str(found)) if found == "none" => Multiplicity::None,
+        Some(ast::ExprKind::Str(found)) if found == "multiply" => Multiplicity::Multiply,
+        Some(ast::ExprKind::Str(found)) if found == "divide" => Multiplicity::Divide,
+        _ => {
+            reported.push(Diagnostic::error(
+                Kind::Unsupported,
+                Some(attribute.span),
+                format!(
+                    "the attribute `multiplicity` of the variable `{}` is not `multiply`, `divide` or `none`",
+                    var.name.name
+                ),
+            ));
+            Multiplicity::None
+        }
+    }
+}
+
+/// The output variables of `module`, with the names they are exported under.
+/// `names` holds the lower-case names the table already has. A simulator may
+/// compare names without regard to case (ngspice does), so a variable whose
+/// name is then `m`, that of a parameter or that of a variable before it is
+/// exported as `va_<name>`, with `_` appended until that is free.
+fn opvars(
+    module: &Module,
+    lowered: &Lowered,
+    mut names: BTreeSet<String>,
+    reported: &mut Vec<Diagnostic>,
+) -> Vec<Opvar> {
+    names.insert("m".to_owned());
+    // The variables that can keep their names take them first, so that a
+    // renamed one cannot take the name another is declared with.
+    let outputs: Vec<_> = lowered
+        .output_variables()
+        .map(|(var, value)| {
+            let var = &module[var];
+            let kept = names.insert(var.name.name.to_ascii_lowercase());
+            (var, value, kept)
+        })
+        .collect();
+    outputs
+        .into_iter()
+        .map(|(var, value, kept)| {
+            let declared = &var.name.name;
+            let mut name = declared.clone();
+            if !kept {
+                name = format!("va_{declared}");
+                while !names.insert(name.to_ascii_lowercase()) {
+                    name.push('_');
+                }
+            }
+            let mut text = |attribute| {
+                text_attribute(&var.attributes, attribute, "variable", declared, reported)
+            };
+            let (description, units) = (text("desc"), text("units"));
+            Opvar {
+                ty: var.ty,
+                c_name: c_name(&name, var.name.span),
+                name,
+                value,
+                multiplicity: multiplicity(var, reported),
+                description,
+                units,
+            }
+        })
+        .collect()
 }
 
 /// The base of the C name of a parameter or of a variable: its name when
@@ -420,7 +537,16 @@ impl<'a> Model<'a> {
             .zip(scopes)
             .enumerate()
             .map(|(index, (param, scope))| {
-                let (description, units) = attributes(param, &mut reported);
+                let mut text = |attribute| {
+                    text_attribute(
+                        &param.attributes,
+                        attribute,
+                        "parameter",
+                        &param.name.name,
+                        &mut reported,
+                    )
+                };
+                let (description, units) = (text("desc"), text("units"));
                 let (default, default_checks) = nodes.next().expect("the default");
                 let mut bound_checks = Vec::new();
                 let mut next = || {
@@ -469,6 +595,7 @@ impl<'a> Model<'a> {
                 }
             })
             .collect();
+        let opvars = opvars(source, dag.lowered(), names, &mut reported);
         if !reported.is_empty() {
             return Err(reported);
         }
@@ -483,6 +610,7 @@ impl<'a> Model<'a> {
                     .filter(|param| param.scope == Scope::Model)
                     .map(|param| TableEntry::Param(param.id)),
             )
+            .chain((0..opvars.len()).map(TableEntry::Opvar))
             .collect();
         // The unknowns of the descriptor: the terminals first, in the order
         // of the source, then the internal nodes (§5.1.4); a ground is none.
@@ -513,6 +641,7 @@ impl<'a> Model<'a> {
             dag,
             params,
             table,
+            opvars,
             nodes,
             log_noise_density,
         })
@@ -544,6 +673,7 @@ impl<'a> Model<'a> {
             .filter(|entry| match entry {
                 TableEntry::Multiplier => true,
                 TableEntry::Param(id) => self.param(*id).scope == Scope::Instance,
+                TableEntry::Opvar(_) => false,
             })
             .count()
     }
@@ -553,6 +683,7 @@ impl<'a> Model<'a> {
         match entry {
             TableEntry::Param(id) => &self.param(*id).name,
             TableEntry::Multiplier => "m",
+            TableEntry::Opvar(index) => &self.opvars[*index].name,
         }
     }
 
@@ -741,6 +872,7 @@ fn prelude() -> String {
 #define OSDI_PARAM_TY_INT 1u
 #define OSDI_PARAM_KIND_MODEL 0u
 #define OSDI_PARAM_KIND_INSTANCE 0x40000000u
+#define OSDI_PARAM_KIND_OPVAR 0x80000000u
 
 /* §6.3 */
 #define OSDI_ACCESS_SET 1u
@@ -758,6 +890,7 @@ fn prelude() -> String {
 #define OSDI_CALC_RESIST_JACOBIAN 4u
 #define OSDI_CALC_REACT_JACOBIAN 8u
 #define OSDI_CALC_NOISE 16u
+#define OSDI_CALC_OP 32u
 #define OSDI_ANALYSIS_TRAN 8192u
 
 /* §6.6, §6.8 */
@@ -1912,9 +2045,10 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         );
         let _ = writeln!(
             out,
-            "        {}u, {}u, 0u, /* §5.1.12-5.1.14: the table counts the multiplier `m` among the instance parameters */",
-            model.table.len(),
-            model.instance_params()
+            "        {}u, {}u, {}u, /* §5.1.12-5.1.14: the table counts the multiplier `m` among the instance parameters */",
+            model.table.len() - model.opvars.len(),
+            model.instance_params(),
+            model.opvars.len()
         );
         let _ = writeln!(
             out,
@@ -2110,6 +2244,15 @@ impl Model<'_> {
                 out,
                 "    double noise_exponent[{}]; /* the exponent of each flicker noise source (4.6.4.2) */",
                 noise.len()
+            );
+        }
+        for opvar in &self.opvars {
+            let _ = writeln!(
+                out,
+                "    {} op_{}; /* {}: an output variable (3.2.1), stored under CALC_OP */",
+                c_type(opvar.ty),
+                opvar.c_name,
+                c_comment(&opvar.name),
             );
         }
         let _ = writeln!(out, "}} {p}Instance;");
@@ -2319,6 +2462,18 @@ impl Model<'_> {
                     "INSTANCE",
                     "REAL",
                 ),
+                TableEntry::Opvar(index) => {
+                    let opvar = &self.opvars[*index];
+                    (
+                        text(&opvar.description),
+                        text(&opvar.units),
+                        "OPVAR",
+                        match opvar.ty {
+                            Type::Real => "REAL",
+                            Type::Integer => "INT",
+                        },
+                    )
+                }
             };
             let _ = writeln!(
                 out,
@@ -2343,12 +2498,27 @@ impl Model<'_> {
         let _ = writeln!(out, "    {p}Instance *in = inst;");
         let _ = writeln!(out, "    switch (id) {{");
         for (index, entry) in self.table.iter().enumerate() {
+            if let TableEntry::Opvar(opvar) = entry {
+                // An operating point variable is read, never set, and only
+                // an instance holds it, whatever the flags say.
+                let opvar = &self.opvars[*opvar];
+                let _ = writeln!(out, "    case {index}u: /* {} */", c_comment(&opvar.name));
+                let _ = writeln!(
+                    out,
+                    "        if (in == 0 || (flags & OSDI_ACCESS_SET) != 0u) {{"
+                );
+                let _ = writeln!(out, "            return 0;");
+                let _ = writeln!(out, "        }}");
+                let _ = writeln!(out, "        return &in->op_{};", opvar.c_name);
+                continue;
+            }
             let (c_name, instance) = match entry {
                 TableEntry::Param(id) => {
                     let param = self.param(*id);
                     (param.c_name.as_str(), param.scope == Scope::Instance)
                 }
                 TableEntry::Multiplier => ("m", true),
+                TableEntry::Opvar(_) => unreachable!("written above"),
             };
             let _ = writeln!(
                 out,
@@ -2889,6 +3059,11 @@ impl Model<'_> {
         let (noise_text, noise_used) =
             self.eval_block(&noise_roots, &checks.noise, "z", "        ")?;
         used.extend(noise_used);
+        // The output variables too: only an evaluation that asks for the
+        // operating point computes them (§6.5.6).
+        let opvar_roots: Vec<NodeId> = self.opvars.iter().map(|opvar| opvar.value).collect();
+        let (opvar_text, opvar_used) = self.eval_block(&opvar_roots, &[], "o", "        ")?;
+        used.extend(opvar_used);
         let mut task_text = String::new();
         if self.checks_repeat() {
             let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
@@ -2906,7 +3081,11 @@ impl Model<'_> {
             used.extend(self.write_bound_step(step, &mut bound_text)?);
         }
         let missing: Vec<usize> = self.required_sim_params(Some(&used.sim_params)).collect();
-        let scaled = !noise.is_empty()
+        let scaled = self
+            .opvars
+            .iter()
+            .any(|opvar| opvar.multiplicity != Multiplicity::None)
+            || !noise.is_empty()
             || !jacobian.entries().is_empty()
             || nodes.iter().any(|(_, residual)| residual.is_some());
         let _ = writeln!(out);
@@ -3031,6 +3210,24 @@ impl Model<'_> {
                         exponent.0
                     );
                 }
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        if !self.opvars.is_empty() {
+            let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_OP) != 0u) {{");
+            out.push_str(&opvar_text);
+            for opvar in &self.opvars {
+                let node = opvar.value.0;
+                let value = match opvar.multiplicity {
+                    Multiplicity::None => format!("o{node}"),
+                    Multiplicity::Multiply => format!("mfactor * o{node}"),
+                    Multiplicity::Divide => format!("o{node} / mfactor"),
+                };
+                let value = match opvar.ty {
+                    Type::Integer => format!("compactc_to_int({value})"),
+                    Type::Real => value,
+                };
+                let _ = writeln!(out, "        in->op_{} = {value};", opvar.c_name);
             }
             let _ = writeln!(out, "    }}");
         }
