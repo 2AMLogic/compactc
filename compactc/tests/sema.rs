@@ -11,8 +11,9 @@ use compactc::preproc::preprocess;
 use compactc::preproc::{preprocess_source, Options as SourceOptions, Preprocessed};
 use compactc::sema::{
     self, AnalogOperator, Analyzed, BranchKind, CaseItem, Direction, Exclusion, Expr, ExprKind,
-    Format, Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, Number, Orientation,
-    Part, Probe, Range, Side, Stmt, StmtKind, Task, TaskKind, Terminal, Type, ValueRange,
+    Format, Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, NoisePoint, Number,
+    Orientation, Part, Probe, Range, Side, Stmt, StmtKind, Task, TaskKind, Terminal, Type,
+    ValueRange,
 };
 use compactc::syntax;
 
@@ -148,7 +149,9 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
             StmtKind::Contribution { value, noise, .. } => value
                 .iter()
                 .chain(noise.iter().flat_map(|source| {
-                    std::iter::once(&source.power)
+                    source
+                        .power
+                        .iter()
                         .chain(source.exponent.iter())
                         .chain(source.factor.iter())
                 }))
@@ -2104,13 +2107,12 @@ fn what_cannot_be_resolved_or_typed_is_reported_at_its_file_line_and_column() {
 #[test]
 fn a_parsed_construct_outside_the_supported_subset_is_reported_with_its_span() {
     // Analog operators the stage does not type: filters over arrays of
-    // coefficients, noise tables, and the generic `potential` and `flow`.
-    // The noise functions are lowered from contributions, and reported
-    // elsewhere (`a_noise_function_outside_a_contribution_to_a_flow`).
+    // coefficients, and the generic `potential` and `flow`. The noise
+    // functions are lowered from contributions, and reported elsewhere
+    // (`a_noise_function_outside_a_contribution_to_a_flow`).
     for (body, needle) in [
         ("x = laplace_nd(x, r, r);", "laplace_nd(x, r, r)"),
         ("x = zi_np(x, r, r);", "zi_np(x, r, r)"),
-        ("x = noise_table_log(r);", "noise_table_log(r)"),
         ("x = analysis(\"ac\");", "analysis(\"ac\")"),
         ("x = potential(a);", "potential(a)"),
         ("x = flow(a);", "flow(a)"),
@@ -2142,35 +2144,24 @@ fn a_parsed_construct_outside_the_supported_subset_is_reported_with_its_span() {
     assert!(value.is_invalid());
     assert_eq!(value.span, diagnostic.span.expect("a span"));
 
-    // An initial value in a declaration is parsed and not lowered.
-    for (declaration, needle, message) in [
-        (
-            "real z = 0;",
-            "0",
-            "the semantic stage does not lower an initial value in the declaration of a variable yet",
-        ),
-        (
-            "electrical c = 0;",
-            "0",
-            "the semantic stage does not lower an initial value in the declaration of a net yet",
-        ),
-    ] {
-        let text = format!(
-            concat!(
-                "`include \"disciplines.vams\"\n",
-                "module m(a);\n",
-                "  inout a;\n",
-                "  electrical a;\n",
-                "  {}\n",
-                "  analog V(a) <+ 0;\n",
-                "endmodule\n",
-            ),
-            declaration
-        );
-        let (kind, at, found) = one_diagnostic(&text);
-        assert_eq!((kind, found.as_str()), (Kind::Unsupported, message));
-        assert_eq!(at, place(&text, needle));
-    }
+    // An initial value in the declaration of a net is parsed and not
+    // lowered: the message says why.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  electrical c = 0;\n",
+        "  analog V(a) <+ 0;\n",
+        "endmodule\n",
+    );
+    let (kind, at, found) = one_diagnostic(text);
+    assert_eq!(kind, Kind::Unsupported);
+    assert_eq!(at, place(text, "0"));
+    assert_eq!(
+        found,
+        "the semantic stage does not lower an initial value in the declaration of a net: the interface gives an unknown no starting value, so the solver would never read it"
+    );
 
     // A statement the parser does not read reaches the stage as it is: the
     // stage stands it, reports it again with its span, and leaves a hole.
@@ -2254,6 +2245,289 @@ fn an_analog_initial_block_takes_no_contribution_and_no_access() {
         out.source_map().snippet(analog.span),
         Some("analog V(a) <+ x;")
     );
+}
+
+/// The initial value of the variable `name` of `module`.
+fn declared<'a>(module: &'a Module, name: &str) -> &'a Expr {
+    module
+        .vars
+        .iter()
+        .find(|var| var.name.name == name)
+        .expect(name)
+        .initial
+        .as_ref()
+        .unwrap_or_else(|| panic!("{name} keeps its initial value"))
+}
+
+/// Where a span starts: its one-based line and column.
+fn starts(out: &Preprocessed, span: sema::Span) -> (usize, usize) {
+    let map = out.source_map();
+    let loc = map.lookup(span.lo).expect("the span starts in a file");
+    (loc.line, loc.column)
+}
+
+#[test]
+fn a_variable_declared_with_a_value_keeps_it_typed_and_converted() {
+    // The value is typed as an assignment to the variable converts it
+    // (5.7): an integer becomes a real, and a real rounds to an integer,
+    // ties away from zero; a parameter expression stays over the parameter,
+    // and what an assignment of an `analog initial` block may read may be
+    // read here too. A variable declared without one keeps none.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  parameter real p = 2.0;\n",
+        "  real g = p * 2.0 + 1.0;\n",
+        "  real whole = 3;\n",
+        "  integer rounded = 2.5, negative = -2.5, from_real = 7.0;\n",
+        "  real thermal = $vt;\n",
+        "  real bare, later;\n",
+        "  analog V(a) <+ g + whole + rounded + negative + from_real + thermal + bare + later;\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("declared.va", text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    assert_eq!(module.vars.len(), 8);
+    let (names, types): (Vec<&str>, Vec<Type>) = module
+        .vars
+        .iter()
+        .map(|var| (var.name.name.as_str(), var.ty))
+        .unzip();
+    assert_eq!(
+        names,
+        [
+            "g",
+            "whole",
+            "rounded",
+            "negative",
+            "from_real",
+            "thermal",
+            "bare",
+            "later"
+        ]
+    );
+    assert_eq!(
+        types,
+        [
+            Type::Real,
+            Type::Real,
+            Type::Integer,
+            Type::Integer,
+            Type::Integer,
+            Type::Real,
+            Type::Real,
+            Type::Real,
+        ]
+    );
+
+    // The span is the value alone, where it is written.
+    let g = declared(module, "g");
+    assert_eq!(g.ty, Type::Real);
+    assert_eq!(starts(&out, g.span), place(text, "p * 2.0"));
+    let sum = binary(g);
+    assert_eq!(sum.op, sema::BinaryOp::Add);
+    assert_eq!(
+        (
+            binary(sum.lhs).op,
+            reads_parameter(module, binary(sum.lhs).lhs)
+        ),
+        (sema::BinaryOp::Mul, Some("p"))
+    );
+    assert!(matches!(sum.rhs.kind, ExprKind::Const(Number::Real(1.0))));
+
+    // An integer value for a real, and a real for an integer: each through
+    // a conversion the stage inserted, of the type of the variable.
+    let whole = declared(module, "whole");
+    assert_eq!(whole.ty, Type::Real);
+    let ExprKind::Convert { to, operand } = &whole.kind else {
+        panic!("a conversion: {whole:?}")
+    };
+    assert_eq!(*to, Type::Real);
+    assert!(matches!(
+        unconverted(operand).kind,
+        ExprKind::Const(Number::Int(3))
+    ));
+    for (name, value) in [("rounded", 2.5), ("from_real", 7.0)] {
+        let initial = declared(module, name);
+        assert_eq!(initial.ty, Type::Integer, "{name}");
+        let ExprKind::Convert { to, operand } = &initial.kind else {
+            panic!("a conversion: {initial:?}")
+        };
+        assert_eq!(*to, Type::Integer, "{name}");
+        let ExprKind::Const(Number::Real(found)) = unconverted(operand).kind else {
+            panic!("a real: {operand:?}")
+        };
+        assert_eq!(found, value, "{name}");
+    }
+    // The rounding is the conversion's, not the stage's: `-2.5` stays the
+    // negation of a real under it, and the span covers the minus.
+    let negative = declared(module, "negative");
+    let ExprKind::Convert { operand, .. } = &negative.kind else {
+        panic!("a conversion: {negative:?}")
+    };
+    assert!(matches!(
+        &operand.kind,
+        ExprKind::Unary { op: sema::UnaryOp::Minus, operand }
+            if matches!(operand.kind, ExprKind::Const(Number::Real(2.5)))
+    ));
+    assert_eq!(starts(&out, negative.span), place(text, "-2.5"));
+
+    // The thermal voltage, which an instance computes from its temperature
+    // when it is set up, as in an `analog initial` block.
+    let (function, args) = call(declared(module, "thermal"));
+    assert_eq!((function, args.len()), (Function::Vt, 0));
+    for bare in ["bare", "later"] {
+        assert!(
+            module
+                .vars
+                .iter()
+                .find(|var| var.name.name == bare)
+                .expect(bare)
+                .initial
+                .is_none(),
+            "{bare}"
+        );
+    }
+}
+
+#[test]
+fn an_initial_value_that_reads_what_only_the_solution_or_an_assignment_gives_is_reported() {
+    // No access function, no analog operator and no variable stands in the
+    // initial value of a declaration: each is reported where it stands and
+    // the variable keeps no initial value. The value cannot name the
+    // variable it belongs to, as a parameter default cannot.
+    for (declaration, needle, kind, message) in [
+        (
+            "real x = V(a);",
+            "V(a)",
+            Kind::InvalidContext,
+            "an access function shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "real x = I(a);",
+            "I(a)",
+            Kind::InvalidContext,
+            "an access function shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "real x = 1.0 + ddt(2.0);",
+            "ddt(2.0)",
+            Kind::InvalidContext,
+            "the analog operator `ddt` shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "real x = transition(2.0);",
+            "transition(2.0)",
+            Kind::InvalidContext,
+            "the analog operator `transition` shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "real x = x;",
+            "x;",
+            Kind::Undeclared,
+            "`x` is not a declared parameter or variable",
+        ),
+    ] {
+        let text = format!(
+            concat!(
+                "`include \"disciplines.vams\"\n",
+                "module m(a);\n",
+                "  inout a;\n",
+                "  electrical a;\n",
+                "  {}\n",
+                "  analog V(a) <+ x;\n",
+                "endmodule\n",
+            ),
+            declaration
+        );
+        let (found, at, rendered) = one_diagnostic(&text);
+        assert_eq!((found, rendered.as_str()), (kind, message), "{declaration}");
+        // The position is the access, the operator or the name alone.
+        assert_eq!(at, place(&text, needle), "{declaration}");
+        let (out, _, analyzed) = lower("m.va", &text);
+        let module = model(&analyzed);
+        let [var] = &module.vars[..] else {
+            panic!("one variable: {}", analyzed.render(&out))
+        };
+        assert!(var.initial.is_none(), "{declaration}");
+        // The access made no branch of the module.
+        assert_eq!(module.branches.len(), 1, "{declaration}");
+    }
+
+    // A variable declared before is read in an assignment, and not in the
+    // initial value of a declaration: `y` and `x` are reported at their
+    // names, and the variables they would give a value keep none.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  real y = 1.0, x = y + 1.0, z = x;\n",
+        "  analog V(a) <+ x + y + z;\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert_eq!(
+        anchors(&out, &analyzed),
+        [(Kind::InvalidContext, 5, 21), (Kind::InvalidContext, 5, 34),],
+        "{}",
+        analyzed.render(&out)
+    );
+    assert_eq!(
+        analyzed.render(&out).lines().filter(|line| line.starts_with("m.va")).collect::<Vec<_>>(),
+        [
+            "m.va:5:21: error: `y` is a variable and shall not be read in the initial value of a variable declaration: the value is in place before any assignment runs, so it shall be a constant or parameter expression",
+            "m.va:5:34: error: `x` is a variable and shall not be read in the initial value of a variable declaration: the value is in place before any assignment runs, so it shall be a constant or parameter expression",
+        ]
+    );
+    let module = model(&analyzed);
+    assert_eq!(
+        module
+            .vars
+            .iter()
+            .map(|var| var.initial.is_some())
+            .collect::<Vec<_>>(),
+        [true, false, false]
+    );
+}
+
+#[test]
+fn a_variable_of_a_named_block_keeps_its_declared_value() {
+    // A named block declares a variable as the module does (5.3.2): its
+    // value is kept with the depth of the block, and the module's
+    // variables keep theirs.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  real g = 1.0;\n",
+        "  analog begin : block\n",
+        "    real t = 2.0;\n",
+        "    I(a) <+ (g + t) * V(a);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    assert_eq!(
+        module
+            .vars
+            .iter()
+            .map(|var| (var.name.name.as_str(), var.depth))
+            .collect::<Vec<_>>(),
+        [("g", 0), ("t", 1)]
+    );
+    for name in ["g", "t"] {
+        assert!(
+            matches!(declared(module, name).kind, ExprKind::Const(_)),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -4021,8 +4295,11 @@ fn noise_functions_are_lowered_as_the_sources_a_contribution_adds_to_a_flow() {
     let is_r = |expr: &Expr| matches!(expr.kind, ExprKind::Param(id) if id == r);
     assert_eq!(sources[0].function, NoiseFunction::White);
     assert_eq!(sources[0].name.as_deref(), Some("thermal"));
+    fn power(source: &sema::NoiseSource) -> &Expr {
+        source.power.as_ref().expect("a power")
+    }
     assert!(matches!(
-        &sources[0].power.kind,
+        &power(&sources[0]).kind,
         ExprKind::Binary {
             op: sema::BinaryOp::Mul,
             ..
@@ -4032,12 +4309,12 @@ fn noise_functions_are_lowered_as_the_sources_a_contribution_adds_to_a_flow() {
     assert_eq!(sources[0].factor, None);
     assert_eq!(sources[1].function, NoiseFunction::Flicker);
     assert_eq!(sources[1].name.as_deref(), Some("flicker"));
-    assert!(is_r(&sources[1].power));
+    assert!(is_r(power(&sources[1])));
     assert_eq!(sources[1].exponent.as_ref().map(|e| e.ty), Some(Type::Real));
     assert!(sources[1].factor.as_ref().is_some_and(is_r));
     assert_eq!(sources[2].function, NoiseFunction::White);
     assert_eq!(sources[2].name, None);
-    assert!(is_r(&sources[2].power));
+    assert!(is_r(power(&sources[2])));
     // An integer factor is converted to a real, as the contribution is.
     assert!(matches!(
         &sources[2].factor.as_ref().expect("the factor").kind,
@@ -4124,6 +4401,13 @@ fn a_noise_function_outside_a_contribution_to_a_flow_is_reported_where_it_stands
             "white_noise(r)",
             Kind::InvalidContext,
             "`white_noise` is a noise function",
+        ),
+        // A table function too, with its pattern left unread.
+        (
+            "x = noise_table_log('{1.0, 1e-20}, \"fn\");",
+            "noise_table_log('{1.0, 1e-20}, \"fn\")",
+            Kind::InvalidContext,
+            "`noise_table_log` is a noise function",
         ),
         (
             "I(a, b) <+ ddt(white_noise(r));",
@@ -4218,6 +4502,245 @@ fn a_noise_function_outside_a_contribution_to_a_flow_is_reported_where_it_stands
         assert_eq!(found, kind, "{body}: {reported}");
         assert_eq!(at, place(&text, needle), "{body}: {reported}");
         assert!(reported.starts_with(message), "{body}: {reported}");
+    }
+}
+
+#[test]
+fn noise_tables_are_lowered_with_their_pairs_sorted_by_frequency() {
+    // The pairs need not be written in order (Accellera Verilog-AMS LRM,
+    // 4.6.4.3): the HIR holds them sorted by frequency. A source is scaled
+    // by the factors around its call, and its name may be given or left
+    // out. An entry may be an expression of numbers alone.
+    let text = framed(concat!(
+        "    I(a, b) <+ V(a, b) / r\n",
+        "      + noise_table('{1e3, 2e-22, 1.0, 2e-20, 10, 2e-21, 100.0, 2e-21 + 1e-22}, \"linear\")\n",
+        "      + 2.0 * noise_table_log('{100, 1e-21, 1.0, 1e-20}) * r;\n",
+        "    I(a, b) <+ noise_table('{0, 1e-20});\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let found = noise(module);
+    let point = |frequency, power| NoisePoint { frequency, power };
+    let [(Some(value), sources), (None, single)] = &found[..] else {
+        panic!("two contributions: {found:?}")
+    };
+    assert_eq!(found.len(), 2);
+    // The value is the term without a noise function, as before.
+    assert!(matches!(
+        &value.kind,
+        ExprKind::Binary {
+            op: sema::BinaryOp::Div,
+            ..
+        }
+    ));
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].function, NoiseFunction::Table);
+    assert_eq!(sources[0].name.as_deref(), Some("linear"));
+    assert_eq!(sources[0].power, None);
+    assert_eq!(sources[0].exponent, None);
+    assert_eq!(sources[0].factor, None);
+    assert_eq!(
+        sources[0].table,
+        [
+            point(1.0, 2e-20),
+            point(10.0, 2e-21),
+            point(100.0, 2e-21 + 1e-22),
+            point(1e3, 2e-22),
+        ]
+    );
+    assert_eq!(sources[1].function, NoiseFunction::TableLog);
+    assert_eq!(sources[1].name, None);
+    assert_eq!(sources[1].table, [point(1.0, 1e-20), point(100.0, 1e-21)]);
+    // The factors before and after the call multiply, the number and the
+    // parameter.
+    let factor = sources[1].factor.as_ref().expect("the factor");
+    let ExprKind::Binary { op, lhs, rhs } = &factor.kind else {
+        panic!("a product of the factors: {factor:?}")
+    };
+    assert_eq!((*op, factor.ty), (sema::BinaryOp::Mul, Type::Real));
+    assert!(matches!(lhs.kind, ExprKind::Const(Number::Real(2.0))));
+    assert!(matches!(rhs.kind, ExprKind::Param(_)));
+    // Each source keeps the place its call is written in, from the name of
+    // the function to the closing parenthesis.
+    for (source, call) in sources.iter().zip([
+        "noise_table('{1e3, 2e-22, 1.0, 2e-20, 10, 2e-21, 100.0, 2e-21 + 1e-22}, \"linear\")",
+        "noise_table_log('{100, 1e-21, 1.0, 1e-20})",
+    ]) {
+        assert_eq!(out.source_map().snippet(source.span), Some(call));
+    }
+    // A zero frequency is a point of a linear table, and one pair alone is
+    // a table whose power is the same at every frequency.
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].table, [point(0.0, 1e-20)]);
+    // Every expression of the sources is written in the model file.
+    for expr in all_expressions(module) {
+        assert!(out.source_map().lookup(expr.span.lo).is_some(), "{expr:?}");
+    }
+}
+
+#[test]
+fn a_noise_table_is_checked_and_what_is_wrong_with_it_is_reported_where_it_stands() {
+    let inline = "the input of `noise_table` shall be a table of frequencies and powers written inline, as in `noise_table('{1.0, 1e-20, 1e3, 1e-22})` (Accellera Verilog-AMS LRM, 4.6.4.3): the compiler does not support";
+    let entry = "an entry of the table of `noise_table` shall be a number, or an expression of numbers alone, as the compiler evaluates the table when it compiles the model (Accellera Verilog-AMS LRM, 4.6.4.3): this one";
+    for (body, needle, kind, message) in [
+        // A file, an array or another expression as the input.
+        (
+            "I(a, b) <+ noise_table(\"table.dat\");",
+            "\"table.dat\"",
+            Kind::Unsupported,
+            format!("{inline} a file as the input"),
+        ),
+        (
+            "I(a, b) <+ noise_table(r);",
+            "r);",
+            Kind::Unsupported,
+            format!("{inline} an array or another expression as the input"),
+        ),
+        (
+            "I(a, b) <+ noise_table_log(2 * r);",
+            "2 * r);",
+            Kind::Unsupported,
+            "the input of `noise_table_log` shall be a table of frequencies and powers written inline, as in `noise_table_log('{1.0, 1e-20, 1e3, 1e-22})` (Accellera Verilog-AMS LRM, 4.6.4.3): the compiler does not support an array or another expression as the input".to_owned(),
+        ),
+        // The shape of the table.
+        (
+            "I(a, b) <+ noise_table('{});",
+            "'{}",
+            Kind::InvalidCall,
+            "the table of `noise_table` is empty: it shall hold a frequency and the power at it, at the least".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table_log('{1.0, 1e-20, 1e3});",
+            "'{1.0, 1e-20, 1e3}",
+            Kind::InvalidCall,
+            "the table of `noise_table_log` holds 3 entries, an odd number: each frequency is followed by the power at it".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, 1e-20, 10, 1e-21, 1.0, 1e-22});",
+            "1.0, 1e-22}",
+            Kind::InvalidCall,
+            "the table of `noise_table` gives the frequency 1.0 twice: each frequency shall be given once".to_owned(),
+        ),
+        // The values: negative, not finite, and zero where a logarithm is taken.
+        (
+            "I(a, b) <+ noise_table('{-1.0, 1e-20});",
+            "-1.0",
+            Kind::InvalidCall,
+            "the frequency -1.0 of the table of `noise_table` is negative: a frequency and a power shall not be (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, -1e-20});",
+            "-1e-20",
+            Kind::InvalidCall,
+            "the power -1e-20 of the table of `noise_table` is negative: a frequency and a power shall not be (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, 1e308 * 10});",
+            "1e308 * 10",
+            Kind::InvalidCall,
+            "the power inf of the table of `noise_table` is not a finite number (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table_log('{0, 1e-20});",
+            "0, 1e-20}",
+            Kind::InvalidCall,
+            "the frequency 0.0 of the table of `noise_table_log` is zero: the logarithm the table interpolates in is undefined there (Accellera Verilog-AMS LRM, 4.6.4.4)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table_log('{1.0, 0});",
+            "0}",
+            Kind::InvalidCall,
+            "the power 0.0 of the table of `noise_table_log` is zero: the logarithm the table interpolates in is undefined there (Accellera Verilog-AMS LRM, 4.6.4.4)".to_owned(),
+        ),
+        // An entry the compiler cannot evaluate when it compiles the model:
+        // a parameter, a variable, a signal, or a value outside its domain.
+        (
+            "I(a, b) <+ noise_table('{r, 1e-20});",
+            "r, 1e-20}",
+            Kind::Unsupported,
+            format!("{entry} reads a parameter, a variable or a signal, whose value an instance or a solution gives"),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, x});",
+            "x}",
+            Kind::Unsupported,
+            format!("{entry} reads a parameter, a variable or a signal, whose value an instance or a solution gives"),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, V(a, b)});",
+            "V(a, b)}",
+            Kind::Unsupported,
+            format!("{entry} reads a parameter, a variable or a signal, whose value an instance or a solution gives"),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, ln(-1.0)});",
+            "ln(-1.0)",
+            Kind::Unsupported,
+            format!("{entry} a constant function or power is evaluated outside its domain"),
+        ),
+        // The same call as any noise function: another number of arguments,
+        // a name that is no string, and a contribution to a potential.
+        (
+            "I(a, b) <+ noise_table();",
+            "noise_table()",
+            Kind::InvalidCall,
+            "`noise_table` takes from 1 to 2 arguments, found 0".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1, 1}, \"a\", \"b\");",
+            "noise_table('{1, 1}, \"a\", \"b\")",
+            Kind::InvalidCall,
+            "`noise_table` takes from 1 to 2 arguments, found 3".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table_log('{1, 1}, 1.0);",
+            "1.0);",
+            Kind::TypeMismatch,
+            "the last argument of `noise_table_log` is the name of the noise source, a string".to_owned(),
+        ),
+        (
+            "V(a, b) <+ r * I(a, b) + noise_table('{1, 1e-20});",
+            "noise_table('{1, 1e-20})",
+            Kind::InvalidContext,
+            "a noise source is contributed to the flow of a branch, not to its potential".to_owned(),
+        ),
+        // An assignment pattern where no table function reads it.
+        (
+            "x = '{1.0, r};",
+            "'{1.0, r}",
+            Kind::Unsupported,
+            "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ white_noise('{1.0});",
+            "'{1.0}",
+            Kind::Unsupported,
+            "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.starts_with(&message), "{body}: {reported}");
+    }
+    // What the parser left out is reported by the parser alone: an entry
+    // it could not read, and an element of an array, which it does not read
+    // yet. The semantic stage reports nothing more, and the source is left
+    // out.
+    for body in [
+        "I(a, b) <+ noise_table('{1.0,);",
+        "I(a, b) <+ noise_table(tbl[0]);",
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (out, parsed, analyzed) = lower_any("m.va", &text);
+        assert!(parsed.has_errors(), "{body}");
+        assert!(!analyzed.has_errors(), "{body}: {}", analyzed.render(&out));
+        let [(None, sources)] = noise(model(&analyzed))[..] else {
+            panic!("{body}: one contribution of noise alone")
+        };
+        assert!(sources.is_empty(), "{body}");
     }
 }
 

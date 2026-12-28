@@ -7,6 +7,9 @@
 //! holds the time points the simulator accepted rather than a print grid.
 //!
 //! Without ngspice the test skips unless `COMPACTC_REQUIRE_NGSPICE` is set.
+//! A simulator that refuses an OSDI instance line short of a terminal, as
+//! ngspice 42 does, cannot leave a port open: the open-terminal legs are
+//! skipped there, with a line that says so.
 
 mod common;
 
@@ -111,14 +114,31 @@ fn ngspice_tells_the_library_which_terminals_it_connected() {
     let current = plot.signal("i(v1)").unwrap().samples[0].re;
     eprintln!("port connected check: i(v1) = {current}");
     assert!((current + 1e-3).abs() < 1e-9, "{current}");
-    // Open: 1 V over 2 kOhm, from `p` to the ground.
-    let plot = harness.run(&deck("p"), &Analysis::Op).unwrap();
-    let current = plot.signal("i(v1)").unwrap().samples[0].re;
-    eprintln!("port open check: i(v1) = {current}");
-    assert!((current + 0.5e-3).abs() < 1e-9, "{current}");
+    let mut cases = vec![("p 0", -1e-3)];
+    // Open: 1 V over 2 kOhm, from `p` to the ground. The library loaded and
+    // ran above, so this refusal is of the short instance line alone.
+    match harness.run(&deck("p"), &Analysis::Op) {
+        Ok(plot) => {
+            let current = plot.signal("i(v1)").unwrap().samples[0].re;
+            eprintln!("port open check: i(v1) = {current}");
+            assert!((current + 0.5e-3).abs() < 1e-9, "{current}");
+            cases.push(("p", -0.5e-3));
+        }
+        Err(error)
+            if error
+                .to_string()
+                .contains("could not find a valid modelname") =>
+        {
+            eprintln!(
+                "port open check: SKIPPED, this ngspice refuses an OSDI instance line \
+                 short of a terminal"
+            );
+        }
+        Err(error) => panic!("the open terminal: {error}"),
+    }
     // The same at every point of a transient run, where the simulator
     // evaluates the device again and again.
-    for (terminals, expected) in [("p 0", -1e-3), ("p", -0.5e-3)] {
+    for (terminals, expected) in cases {
         let plot = accepted(
             &harness,
             &deck(terminals),

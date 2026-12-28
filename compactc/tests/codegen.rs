@@ -1,9 +1,9 @@
 //! Compiles models to OSDI v0.3 libraries with the host C toolchain, loads
 //! them with `Library`, and checks what they do through `Device`: the
 //! metadata of their descriptors, their parameters as the setup routines
-//! apply them, the values their `analog initial` blocks give each instance
-//! once at setup, and their residuals and Jacobians against closed forms the
-//! test computes on its own.
+//! apply them, the values their declarations and `analog initial` blocks give
+//! each instance once at setup, and their residuals and Jacobians against
+//! closed forms the test computes on its own.
 
 mod common;
 
@@ -23,6 +23,7 @@ use compactc::osdi::{
 
 const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
 const INITIALIZED_RESISTOR: &str = include_str!("fixtures/osdi/initialized_resistor.va");
+const DECLARED_RESISTOR: &str = include_str!("fixtures/osdi/declared_resistor.va");
 const GMIN_RESISTOR: &str = include_str!("fixtures/osdi/gmin_resistor.va");
 const REPORTER: &str = include_str!("fixtures/osdi/reporter.va");
 const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
@@ -30,6 +31,7 @@ const DIODE: &str = include_str!("fixtures/osdi/diode.va");
 const NOISY_RESISTOR: &str = include_str!("fixtures/osdi/noisy_resistor.va");
 const NOISY_DIODE: &str = include_str!("fixtures/osdi/noisy_diode.va");
 const MIXED_NOISE: &str = include_str!("fixtures/osdi/mixed_noise.va");
+const TABLE_RESISTOR: &str = include_str!("fixtures/osdi/table_resistor.va");
 const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
 const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
 
@@ -62,6 +64,7 @@ struct Libraries {
     _scratch: Scratch,
     resistor: PathBuf,
     initialized_resistor: PathBuf,
+    declared_resistor: PathBuf,
     capacitor: PathBuf,
     diode: PathBuf,
     noisy_resistor: PathBuf,
@@ -90,6 +93,7 @@ fn libraries() -> &'static Libraries {
         Libraries {
             resistor: compile("resistor", RESISTOR),
             initialized_resistor: compile("initialized_resistor", INITIALIZED_RESISTOR),
+            declared_resistor: compile("declared_resistor", DECLARED_RESISTOR),
             capacitor: compile("capacitor", CAPACITOR),
             diode: compile("diode", DIODE),
             noisy_resistor: compile("noisy_resistor", NOISY_RESISTOR),
@@ -1155,6 +1159,337 @@ fn the_logarithm_of_the_noise_density_is_written_only_when_asked_for() {
     assert!(c.contains("pow(freq, -in->noise_exponent[1])"), "{c}");
 }
 
+/// The points of the two tables of `table_resistor.va`, each as
+/// `(frequency, power)`, sorted by frequency.
+const TABLES: [[(f64, f64); 3]; 2] = [
+    [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)],
+    [(1.0, 1e-19), (10.0, 1e-20), (100.0, 1e-22)],
+];
+
+/// The power a table of three points gives at `freq` (Accellera Verilog-AMS
+/// LRM, 4.6.4.3, 4.6.4.4), as the test computes it on its own: the power of
+/// an end outside the table, and between two neighbours a line in the
+/// frequency, or in the base-10 logarithm of both when `logarithmic`.
+fn table_power(freq: f64, points: &[(f64, f64); 3], logarithmic: bool) -> f64 {
+    if freq <= points[0].0 {
+        return points[0].1;
+    }
+    if freq >= points[2].0 {
+        return points[2].1;
+    }
+    let next = usize::from(freq > points[1].0);
+    let ((f1, p1), (f2, p2)) = (points[next], points[next + 1]);
+    if logarithmic {
+        let share = (freq.log10() - f1.log10()) / (f2.log10() - f1.log10());
+        return 10f64.powf(p1.log10() + (p2.log10() - p1.log10()) * share);
+    }
+    p1 + (p2 - p1) * (freq - f1) / (f2 - f1)
+}
+
+/// The library of `table_resistor.va`, compiled once for the tests of the
+/// noise tables: the scratch directory, and the library.
+fn table_library() -> &'static (Scratch, PathBuf) {
+    static LIBRARY: OnceLock<(Scratch, PathBuf)> = OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        let scratch = Scratch::new("codegen-noise-table");
+        let output = scratch.path().join("table_resistor.osdi");
+        let compiled = codegen::compile_source(
+            "table_resistor.va",
+            TABLE_RESISTOR,
+            &output,
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(compiled.modules, ["table_resistor", "shuffled_resistor"]);
+        (scratch, output)
+    })
+}
+
+#[test]
+fn the_noise_tables_of_the_fixture_give_their_densities_and_leave_the_stamp_alone() {
+    let library = Library::open(&table_library().1).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.name(), Some("table_resistor"));
+    let sources: Vec<_> = descriptor.noise_sources().collect();
+    let pair = |node_1, node_2| OsdiNodePair { node_1, node_2 };
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| (source.name(), source.nodes()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("linear"), pair(0, 1)),
+            (Some("logarithmic"), pair(0, 1))
+        ]
+    );
+    let quiet = Library::open(&libraries().resistor).unwrap();
+    let quiet = quiet.descriptor(0).unwrap();
+    // The frequencies the densities are checked at: the three points of
+    // the tables, between each two of them, below the lowest and above the
+    // highest.
+    let frequencies = [
+        0.1,
+        0.5,
+        1.0,
+        10f64.sqrt(),
+        10.0,
+        10f64.sqrt() * 10.0,
+        100.0,
+        1.0e4,
+    ];
+    // A factor scales the density by its square, and the multiplier of the
+    // instance scales every noise power (6.3.6).
+    for ((a, b), m) in [
+        ((1.0, 1.0), None),
+        ((2.0, 0.0), None),
+        ((0.0, 3.0), None),
+        ((0.5, 2.0), Some(3.0)),
+    ] {
+        let instance: Vec<(&str, f64)> = m.into_iter().map(|m| ("m", m)).collect();
+        let mut device = Device::setup(
+            descriptor,
+            300.15,
+            &[("r", 1.0e3), ("a", a), ("b", b)],
+            &instance,
+        )
+        .unwrap();
+        let mut reference = Device::setup(quiet, 300.15, &[("r", 1.0e3)], &instance).unwrap();
+        for bias in [[0.0, 0.0], [0.25, -0.25], [2.0, 0.0]] {
+            let mut point = device.evaluate(&bias).unwrap();
+            let mut still = reference.evaluate(&bias).unwrap();
+            // The noise adds nothing to the current or to the Jacobian,
+            // which the multiplier scales as it does for the quiet resistor.
+            let residual = point.residuals().unwrap();
+            let expected = still.residuals().unwrap();
+            for node in 0..2 {
+                near(
+                    residual[node].resistive,
+                    expected[node].resistive,
+                    "the current",
+                );
+            }
+            assert_eq!(point.jacobian().unwrap(), still.jacobian().unwrap());
+            for freq in frequencies {
+                let densities = point.noise_densities(freq).unwrap();
+                assert_eq!(densities.len(), 2);
+                for (index, table) in TABLES.iter().enumerate() {
+                    let scale = [a, b][index];
+                    near(
+                        densities[index],
+                        m.unwrap_or(1.0) * scale * scale * table_power(freq, table, index == 1),
+                        "at {freq} Hz, a = {a}, b = {b}, m = {m:?}",
+                    );
+                }
+            }
+        }
+    }
+    // At the points of the tables the density is the power written there,
+    // and outside them the power of the nearest end.
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    for (index, table) in TABLES.iter().enumerate() {
+        for &(freq, power) in table {
+            near(
+                point.noise_densities(freq).unwrap()[index],
+                power,
+                "the power written at {freq} Hz",
+            );
+        }
+        near(
+            point.noise_densities(1e-3).unwrap()[index],
+            table[0].1,
+            "below the table",
+        );
+        near(
+            point.noise_densities(1e9).unwrap()[index],
+            table[2].1,
+            "above the table",
+        );
+    }
+    // A frequency that is no number is refused.
+    assert_eq!(
+        point.noise_densities(f64::NAN).err(),
+        Some(EvalError::InvalidFrequency)
+    );
+}
+
+#[test]
+fn the_same_table_written_out_of_order_gives_the_same_densities() {
+    // The simulator sorts the pairs (Accellera Verilog-AMS LRM, 4.6.4.3):
+    // the second module of the fixture writes them shuffled, without
+    // names and with the factors after the calls.
+    let library = Library::open(&table_library().1).unwrap();
+    let sorted = library.descriptor(0).unwrap();
+    let shuffled = library.descriptor(1).unwrap();
+    assert_eq!(shuffled.name(), Some("shuffled_resistor"));
+    let names: Vec<Option<String>> = shuffled
+        .noise_sources()
+        .map(|source| source.name().map(str::to_owned))
+        .collect();
+    assert_eq!(names, [None, None]);
+    let mut sorted = Device::setup(sorted, 300.15, &[("a", 2.0), ("b", 0.5)], &[]).unwrap();
+    let mut shuffled = Device::setup(shuffled, 300.15, &[("a", 2.0), ("b", 0.5)], &[]).unwrap();
+    for freq in [0.1, 1.0, 3.0, 10.0, 31.0, 100.0, 1e4] {
+        let one = sorted
+            .evaluate(&[0.0, 0.0])
+            .unwrap()
+            .noise_densities(freq)
+            .unwrap();
+        let other = shuffled
+            .evaluate(&[0.0, 0.0])
+            .unwrap()
+            .noise_densities(freq)
+            .unwrap();
+        for (one, other) in one.iter().zip(&other) {
+            near(*other, *one, "at {freq} Hz: the shuffled table");
+        }
+    }
+}
+
+#[test]
+fn the_in_process_density_of_a_table_agrees_with_the_compiled_load_noise() {
+    // The lowering of the fixture evaluated in-process, and the library it
+    // compiles to: the same densities at every frequency, from the argument
+    // `eval` computes from the factors alone.
+    use compactc::ad::{self, Input, Inputs};
+    use compactc::preproc::{preprocess_source, Options as SourceOptions};
+    use compactc::sema::{self, Side, Terminal};
+    use compactc::syntax;
+    let out = preprocess_source(
+        "table_resistor.va",
+        TABLE_RESISTOR,
+        &SourceOptions::default(),
+    )
+    .unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    let analyzed = sema::analyze(parsed.items(), &sema::Options::default());
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = &analyzed.modules()[0];
+    let lowered = ad::lower(module, &ad::Options::default());
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let sources = lowered.noise_sources();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| source.table.len())
+            .collect::<Vec<_>>(),
+        [3, 3]
+    );
+    let (a, b) = (1.5, 0.25);
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Param(module.param("r").expect("r")), 2.0e3);
+    inputs.set(Input::Param(module.param("a").expect("a")), a);
+    inputs.set(Input::Param(module.param("b").expect("b")), b);
+    // The potential the contribution reads; the noise reads none of it,
+    // so any bias will do for both.
+    let (p, n) = (module.node("p").unwrap(), module.node("n").unwrap());
+    let branch = module
+        .branches
+        .iter()
+        .position(|branch| (branch.from, branch.to) == (Terminal::Node(p), Terminal::Node(n)))
+        .expect("the branch from p to n");
+    inputs.set(
+        Input::Probe {
+            branch: sema::BranchId(branch),
+            side: Side::Potential,
+        },
+        0.0,
+    );
+    let library = Library::open(&table_library().1).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device =
+        Device::setup(descriptor, 300.15, &[("r", 2.0e3), ("a", a), ("b", b)], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    let evaluated = lowered.evaluate(&inputs);
+    for freq in [0.1, 1.0, 2.5, 10.0, 40.0, 100.0, 1e5] {
+        let written = point.noise_densities(freq).unwrap();
+        for (index, written) in written.iter().enumerate() {
+            let in_process = evaluated
+                .noise_density(&lowered, index, freq)
+                .expect("a density");
+            near(*written, in_process, "at {freq} Hz, source {index}");
+        }
+    }
+}
+
+#[test]
+fn the_noise_tables_are_written_as_constant_arrays_and_read_by_one_helper() {
+    let options = Options::default();
+    let c = codegen::c_source_text("tables.va", TABLE_RESISTOR, &options).unwrap();
+    // The helper is written once, in the prelude, with the two
+    // interpolations, and called once per source.
+    assert_eq!(occurrences(&c, "compactc_noise_table("), 1 + 4, "{c}");
+    assert!(
+        c.contains("return pow(10.0, q1 + (q2 - q1) * (lg - l1) / (l2 - l1));"),
+        "{c}"
+    );
+    assert!(
+        c.contains("return p1 + (p2 - p1) * (freq - f1) / (f2 - f1);"),
+        "{c}"
+    );
+    // The tables as the semantic stage sorted them: a frequency and a
+    // power per line, and the shuffled module's the same array.
+    let table = |module: usize, source: usize, powers: [&str; 3]| {
+        format!(
+            "static const double m{module}_noise_table_{source}[6] = {{\n    1.0, {},\n    10.0, {},\n    100.0, {},\n}};",
+            powers[0], powers[1], powers[2]
+        )
+    };
+    for module in 0..2 {
+        assert!(
+            c.contains(&table(module, 0, ["1e-20", "1e-21", "1e-22"])),
+            "{c}"
+        );
+        assert!(
+            c.contains(&table(module, 1, ["1e-19", "1e-20", "1e-22"])),
+            "{c}"
+        );
+    }
+    // load_noise: the argument eval stored, times the table at the
+    // frequency: linear for the first source, logarithmic for the second.
+    for module in 0..2 {
+        for (index, logarithmic) in [(0, 0), (1, 1)] {
+            let line = format!(
+                "    noise_dens[{index}] = in->noise_argument[{index}] * compactc_noise_table(m{module}_noise_table_{index}, 3u, freq, {logarithmic}u);"
+            );
+            assert!(c.contains(&line), "{line:?} is not in the C:\n{c}");
+        }
+    }
+    assert!(!c.contains("ln_noise_dens[0] ="), "{c}");
+    let options = Options {
+        log_noise_density: true,
+        ..Options::default()
+    };
+    let c = codegen::c_source_text("tables.va", TABLE_RESISTOR, &options).unwrap();
+    for index in 0..2 {
+        let line = format!("ln_noise_dens[{index}] = log(noise_dens[{index}]);");
+        assert_eq!(occurrences(&c, &line), 2, "{line:?} in\n{c}");
+    }
+    // A library without a table defines the helper and never calls it.
+    let c = codegen::c_source_text("noisy.va", NOISY_RESISTOR, &Options::default()).unwrap();
+    assert_eq!(occurrences(&c, "compactc_noise_table("), 1, "{c}");
+    assert!(!c.contains("_noise_table_"), "{c}");
+    // The C of the tables stands the strict flags of the host compiler.
+    let scratch = Scratch::new("codegen-noise-table-strict");
+    let output = scratch.path().join("table_resistor.osdi");
+    codegen::compile_source(
+        "table_resistor.va",
+        TABLE_RESISTOR,
+        &output,
+        &strict_c_options(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    assert_eq!(library.len(), 2);
+    codegen::compile_source(
+        "noisy.va",
+        NOISY_RESISTOR,
+        &scratch.path().join("noisy_resistor.osdi"),
+        &strict_c_options(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn defaults_and_overrides_behave_as_declared_and_a_value_outside_its_range_is_named() {
     // The defaults of the diode: every parameter as declared, and the
@@ -1578,7 +1913,7 @@ fn the_initial_blocks_of_a_fixture_give_each_instance_its_own_conductance_at_set
         "stored by setup_instance:\n{c}"
     );
     assert!(c.contains(
-        "double s_g; /* the value `g` holds after the `analog initial` blocks (5.2.1) */"
+        "double s_g; /* the value `g` holds after its declaration and the `analog initial` blocks (3.2, 5.2.1) */"
     ));
     let body = &c[eval..];
     assert!(
@@ -1628,9 +1963,13 @@ endmodule
     assert_eq!((residuals[0].reactive, residuals[1].reactive), (3.0, -3.0));
 }
 
-#[test]
-fn initialized_instances_share_one_model_and_keep_their_own_conductances() {
-    let library = Library::open(&libraries().initialized_resistor).unwrap();
+/// Two instances of the model of `library`, on one model set up with two
+/// settings of its instance parameter `p` and two temperatures, evaluated
+/// in turn: each keeps the conductance `conductance(p, T)` it set up, for
+/// the fixture whose `analog initial` blocks assign it and the fixture that
+/// declares the value its initial block reads.
+fn instances_keep_their_own_conductances(library: &Path) {
+    let library = Library::open(library).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     let raw = descriptor.raw();
     assert_eq!(node_names(descriptor), ["a", "b"]);
@@ -1711,6 +2050,108 @@ fn initialized_instances_share_one_model_and_keep_their_own_conductances() {
         near(current[0], expected, "current at a");
         near(current[1], -expected, "current at b");
     }
+}
+
+#[test]
+fn initialized_instances_share_one_model_and_keep_their_own_conductances() {
+    let libraries = libraries();
+    instances_keep_their_own_conductances(&libraries.initialized_resistor);
+    instances_keep_their_own_conductances(&libraries.declared_resistor);
+}
+
+#[test]
+fn a_fixture_declaring_its_values_is_the_fixture_whose_initial_blocks_assign_them() {
+    // `declared_resistor.va` gives `x` its value in the declaration and
+    // lets one initial block read it to replace the value `g` was declared
+    // with; `initialized_resistor.va` assigns both in initial blocks. The
+    // loaded devices agree on every residual and every Jacobian entry, at
+    // three biases, with the parameter at its default, on the model line
+    // and on the instance line.
+    let libraries = libraries();
+    let [declared, initialized] = [
+        (&libraries.declared_resistor),
+        (&libraries.initialized_resistor),
+    ]
+    .map(|path| Library::open(path).unwrap());
+    let descriptors = [
+        declared.descriptor(0).unwrap(),
+        initialized.descriptor(0).unwrap(),
+    ];
+    assert_eq!(
+        descriptors.map(|descriptor| descriptor.name()),
+        [Some("declared_resistor"), Some("initialized_resistor")]
+    );
+    assert_eq!(descriptors.map(param_names), [["p", "m"], ["p", "m"]]);
+    for (model, instance, temperature, p) in [
+        (&[][..], &[][..], 300.15, 1e-3),
+        (&[("p", 4e-3)][..], &[][..], 350.0, 4e-3),
+        (&[("p", 4e-3)][..], &[("p", 1e-3)][..], 273.15, 1e-3),
+    ] {
+        let mut devices = descriptors
+            .map(|descriptor| Device::setup(descriptor, temperature, model, instance).unwrap());
+        let g = conductance(p, temperature);
+        for bias in [[1.0, 0.0], [-0.3, 0.9], [1.0, 0.0]] {
+            let mut points = devices
+                .each_mut()
+                .map(|device| device.evaluate(&bias).unwrap());
+            let residuals = points.each_mut().map(|point| point.residuals().unwrap());
+            let jacobians = points.each_mut().map(|point| point.jacobian().unwrap());
+            let v = bias[0] - bias[1];
+            for (row, sign) in [(0, 1.0), (1, -1.0)] {
+                let found = residuals.each_ref().map(|residual| residual[row]);
+                assert_eq!(found[0], found[1], "the residual of row {row} at {bias:?}");
+                near(
+                    found[0].resistive,
+                    sign * g * v,
+                    "the residual of row {row}",
+                );
+                near(found[0].reactive, 0.0, "no charge");
+            }
+            for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let found = jacobians.each_ref().map(|jacobian| jacobian[&(row, col)]);
+                assert_eq!(found[0], found[1], "the entry ({row}, {col}) at {bias:?}");
+                near(
+                    found[0].resistive,
+                    if row == col { g } else { -g },
+                    "the entry ({row}, {col})",
+                );
+                near(found[0].reactive, 0.0, "no capacitance");
+            }
+            for device in devices.iter_mut() {
+                let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+                assert!(report.passed(), "{report:?}");
+            }
+        }
+    }
+
+    // The C computes the value once, in setup_instance, over the parameter
+    // and the temperature the declaration names, and eval reads it stored.
+    let c = codegen::c_source_text(
+        "declared_resistor.va",
+        DECLARED_RESISTOR,
+        &Options::default(),
+    )
+    .unwrap();
+    let setup = c.find("static void m0_setup_instance(").unwrap();
+    let eval = c.find("static uint32_t m0_eval(").unwrap();
+    let stored = c.find("in->s_g = ").expect("the conductance is stored");
+    assert!(
+        setup < stored && stored < eval,
+        "stored by setup_instance:\n{c}"
+    );
+    // The declared value of x is read by the initial block within the setup
+    // block, so x alone needs no instance storage.
+    assert!(c.contains("double s_g;"));
+    assert!(!c.contains("double s_x;"));
+    let body = &c[eval..];
+    assert!(
+        body.contains("in->s_g"),
+        "eval reads the stored value:\n{body}"
+    );
+    assert!(
+        !body.contains("in->p_p") && !body.contains("in->temperature"),
+        "and names neither again:\n{body}"
+    );
 }
 
 #[test]
@@ -2269,6 +2710,30 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
             "I(p, n) <+ 1.0;",
             "a contribution shall not stand in an `analog initial` block",
         ),
+        (
+            "declared-access.va",
+            "real y = V(p, n);",
+            "V(p, n)",
+            "an access function shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "declared-operator.va",
+            "real y = ddt(1.0);",
+            "ddt(1.0)",
+            "the analog operator `ddt` shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "declared-variable.va",
+            "real y = x + 1.0;",
+            "x + 1.0",
+            "`x` is a variable and shall not be read in the initial value of a variable declaration: the value is in place before any assignment runs, so it shall be a constant or parameter expression",
+        ),
+        (
+            "declared-net.va",
+            "electrical c = 0;",
+            "0",
+            "the semantic stage does not lower an initial value in the declaration of a net: the interface gives an unknown no starting value, so the solver would never read it",
+        ),
     ] {
         let text = format!(
             "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  real x;\n  {body}\n  analog I(p, n) <+ 1.0;\nendmodule\n"
@@ -2415,6 +2880,7 @@ fn the_libraries_depend_only_on_the_c_runtime_and_libm() {
     for (name, path) in [
         ("resistor", &libraries.resistor),
         ("initialized_resistor", &libraries.initialized_resistor),
+        ("declared_resistor", &libraries.declared_resistor),
         ("capacitor", &libraries.capacitor),
         ("diode", &libraries.diode),
     ] {
@@ -3694,6 +4160,58 @@ endmodule"#;
                 device.unwrap().evaluate(&[0.0, 0.0]).err(),
                 (divisor == 0.0).then_some(EvalError::Evaluation(eval_ret::FATAL))
             );
+        }
+    }
+}
+
+#[test]
+fn an_integer_error_in_a_declared_value_fails_the_setup_of_the_instance() {
+    use compactc::{ad, preproc, sema, syntax};
+
+    // A declared value is computed in the setup phase, before the initial
+    // blocks: a remainder by zero there has no value and fails the setup
+    // with the fatal flag, as an initial block does.
+    let source = r#"`include "disciplines.vams"
+module declared(p,n);
+    inout electrical p,n;
+    (* type="instance" *) parameter integer d=2;
+    integer q = 7 % d;
+    analog I(p,n) <+ q;
+endmodule"#;
+    let out = preproc::preprocess_source("declared.va", source, &Default::default()).unwrap();
+    let parsed = syntax::parse(&out, &Default::default());
+    let analyzed = sema::analyze(parsed.items(), &Default::default());
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = &analyzed.modules()[0];
+    let lowered = ad::lower(module, &Default::default());
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+
+    let (_scratch, library) = compiled("declared", source);
+    let descriptor = library.descriptor(0).unwrap();
+    for divisor in [0.0, 2.0] {
+        let mut inputs = ad::Inputs::new();
+        inputs.set(ad::Input::Param(module.param("d").unwrap()), divisor);
+        assert_eq!(lowered.evaluate(&inputs).failed(), divisor == 0.0);
+
+        let device = Device::setup(descriptor, 300.15, &[("d", divisor)], &[]);
+        if divisor == 0.0 {
+            assert_eq!(
+                device.err(),
+                Some(EvalError::Setup {
+                    stage: "setup_instance",
+                    flags: eval_ret::FATAL,
+                    errors: vec![],
+                    messages: Vec::new(),
+                })
+            );
+        } else {
+            // 7 % 2 is 1: a current source of 1 A from p to n.
+            let mut device = device.unwrap();
+            let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+            let residuals = point.residuals().unwrap();
+            near(residuals[0].resistive, 1.0, "the current leaves p");
+            near(residuals[1].resistive, -1.0, "the current enters n");
+            near(residuals[0].reactive, 0.0, "no charge");
         }
     }
 }

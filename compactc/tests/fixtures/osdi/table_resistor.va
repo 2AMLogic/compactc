@@ -1,0 +1,39 @@
+// compactc test fixture: a linear resistor whose noise is written in tables.
+//
+// Ohm's law as a current contribution, as resistor.va, and on the same
+// branch two noise sources whose power a table gives (Accellera Verilog-AMS
+// Language Reference Manual, 4.6.4.3, 4.6.4.4): noise_table, linear in the
+// frequency between its points, scaled by the factor a; and
+// noise_table_log, linear in the base-10 logarithm of the power and of the
+// frequency, scaled by the factor b. The two factors let a test hear one
+// source alone, or both. The second module writes the same tables with its
+// pairs out of order, without names, and with the factors after the calls:
+// the simulator sorts the pairs (4.6.4.3), so its spectrum is the same. In
+// every other analysis the noise adds nothing to the current. Written from
+// scratch for the compactc tests.
+
+`include "disciplines.vams"
+
+module table_resistor(p, n);
+  inout p, n;
+  electrical p, n;
+  (* units = "Ohm" *) parameter real r = 1k from (0:inf);
+  parameter real a = 1.0;
+  parameter real b = 1.0;
+
+  analog I(p, n) <+ V(p, n) / r
+    + a * noise_table('{1.0, 1e-20, 10.0, 1e-21, 100.0, 1e-22}, "linear")
+    + b * noise_table_log('{1.0, 1e-19, 10.0, 1e-20, 100.0, 1e-22}, "logarithmic");
+endmodule
+
+module shuffled_resistor(p, n);
+  inout p, n;
+  electrical p, n;
+  (* units = "Ohm" *) parameter real r = 1k from (0:inf);
+  parameter real a = 1.0;
+  parameter real b = 1.0;
+
+  analog I(p, n) <+ V(p, n) / r
+    + noise_table('{100.0, 1e-22, 1.0, 1e-20, 10.0, 1e-21}) * a
+    + noise_table_log('{10.0, 1e-20, 100.0, 1e-22, 1.0, 1e-19}) * b;
+endmodule

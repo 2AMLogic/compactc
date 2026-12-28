@@ -85,12 +85,13 @@
 //!
 //! An assignment names the value of its expression (5.7), so a variable is
 //! replaced by the expression last assigned to it, and a variable nothing
-//! has assigned yet stands at the value the `analog initial` blocks left it
-//! with, or at zero. An `if` statement (5.8.1) runs one of its arms: after
-//! it, a variable an arm assigns holds the value of the arm that ran, and a
-//! variable an arm does not assign keeps the value it had. Each is a
-//! selection, `condition ? then : otherwise`, over the values of the two
-//! paths. A `case` statement (5.8.3) is a chain of the same selections,
+//! has assigned yet stands at the value its declaration and the `analog
+//! initial` blocks left it with, or at zero. An `if` statement (5.8.1) runs
+//! one of its arms: after it, a variable an arm assigns holds the value of
+//! the arm that ran, and a variable an arm does not assign keeps the value
+//! it had. Each is a selection, `condition ? then : otherwise`, over the
+//! values of the two paths. A `case` statement (5.8.3) is a chain of the
+//! same selections,
 //! each over the equality of the selector with one of its labels, with its
 //! `default` item last. A contribution inside an arm contributes its value
 //! where the arm runs and nothing elsewhere.
@@ -104,11 +105,13 @@
 //!
 //! # Setup values
 //!
+//! A variable declared with a value holds it before anything else (3.2).
 //! The `analog initial` blocks of a module run once, before the simulation,
-//! and act as one block in the order they are written (5.2.1). Their
-//! assignments are lowered first, each variable holding the value of its
-//! last assignment. These expressions can read the instance multiplier and
-//! simulator parameters supplied at setup. [`Lowered::setup_values`] lists
+//! and act as one block in the order they are written (5.2.1): each reads
+//! that value, and their assignments leave each variable the value of its
+//! last assignment, over the declared value where no block assigns it.
+//! These expressions can read the instance multiplier and simulator
+//! parameters supplied at setup. [`Lowered::setup_values`] lists
 //! the initial values needed by contributions, noise sources and tasks.
 //! A simulator computes each once at instance setup. The analog block
 //! reads it as [`Input::Setup`],
@@ -134,9 +137,9 @@
 //! circuit temperature (`$temperature`, 9.15), whether a parameter was given
 //! (`$param_given`, clause 9), whether the simulator connected a port of
 //! the instance (`$port_connected`, clause 9) and the values the
-//! `analog initial` blocks left the variables with; `$vt` is a node over
-//! the temperature it is
-//! given, or over the circuit temperature (clause 9). A simulation
+//! declarations and the `analog initial` blocks left the variables with;
+//! `$vt` is a node over the temperature it is given, or over the circuit
+//! temperature (clause 9). A simulation
 //! parameter (`$simparam`, 9.15) is an input, `nan` where the simulator
 //! supplies none. A call with a default tests the presence of the name
 //! independently of its value, which can itself be NaN. The
@@ -341,15 +344,20 @@
 //!
 //! # Noise sources
 //!
-//! The noise functions `white_noise` and `flicker_noise` (4.6.4) add a
-//! noise source to the flow of the branch a contribution writes, and nothing
-//! to the value the contribution adds in every other analysis: so the
-//! residuals and the Jacobian are those of the contribution without them.
-//! Each source is one [`NoiseSource`] over the same DAG. Its argument is the
-//! power times the square of the factor the function is multiplied by, and
-//! the exponent of a flicker source is a node of its own; the density of a
-//! white source is its argument, and that of a flicker source is its
-//! argument over `f^exp`, which [`Evaluated::noise_density`] evaluates. A
+//! The noise functions `white_noise`, `flicker_noise`, `noise_table` and
+//! `noise_table_log` (4.6.4) add a noise source to the flow of the branch a
+//! contribution writes, and nothing to the value the contribution adds in
+//! every other analysis: so the residuals and the Jacobian are those of the
+//! contribution without them. Each source is one [`NoiseSource`] over the
+//! same DAG. Its argument is the power times the square of the factor the
+//! function is multiplied by, and the exponent of a flicker source is a node
+//! of its own; the density of a white source is its argument, and that of a
+//! flicker source is its argument over `f^exp`, which
+//! [`Evaluated::noise_density`] evaluates. A table source keeps its table
+//! as it was sorted by the semantic stage, and its argument is the square of
+//! its factor alone: its density is the table interpolated at the frequency
+//! (4.6.4.3, 4.6.4.4), linearly in the frequency or in the base-10
+//! logarithms of both, times its argument. A
 //! contribution under a condition that depends on the bias adds its noise
 //! where the arm runs and nothing elsewhere: the argument is a selection
 //! over zero. A noise source contributed to a potential, and a power or a
@@ -404,7 +412,7 @@ use crate::sema::{
     Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt, StmtKind, Task, Terminal, Type,
     UnaryOp, VarId,
 };
-pub use crate::sema::{Format, NoiseFunction, SimParamId, TaskKind};
+pub use crate::sema::{Format, NoiseFunction, NoisePoint, SimParamId, TaskKind};
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
@@ -460,10 +468,11 @@ pub enum Input {
     /// `$simparam` (Accellera Verilog-AMS LRM, 9.15): `nan` where it
     /// supplies none. A call with a default separately tests presence.
     SimParam(SimParamId),
-    /// The value a variable holds after the `analog initial` blocks (Accellera
-    /// Verilog-AMS LRM, 5.2.1), which an instance computes once, when it is
-    /// set up, from [`Lowered::setup_values`], and which stays constant in
-    /// time as a parameter does.
+    /// The value a variable holds after its declaration and the
+    /// `analog initial` blocks (Accellera Verilog-AMS LRM, 3.2, 5.2.1),
+    /// which an instance computes once, when it is set up, from
+    /// [`Lowered::setup_values`], and which stays constant in time as a
+    /// parameter does.
     Setup(VarId),
 }
 
@@ -784,12 +793,18 @@ pub struct NoiseSource {
     /// The argument of the source: its power times the square of the factor
     /// it is multiplied by, where the conditions that lead to the
     /// contribution hold and zero elsewhere. The density of a white source
-    /// is its argument; a flicker source has the argument at 1 Hz.
+    /// is its argument; a flicker source has the argument at 1 Hz; a table
+    /// source has the square of its factor alone, as the table gives its
+    /// power.
     pub argument: NodeId,
     /// The exponent `exp` of a flicker source, which its density varies in
     /// proportion to `1/f^exp` with; zero where the source contributes
     /// nothing.
     pub exponent: Option<NodeId>,
+    /// The table of a `noise_table` or `noise_table_log` source
+    /// (Accellera Verilog-AMS LRM, 4.6.4.3, 4.6.4.4), its points sorted by
+    /// frequency; empty for any other source.
+    pub table: Vec<NoisePoint>,
     /// From the name of the function to the closing parenthesis.
     pub span: Span,
 }
@@ -834,11 +849,12 @@ impl Lowered {
         !self.bounds.is_empty()
     }
 
-    /// The variables the analog block reads with the value the `analog
-    /// initial` blocks left them, in the order they are declared, with the
-    /// node of each value (Accellera Verilog-AMS LRM, 5.2.1): what an
-    /// instance computes once, when it is set up, over its parameters, its
-    /// temperature and simulator inputs, and what the analog block then reads
+    /// The variables the analog block reads with the value its declaration
+    /// and the `analog initial` blocks left it, in the order they are
+    /// declared, with the node of each value (Accellera Verilog-AMS LRM,
+    /// 3.2, 5.2.1): what an instance computes once, when it is set up, over
+    /// its parameters, its temperature and simulator inputs, and what the
+    /// analog block then reads
     /// as [`Input::Setup`]. Only values that reach an output, including a
     /// noise source, task condition, task argument or integer error check, need instance storage.
     pub fn setup_values(&self) -> impl Iterator<Item = (VarId, NodeId)> + '_ {
@@ -891,9 +907,10 @@ impl Lowered {
 
     /// The DAG evaluated at `inputs`, from its contributions, from the
     /// noise sources and from the roots the Jacobian extraction added. The
-    /// `analog initial` blocks are evaluated first, once, and [`Input::Setup`]
-    /// reads what they gave, as an instance set up once does. A node the
-    /// evaluation does not reach, because a selection passes it over, has no
+    /// declared values and the `analog initial` blocks are evaluated first,
+    /// once, and [`Input::Setup`] reads what they gave, as an instance set
+    /// up once does. A node the evaluation does not reach, because a
+    /// selection passes it over, has no
     /// value.
     /// Checks from executed statements run even if their assigned values have no users.
     /// A task's arguments and their checks are evaluated when its conditions hold,
@@ -1410,16 +1427,62 @@ impl Evaluated {
 
     /// The power spectral density that `source` of `lowered` contributes at
     /// the frequency `freq` hertz (Accellera Verilog-AMS LRM, 4.6.4): the
-    /// argument of a white source, and the argument of a flicker source over
-    /// `freq^exp`. `None` when `source` is no source of `lowered`.
+    /// argument of a white source, the argument of a flicker source over
+    /// `freq^exp`, and the argument of a table source times its table at
+    /// `freq` ([`noise_table_density`]). `None` when `source` is no source
+    /// of `lowered`, or its table holds no point.
     pub fn noise_density(&self, lowered: &Lowered, source: usize, freq: f64) -> Option<f64> {
         let source = lowered.noise.get(source)?;
         let argument = self.value(source.argument)?;
-        Some(match source.exponent {
+        let density = match source.exponent {
             None => argument,
             Some(exponent) => argument * freq.powf(-self.value(exponent)?),
-        })
+        };
+        if !source.function.is_table() {
+            return Some(density);
+        }
+        Some(
+            density
+                * noise_table_density(
+                    &source.table,
+                    freq,
+                    source.function == NoiseFunction::TableLog,
+                )?,
+        )
     }
+}
+
+/// The power a noise table gives at the frequency `freq` (Accellera
+/// Verilog-AMS LRM, 4.6.4.3, 4.6.4.4): `table` holds its points sorted by
+/// frequency. Below the lowest frequency the power is the one there, and
+/// above the highest the one there. Between two neighbours `(f1, p1)` and
+/// `(f2, p2)` it is interpolated: linearly in the frequency for
+/// `noise_table`, `p1 + (p2 - p1) (freq - f1) / (f2 - f1)`, and in the
+/// base-10 logarithms of both for `noise_table_log`, which `logarithmic`
+/// asks for, `10^(log p1 + (log p2 - log p1) (log freq - log f1) / (log f2
+/// - log f1))`. At a point of the table the power is the one written there.
+/// `None` when the table holds no point.
+pub fn noise_table_density(table: &[NoisePoint], freq: f64, logarithmic: bool) -> Option<f64> {
+    let mut below = 0;
+    while below + 1 < table.len() && freq > table[below + 1].frequency {
+        below += 1;
+    }
+    let first = *table.get(below)?;
+    if below + 1 == table.len() || freq <= first.frequency {
+        return Some(first.power);
+    }
+    let next = table[below + 1];
+    if freq >= next.frequency {
+        return Some(next.power);
+    }
+    let (f1, p1, f2, p2) = (first.frequency, first.power, next.frequency, next.power);
+    Some(if logarithmic {
+        let (lg, l1, l2) = (freq.log10(), f1.log10(), f2.log10());
+        let (q1, q2) = (p1.log10(), p2.log10());
+        10f64.powf(q1 + (q2 - q1) * (lg - l1) / (l2 - l1))
+    } else {
+        p1 + (p2 - p1) * (freq - f1) / (f2 - f1)
+    })
 }
 
 /// Lowers the analog block of `module` to its static and charge expressions.
@@ -1571,12 +1634,24 @@ impl<'a> Builder<'a> {
     }
 
     fn run(&mut self) {
-        // The `analog initial` blocks run first, in the order they are
-        // written, and act as one block (5.2.1): what they leave each
-        // variable with is computed once, when an instance is set up.
+        // A variable declared with a value holds it before anything else
+        // (3.2). The `analog initial` blocks run first, in the order they
+        // are written, and act as one block (5.2.1): each reads that value
+        // and replaces it as it assigns the variable, and what they leave
+        // each variable with is computed once, when an instance is set up.
         self.initial = true;
-        let mut env: Env = vec![None; self.module.vars.len()];
-        for block in self.module.analog_initial() {
+        let module = self.module;
+        let none = Vec::new();
+        let mut env: Env = module
+            .vars
+            .iter()
+            .map(|var| {
+                var.initial
+                    .as_ref()
+                    .map(|initial| self.expr(initial, &none))
+            })
+            .collect();
+        for block in module.analog_initial() {
             self.statement(&block.statement, &mut env);
         }
         self.initial = false;
@@ -1588,8 +1663,8 @@ impl<'a> Builder<'a> {
                     needed: false,
                 });
         }
-        let mut env: Env = vec![None; self.module.vars.len()];
-        for block in self.module.analog() {
+        let mut env: Env = vec![None; module.vars.len()];
+        for block in module.analog() {
             self.statement(&block.statement, &mut env);
         }
     }
@@ -2331,8 +2406,9 @@ impl<'a> Builder<'a> {
 
     /// A noise source contributed to the flow of `target` (Accellera
     /// Verilog-AMS LRM, 4.6.4). Its argument is the power times the square
-    /// of the factor, under the conditions that lead to the contribution;
-    /// the density has no sign, and the orientation of the target
+    /// of the factor, under the conditions that lead to the contribution,
+    /// and the square of the factor alone for a source whose power a table
+    /// gives; the density has no sign, and the orientation of the target
     /// orders the terminals of the source.
     fn noise_source(&mut self, target: &Probe, source: &crate::sema::NoiseSource, env: &Env) {
         let span = source.span;
@@ -2343,9 +2419,16 @@ impl<'a> Builder<'a> {
             );
             return;
         }
-        let power = self.expr(&source.power, env);
-        let Some(mut argument) = self.plain(power, "is the power of a noise source", span) else {
-            return;
+        let mut argument = match &source.power {
+            Some(power) => {
+                let power = self.expr(power, env);
+                let Some(argument) = self.plain(power, "is the power of a noise source", span)
+                else {
+                    return;
+                };
+                argument
+            }
+            None => self.one,
         };
         if let Some(factor) = &source.factor {
             let factor = self.expr(factor, env);
@@ -2375,6 +2458,7 @@ impl<'a> Builder<'a> {
             name: source.name.clone(),
             argument,
             exponent,
+            table: source.table.clone(),
             span,
         });
     }
