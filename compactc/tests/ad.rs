@@ -5359,17 +5359,22 @@ fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
         (
             "for (i = 0; i < 2000; i = i + 1) x = x + 1.0;\n",
             "for",
-            "the `for` loop, with the loops it is nested in, would run more than 1024 iterations in all, more than the lowering unrolls, and it is left out",
+            "the `for` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
+        ),
+        (
+            "repeat (1024) x = 1; while (1) x = 2; repeat (2) x = 3;\n",
+            "while",
+            "the `while` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
         ),
         (
             "while (1) x = x + 1.0;\n",
             "while",
-            "the `while` loop, with the loops it is nested in, would run more than 1024 iterations in all, more than the lowering unrolls, and it is left out",
+            "the `while` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
         ),
         (
             "for (i = 0; i < 40; i = i + 1) for (j = 0; j < 40; j = j + 1) x = x + 1.0;\n",
             "for (j",
-            "the `for` loop, with the loops it is nested in, would run more than 1024 iterations in all, more than the lowering unrolls, and it is left out",
+            "the `for` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
         ),
         (
             "if (r > 0.0) i = 2; else i = 3;\n    while (i > 0) begin x = x + 1.0; i = i - 1; end\n",

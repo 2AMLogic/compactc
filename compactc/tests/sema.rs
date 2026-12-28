@@ -4493,6 +4493,140 @@ fn a_call_is_inlined_with_its_own_copy_of_the_arguments_the_locals_and_the_resul
     }
 }
 
+/// A chain of individually small function bodies. The caller chooses
+/// the statement enclosing each assignment to test different nesting forms.
+fn function_chain(count: usize, open: &str, close: &str) -> String {
+    (0..count)
+        .map(|index| {
+            let rhs = if index + 1 == count {
+                "t".to_owned()
+            } else {
+                format!("f{}(t)", index + 1)
+            };
+            format!("analog function real f{index}; input t; real t;\n{open} f{index} = {rhs}; {close}\nendfunction\n")
+        })
+        .collect()
+}
+
+#[test]
+fn inlining_bounds_the_combined_nesting_at_the_call_site() {
+    for (open, close) in [
+        ("begin ".repeat(15), "end ".repeat(15)),
+        ("if (t) ".repeat(8), String::new()),
+        ("repeat (1) ".repeat(8), String::new()),
+        ("case (t) default: ".repeat(8), "endcase ".repeat(8)),
+    ] {
+        let accepted = with_functions(&function_chain(3, &open, &close), "I(a,b) <+ f0(V(a,b));");
+        let (out, _, analyzed) = lower("inside.va", &accepted);
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let lowered = compactc::ad::lower(model(&analyzed), &compactc::ad::Options::default());
+        assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+
+        let text = with_functions(&function_chain(10, &open, &close), "I(a,b) <+ f0(V(a,b));");
+        let (out, _, analyzed) = lower("outside.va", &text);
+        let diagnostics: Vec<_> = analyzed.diagnostics().iter().collect();
+        let [diag] = diagnostics.as_slice() else {
+            panic!("{}", analyzed.render(&out))
+        };
+        let (_, line, column) = anchored(&out, diag);
+        let site = &text.lines().nth(line - 1).unwrap()[column - 1..];
+        let name = site.split_once("(t)").expect("a nested call").0;
+        assert_eq!(diag.kind, Kind::Unsupported);
+        assert_eq!(
+            diag.message,
+            format!("inlining `{name}` here would exceed the combined nesting limit of 128 levels")
+        );
+    }
+}
+
+#[test]
+fn independent_deep_statements_do_not_use_each_others_nesting_budget() {
+    let (open, close) = ("begin ".repeat(65), "end ".repeat(65));
+    let functions = format!(
+        "{}analog function real outer; input t; real t;
+           begin {open} outer = t; {close} outer = f0(t); end endfunction\n",
+        function_chain(1, &open, &close),
+    );
+    let text = with_functions(&functions, "I(a,b) <+ outer(V(a,b));");
+    let (out, _, analyzed) = lower("sibling.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    assert!(assignments(model(&analyzed))
+        .iter()
+        .any(|(id, _)| model(&analyzed)[*id].name.name == "f0"));
+}
+
+#[test]
+fn calls_in_later_guards_account_for_the_generated_else_blocks() {
+    let function = function_chain(1, "begin", "end");
+    let body = format!("if (x) y=1;\n{}", "else if (f0(x)) y=2;\n".repeat(64));
+    let (out, _, analyzed) = lower("guards.va", &with_functions(&function, &body));
+    assert!(analyzed.has_errors());
+    for diag in analyzed.diagnostics().iter() {
+        assert_eq!(diag.kind, Kind::Unsupported);
+        assert!(diag.message.contains("inlining `f0`"), "{}", diag.message);
+        let (_, _, column) = anchored(&out, diag);
+        assert_eq!(column, "else if (".len() + 1);
+    }
+}
+
+#[test]
+fn shallow_calls_reach_the_call_depth_and_module_body_limits() {
+    let call = "x = f0(x);\n";
+    for (count, sites, error) in [
+        (32, 1, None),
+        (33, 1, Some("nest more than 32 levels")),
+        (1, 1024, None),
+        (1, 1025, Some("expand to more than 1024 bodies")),
+    ] {
+        let text = with_functions(&function_chain(count, "begin", "end"), &call.repeat(sites));
+        let (out, _, analyzed) = lower("calls.va", &text);
+        let messages: Vec<_> = analyzed
+            .diagnostics()
+            .iter()
+            .map(|diag| &diag.message)
+            .collect();
+        match error {
+            None => assert!(messages.is_empty(), "{}", analyzed.render(&out)),
+            Some(expected) => {
+                assert_eq!(messages.len(), 1, "{}", analyzed.render(&out));
+                assert!(messages[0].contains(expected), "{}", messages[0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn refusing_a_deep_body_keeps_the_side_effects_of_its_arguments() {
+    let functions = format!(
+        "{}analog function real bump; inout t; real t; begin t=t+1; bump=t; end endfunction\n",
+        function_chain(1, &"begin ".repeat(67), &"end ".repeat(67))
+    );
+    let body = format!(
+        "{} y = f0(bump(x)); {}",
+        "begin ".repeat(62),
+        "end ".repeat(62)
+    );
+    let text = with_functions(&functions, &body);
+    let (out, _, analyzed) = lower("arguments.va", &text);
+    let diagnostics: Vec<_> = analyzed.diagnostics().iter().collect();
+    let [diag] = diagnostics.as_slice() else {
+        panic!("{}", analyzed.render(&out))
+    };
+    assert!(diag.message.contains("inlining `f0`"), "{}", diag.message);
+    let (_, line, column) = anchored(&out, diag);
+    assert_eq!((line, column), place(&text, "f0(bump(x))"));
+    let module = model(&analyzed);
+    let writes = assignments(module);
+    assert!(
+        writes.iter().any(|(id, _)| module[*id].name.name == "x"),
+        "bump copies back"
+    );
+    assert!(
+        writes.iter().all(|(id, _)| module[*id].name.name != "f0"),
+        "the outer body was omitted"
+    );
+}
+
 #[test]
 fn a_call_is_reported_where_it_is_written_when_it_cannot_be_typed() {
     let functions = concat!(

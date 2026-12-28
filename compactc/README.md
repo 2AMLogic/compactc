@@ -145,7 +145,10 @@ output and each inout assigned on the executed path is written back
 condition or a short-circuited operand run when evaluation reaches them.
 Logical and conditional expressions containing an analog operator evaluate
 all their operands (4.2.3). A module may have 1024 bodies inlined in all
-and calls nested 32 deep. A call beyond either limit gets a diagnostic.
+and calls nested 32 deep. The inliner also budgets 128 levels along a path
+through the caller's and callee's statements and expressions, reserving room
+for the branches and blocks it generates. A call that exceeds any of these
+limits gets a diagnostic at the call site.
 The fixtures `smooth_abs.va`, `horner.va` and `soft_step.va` cover a function with an
 `output` argument, one with an `inout` argument and local variables, nested
 calls and one function called at two places; `tests/ad.rs` finds the stamp

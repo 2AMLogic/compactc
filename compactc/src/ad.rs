@@ -1791,7 +1791,7 @@ impl<'a> Builder<'a> {
                     self.unsupported(
                         span,
                         format!(
-                            "the `{keyword}` loop, with the loops it is nested in, would run more than {MAX_ITERATIONS} iterations in all, more than the lowering unrolls, and it is left out"
+                            "the `{keyword}` loop would exceed the module limit of {MAX_ITERATIONS} unrolled iterations. This and later iterations are skipped"
                         ),
                     );
                 }

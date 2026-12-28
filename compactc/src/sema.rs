@@ -210,8 +210,10 @@
 //! containing an analog operator evaluate every operand (4.2.3). Calls in a
 //! `repeat` count execute once, and calls in a `while` or `for` condition
 //! execute at each test (5.9). A module may have at most 1024 bodies inlined
-//! in all, with calls nested at most 32 deep; past either, a call is
-//! reported where it stands and left out.
+//! in all, with calls nested at most 32 deep. Inlining also budgets 128
+//! levels of combined statement and expression nesting along each path,
+//! including space for generated branches and blocks. A call that exceeds
+//! a limit is reported at its source span.
 //!
 //! A loop is typed with its count or its condition, the two assignments of
 //! a `for` header as statements (5.9.2), and the statement of each
@@ -259,12 +261,13 @@ pub use crate::syntax::{
 /// left out.
 const MAX_INLINED: usize = 1024;
 
-/// How deep the calls of analog functions may nest: a call whose argument
-/// or whose body holds another call holds that one's too, and the body
-/// inlined in the place of the call is as deep again. This bounds the
-/// depth of what the inlining writes, as [`MAX_STATEMENT_DEPTH`] of the
-/// parser bounds the depth of what it reads.
+/// How many calls may be active while expanding a body or its arguments.
 const MAX_CALL_DEPTH: usize = 32;
+
+/// Nesting available to the inliner along one path through the caller and
+/// its callees. The parser limits each source body separately. Expanding a
+/// call adds the height of its body to the nesting at that particular site.
+const MAX_INLINE_NESTING: usize = 128;
 
 macro_rules! identifiers {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -1771,43 +1774,14 @@ impl Expr {
         }
     }
 
-    fn visit_calls(&self, visit: &mut impl FnMut(Function, usize)) {
-        match &self.kind {
-            ExprKind::Unary { operand, .. } | ExprKind::Convert { operand, .. } => {
-                operand.visit_calls(visit)
-            }
-            ExprKind::Binary { lhs, rhs, .. } => {
-                lhs.visit_calls(visit);
-                rhs.visit_calls(visit);
-            }
-            ExprKind::Conditional {
-                condition,
-                then,
-                otherwise,
-            } => {
-                condition.visit_calls(visit);
-                then.visit_calls(visit);
-                otherwise.visit_calls(visit);
-            }
-            ExprKind::Call { function, args } => {
-                visit(*function, args.len());
-                for arg in args {
-                    arg.visit_calls(visit);
-                }
-            }
-            ExprKind::Const(_)
-            | ExprKind::Param(_)
-            | ExprKind::Var(_)
-            | ExprKind::Probe(_)
-            | ExprKind::Nature(_)
-            | ExprKind::Invalid => {}
-        }
+    fn contains_call(&self, predicate: fn(Function) -> bool) -> bool {
+        let mut found = false;
+        InlineNode::Expression(self).visit_calls(|_, function, _, _| found |= predicate(function));
+        found
     }
 
     fn has_analog_operator(&self) -> bool {
-        let mut found = false;
-        self.visit_calls(&mut |function, _| found |= matches!(function, Function::Operator(_)));
-        found
+        self.contains_call(|function| matches!(function, Function::Operator(_)))
     }
 
     fn invalid(span: Span) -> Self {
@@ -3172,9 +3146,11 @@ impl Analyzer {
         let mut calls = vec![Vec::new(); count];
         let mut static_body = vec![true; count];
         for (index, function) in self.module.functions.iter().enumerate() {
-            visit_statement_calls(&function.statement, &mut |callee, arity| match callee {
-                Function::User(id) => calls[index].push(id),
-                _ => static_body[index] &= static_intrinsic(callee, arity),
+            InlineNode::Statement(&function.statement).visit_calls(|_, callee, arity, _| {
+                match callee {
+                    Function::User(id) => calls[index].push(id),
+                    _ => static_body[index] &= static_intrinsic(callee, arity),
+                }
             });
         }
         // `reaches[from][to]`: `from` calls `to`, directly or through others.
@@ -3330,30 +3306,42 @@ impl Analyzer {
     /// the module by the statements of the body it stands for (Accellera
     /// Verilog-AMS LRM, 4.7.3), so that the HIR hands on no call.
     fn inline_calls(&mut self) {
-        let Analyzer { module, diags, .. } = self;
+        let module = &mut self.module;
+        // Measure original trees before expanding any of them. Calls in
+        // distinct expressions can have the same source span (e.g. noise
+        // factors), so key their depths by identity in these borrowed trees.
+        let mut call_depths = HashMap::new();
+        let mut measure = |statement: &Stmt| {
+            InlineNode::Statement(statement).visit_calls(|expr, callee, _, depth| {
+                if matches!(callee, Function::User(_)) {
+                    call_depths.insert(std::ptr::from_ref(expr), depth);
+                }
+            })
+        };
+        // Even an empty body can copy back an inout through a conditional
+        // block containing an assignment and a conversion of the formal.
+        let body_heights = module
+            .functions
+            .iter()
+            .map(|function| measure(&function.statement).max(5))
+            .collect();
+        for block in &module.analog {
+            measure(&block.statement);
+        }
         let mut inliner = Inliner {
-            module,
-            diags,
+            functions: &module.functions,
+            vars: &mut module.vars,
+            sim_params: &mut module.sim_params,
+            body_heights,
+            call_depths,
+            nesting: 1, // `one` may group the analog statement and its calls in a block.
+            diags: &mut self.diags,
             expansions: 0,
             calls: 0,
             inout_writes: HashMap::new(),
         };
-        for index in 0..inliner.module.analog.len() {
-            let vacant = Stmt {
-                kind: StmtKind::Null,
-                span: inliner.module.analog[index].span,
-            };
-            let statement = mem::replace(&mut inliner.module.analog[index].statement, vacant);
-            let span = statement.span;
-            let mut out = Vec::new();
-            inliner.statement(&statement, &HashMap::new(), 0, &mut out);
-            inliner.module.analog[index].statement = match out.len() {
-                1 => out.pop().expect("one statement"),
-                _ => Stmt {
-                    kind: StmtKind::Block(out),
-                    span,
-                },
-            };
+        for analog in &mut module.analog {
+            analog.statement = inliner.one(&analog.statement, &Copies::new(), 0);
         }
     }
 
@@ -5226,64 +5214,131 @@ impl Analyzer {
     }
 }
 
-/// Visit calls in the typed body, including nested argument expressions.
-fn visit_statement_calls(stmt: &Stmt, visit: &mut impl FnMut(Function, usize)) {
-    match &stmt.kind {
-        StmtKind::Null | StmtKind::Invalid => {}
-        StmtKind::Block(statements) => statements
-            .iter()
-            .for_each(|stmt| visit_statement_calls(stmt, visit)),
-        StmtKind::Assignment { value, .. } => value.visit_calls(visit),
-        StmtKind::Contribution { value, noise, .. } => {
-            value.iter().for_each(|value| value.visit_calls(visit));
-            for source in noise {
-                source.power.visit_calls(visit);
-                for part in [&source.exponent, &source.factor].into_iter().flatten() {
-                    part.visit_calls(visit);
-                }
-            }
-        }
-        StmtKind::If { arms, otherwise } => {
-            for arm in arms {
-                arm.condition.visit_calls(visit);
-                visit_statement_calls(&arm.statement, visit);
-            }
-            otherwise
-                .iter()
-                .for_each(|stmt| visit_statement_calls(stmt, visit));
-        }
-        StmtKind::Case {
-            selector, items, ..
-        } => {
-            selector.visit_calls(visit);
-            for item in items {
-                match item {
-                    CaseItem::Labels {
-                        labels,
-                        statement: stmt,
-                    } => {
-                        labels.iter().for_each(|label| label.visit_calls(visit));
-                        visit_statement_calls(stmt, visit);
+/// One node of an original typed tree. Measure nesting without following
+/// callees. A call's depth locates it within *this* body, independently of
+/// the height of any sibling. Both measurements are reused at every expansion.
+enum InlineNode<'a> {
+    Statement(&'a Stmt),
+    Expression(&'a Expr),
+}
+
+impl InlineNode<'_> {
+    fn visit_calls(self, mut visit: impl FnMut(&Expr, Function, usize, usize)) -> usize {
+        use InlineNode::{Expression, Statement};
+        let mut pending = vec![(self, 1)];
+        let mut height = 0;
+        while let Some((node, depth)) = pending.pop() {
+            height = height.max(depth);
+            let child = depth + 1;
+            match node {
+                Expression(expr) => match &expr.kind {
+                    ExprKind::Unary { operand, .. } | ExprKind::Convert { operand, .. } => {
+                        pending.push((Expression(operand), child));
                     }
-                    CaseItem::Default(stmt) => visit_statement_calls(stmt, visit),
-                }
+                    ExprKind::Binary { op, lhs, rhs } => {
+                        pending.push((Expression(lhs), child));
+                        // A short-circuited operand can sit inside a generated
+                        // branch, its block, and an assignment to the result.
+                        let rhs_depth = if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
+                            depth + 3
+                        } else {
+                            child
+                        };
+                        pending.push((Expression(rhs), rhs_depth));
+                    }
+                    ExprKind::Conditional {
+                        condition,
+                        then,
+                        otherwise,
+                    } => {
+                        pending.push((Expression(condition), child));
+                        pending.push((Expression(then), depth + 3));
+                        pending.push((Expression(otherwise), depth + 3));
+                    }
+                    ExprKind::Call { function, args } => {
+                        visit(expr, *function, args.len(), depth);
+                        pending.extend(args.iter().map(|arg| (Expression(arg), child)));
+                    }
+                    ExprKind::Const(_)
+                    | ExprKind::Param(_)
+                    | ExprKind::Var(_)
+                    | ExprKind::Probe(_)
+                    | ExprKind::Nature(_)
+                    | ExprKind::Invalid => {}
+                },
+                Statement(statement) => match &statement.kind {
+                    StmtKind::Null | StmtKind::Invalid => {}
+                    StmtKind::Block(stmts) => {
+                        pending.extend(stmts.iter().map(|stmt| (Statement(stmt), child)));
+                    }
+                    StmtKind::Assignment { value, .. } => pending.push((Expression(value), child)),
+                    StmtKind::Contribution { value, noise, .. } => {
+                        pending.extend(value.iter().map(|expr| (Expression(expr), child)));
+                        for source in noise {
+                            for expr in std::iter::once(&source.power)
+                                .chain(&source.exponent)
+                                .chain(&source.factor)
+                            {
+                                pending.push((Expression(expr), child));
+                            }
+                        }
+                    }
+                    StmtKind::If { arms, otherwise } => {
+                        let mut arm_depth = depth;
+                        for (index, arm) in arms.iter().enumerate() {
+                            // Each effectful later test starts a nested else block.
+                            if index > 0
+                                && arm
+                                    .condition
+                                    .contains_call(|f| matches!(f, Function::User(_)))
+                            {
+                                arm_depth += 2;
+                            }
+                            pending.push((Expression(&arm.condition), arm_depth + 1));
+                            // `one` may group a branch body and its call steps.
+                            pending.push((Statement(&arm.statement), arm_depth + 2));
+                        }
+                        if let Some(stmt) = otherwise {
+                            pending.push((Statement(stmt), arm_depth + 2));
+                        }
+                    }
+                    StmtKind::Case {
+                        selector, items, ..
+                    } => {
+                        pending.push((Expression(selector), child));
+                        for item in items {
+                            let stmt = match item {
+                                CaseItem::Labels { labels, statement } => {
+                                    // Each guarded label gets its own branch and block.
+                                    pending
+                                        .extend(labels.iter().map(|e| (Expression(e), depth + 3)));
+                                    statement
+                                }
+                                CaseItem::Default(stmt) => stmt,
+                            };
+                            pending.push((Statement(stmt), depth + 2));
+                        }
+                    }
+                    StmtKind::Task(task) => {
+                        pending.extend(task.arguments().map(|expr| (Expression(expr), child)));
+                    }
+                    StmtKind::Loop(loop_stmt) => {
+                        pending.push((Expression(&loop_stmt.condition), child));
+                        pending.extend(
+                            loop_stmt
+                                .condition_steps
+                                .iter()
+                                .map(|s| (Statement(s), child)),
+                        );
+                        for stmt in [&loop_stmt.initial, &loop_stmt.step].into_iter().flatten() {
+                            pending.push((Statement(stmt), depth + 2));
+                        }
+                        pending.push((Statement(&loop_stmt.body), depth + 2));
+                    }
+                },
             }
         }
-        StmtKind::Task(task) => {
-            for argument in task.arguments() {
-                argument.visit_calls(visit);
-            }
-        }
-        StmtKind::Loop(loop_stmt) => {
-            for step in &loop_stmt.condition_steps {
-                visit_statement_calls(step, visit);
-            }
-            for part in [&loop_stmt.initial, &loop_stmt.step].into_iter().flatten() {
-                visit_statement_calls(part, visit);
-            }
-            loop_stmt.condition.visit_calls(visit);
-            visit_statement_calls(&loop_stmt.body, visit);
-        }
+        height
     }
 }
 
@@ -5298,7 +5353,15 @@ fn copied(copies: &Copies, variable: VarId) -> VarId {
 /// statements of its analog blocks (Accellera Verilog-AMS LRM, 4.7.3), so
 /// that the HIR hands on no call.
 struct Inliner<'a> {
-    module: &'a mut Module,
+    functions: &'a [AnalogFunction],
+    vars: &'a mut Vec<Var>,
+    sim_params: &'a mut [SimParam],
+    /// Maximum nesting within each unexpanded body.
+    body_heights: Vec<usize>,
+    /// Depth at each call site in its original, immutably borrowed tree.
+    call_depths: HashMap<*const Expr, usize>,
+    /// Depth at which the current body's statements are being inserted.
+    nesting: usize,
     diags: &'a mut Diagnostics,
     /// The bodies inlined so far.
     expansions: usize,
@@ -5320,9 +5383,9 @@ impl<'a> Inliner<'a> {
     /// A variable of the module that stands for `from`, a variable of an
     /// analog function, in one inlined call.
     fn copy(&mut self, from: VarId, span: Span, depth: usize) -> VarId {
-        let Var { name, ty, .. } = self.module[from].clone();
-        let id = VarId(self.module.vars.len());
-        self.module.vars.push(Var {
+        let Var { name, ty, .. } = self.vars[from.0].clone();
+        let id = VarId(self.vars.len());
+        self.vars.push(Var {
             name,
             span,
             ty,
@@ -5333,8 +5396,8 @@ impl<'a> Inliner<'a> {
 
     /// Storage for an intermediate value of the given type.
     fn temp(&mut self, name: &str, ty: Type, span: Span, depth: usize) -> VarId {
-        let id = VarId(self.module.vars.len());
-        self.module.vars.push(Var {
+        let id = VarId(self.vars.len());
+        self.vars.push(Var {
             name: Ident {
                 name: name.to_owned(),
                 span,
@@ -5792,7 +5855,7 @@ impl<'a> Inliner<'a> {
             ExprKind::Call { function, args } => {
                 if let Function::SimParam(id) = function {
                     if args.is_empty() {
-                        self.module.sim_params[id.0].required = true;
+                        self.sim_params[id.0].required = true;
                     }
                 }
                 ExprKind::Call {
@@ -5859,25 +5922,36 @@ impl<'a> Inliner<'a> {
             unreachable!("a call: {call:?}")
         };
         let (args, span, ty) = (args.as_slice(), call.span, call.ty);
-        self.expansions += 1;
+        let body_depth = self.nesting + self.call_depths[&std::ptr::from_ref(call)];
         self.calls += 1;
         let over = if self.calls > MAX_CALL_DEPTH {
             Some(format!(
                 "the calls of analog functions nest more than {MAX_CALL_DEPTH} levels deep here, deeper than the stage inlines"
             ))
-        } else if self.expansions > MAX_INLINED {
+        } else if self.expansions == MAX_INLINED {
             Some(format!(
                 "the calls of analog functions in the module expand to more than {MAX_INLINED} bodies in all, more than the stage inlines"
+            ))
+        } else if body_depth + self.body_heights[id.0] > MAX_INLINE_NESTING {
+            Some(format!(
+                "inlining `{}` here would exceed the combined nesting limit of {MAX_INLINE_NESTING} levels",
+                self.functions[id.0].name.name
             ))
         } else {
             None
         };
         if let Some(message) = over {
             self.error(span, message);
+            // The body is unavailable, but argument evaluations belong to
+            // the caller. Nested calls still obey all three limits.
+            for actual in args {
+                self.expression(actual, copies, depth, out);
+            }
             self.calls -= 1;
             return Expr::invalid(span);
         }
-        let function = self.module[id].clone();
+        self.expansions += 1;
+        let function = &self.functions[id.0];
         let mut inner: Copies = HashMap::new();
         let result = self.copy(function.result, span, depth);
         inner.insert(function.result, result);
@@ -5892,7 +5966,7 @@ impl<'a> Inliner<'a> {
         for (argument, actual) in function.arguments.iter().zip(args) {
             let formal = self.copy(argument.variable, span, depth);
             inner.insert(argument.variable, formal);
-            let at = self.module[argument.variable].ty;
+            let at = self.vars[argument.variable.0].ty;
             let variable = match &actual.kind {
                 ExprKind::Var(variable) if argument.direction != Direction::Input => {
                     Some(copied(copies, *variable))
@@ -5919,13 +5993,15 @@ impl<'a> Inliner<'a> {
                 back.push((variable, formal));
             }
         }
+        let caller_depth = mem::replace(&mut self.nesting, body_depth);
         match &function.statement.kind {
             StmtKind::Null => {}
             StmtKind::Block(statements) => out.extend(self.statements(statements, &inner, depth)),
             _ => self.statement(&function.statement, &inner, depth, out),
         }
+        self.nesting = caller_depth;
         for (variable, formal) in back {
-            let (at, of_formal) = (self.module[variable].ty, self.module[formal].ty);
+            let (at, of_formal) = (self.vars[variable.0].ty, self.vars[formal.0].ty);
             let value = convert(at, Expr::variable(formal, of_formal, span));
             if let Some(written) = self.inout_writes.remove(&formal) {
                 // LRM 4.7.2.3: an unwritten inout leaves the actual untouched,
