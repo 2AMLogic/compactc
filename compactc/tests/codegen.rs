@@ -2097,14 +2097,22 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
         rendered.clone()
     };
 
-    // The resistor in its potential form is a branch equation over a flow,
-    // which the stamp does not cover: reported where the branch is declared.
-    let resistor = include_str!("fixtures/analog/resistor.va");
-    let rendered = compile("resistor.va", resistor);
+    // The flow through an entire port is a different quantity from a
+    // two-terminal branch current. Preserve its source location.
+    let port = "`include \"disciplines.vams\"\nmodule m(p,n);\n  inout p,n; electrical p,n;\n  analog I(n) <+ I(<p>);\nendmodule\n";
+    let rendered = compile("port.va", port);
     assert!(
-        rendered.contains("resistor.va:14:3: error: the branch is contributed to on its potential"),
+        rendered.contains("port.va:4:18: error:") && rendered.contains("flow probe through a port"),
         "{rendered}"
     );
+    let quiet = Options {
+        max_diagnostics: 0,
+        ..Options::default()
+    };
+    assert!(matches!(
+        codegen::c_source_text("port.va", port, &quiet),
+        Err(Error::Source(_))
+    ));
 
     // Each stage of the front end, with the file, line and column.
     let rendered = compile(

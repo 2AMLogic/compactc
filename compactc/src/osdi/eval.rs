@@ -449,7 +449,7 @@ impl<'lib> Device<'lib> {
         &self.collapsed
     }
 
-    /// Descriptor indices of the independent unknowns, in voltage vector
+    /// Descriptor indices of the independent unknowns, in bias vector
     /// order. Each collapsed group uses its first node. Ground is omitted.
     pub fn unknowns(&self) -> &[usize] {
         &self.unknowns
@@ -529,7 +529,7 @@ impl<'lib> Device<'lib> {
         }
     }
 
-    /// Evaluate at the given bias, one voltage per [`Self::unknowns`] entry.
+    /// Evaluate at the given bias, one voltage or branch current per [`Self::unknowns`] entry.
     /// Every evaluation also asks for the arguments of the noise sources
     /// (§6.5.5), so that [`Evaluation::noise_densities`] may follow it.
     pub fn evaluate(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {

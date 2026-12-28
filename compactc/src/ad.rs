@@ -66,7 +66,10 @@
 //! derivative of `x + y`, and a factor that stays constant in time passes
 //! through it, so `c * ddt(v)` is the derivative of `c * v` when `c` depends
 //! on nothing but parameters and the temperature. The contributions to one
-//! branch signal add. A contribution written the other way round,
+//! branch signal add. An executed contribution to the opposite side discards
+//! the old side and its accumulated value. With no executed contribution a
+//! source defaults to zero flow (5.6.1.3, 5.6.5). A parameter may therefore
+//! select the source type for an instance. A contribution written in reverse,
 //! `I(b, a) <+ e;`, contributes `-e` to the branch as it is declared, and an
 //! access written the other way round, `I(b, a)`, reads the negative of the
 //! branch signal (5.4.1).
@@ -162,7 +165,7 @@
 //! # The Jacobian
 //!
 //! [`Lowered::differentiate`] takes the DAG of a lowering pass and adds the
-//! derivative of every contribution with respect to every branch potential
+//! derivative of every contribution with respect to every branch signal
 //! the DAG reads, by the chain rule over each node: a sum differentiates term
 //! by term, a product by Leibniz's rule, a quotient `u / v` as
 //! `(u' - (u / v) v') / v`, and each mathematical function by its own
@@ -229,8 +232,7 @@
 //! assert_eq!(value(n, n, true), Some(2.0e-12));
 //! ```
 //!
-//! The unknowns of the circuit are the node voltages. A branch potential is
-//! the difference of the voltages of its terminals (5.4.1), and a flow
+//! A branch potential is the difference of its terminal voltages (5.4.1), and a flow
 //! contributed to a branch leaves the terminal the branch starts from and
 //! enters the one it ends at (5.6.1), so the residual of a node is the sum of
 //! the flows that leave it through the branches of the module less those that
@@ -245,6 +247,16 @@
 //! Jacobian and the charge the reactive one, which the simulator scales by
 //! its time derivative.
 //!
+//! A branch with a potential contribution or a current probe has a current
+//! unknown `i`. It stamps `+i` and `-i` into terminal KCL. Its own row is
+//! `V - s - ddt(q) = 0` for a potential source, or `i - s - ddt(q) = 0`
+//! for a flow source (5.4.2.2, 5.6.6). The latter row uses a unit resistance
+//! to express the mismatch in volts. Reading the current of an unsourced
+//! branch makes it an ideal ammeter, with row `V = 0` (5.4.2.1). The same
+//! chain rule differentiates these rows and the currents read by other
+//! equations. A switched branch selects the left side at the same time as
+//! the retained contribution. Both modes use the same current unknown.
+//!
 //! The entries are structural: one stands for every pair of nodes whose
 //! derivative is not zero in every arm of every selection, so the stamp is
 //! the same at every bias and its value is that of the arm that runs. Nothing
@@ -258,9 +270,9 @@
 //! `p` (4.5.6), and the lowering writes it as a node of the DAG with the
 //! rules above, so that it shares its subexpressions with `e` and with the
 //! Jacobian: for `e` reading `V(p, n)` alone, `ddx(e, V(p))` is the node the
-//! stamp gives the `(p, p)` entry of a contribution of `e`. The unknowns of
-//! the circuit are the node voltages, and the second argument names one of
-//! them: a voltage to the ground, `V(p)`, and a voltage to a ground declared
+//! stamp gives the `(p, p)` entry of a contribution of `e`. The second
+//! argument names one node voltage, and a branch current that `e` reads is an
+//! unknown of its own, held fixed. A voltage to the ground, `V(p)`, and a voltage to a ground declared
 //! explicitly, `V(p, g)`, are the same unknown whichever way round the
 //! branch is written, and `V(g, p)` is its negative. The first argument may
 //! read the voltage of `p` through every branch that meets it, and each
@@ -331,7 +343,7 @@
 //! A second argument across two nets that are not the ground names no one
 //! unknown, and the semantic stage reports it there. What the lowering
 //! reports where it stands is a `ddx` with respect to the flow of a branch,
-//! whose unknown is a branch current rather than a node voltage, and one
+//! as the second argument takes node voltages only, and one
 //! whose first argument holds `ddt`, which is neither a static expression
 //! nor the time derivative of a charge.
 //!
@@ -357,16 +369,12 @@
 //! or an expression the semantic stage left out; `casex` and `casez`, which
 //! compare bits; the analog operators other than `ddt`, `ddx` and `limexp`;
 //! a `ddx` with respect to the flow of a branch or of an expression that
-//! holds `ddt`; the integer operators; a branch contributed to on both of its sides; a
-//! contributed signal read back; and a noise source contributed to a
-//! potential, or one whose power or factor holds `ddt`. In an `analog
+//! holds `ddt`; the integer operators; a bias-dependent change of source
+//! type; a flow through a port (`I(<p>)`); and a noise source contributed
+//! to a potential, or one whose power or factor holds `ddt`. In an `analog
 //! initial` block, a contribution, an access function and an analog
 //! operator, which need the solution the block runs before, are reported
-//! where they stand as well. The stamp extraction reports its own the
-//! same way: a contribution to the potential of a branch, which is a branch
-//! equation over the flow of that branch rather than the residual of a node,
-//! and a contribution that reads the flow of a branch, whose unknown is a
-//! branch current rather than a node voltage. One pass records at most
+//! where they stand as well. One pass records at most
 //! [`Options::max_diagnostics`] of them and counts the rest. Nothing in a HIR
 //! makes a pass panic or loop.
 //!
@@ -574,10 +582,14 @@ pub struct Node {
 
 /// What one branch signal accumulates (Accellera Verilog-AMS LRM, 5.6.1):
 /// the static expression, plus the time derivative of the charge.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Contribution {
-    /// The side of the branch contributed to.
+    /// The retained source type. For a switched source this is Potential
+    /// and `potential_when` determines the active type.
     pub side: Side,
+    /// For a switched source, the condition selecting a potential (true)
+    /// or a flow (false). The retained expressions have the active units.
+    pub potential_when: Option<NodeId>,
     /// The static part, in the orientation the branch is declared in.
     pub static_part: Option<NodeId>,
     /// The charge whose time derivative is added: a charge for a flow, a
@@ -601,6 +613,8 @@ pub struct Lowered {
     nodes: Vec<Node>,
     inputs: Vec<Input>,
     contributions: Vec<Option<Contribution>>,
+    /// Branches with a potential contribution or a current probe anywhere in the block.
+    currents: HashSet<BranchId>,
     /// The noise sources of the module, in the order they are written.
     noise: Vec<NoiseSource>,
     /// For each variable, what the `analog initial` blocks made of it, when
@@ -687,6 +701,12 @@ impl Lowered {
         self.contributions.get(branch.0).and_then(|c| c.as_ref())
     }
 
+    /// Whether the equation of the branch balances flows, and not potentials
+    /// as that of a probe, a potential source or a switched source does.
+    pub(crate) fn is_flow_source(&self, branch: BranchId) -> bool {
+        is_flow_source(self.contribution(branch), &self.noise, branch)
+    }
+
     /// What went wrong, in the order it was found.
     pub fn diagnostics(&self) -> &Diagnostics {
         &self.diags
@@ -726,9 +746,13 @@ impl Lowered {
             .iter()
             .flatten()
             .flat_map(|contribution| {
-                [contribution.static_part, contribution.charge]
-                    .into_iter()
-                    .flatten()
+                [
+                    contribution.static_part,
+                    contribution.charge,
+                    contribution.potential_when,
+                ]
+                .into_iter()
+                .flatten()
             })
             .chain(self.noise.iter().flat_map(|source| {
                 [Some(source.argument), source.exponent]
@@ -866,18 +890,16 @@ impl Index<NodeId> for Lowered {
 }
 
 impl Lowered {
-    /// Differentiates what every branch accumulates with respect to every
-    /// branch potential the DAG reads, and gathers the node Jacobian of the
-    /// module: the derivative of the static part and of the charge of each
-    /// node's residual with respect to the voltage of each node. The
-    /// derivative nodes join the DAG, which the result gives back extended.
+    /// Stamps the branch equations and differentiates their static and
+    /// reactive residuals with respect to independent voltages and currents.
+    /// The derivative nodes join the same expression DAG.
     pub fn differentiate(self, module: &Module, options: &Options) -> Differentiated {
         Differentiator::over(module, self, options).run()
     }
 }
 
 /// A module lowered and differentiated: its DAG extended with derivatives,
-/// and the node Jacobian extracted from them.
+/// and the circuit Jacobian extracted from them.
 #[derive(Debug)]
 pub struct Differentiated {
     lowered: Lowered,
@@ -891,7 +913,7 @@ impl Differentiated {
         &self.lowered
     }
 
-    /// The node Jacobian, with what its extraction did not take.
+    /// The resistive and reactive Jacobian of the circuit equations.
     pub fn jacobian(&self) -> &Jacobian {
         &self.jacobian
     }
@@ -930,51 +952,54 @@ impl Differentiated {
     }
 }
 
-/// The node Jacobian of a module: what it stamps into the circuit equations,
-/// in the coordinates of the voltages of its nodes.
+/// A coordinate of the circuit equations. Voltages precede branch currents
+/// and each group follows source order. The reference node has no coordinate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unknown {
+    /// Voltage at a node.
+    Voltage(CircuitNode),
+    /// Current in the declared orientation of a branch.
+    Current(BranchId),
+}
+
+impl From<CircuitNode> for Unknown {
+    fn from(node: CircuitNode) -> Self {
+        Self::Voltage(node)
+    }
+}
+
+/// The residuals and sparse Jacobian of the circuit equations.
 #[derive(Debug)]
 pub struct Jacobian {
     entries: Vec<Entry>,
-    residuals: Vec<Option<Residual>>,
+    residuals: BTreeMap<Unknown, Residual>,
     diags: Diagnostics,
 }
 
 impl Jacobian {
-    /// The entries, each after the ones with a smaller row, and in one row
-    /// each after the ones with a smaller column.
+    /// Entries ordered by row, then column.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
-    /// The entry of the row `row` and the column `col`, or `None` when the
-    /// derivative of that row with respect to that voltage is zero in every
-    /// arm of every selection.
-    pub fn entry(&self, row: CircuitNode, col: CircuitNode) -> Option<&Entry> {
+    /// The derivative of a row with respect to a solver unknown.
+    pub fn entry(&self, row: impl Into<Unknown>, col: impl Into<Unknown>) -> Option<&Entry> {
         self.entries
-            .binary_search_by_key(&(row.0, col.0), |entry| (entry.row.0, entry.col.0))
+            .binary_search_by_key(&(row.into(), col.into()), |entry| (entry.row, entry.col))
             .ok()
             .map(|index| &self.entries[index])
     }
 
-    /// What the node `node` accumulates in its residual, or `None` when no
-    /// flow contributed to a branch the node is a terminal of.
-    pub fn residual(&self, node: CircuitNode) -> Option<&Residual> {
-        self.residuals
-            .get(node.0)
-            .and_then(|residual| residual.as_ref())
+    /// The residual of an unknown, if any branch stamps its row.
+    pub fn residual(&self, node: impl Into<Unknown>) -> Option<&Residual> {
+        self.residuals.get(&node.into())
     }
 
-    /// The nodes with a residual, in the order of the nodes, with what each
-    /// accumulates.
-    pub fn residuals(&self) -> impl Iterator<Item = (CircuitNode, &Residual)> {
+    /// The stamped rows in circuit equation order.
+    pub fn residuals(&self) -> impl Iterator<Item = (Unknown, &Residual)> {
         self.residuals
             .iter()
-            .enumerate()
-            .filter_map(|(index, residual)| {
-                residual
-                    .as_ref()
-                    .map(|residual| (CircuitNode(index), residual))
-            })
+            .map(|(&row, residual)| (row, residual))
     }
 
     /// What went wrong, in the order it was found.
@@ -993,20 +1018,16 @@ impl Jacobian {
     }
 }
 
-/// One entry of the node Jacobian: the derivative of the residual of one
-/// node with respect to the voltage of another.
+/// One sparse derivative of a circuit equation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// The node whose residual the entry stands in.
-    pub row: CircuitNode,
-    /// The node whose voltage the residual is differentiated with respect to.
-    pub col: CircuitNode,
-    /// The derivative of the static part of the row's residual with respect
-    /// to the voltage of `col`: the resistive entry, `dI/dV`.
+    /// The equation being differentiated.
+    pub row: Unknown,
+    /// The independent voltage or current.
+    pub col: Unknown,
+    /// The resistive derivative.
     pub static_part: Option<NodeId>,
-    /// The derivative of the charge of the row's residual with respect to
-    /// the voltage of `col`: the reactive entry, `dQ/dV`, which the
-    /// simulator scales by the time derivative.
+    /// The reactive derivative, scaled by the simulator in time integration.
     pub charge: Option<NodeId>,
 }
 
@@ -1109,6 +1130,7 @@ impl Evaluated {
 pub fn lower(module: &Module, options: &Options) -> Lowered {
     let mut builder = Builder::new(module, options);
     builder.run();
+    builder.settle_sources();
     builder.finish()
 }
 
@@ -1153,6 +1175,34 @@ struct Guard {
 /// The value each variable holds at one point of the analog block.
 type Env = Vec<Option<Form>>;
 
+/// What the path being lowered has made of the source of one branch.
+#[derive(Clone, Copy)]
+struct Source {
+    /// The source type: a node that is one where the branch is a potential
+    /// source and zero where it is a flow source, which it is until a
+    /// contribution says otherwise.
+    potential: NodeId,
+    /// A contribution responsible for this type, for a diagnostic if a
+    /// bias-dependent choice survives to the final branch equation.
+    switched_at: Span,
+    /// Whether the path may retain a charge contributed to the flow, and to
+    /// the potential. A charge of a sibling arm does not reach the path.
+    charged: [bool; 2],
+}
+
+/// Whether the branch is a flow source, whose equation balances flows. A
+/// noise source alone makes one; a branch nothing contributes to does not.
+fn is_flow_source(
+    contribution: Option<&Contribution>,
+    noise: &[NoiseSource],
+    branch: BranchId,
+) -> bool {
+    match contribution {
+        Some(contribution) => contribution.side == Side::Flow,
+        None => noise.iter().any(|source| source.branch == branch),
+    }
+}
+
 struct Builder<'a> {
     module: &'a Module,
     nodes: Vec<Node>,
@@ -1161,8 +1211,11 @@ struct Builder<'a> {
     zero: NodeId,
     one: NodeId,
     contributions: Vec<Option<Contribution>>,
+    /// Branches with a potential contribution or a current probe anywhere in the block.
+    currents: HashSet<BranchId>,
+    /// The source of each branch on the path being lowered.
+    sources: Vec<Source>,
     noise: Vec<NoiseSource>,
-    probed: HashMap<(BranchId, Side), Span>,
     guards: Vec<Guard>,
     /// Defaults of scoped parameters, indexed by their lexical binding.
     /// Only module parameters are independent inputs to the device.
@@ -1204,8 +1257,9 @@ impl<'a> Builder<'a> {
             zero: NodeId(0),
             one: NodeId(0),
             contributions: vec![None; module.branches.len()],
+            currents: HashSet::new(),
+            sources: Vec::new(),
             noise: Vec::new(),
-            probed: HashMap::new(),
             guards: Vec::new(),
             local_params: HashMap::new(),
             unrolled: 0,
@@ -1220,6 +1274,12 @@ impl<'a> Builder<'a> {
         };
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
         builder.one = builder.constant(&Number::Real(1.0), module.span);
+        let flow = Source {
+            potential: builder.zero,
+            switched_at: module.span,
+            charged: [false; 2],
+        };
+        builder.sources = vec![flow; module.branches.len()];
         builder
     }
 
@@ -1246,24 +1306,6 @@ impl<'a> Builder<'a> {
         for block in self.module.analog() {
             self.statement(&block.statement, &mut env);
         }
-        for branch in 0..self.contributions.len() {
-            let read = self.contributions[branch]
-                .as_ref()
-                .and_then(|contribution| {
-                    self.probed
-                        .get(&(BranchId(branch), contribution.side))
-                        .map(|span| (*span, contribution.side))
-                });
-            if let Some((span, side)) = read {
-                self.unsupported(
-                    span,
-                    format!(
-                        "the branch is contributed to and read back as its {side}, which the lowering does not support yet",
-                        side = side_word(side)
-                    ),
-                );
-            }
-        }
     }
 
     fn finish(self) -> Lowered {
@@ -1277,6 +1319,7 @@ impl<'a> Builder<'a> {
             nodes: self.nodes,
             inputs: self.inputs,
             contributions: self.contributions,
+            currents: self.currents,
             noise: self.noise,
             setup: self.setup,
             roots,
@@ -1296,6 +1339,7 @@ impl<'a> Builder<'a> {
             nodes,
             inputs,
             contributions,
+            currents,
             noise,
             setup,
             diags,
@@ -1314,8 +1358,9 @@ impl<'a> Builder<'a> {
             one: NodeId(0),
             nodes,
             contributions,
+            currents,
+            sources: Vec::new(),
             noise,
-            probed: HashMap::new(),
             guards: Vec::new(),
             local_params: HashMap::new(),
             unrolled: 0,
@@ -1443,17 +1488,22 @@ impl<'a> Builder<'a> {
         )
     }
 
+    /// The canonical signal before an access applies its orientation.
+    fn signal(&mut self, branch: BranchId, side: Side, span: Span) -> NodeId {
+        self.intern(NodeKind::Input(Input::Probe { branch, side }), span)
+    }
+
     fn probe(&mut self, probe: &Probe) -> NodeId {
-        let input = self.intern(
-            NodeKind::Input(Input::Probe {
-                branch: probe.branch,
-                side: probe.side,
-            }),
-            probe.span,
-        );
-        self.probed
-            .entry((probe.branch, probe.side))
-            .or_insert(probe.span);
+        let input = self.signal(probe.branch, probe.side, probe.span);
+        if self.module[probe.branch].kind == crate::sema::BranchKind::Port {
+            self.unsupported(
+                probe.span,
+                "the lowering does not support a flow probe through a port",
+            );
+        }
+        if probe.side == Side::Flow {
+            self.currents.insert(probe.branch);
+        }
         match probe.orientation {
             Orientation::Forward => input,
             Orientation::Reverse => self.intern(
@@ -1493,6 +1543,9 @@ impl<'a> Builder<'a> {
                 if let Some(value) = value {
                     let form = self.expr(value, env);
                     self.contribute(target, form, stmt.span);
+                } else if self.sources[target.branch.0].potential != self.zero {
+                    // A noise-only flow write can still replace a potential source.
+                    self.contribute(target, Form::zero(), stmt.span);
                 }
                 for source in noise {
                     self.noise_source(target, source, env);
@@ -1792,35 +1845,69 @@ impl<'a> Builder<'a> {
         span: Span,
     ) {
         let depth = self.guards.len();
-        let mut path: Vec<(NodeId, Env)> = Vec::with_capacity(conditions.len());
+        let mut path: Vec<(NodeId, Env, Vec<Source>)> = Vec::with_capacity(conditions.len());
+        let entry = self.sources.clone();
         for (condition, first) in conditions.iter().zip(branches) {
             let condition = *condition;
             let mut taken = env.clone();
+            self.sources.clone_from(&entry);
             self.guards.push(Guard {
                 condition,
                 when_true: true,
             });
             self.statement(first, &mut taken);
             self.guards.pop();
-            path.push((condition, taken));
+            path.push((condition, taken, self.sources.clone()));
             self.guards.push(Guard {
                 condition,
                 when_true: false,
             });
         }
         let mut skipped = env.clone();
+        self.sources.clone_from(&entry);
         if let Some(stmt) = otherwise {
             self.statement(stmt, &mut skipped);
         }
         self.guards.truncate(depth);
         // The value after the last arm that could have run is merged back
         // through the arms before it, each with the value of its own arm.
-        for (condition, taken) in path.into_iter().rev() {
+        for (condition, taken, sources) in path.into_iter().rev() {
+            self.join_sources(condition, &entry, sources, span);
             let mut merged = skipped.clone();
             self.merge(condition, taken, skipped, &mut merged, span);
             skipped = merged;
         }
         *env = skipped;
+    }
+
+    /// Keeps the type selected by each path so later writes can accumulate
+    /// or discard the value on the side that path actually retained.
+    fn join_sources(
+        &mut self,
+        condition: NodeId,
+        entry: &[Source],
+        taken: Vec<Source>,
+        span: Span,
+    ) {
+        for (branch, taken) in taken.into_iter().enumerate() {
+            let skipped = self.sources[branch];
+            for (charged, taken) in self.sources[branch].charged.iter_mut().zip(taken.charged) {
+                *charged |= taken;
+            }
+            if taken.potential == skipped.potential {
+                continue;
+            }
+            // Keep a write from the bias-dependent arm, or from the arm that
+            // changed the incoming type when the selection introduces the switch.
+            if !self.nodes[taken.potential.0].time_invariant
+                || (self.nodes[skipped.potential.0].time_invariant
+                    && taken.potential != entry[branch].potential)
+            {
+                self.sources[branch].switched_at = taken.switched_at;
+            }
+            self.sources[branch].potential =
+                self.select(condition, taken.potential, skipped.potential, span);
+        }
     }
 
     fn merge(&mut self, condition: NodeId, taken: Env, skipped: Env, env: &mut Env, span: Span) {
@@ -1890,15 +1977,8 @@ impl<'a> Builder<'a> {
     }
 
     fn contribute(&mut self, target: &Probe, value: Form, span: Span) {
-        if self.contributions[target.branch.0]
-            .as_ref()
-            .is_some_and(|contribution| contribution.side != target.side)
-        {
-            self.unsupported(
-                span,
-                "the branch takes contributions to its potential and to its flow, which the lowering does not support",
-            );
-            return;
+        if target.side == Side::Potential {
+            self.currents.insert(target.branch);
         }
         let static_part = value.static_part.map(|node| self.guarded(node, span));
         let conditional = self
@@ -1923,19 +2003,106 @@ impl<'a> Builder<'a> {
                 charge.map(|node| self.negated(node, span)),
             ),
         };
-        let (had_static, had_charge) = match &self.contributions[target.branch.0] {
-            Some(contribution) => (contribution.static_part, contribution.charge),
-            None => (None, None),
-        };
-        let static_sum = self.sum(had_static, static_part, span);
-        let charge_sum = self.sum(had_charge, charge, span);
-        let contribution = self.contributions[target.branch.0].get_or_insert(Contribution {
-            side: target.side,
+        let mut retained = self.contributions[target.branch.0].unwrap_or(Contribution {
+            side: Side::Flow,
+            potential_when: None,
             static_part: None,
             charge: None,
         });
-        contribution.static_part = static_sum;
-        contribution.charge = charge_sum;
+        self.switch_source(&mut retained, target, conditional, span);
+        if charge.is_some() {
+            let side = usize::from(target.side == Side::Potential);
+            self.sources[target.branch.0].charged[side] = true;
+        }
+        retained.static_part = self.sum(retained.static_part, static_part, span);
+        retained.charge = self.sum(retained.charge, charge, span);
+        self.contributions[target.branch.0] = Some(retained);
+    }
+
+    /// LRM 5.6.1.3: executing a contribution on the opposite side discards
+    /// the previously retained value and changes the type of the source.
+    fn switch_source(
+        &mut self,
+        retained: &mut Contribution,
+        target: &Probe,
+        conditional: bool,
+        span: Span,
+    ) {
+        let potential = self.sources[target.branch.0].potential;
+        let (kind, differs) = match target.side {
+            Side::Potential if potential == self.one => return,
+            Side::Flow if potential == self.zero => return,
+            Side::Potential if potential == self.zero => (self.one, self.one),
+            Side::Potential => {
+                let flow = self.select(potential, self.zero, self.one, span);
+                (self.one, flow)
+            }
+            Side::Flow => (self.zero, potential),
+        };
+        self.sources[target.branch.0].potential = kind;
+        self.sources[target.branch.0].switched_at = span;
+        let other = usize::from(target.side == Side::Flow);
+        let charged = std::mem::take(&mut self.sources[target.branch.0].charged[other]);
+        if conditional && charged {
+            self.unsupported(span, "a bias-dependent condition discards a contribution with `ddt`, and what is left cannot be written as the time derivative of a charge");
+            return;
+        }
+        let discard = self.guarded(differs, span);
+        retained.static_part = self.clear_when(discard, retained.static_part, span);
+        // Under a condition, a charge this path does not hold is that of a
+        // sibling arm, and stays as it is.
+        if charged || self.guards.is_empty() {
+            retained.charge = self.clear_when(discard, retained.charge, span);
+        }
+        if target.side == Side::Potential {
+            // Noise contributed to the flow is discarded on the same paths.
+            let active = self.guarded(self.one, span);
+            for index in 0..self.noise.len() {
+                if self.noise[index].branch == target.branch {
+                    let argument = self.noise[index].argument;
+                    let exponent = self.noise[index].exponent;
+                    self.noise[index].argument = self
+                        .clear_when(active, Some(argument), span)
+                        .unwrap_or(self.zero);
+                    self.noise[index].exponent = exponent
+                        .map(|id| self.clear_when(active, Some(id), span).unwrap_or(self.zero));
+                }
+            }
+        }
+    }
+
+    /// Gives every retained contribution the source type its branch has at
+    /// the end of the analog block.
+    fn settle_sources(&mut self) {
+        for branch in 0..self.sources.len() {
+            let source = self.sources[branch];
+            let potential = source.potential;
+            if !self.nodes[potential.0].time_invariant {
+                self.unsupported(source.switched_at, "switching a branch between potential and flow under a bias-dependent condition is not supported");
+            }
+            if let Some(contribution) = &mut self.contributions[branch] {
+                (contribution.side, contribution.potential_when) = if potential == self.zero {
+                    (Side::Flow, None)
+                } else if potential == self.one {
+                    (Side::Potential, None)
+                } else {
+                    (Side::Potential, Some(potential))
+                };
+            }
+        }
+    }
+
+    fn clear_when(
+        &mut self,
+        condition: NodeId,
+        part: Option<NodeId>,
+        span: Span,
+    ) -> Option<NodeId> {
+        if condition == self.one {
+            None
+        } else {
+            part.map(|value| self.select(condition, self.zero, value, span))
+        }
     }
 
     /// What a contribution adds under the conditions that lead to it: its
@@ -2478,7 +2645,7 @@ impl<'a> Builder<'a> {
         if probe.side != Side::Potential {
             self.unsupported(
                 span,
-                "the lowering does not support `ddx` with respect to the flow of a branch yet: a branch current is an unknown of its own rather than a node voltage",
+                "the lowering does not support `ddx` with respect to the flow of a branch yet",
             );
             return Form::zero();
         }
@@ -2541,15 +2708,15 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// The differentiation of a lowered DAG: the node Jacobian, gathered from
-/// the derivative of every contribution with respect to every branch
-/// potential it reads.
+/// The differentiation of a lowered DAG: the derivative of every contribution
+/// with respect to every branch signal, and the circuit Jacobian gathered
+/// from them.
 struct Differentiator<'a> {
     module: &'a Module,
     /// The DAG of the lowering, extended with the derivative nodes. Its
     /// diagnostics are the lowering's, which this pass does not touch.
     dag: Builder<'a>,
-    /// What the stamp extraction does not take.
+    /// Diagnostics of stamp extraction, separate from the lowering pass.
     diags: Diagnostics,
 }
 
@@ -2562,8 +2729,9 @@ impl<'a> Differentiator<'a> {
         }
     }
 
-    fn run(self) -> Differentiated {
-        self.stamp()
+    fn run(mut self) -> Differentiated {
+        let equations = self.equations();
+        self.stamp(equations)
     }
 }
 
@@ -2996,96 +3164,105 @@ impl Builder<'_> {
 }
 
 impl<'a> Differentiator<'a> {
-    /// The residual of every node and the entries of the node Jacobian, with
-    /// what the extraction reports.
-    fn stamp(mut self) -> Differentiated {
-        let of_side = |side| {
-            self.dag.probes
-                .iter()
-                .enumerate()
-                .filter(|(_, (probe, _))| {
-                    matches!(probe, Input::Probe { side: found, .. } if *found == side)
-                })
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>()
-        };
-        let (potentials, flows) = (of_side(Side::Potential), of_side(Side::Flow));
-        let mut entries: BTreeMap<(usize, usize), Residual> = BTreeMap::new();
-        let mut residuals: Vec<Option<Residual>> = vec![None; self.module.nodes.len()];
-        let mut reported = HashSet::new();
-        for branch in 0..self.dag.contributions.len() {
-            let Some(contribution) = self.dag.contributions[branch].clone() else {
-                continue;
-            };
-            let (from, to, span) = {
-                let path = &self.module.branches[branch];
-                (path.from, path.to, path.span)
-            };
-            if contribution.side == Side::Potential {
-                self.report(
-                    span,
-                    "the branch is contributed to on its potential, which is a branch equation over its flow rather than the residual of a node, and the stamp extraction does not cover it yet",
-                );
+    /// Create the residual terms before finding probe dependencies, so that
+    /// the implicit voltage and current on the left are differentiated by
+    /// exactly the same rules as the expressions in the source. Each term
+    /// goes to voltage rows (terminal KCL) or to the branch current row.
+    fn equations(&mut self) -> Vec<(BranchId, Side, Form)> {
+        let mut equations = Vec::new();
+        for (index, path) in self.module.branches.iter().enumerate() {
+            let branch = BranchId(index);
+            let contribution = self.dag.contributions[index];
+            let value = contribution.map_or(Form::zero(), |c| Form {
+                static_part: c.static_part,
+                charge: c.charge,
+            });
+            if !self.dag.currents.contains(&branch) {
+                if contribution.is_some() {
+                    equations.push((branch, Side::Potential, value));
+                }
                 continue;
             }
-            // The flow leaves the terminal the branch starts from and enters
-            // the one it ends at; the ground has no residual.
-            for (terminal, leaves) in [(from, true), (to, false)] {
-                let Terminal::Node(node) = terminal else {
+            let span = path.span;
+            let current = self.dag.signal(branch, Side::Flow, span);
+            equations.push((branch, Side::Potential, Form::of(current)));
+            // An unsourced current probe is an ideal ammeter (LRM 5.4.2.1).
+            // The current row enforces V - S - ddt(Q) = 0 for a potential
+            // source, or i - S - ddt(Q) = 0 for a probed current source.
+            let flow_source = is_flow_source(contribution.as_ref(), &self.dag.noise, branch);
+            let lhs = if !flow_source {
+                let voltage = self.dag.signal(branch, Side::Potential, span);
+                match contribution.and_then(|c| c.potential_when) {
+                    Some(condition) => self.dag.select(condition, voltage, current, span),
+                    None => voltage,
+                }
+            } else {
+                current
+            };
+            equations.push((
+                branch,
+                Side::Flow,
+                Form {
+                    static_part: self.dag.difference(Some(lhs), value.static_part, span),
+                    charge: self.dag.signed(value.charge, false, span),
+                },
+            ));
+        }
+        equations
+    }
+
+    /// A potential uses signed terminal incidence; a current has its own
+    /// coordinate. The same incidence maps equations to rows and probes to
+    /// columns, with no row or column for ground.
+    fn incidence(&self, branch: BranchId, side: Side) -> [Option<(Unknown, bool)>; 2] {
+        if side == Side::Flow {
+            return [Some((Unknown::Current(branch), true)), None];
+        }
+        let path = &self.module[branch];
+        [(path.from, true), (path.to, false)].map(|(terminal, sign)| match terminal {
+            Terminal::Node(node) => Some((Unknown::Voltage(node), sign)),
+            Terminal::Ground => None,
+        })
+    }
+
+    fn accumulate(&mut self, dest: &mut Residual, value: Form, positive: bool, span: Span) {
+        let static_part = self.dag.signed(value.static_part, positive, span);
+        dest.static_part = self.dag.sum(dest.static_part, static_part, span);
+        let charge = self.dag.signed(value.charge, positive, span);
+        dest.charge = self.dag.sum(dest.charge, charge, span);
+    }
+
+    fn stamp(mut self, equations: Vec<(BranchId, Side, Form)>) -> Differentiated {
+        let mut entries = BTreeMap::new();
+        let mut residuals = BTreeMap::new();
+        for (branch, side, value) in equations {
+            let span = self.module[branch].span;
+            let rows = self.incidence(branch, side);
+            for (row, positive) in rows.into_iter().flatten() {
+                self.accumulate(residuals.entry(row).or_default(), value, positive, span);
+            }
+            for probe in 0..self.dag.probes.len() {
+                let slope = Form {
+                    static_part: value
+                        .static_part
+                        .and_then(|id| self.dag.derivative(id, probe)),
+                    charge: value.charge.and_then(|id| self.dag.derivative(id, probe)),
+                };
+                if slope == Form::zero() {
+                    continue;
+                }
+                let (Input::Probe { branch, side }, _) = self.dag.probes[probe] else {
                     continue;
                 };
-                let residual = residuals[node.0].get_or_insert_with(Residual::default);
-                let static_part = self.dag.signed(contribution.static_part, leaves, span);
-                residual.static_part = self.dag.sum(residual.static_part, static_part, span);
-                let charge = self.dag.signed(contribution.charge, leaves, span);
-                residual.charge = self.dag.sum(residual.charge, charge, span);
-            }
-            // A flow the contribution reads is an unknown of its own, and
-            // no column of the node Jacobian.
-            for probe in &flows {
-                let read = [contribution.static_part, contribution.charge]
-                    .into_iter()
-                    .flatten()
-                    .any(|node| self.dag.reaches[*probe][node.0]);
-                if read && reported.insert(*probe) {
-                    let span = self.dag.nodes[self.dag.probes[*probe].1 .0].span;
-                    self.report(
-                        span,
-                        "the flow of a branch is read, and a branch current is an unknown of its own rather than a node voltage, and the stamp extraction does not cover a column for it yet",
-                    );
-                }
-            }
-            // Each branch potential the contribution reads is the difference
-            // of two node voltages: +1 at the node the branch starts from and
-            // -1 at the one it ends at, and no column at the ground.
-            for probe in &potentials {
-                let static_part = contribution
-                    .static_part
-                    .and_then(|node| self.dag.derivative(node, *probe));
-                let charge = contribution
-                    .charge
-                    .and_then(|node| self.dag.derivative(node, *probe));
-                if static_part.is_none() && charge.is_none() {
-                    continue;
-                }
-                let Input::Probe { branch, .. } = self.dag.probes[*probe].0 else {
-                    continue;
-                };
-                let source = &self.module.branches[branch.0];
-                for (row, leaves) in [(from, true), (to, false)] {
-                    let Terminal::Node(row) = row else {
-                        continue;
-                    };
-                    for (col, positive) in [(source.from, true), (source.to, false)] {
-                        let Terminal::Node(col) = col else {
-                            continue;
-                        };
-                        let entry = entries.entry((row.0, col.0)).or_default();
-                        let sign = leaves == positive;
-                        let static_part = self.dag.signed(static_part, sign, span);
-                        entry.static_part = self.dag.sum(entry.static_part, static_part, span);
-                        let charge = self.dag.signed(charge, sign, span);
-                        entry.charge = self.dag.sum(entry.charge, charge, span);
+                let cols = self.incidence(branch, side);
+                for (row, leaves) in rows.into_iter().flatten() {
+                    for (col, positive) in cols.into_iter().flatten() {
+                        self.accumulate(
+                            entries.entry((row, col)).or_default(),
+                            slope,
+                            leaves == positive,
+                            span,
+                        );
                     }
                 }
             }
@@ -3093,8 +3270,7 @@ impl<'a> Differentiator<'a> {
         // The evaluation reaches the entries and the residuals, whose nodes
         // of negated contributions the contributions alone do not reach.
         let mut roots: Vec<NodeId> = residuals
-            .iter()
-            .flatten()
+            .values()
             .chain(entries.values())
             .flat_map(|residual| {
                 [residual.static_part, residual.charge]
@@ -3107,8 +3283,8 @@ impl<'a> Differentiator<'a> {
         let entries = entries
             .into_iter()
             .map(|((row, col), residual)| Entry {
-                row: CircuitNode(row),
-                col: CircuitNode(col),
+                row,
+                col,
                 static_part: residual.static_part,
                 charge: residual.charge,
             })
@@ -3122,18 +3298,6 @@ impl<'a> Differentiator<'a> {
                 diags,
             },
         }
-    }
-
-    fn report(&mut self, span: Span, message: &'static str) {
-        self.diags
-            .push(Diagnostic::error(Kind::Unsupported, Some(span), message));
-    }
-}
-
-fn side_word(side: Side) -> &'static str {
-    match side {
-        Side::Potential => "potential",
-        Side::Flow => "flow",
     }
 }
 
