@@ -855,6 +855,74 @@ fn ddx_gathers_each_branch_and_names_the_ground_whichever_way_it_is_written() {
 }
 
 #[test]
+fn a_power_with_a_parameter_exponent_has_a_finite_stamp_at_a_base_of_zero() {
+    // I(p) = ddx(V(p)^k, V(p)) = k V(p)^(k-1), and its entry
+    // k (k-1) V(p)^(k-2): both vanish at k = 0, and the entry at k = 1.
+    let (_scratch, library) = compiled(
+        "ddx_power",
+        "`include \"disciplines.vams\"\n\
+         module ddx_power(p);\n\
+         inout p;\n\
+         electrical p;\n\
+         parameter real k = 1.0;\n\
+         analog I(p) <+ ddx(pow(V(p), k), V(p));\n\
+         endmodule\n",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    for (k, voltage, current, conductance) in [
+        (0.0, 0.0, 0.0, 0.0),
+        (1.0, 0.0, 1.0, 0.0),
+        (2.0, 0.0, 0.0, 2.0),
+        (0.0, 0.5, 0.0, 0.0),
+        (1.0, 0.5, 1.0, 0.0),
+        (3.0, 0.5, 0.75, 3.0),
+    ] {
+        let mut device = Device::setup(descriptor, 300.15, &[("k", k)], &[]).unwrap();
+        let p = slot(&device, descriptor, "p");
+        let mut point = device.evaluate(&[voltage]).unwrap();
+        let what = format!("at k = {k}, V = {voltage}");
+        near(point.residuals().unwrap()[p].resistive, current, &what);
+        // An entry that is not stamped is zero.
+        let entry = point.jacobian().unwrap().get(&(p, p)).copied();
+        near(
+            entry.map_or(0.0, |entry| entry.resistive),
+            conductance,
+            &what,
+        );
+    }
+}
+
+#[test]
+fn a_zero_partial_is_a_number_to_the_arithmetic_that_reads_it() {
+    // z = ddx(V(p), V(q)) is zero, so atan2(-z, -1) is atan2(-0.0, -1) = -pi,
+    // as it is of a literal zero, and tanh(1 / z) is tanh(inf) = 1.
+    let (_scratch, library) = compiled(
+        "ddx_zero",
+        "`include \"disciplines.vams\"\n\
+         module ddx_zero(p, q, a, b);\n\
+         inout p, q, a, b;\n\
+         electrical p, q, a, b;\n\
+         real z;\n\
+         analog begin\n\
+         z = ddx(V(p), V(q));\n\
+         I(a) <+ atan2(-z, -1.0);\n\
+         I(b) <+ tanh(1.0 / z);\n\
+         end\n\
+         endmodule\n",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let [p, q, a, b] = ["p", "q", "a", "b"].map(|name| slot(&device, descriptor, name));
+    let mut bias = [0.0; 4];
+    bias[p] = 0.25;
+    bias[q] = 0.5;
+    let mut point = device.evaluate(&bias).unwrap();
+    let residual = point.residuals().unwrap();
+    near(residual[a].resistive, -std::f64::consts::PI, "atan2");
+    near(residual[b].resistive, 1.0, "tanh");
+}
+
+#[test]
 fn the_noise_sources_of_the_resistor_give_their_densities_and_leave_the_stamp_alone() {
     let library = Library::open(&libraries().noisy_resistor).unwrap();
     let descriptor = library.descriptor(0).unwrap();

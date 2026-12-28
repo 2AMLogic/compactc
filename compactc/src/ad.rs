@@ -1938,7 +1938,10 @@ impl<'a> Builder<'a> {
                         );
                         return Form::zero();
                     };
-                    Form::maybe(operand.and_then(|operand| self.ddx(operand, variable, span)))
+                    match operand {
+                        Some(operand) => self.ddx(operand, variable, span),
+                        None => Form::zero(),
+                    }
                 }
                 _ => {
                     self.unsupported(
@@ -2009,23 +2012,24 @@ impl<'a> Builder<'a> {
     /// potential the DAG reads that names the terminal contributes, with the
     /// sign of its incidence ([`Self::derivative`]). The second argument
     /// names one unknown, and reads no value: a voltage to the ground is the
-    /// voltage of its net, and `V(g, p)` the negative of it. `None` when
-    /// nothing `operand` reads names the terminal, and when the lowering
-    /// does not take the variable, which it reports.
-    fn ddx(&mut self, operand: NodeId, variable: &Expr, span: Span) -> Option<NodeId> {
+    /// voltage of its net, and `V(g, p)` the negative of it. The derivative
+    /// is the number zero when nothing `operand` reads names the terminal.
+    /// A variable the lowering does not take is reported, and gives no
+    /// value.
+    fn ddx(&mut self, operand: NodeId, variable: &Expr, span: Span) -> Form {
         let ExprKind::Probe(probe) = &variable.kind else {
             self.unsupported(
                 variable.span,
                 "the second argument of `ddx` is an expression the semantic stage left out, and no unknown",
             );
-            return None;
+            return Form::zero();
         };
         if probe.side != Side::Potential {
             self.unsupported(
                 span,
                 "the lowering does not support `ddx` with respect to the flow of a branch yet: a branch current is an unknown of its own rather than a node voltage",
             );
-            return None;
+            return Form::zero();
         }
         let path = &self.module.branches[probe.branch.0];
         let (node, forward) = match (path.from, path.to) {
@@ -2036,7 +2040,7 @@ impl<'a> Builder<'a> {
                     variable.span,
                     "`ddx` is taken with respect to a potential across two nets, which is not one unknown of the circuit",
                 );
-                return None;
+                return Form::zero();
             }
         };
         let positive = forward != (probe.orientation == Orientation::Reverse);
@@ -2068,7 +2072,9 @@ impl<'a> Builder<'a> {
             let of_voltage = self.signed(of_probe, leaves == positive, span);
             derivative = self.sum(derivative, of_voltage, span);
         }
-        derivative
+        // A partial that is zero is a value all the same: an expression
+        // that reads it negates it and divides by it.
+        Form::of(derivative.unwrap_or(self.zero))
     }
 
     fn converted(&mut self, to: Type, operand: Form, span: Span) -> Form {
@@ -2472,8 +2478,9 @@ impl Builder<'_> {
     }
 
     /// `(x^y)' = y x^(y-1) x' + x^y ln(x) y'`, with the power the node `node`
-    /// itself. A constant exponent of zero makes the power one, and of one
-    /// makes it the base.
+    /// itself. A literal exponent of zero makes the power one, and of one
+    /// makes it the base; an exponent known only when the model runs is
+    /// tested there ([`Self::unless_constant_power`]).
     fn power(
         &mut self,
         node: NodeId,
@@ -2496,7 +2503,8 @@ impl Builder<'_> {
                 _ => {
                     let below = self.difference(Some(y), Some(one), span)?;
                     let power = self.of_function(MathFunction::Pow, &[x, below], span);
-                    self.binary(BinaryOp::Mul, y, power, span)
+                    let slope = self.binary(BinaryOp::Mul, y, power, span);
+                    self.unless_constant_power(x, y, slope, span)
                 }
             };
             self.times(slope, Some(dx), span)
@@ -2507,6 +2515,21 @@ impl Builder<'_> {
             self.times(factor, Some(dy), span)
         });
         self.sum(by_x, by_y, span)
+    }
+
+    /// `slope`, the slope `y x^(y-1)` of a power over its base, or zero
+    /// where the exponent is zero: the power is then constant, and the
+    /// product is `0 * inf` at a base of zero. An exponent that reads a
+    /// branch signal keeps the slope at every other base, as its derivative
+    /// there, `1 / x` at an exponent of zero, is not zero.
+    fn unless_constant_power(&mut self, x: NodeId, y: NodeId, slope: NodeId, span: Span) -> NodeId {
+        let zero = self.zero;
+        let mut condition = self.binary(BinaryOp::Eq, y, zero, span);
+        if self.reaches.iter().any(|reaches| reaches[y.0]) {
+            let at_zero = self.binary(BinaryOp::Eq, x, zero, span);
+            condition = self.select(at_zero, condition, zero, span);
+        }
+        self.select(condition, zero, slope, span)
     }
 
     /// The slope of `limexp` (4.5.13): the exponential below the limit of

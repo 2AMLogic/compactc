@@ -151,8 +151,11 @@ may read the voltage of `p` through every branch that meets it, and each
 contributes its derivative with the sign of its incidence, so the derivative
 of `k V(p, n) V(p, q)` with respect to `V(p)` is `k (V(p, q) + V(p, n))` and
 with respect to `V(n)` is `-k V(p, q)`; an expression that reads no branch
-meeting `p` gives zero. The second argument reads no value and adds no
-input. A `ddx` with respect to the flow of a branch, and one whose first
+meeting `p` gives the number zero, which arithmetic reads as any other (the
+stamp has no entry for it). The second argument reads no value and adds no
+input. The slope of `pow(x, y)` over `x` is zero where an exponent known only
+when the model runs is zero, so that a parameter exponent of zero or one has
+a finite second derivative at a base of zero. A `ddx` with respect to the flow of a branch, and one whose first
 argument holds `ddt`, are reported where they stand.
 
 The noise sources of a module are nodes of the same DAG, apart from its
