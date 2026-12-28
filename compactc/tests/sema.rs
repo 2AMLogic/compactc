@@ -6140,9 +6140,9 @@ fn a_system_task_the_stage_does_not_lower_or_a_format_it_does_not_write_is_repor
             "the semantic stage does not write the format specification `%s` yet",
         ),
         (
-            "$display(\"%m\");",
+            "$display(\"%5m\");",
             Kind::Unsupported,
-            "\"%m\"",
+            "\"%5m\"",
             "the semantic stage does not write the format specification `%m` yet",
         ),
         (

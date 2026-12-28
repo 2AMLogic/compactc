@@ -247,7 +247,13 @@ its text with the escape sequences of 9.4.2, and the format specifications
 `%d`, `%h` and `%o` for an integer and `%e`, `%f` and `%g` for a real, in
 either case, with C flags, width and precision. Width and precision may each
 be at most 4096. Both `%h` and `%H` print lowercase hexadecimal digits, and
-`%%` prints a percent sign. An argument without a specification prints as a
+`%%` prints a percent sign. `%m` and `%M`, which name the hierarchy
+(Table 9-22), take no argument, in every task that takes a format. OSDI v0.3
+gives a library no portable way to ask for the name of an instance, so both
+spellings print the Verilog-A module name, whichever instance, block or
+function reports; a simulator may add the instance's name outside the
+message, as ngspice does. They are accepted bare, without flags, width or
+precision. An argument without a specification prints as a
 decimal integer or as `%g` for a real. A real under `%d`, `%h` or `%o` is
 rounded to the nearest integer, as an assignment to an integer rounds (5.7).
 `$port_connected` with a name that is not a port of the header,
@@ -264,7 +270,7 @@ where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
 `$random`, `$arandom` and the `$dist_*` and `$rdist_*` functions;
 `$realtobits` and `$bitstoreal`; `$limit`; `$simprobe`, `$table_model` and
 the node aliases; `$clog2`; the format specifications `%b`, `%c`,
-`%s`, `%l`, `%m`, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
+`%s`, `%l`, `%m` with flags, a width or a precision, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
 name, which the Accellera Verilog-AMS LRM lists in its Tables 9-1 to 9-20
 for the analog context.
 

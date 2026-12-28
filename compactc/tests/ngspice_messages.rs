@@ -281,6 +281,57 @@ endmodule"#;
     );
 }
 
+#[test]
+fn ngspice_prints_the_module_name_for_the_hierarchical_name_conversion() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-module-name");
+    let library = scratch.path().join("format_probe.osdi");
+    let model = r#"`include "disciplines.vams"
+module format_probe(p,n);
+  inout p,n; electrical p,n;
+  analog begin
+    I(p,n) <+ V(p,n);
+    $strobe("%m");
+    $warning("%g %M %d", 1.25, 7);
+    $display("twice %m and %M, escaped %%m %%M");
+  end
+endmodule"#;
+    codegen::compile_source(
+        "format_probe.va",
+        model,
+        &library,
+        &codegen::Options::default(),
+    )
+    .unwrap();
+    let deck = Deck::new("module name in messages")
+        .pre_osdi(&library)
+        .line("V1 p 0 1")
+        .line("Nfirst p 0 probe")
+        .line("Nsecond p 0 probe")
+        .line(".model probe format_probe")
+        .saves(["i(v1)"]);
+    let (status, output) = run_output(&harness, &scratch, "name.cir", &deck, &Analysis::Op);
+    assert!(status.success(), "{output}");
+    eprintln!("{output}");
+    // The body is the module's name for both instances; what stands before
+    // it on the line is the simulator's own prefix, which names each.
+    for body in [
+        "format_probe",
+        "1.25 format_probe 7",
+        "twice format_probe and format_probe, escaped %m %M",
+    ] {
+        for instance in ["nfirst", "nsecond"] {
+            let found = output.lines().any(|line| {
+                line.strip_suffix(body)
+                    .is_some_and(|prefix| prefix.to_ascii_lowercase().contains(instance))
+            });
+            assert!(found, "no `{body}` from {instance}: {output}");
+        }
+    }
+}
+
 /// Run the analysis and retain both its plot and the simulator's console output.
 fn run_output(
     harness: &Harness,

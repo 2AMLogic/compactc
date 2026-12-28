@@ -3953,6 +3953,15 @@ impl Analyzer {
                 rest = after;
                 continue;
             }
+            // `%m` takes no argument (Accellera Verilog-AMS LRM, 9.4.3,
+            // Table 9-22). OSDI v0.3 gives a library no way to ask for the
+            // name of an instance, so the module's name stands for it. It
+            // joins the literal text and is never read as a format.
+            if let Some(after) = spec.strip_prefix(['m', 'M']) {
+                literal.push_str(&self.module.name.name);
+                rest = after;
+                continue;
+            }
             let flags = spec
                 .chars()
                 .take_while(|c| matches!(c, '-' | '+' | ' ' | '#' | '0'))
@@ -4000,7 +4009,7 @@ impl Analyzer {
                         Kind::Unsupported,
                         span,
                         format!(
-                            "the semantic stage does not write the format specification `%{conversion}` yet: `%d`, `%h`, `%o`, `%e`, `%f` and `%g` are written, in either case, with the flags, width and precision of C"
+                            "the semantic stage does not write the format specification `%{conversion}` yet: `%d`, `%h`, `%o`, `%e`, `%f` and `%g` are written, in either case, with the flags, width and precision of C, and a bare `%m`"
                         ),
                     );
                     return false;
