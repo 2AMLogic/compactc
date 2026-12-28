@@ -10,14 +10,15 @@ mod common;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr::fn_addr_eq;
+use std::ptr::{fn_addr_eq, null_mut};
 use std::sync::OnceLock;
 
 use common::Scratch;
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
-    init_error, jacobian_entry, param, Descriptor, Device, EvalError, Library, OsdiNodePair,
-    SetupError, Tolerance, Version, NO_OFFSET,
+    access_flag, calc, init_error, jacobian_entry, param, Descriptor, Device, EvalError, Library,
+    OsdiInitInfo, OsdiNodePair, OsdiSimInfo, OsdiSimParas, SetupError, Tolerance, Version,
+    NO_OFFSET,
 };
 
 const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
@@ -1515,27 +1516,9 @@ fn the_initial_blocks_of_a_fixture_give_each_instance_its_own_conductance_at_set
         check_conductance(&mut device, conductance(p, temperature), bias, what);
     }
 
-    // Two instances of the one model, each with its own override and its
-    // own temperature, evaluated in turn: each keeps the conductance it set
-    // up, and the other instance changes nothing of it.
+    // Fresh instances inherit the model-line value, override it, or take
+    // the declared default when neither line supplies one.
     let (pa, ta, pb, tb) = (1e-3, 300.15, 4e-3, 273.15);
-    let (ga, gb) = (conductance(pa, ta), conductance(pb, tb));
-    let mut first = Device::setup(descriptor, ta, &[], &[("p", pa)]).unwrap();
-    let mut second = Device::setup(descriptor, tb, &[], &[("p", pb)]).unwrap();
-    for (bias, what) in [([0.5, 0.0], "first bias"), ([1.5, -0.5], "second bias")] {
-        check_conductance(&mut first, ga, bias, &format!("instance one, {what}"));
-        check_conductance(&mut second, gb, bias, &format!("instance two, {what}"));
-    }
-    check_conductance(
-        &mut first,
-        ga,
-        [0.5, 0.0],
-        "instance one after instance two",
-    );
-
-    // A fresh instance with changed inputs takes the newly expected value:
-    // p on the model line is its default, the instance line wins over it,
-    // and the declared default serves when nothing gives it.
     let mut device = Device::setup(descriptor, ta, &[("p", pb)], &[]).unwrap();
     check_conductance(
         &mut device,
@@ -1585,6 +1568,128 @@ fn the_initial_blocks_of_a_fixture_give_each_instance_its_own_conductance_at_set
         !body.contains("in->temperature") && !body.contains("in->p_p"),
         "and computes it again:\n{body}"
     );
+}
+
+#[test]
+fn a_switched_capacitor_omits_resistive_offsets_and_overwritten_setup_work() {
+    let source = r#"`include "disciplines.vams"
+module cap(a, b);
+  inout a, b;
+  electrical a, b;
+  parameter real p = 1.0;
+  real c, current;
+  analog initial c = sqrt(p);
+  analog begin
+    if (V(a, b) > 0.0) c = 5.0;
+    c = 2.0;
+    if (p) current = c * ddt(V(a, b));
+    I(a, b) <+ current;
+  end
+endmodule
+"#;
+    let options = Options::default();
+    let c = codegen::c_source_text("cap.va", source, &options).unwrap();
+    assert!(!c.contains("double s_c;"));
+    assert!(!c.contains("sqrt("));
+
+    let scratch = Scratch::new("charge-only-setup");
+    let output = scratch.path().join("cap.osdi");
+    codegen::compile_source("cap.va", source, &output, &options).unwrap();
+    let library = Library::open(output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    for node in descriptor.nodes() {
+        assert_eq!(node.raw().resist_residual_off, NO_OFFSET);
+        assert_ne!(node.raw().react_residual_off, NO_OFFSET);
+    }
+    let mut device = Device::setup(descriptor, 300.0, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[1.5, 0.0]).unwrap();
+    let residuals = point.residuals().unwrap();
+    assert_eq!((residuals[0].reactive, residuals[1].reactive), (3.0, -3.0));
+}
+
+#[test]
+fn initialized_instances_share_one_model_and_keep_their_own_conductances() {
+    let library = Library::open(&libraries().initialized_resistor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let raw = descriptor.raw();
+    assert_eq!(node_names(descriptor), ["a", "b"]);
+    assert_eq!((raw.num_terminals, raw.num_states), (2, 0));
+    let param = descriptor.param_opvar().next().unwrap();
+    assert_eq!(
+        (param.name(), param.kind(), param.ty()),
+        (Some("p"), param::KIND_INST, param::TY_REAL)
+    );
+
+    let mut model = zeroed(raw.model_size);
+    let model = model.as_mut_ptr().cast();
+    let mut instances = [zeroed(raw.instance_size), zeroed(raw.instance_size)];
+    let mut end = null_mut();
+    let mut params = OsdiSimParas {
+        names: &raw mut end,
+        vals: null_mut(),
+        names_str: &raw mut end,
+        vals_str: null_mut(),
+    };
+    let mut result = OsdiInitInfo {
+        flags: 0,
+        num_errors: 0,
+        errors: null_mut(),
+    };
+    // SAFETY: the model and instance buffers are aligned, zeroed and sized
+    // by the descriptor. The empty parameter lists are null-terminated.
+    unsafe { raw.setup_model.unwrap()(null_mut(), model, &mut params, &mut result) };
+    assert_eq!((result.flags, result.num_errors), (0, 0));
+
+    let mapping = raw.node_mapping_offset as usize;
+    assert!(mapping.is_multiple_of(align_of::<u32>()));
+    assert!(mapping + size_of::<[u32; 2]>() <= raw.instance_size as usize);
+    let settings = [(2e-3, 300.0), (3e-3, 400.0)];
+    for (instance, (p, temperature)) in instances.iter_mut().zip(settings) {
+        let inst = instance.as_mut_ptr().cast::<c_void>();
+        // SAFETY: parameter zero is the fixture's scalar real instance
+        // parameter. The mapping fits the buffer and addresses the two
+        // voltage slots supplied to eval below.
+        unsafe {
+            let ptr = raw.access.unwrap()(inst, model, 0, access_flag::SET | access_flag::INSTANCE);
+            assert!(!ptr.is_null());
+            ptr.cast::<f64>().write(p);
+            raw.setup_instance.unwrap()(
+                null_mut(),
+                inst,
+                model,
+                temperature,
+                raw.num_terminals,
+                &mut params,
+                &mut result,
+            );
+            assert_eq!((result.flags, result.num_errors), (0, 0));
+            inst.byte_add(mapping).cast::<[u32; 2]>().write([0, 1]);
+        }
+    }
+
+    for (index, voltage) in [(0, 1.0), (1, 1.0), (0, -1.5), (1, -1.5), (0, 1.0)] {
+        let inst = instances[index].as_mut_ptr().cast();
+        let mut bias = [voltage, 0.0];
+        let mut info = OsdiSimInfo {
+            paras: params,
+            abstime: 0.0,
+            prev_solve: bias.as_mut_ptr(),
+            prev_state: null_mut(),
+            next_state: null_mut(),
+            flags: calc::RESIST_RESIDUAL | calc::ANALYSIS_DC | calc::ANALYSIS_STATIC,
+        };
+        let mut current = [0.0; 2];
+        // SAFETY: both instances were set up on this model. The fixture has
+        // no states and its two nodes map into both bias and current.
+        unsafe {
+            assert_eq!(raw.eval.unwrap()(null_mut(), inst, model, &mut info), 0);
+            raw.load_residual_resist.unwrap()(inst, model, current.as_mut_ptr());
+        }
+        let (p, temperature) = settings[index];
+        let expected = conductance(p, temperature) * voltage;
+        near(current[0], expected, "current at a");
+        near(current[1], -expected, "current at b");
+    }
 }
 
 #[test]

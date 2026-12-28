@@ -17,11 +17,10 @@
 //! evaluation does; `limexp` has a helper of its own.
 //!
 //! The `analog initial` blocks of a module (Accellera Verilog-AMS LRM, 5.2.1)
-//! run once per instance: `setup_instance` computes the value each of their
-//! variables holds, after the instance parameters have taken their values and
-//! the temperature is set, and stores it in the instance; `eval` reads the
-//! stored values and computes none of them again. Two instances of one model
-//! hold a value each, from their own parameters and their own temperature.
+//! supply initial values to the analog block. On fresh instance storage,
+//! `setup_instance` computes the values needed by the analog outputs after
+//! setting the effective parameters and temperature. Each call to `eval`
+//! reads the values stored in that instance.
 //!
 //! The residual of a node is the current that leaves it through the branches
 //! of the module, plus the charge whose time derivative leaves it, and the

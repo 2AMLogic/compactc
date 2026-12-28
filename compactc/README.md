@@ -222,16 +222,13 @@ parameter that was not given and report a value outside the ranges of its
 parameter by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
-The `analog initial` blocks run once per instance (5.2.1): `setup_instance`
-computes the value the analog block reads from them, after the instance
-parameters have taken their values and the temperature is set, and stores it
-in the instance, where `eval` reads it and computes it from nothing again.
-So two instances of one model hold a value each, from their own parameters
-and their own temperature, and an instance set up with other inputs takes the
-other value; within an analysis nothing recomputes a value, and a temperature
-or a parameter that changes is for the simulator to set the instance up
-again (§3.3). A contribution, an access function and an analog operator in
-such a block are reported by the semantic stage where they stand (5.2.1).
+The `analog initial` blocks run in source order on fresh instance storage
+(5.2.1). After applying the parameter overrides and setting the temperature,
+`setup_instance` stores the values needed by `eval`. Each instance of a
+shared model keeps its own values across evaluations. To use a changed
+parameter or temperature, set up a fresh instance (§3.3). The semantic stage
+reports contributions, access functions and analog operators in initial
+blocks at their source locations (5.2.1).
 A parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
 (§6.2.7), and `$param_given` says whether the model line or the instance

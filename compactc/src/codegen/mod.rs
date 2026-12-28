@@ -60,22 +60,15 @@
 //! the default and the bounds are constant expressions of the parameters
 //! declared before them, evaluated as the model is set up.
 //!
-//! The `analog initial` blocks of a module (Accellera Verilog-AMS LRM, 5.2.1)
-//! run once per instance: `setup_instance` computes the value each variable
-//! the analog block reads from them, after the instance parameters have taken
-//! their values and the temperature is set, and stores it in the instance,
-//! where `eval` reads it and computes it from nothing again. The value is a
-//! function of the parameters of the instance and of its model, of
-//! `$param_given` and of `$temperature`, so two instances of one model hold
-//! a value each, and an instance set up again with other inputs takes the
-//! other value. The blocks are lowered in the order they are written and act
-//! as one: a later block reads what an earlier one assigned. A contribution,
-//! an access function and an analog operator in such a block, which need the
-//! solution the block runs before, are reported by the semantic stage where
-//! they stand, as is a statement or an expression the stages do not lower.
-//! Within an analysis nothing recomputes a value: a temperature or a
-//! parameter that changes is for the simulator to set the instance up again
-//! (§3.3), and the values follow.
+//! The `analog initial` blocks run in source order when a fresh instance is
+//! set up (Accellera Verilog-AMS LRM, 5.2.1). A later block can read a value
+//! assigned by an earlier one. After resolving the instance overrides and
+//! temperature, `setup_instance` computes the values needed for evaluation
+//! and stores them in that instance. Each call to `eval` reads those stored
+//! values. To use changed parameters or temperature, set up fresh instance
+//! storage (§3.3). Each instance of a shared model has its own values.
+//! The semantic stage reports contributions, access functions and analog
+//! operators in an initial block at their source locations.
 //!
 //! A parameter is a model parameter unless the attribute `type` says
 //! `instance` (§6.2.6-6.2.7): `(* type = "instance" *) parameter real w =

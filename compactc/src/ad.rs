@@ -105,15 +105,13 @@
 //! and act as one block in the order they are written (5.2.1). Their
 //! assignments are lowered first, each variable holding the value of its
 //! last assignment, over the parameters, the temperature and `$param_given`
-//! alone. [`Lowered::setup_values`] gives each variable the analog block
-//! then reads before it assigns it, with the node of that value: a simulator
-//! computes each once, when it sets an instance up, and the analog block
-//! reads it as [`Input::Setup`], which stays constant in time as a
-//! parameter does. A variable assigned in both blocks holds the setup value
-//! until the analog block assigns it. What the blocks cannot run without is
-//! reported where it stands: a contribution, an access function and an
-//! analog operator, which the semantic stage reports too; and a statement
-//! or an expression it left out.
+//! alone. [`Lowered::setup_values`] lists the initial values needed by the
+//! outputs of the analog block, including noise sources. A simulator computes
+//! each once at instance setup. The analog block reads it as [`Input::Setup`],
+//! which stays constant in time as a parameter does. A variable assigned in
+//! both blocks holds the setup value until the analog block assigns it.
+//! The lowering reports contributions, access functions, analog operators
+//! and any statements or expressions left out by the semantic stage.
 //!
 //! # The DAG
 //!
@@ -563,8 +561,8 @@ pub struct Contribution {
 struct Setup {
     /// The node of the value the blocks left it with.
     value: NodeId,
-    /// The input the analog block reads that value through, once it reads it.
-    input: Option<NodeId>,
+    /// Whether an output of the finished DAG reads this value.
+    needed: bool,
 }
 
 /// What one lowering pass made of a module.
@@ -632,12 +630,12 @@ impl Lowered {
     /// node of each value (Accellera Verilog-AMS LRM, 5.2.1): what an
     /// instance computes once, when it is set up, over its parameters, its
     /// temperature and `$param_given`, and what the analog block then reads
-    /// as [`Input::Setup`]. A variable the analog block assigns before it
-    /// reads it, or never reads, is left out.
+    /// as [`Input::Setup`]. Only values that reach an output, including a
+    /// noise source, need instance storage.
     pub fn setup_values(&self) -> impl Iterator<Item = (VarId, NodeId)> + '_ {
         self.setup.iter().enumerate().filter_map(|(index, setup)| {
             let setup = setup.as_ref()?;
-            setup.input.map(|_| (VarId(index), setup.value))
+            setup.needed.then_some((VarId(index), setup.value))
         })
     }
 
@@ -684,10 +682,17 @@ impl Lowered {
     /// value.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
-        let setup: Vec<NodeId> = self.setup_values().map(|(_, node)| node).collect();
-        self.reach(&setup, inputs, &mut values);
-        let roots: Vec<NodeId> = self
-            .contributions
+        self.reach(
+            self.setup_values().map(|(_, node)| node),
+            inputs,
+            &mut values,
+        );
+        self.reach(self.output_roots(), inputs, &mut values);
+        Evaluated { values }
+    }
+
+    fn output_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.contributions
             .iter()
             .flatten()
             .flat_map(|contribution| {
@@ -701,14 +706,41 @@ impl Lowered {
                     .flatten()
             }))
             .chain(self.roots.iter().copied())
-            .collect();
-        self.reach(&roots, inputs, &mut values);
-        Evaluated { values }
+    }
+
+    /// Both arms of a selection can run at different biases. Follow every
+    /// operand here, even though evaluation at one bias chooses a single arm.
+    fn mark_needed_setup(&mut self) {
+        if self.setup.iter().all(Option::is_none) {
+            return;
+        }
+        let mut live = vec![false; self.nodes.len()];
+        for root in self.output_roots() {
+            live[root.0] = true;
+        }
+        // Each node comes after its operands, so one reverse pass suffices.
+        for (index, node) in self.nodes.iter().enumerate().rev() {
+            if let NodeKind::Input(Input::Setup(var)) = node.kind {
+                self.setup[var.0]
+                    .as_mut()
+                    .expect("setup input has a value")
+                    .needed = live[index];
+            } else if live[index] {
+                for operand in node.kind.operands() {
+                    live[operand.0] = true;
+                }
+            }
+        }
     }
 
     /// Evaluates the nodes `roots` reach, each after every node it reads.
-    fn reach(&self, roots: &[NodeId], inputs: &Inputs, values: &mut [Option<f64>]) {
-        let mut stack: Vec<Visit> = roots.iter().copied().map(Visit::Enter).collect();
+    fn reach(
+        &self,
+        roots: impl Iterator<Item = NodeId>,
+        inputs: &Inputs,
+        values: &mut [Option<f64>],
+    ) {
+        let mut stack: Vec<Visit> = roots.map(Visit::Enter).collect();
         while let Some(visit) = stack.pop() {
             let NodeId(index) = visit.node();
             if values[index].is_some() {
@@ -1156,7 +1188,10 @@ impl<'a> Builder<'a> {
         for (var, value) in self.setup.iter_mut().zip(env) {
             *var = value
                 .and_then(|value| value.static_part)
-                .map(|value| Setup { value, input: None });
+                .map(|value| Setup {
+                    value,
+                    needed: false,
+                });
         }
         let mut env: Env = vec![None; self.module.vars.len()];
         for block in self.module.analog() {
@@ -1189,7 +1224,7 @@ impl<'a> Builder<'a> {
     /// The DAG with the roots `roots` added to the ones the contributions
     /// give, which the evaluation reaches as well.
     fn finish_with(self, roots: Vec<NodeId>) -> Lowered {
-        Lowered {
+        let mut lowered = Lowered {
             nodes: self.nodes,
             inputs: self.inputs,
             contributions: self.contributions,
@@ -1197,7 +1232,9 @@ impl<'a> Builder<'a> {
             setup: self.setup,
             roots,
             diags: self.diags,
-        }
+        };
+        lowered.mark_needed_setup();
+        lowered
     }
 
     /// The builder over the DAG a lowering pass made, which a differentiation
@@ -1543,34 +1580,24 @@ impl<'a> Builder<'a> {
                 (Some(a), Some(b)) if a == b => Some(a),
                 (Some(a), Some(b)) => Some(self.selected(condition, a, b, span)),
                 (Some(a), None) => {
-                    let had = self.initial_value(VarId(index));
-                    Some(self.selected(condition, a, Form::of(had), span))
+                    let fallback = Form::maybe(self.setup_input(VarId(index)));
+                    Some(self.selected(condition, a, fallback, span))
                 }
                 (None, Some(b)) => {
-                    let had = self.initial_value(VarId(index));
-                    Some(self.selected(condition, Form::of(had), b, span))
+                    let fallback = Form::maybe(self.setup_input(VarId(index)));
+                    Some(self.selected(condition, fallback, b, span))
                 }
                 (None, None) => None,
             };
         }
     }
 
-    /// What a variable the analog block has not assigned yet holds: the
-    /// value the `analog initial` blocks left it with, or zero. The analog
-    /// block reads that value as an input the instance computes once, when
-    /// it is set up; the input is made where the block first reads it.
-    fn initial_value(&mut self, var: VarId) -> NodeId {
-        let Some(mut setup) = self.setup[var.0] else {
-            return self.zero;
-        };
-        if let Some(input) = setup.input {
-            return input;
-        }
+    /// Read an initial assignment through an instance input. A variable
+    /// without an initial assignment has no setup input.
+    fn setup_input(&mut self, var: VarId) -> Option<NodeId> {
+        self.setup.get(var.0)?.as_ref()?;
         let span = self.module.vars[var.0].span;
-        let input = self.intern(NodeKind::Input(Input::Setup(var)), span);
-        setup.input = Some(input);
-        self.setup[var.0] = Some(setup);
-        input
+        Some(self.intern(NodeKind::Input(Input::Setup(var)), span))
     }
 
     /// The value a variable takes after a conditional statement: the value of
@@ -1746,7 +1773,7 @@ impl<'a> Builder<'a> {
             ExprKind::Param(id) => Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span)),
             ExprKind::Var(id) => match env.get(id.0).copied().flatten() {
                 Some(form) => form,
-                None => Form::of(self.initial_value(*id)),
+                None => Form::of(self.setup_input(*id).unwrap_or(self.zero)),
             },
             ExprKind::Probe(probe) => {
                 if self.initial {

@@ -1741,6 +1741,63 @@ fn a_variable_keeps_its_setup_value_until_the_analog_block_assigns_it() {
 }
 
 #[test]
+fn one_sided_charge_assignments_have_no_static_part() {
+    for assignment in [
+        "if (p) x = ddt(V(a, b));",
+        "if (p) ; else x = ddt(V(a, b));",
+    ] {
+        let text = initialized("", &format!("    {assignment} I(a, b) <+ x;\n"));
+        let (out, _, lowered) = lower("charge_only.va", &text);
+        assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+        let (_, contribution) = lowered.contributions().next().unwrap();
+        assert!(contribution.charge.is_some(), "{assignment}");
+        assert_eq!(contribution.static_part, None, "{assignment}");
+    }
+}
+
+#[test]
+fn an_overwritten_branch_merge_needs_no_setup_value() {
+    let text = initialized(
+        "  analog initial g = sqrt(p);\n",
+        "    if (V(a, b) > 0.0) g = 5.0; g = 2.0; I(a, b) <+ g * V(a, b);\n",
+    );
+    let (out, analyzed, lowered) = lower("overwritten.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.setup_values().next().is_none());
+
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), -3.0);
+    let evaluated = lowered.evaluate(&inputs);
+    close(evaluated.contribution(&lowered, ab).unwrap().0, -6.0);
+}
+
+#[test]
+fn setup_values_used_only_by_noise_reach_both_flicker_arguments() {
+    let text = initialized(
+        "  analog initial begin x = p * p; g = p + 1.0; end\n",
+        "    I(a, b) <+ flicker_noise(x, g);\n",
+    );
+    let (out, analyzed, lowered) = lower("setup_noise.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    assert_eq!(
+        lowered
+            .setup_values()
+            .map(|(var, _)| var)
+            .collect::<Vec<_>>(),
+        [module.var("x").unwrap(), module.var("g").unwrap()]
+    );
+    let mut inputs = Inputs::new();
+    inputs.set(parameter(module, "p"), 2.0);
+    close(
+        lowered.evaluate(&inputs).noise_density(&lowered, 0, 2.0),
+        4.0 / 8.0,
+    );
+}
+
+#[test]
 fn a_setup_value_passes_through_ddt_as_a_parameter_does() {
     let text = initialized(
         "  analog initial g = 2.0;\n",
