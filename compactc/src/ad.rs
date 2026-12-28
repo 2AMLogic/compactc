@@ -409,6 +409,10 @@ const P_K: f64 = 1.380649e-23;
 /// `$vt` divides by it (Accellera Verilog-AMS LRM, clause 9).
 const P_Q: f64 = 1.602176634e-19;
 
+fn thermal_voltage(temperature: f64) -> f64 {
+    P_K * temperature / P_Q
+}
+
 /// Settings of a lowering pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -873,7 +877,7 @@ impl Lowered {
                     Some(temp) => value(*temp),
                     None => inputs.get(Input::Temperature),
                 };
-                P_K * temperature / P_Q
+                thermal_voltage(temperature)
             }
             NodeKind::Round(operand) => value(*operand).round(),
             NodeKind::Trunc(operand) => value(*operand).trunc(),
@@ -1648,48 +1652,23 @@ impl<'a> Builder<'a> {
             self.statement(initial, env);
         }
         let keyword = loop_stmt.kind.as_str();
-        let count = match loop_stmt.kind {
+        let mut remaining = match loop_stmt.kind {
             LoopKind::Repeat => {
-                let form = self.expr(&loop_stmt.condition, env);
-                let node = self.plain(
-                    form,
-                    &format!("is the count of the `{keyword}` loop"),
-                    loop_stmt.condition.span,
-                );
-                match node.and_then(|node| self.known(node)) {
-                    Some(count) => Some(count.trunc()),
-                    None => {
-                        let node = node.unwrap_or(self.zero);
-                        self.uncountable(loop_stmt, node, "its count", span);
-                        return;
-                    }
-                }
+                let Some(count) = self.loop_test(loop_stmt, env, span, "count") else {
+                    return;
+                };
+                Some(count.max(0.0) as usize)
             }
             LoopKind::While | LoopKind::For => None,
         };
-        let mut iterations = 0usize;
         loop {
-            let again = match count {
-                Some(count) => iterations < count.max(0.0) as usize,
-                None => {
-                    let form = self.expr(&loop_stmt.condition, env);
-                    let node = self.plain(
-                        form,
-                        &format!("is the condition of the `{keyword}` loop"),
-                        loop_stmt.condition.span,
-                    );
-                    match node.and_then(|node| self.known(node)) {
-                        Some(value) => value != 0.0,
-                        None => {
-                            let node = node.unwrap_or(self.zero);
-                            self.uncountable(loop_stmt, node, "its condition", span);
-                            return;
-                        }
-                    }
-                }
-            };
-            if !again {
-                return;
+            match &mut remaining {
+                Some(0) => return,
+                Some(n) => *n -= 1,
+                None => match self.loop_test(loop_stmt, env, span, "condition") {
+                    None | Some(0.0) => return,
+                    Some(_) => {}
+                },
             }
             if self.unrolled == MAX_ITERATIONS {
                 if !self.exhausted {
@@ -1708,8 +1687,31 @@ impl<'a> Builder<'a> {
             if let Some(step) = &loop_stmt.step {
                 self.statement(step, env);
             }
-            iterations += 1;
         }
+    }
+
+    /// Evaluate a repeat count once or a while/for condition at each test.
+    fn loop_test(
+        &mut self,
+        loop_stmt: &LoopStmt,
+        env: &mut Env,
+        span: Span,
+        part: &str,
+    ) -> Option<f64> {
+        for step in &loop_stmt.condition_steps {
+            self.statement(step, env);
+        }
+        let form = self.expr(&loop_stmt.condition, env);
+        let node = self.plain(
+            form,
+            &format!("is the {part} of the `{}` loop", loop_stmt.kind.as_str()),
+            loop_stmt.condition.span,
+        )?;
+        let value = self.known(node);
+        if value.is_none() {
+            self.uncountable(loop_stmt, node, part, span);
+        }
+        value
     }
 
     /// Reports a loop whose `part` reads what the lowering cannot evaluate
@@ -1734,7 +1736,9 @@ impl<'a> Builder<'a> {
                         parameters.push(name);
                     }
                 }
-                NodeKind::Input(Input::Temperature) => temperature = true,
+                NodeKind::Input(Input::Temperature) | NodeKind::Vt { temp: None } => {
+                    temperature = true
+                }
                 ref kind => stack.extend(kind.operands()),
             }
         }
@@ -1752,7 +1756,7 @@ impl<'a> Builder<'a> {
         }
         let message = if depends.is_empty() {
             format!(
-                "the `{keyword}` loop has {part} the lowering cannot evaluate when the module is compiled, and it is not unrolled"
+                "the `{keyword}` loop has a {part} the lowering cannot evaluate when the module is compiled, and it is not unrolled"
             )
         } else {
             format!(
@@ -1800,7 +1804,8 @@ impl<'a> Builder<'a> {
             let known = |operand: NodeId| self.constants.get(&operand).copied().flatten();
             let value = match kind {
                 NodeKind::Const(value) => Some(value),
-                NodeKind::Input(_) | NodeKind::Vt { .. } => None,
+                NodeKind::Input(_) => None,
+                NodeKind::Vt { temp } => temp.and_then(known).map(thermal_voltage),
                 NodeKind::Unary { op, operand } => known(operand).map(|x| match op {
                     UnaryOp::Minus => -x,
                     UnaryOp::LogicalNot => f64::from(x == 0.0),

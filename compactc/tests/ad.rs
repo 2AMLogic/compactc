@@ -5303,6 +5303,16 @@ fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
             "the `repeat` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
         ),
         (
+            "repeat ($vt() > 0) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the temperature of the circuit, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "repeat ($vt(V(a,b)) > 0) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
             "repeat (r) x = x + 1.0;\n",
             "repeat",
             "the `repeat` loop depends on the parameter `r`, whose value an instance gives, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",

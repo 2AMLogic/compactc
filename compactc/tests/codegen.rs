@@ -2841,3 +2841,180 @@ fn functions_and_constant_loop_counts_can_be_initialized_at_instance_setup() {
         })
     );
 }
+
+#[test]
+fn an_unwritten_inout_preserves_writes_by_another_argument() {
+    let functions = "analog function real twice; inout a; real a;
+          begin a = 2*a; twice = a; end endfunction
+        analog function real keep_first; inout a; input x; real a,x;
+          begin keep_first = x; end endfunction
+        analog function real keep_last; input x; inout a; real a,x;
+          begin keep_last = x; end endfunction";
+    for (name, call) in [
+        ("first_inout", "keep_first(y,twice(y))"),
+        ("last_inout", "keep_last(twice(y),y)"),
+    ] {
+        check_call(
+            name,
+            functions,
+            &format!("y=v; i={call};"),
+            &[(2.0, 4.0, 2.0)],
+        );
+    }
+}
+
+#[test]
+fn inout_copy_back_follows_nested_assignments_on_the_executed_path() {
+    // Copy-in rounds y to an integer. Only a write, even one that leaves
+    // the integer unchanged, should round the caller's real variable.
+    check_call(
+        "conditional_inout",
+        "analog function integer touch; inout a; input write_it; integer a,write_it;
+           begin if (write_it) a = a; touch = a; end endfunction
+         analog function integer forward_it; inout b; input write_it; integer b,write_it;
+           begin forward_it = touch(b,write_it); end endfunction",
+        "y=v+0.25; i=forward_it(y,v<0); y=y+v;",
+        &[(-2.0, -4.0, 1.0), (2.0, 4.25, 2.0)],
+    );
+}
+
+#[test]
+fn inout_write_tracking_restarts_each_time_a_call_site_executes() {
+    check_call(
+        "repeated_inout",
+        "real a;
+         analog function real assign_first; inout x; input assign_it; integer x,assign_it;
+           begin if (assign_it) x=2*x; assign_first=x; end endfunction",
+        "flag=1; y=0; repeat (2) begin a=v+0.25; i=assign_first(a,flag); y=y+a; flag=0; end",
+        &[(2.0, 6.25, 1.0), (-2.0, -5.75, 1.0)],
+    );
+}
+
+#[test]
+fn intrinsic_arguments_keep_the_value_seen_at_evaluation() {
+    check_call(
+        "intrinsic_arguments",
+        "analog function integer inc; inout a; integer a;
+           begin a=a+1; inc=1; end endfunction",
+        "i=0; y=min((inc(i) ? i : 0), (inc(i) ? i : 0))*v;",
+        &[(-2.0, -2.0, 1.0), (2.0, 2.0, 1.0)],
+    );
+}
+
+#[test]
+fn analog_operators_require_evaluation_of_logical_and_conditional_operands() {
+    for (name, expression, slope) in [
+        ("eager_and", "0 && clear_flag(limexp(v),flag)", 1.0),
+        ("eager_or", "(limexp(v)>0) || clear_flag(1,flag)", 2.0),
+        (
+            "eager_conditional",
+            "flag ? flag : clear_flag(ddx(v,V(p)),flag)",
+            2.0,
+        ),
+        (
+            "eager_condition",
+            "limexp(v)>0 ? clear_flag(1,flag) : clear_flag(2,flag)",
+            2.0,
+        ),
+    ] {
+        check_call(
+            name,
+            CLEAR_FLAG,
+            &format!("flag=1; i={expression}; y=(1+i+4*flag)*v;"),
+            &[(2.0, 2.0 * slope, slope)],
+        );
+    }
+}
+
+#[test]
+fn fractional_repeat_counts_use_integer_assignment_rounding() {
+    for (name, count, iterations) in [
+        ("below_half", "2.49", 2.0),
+        ("half", "2.5", 3.0),
+        ("above_half", "2.75", 3.0),
+        ("negative", "-2.5", 0.0),
+    ] {
+        check_call(
+            name,
+            "",
+            &format!("y=v; repeat ({count}) y=y+v;"),
+            &[(2.0, 2.0 * (1.0 + iterations), 1.0 + iterations)],
+        );
+    }
+}
+
+#[test]
+fn a_fixed_thermal_voltage_can_determine_a_loop_count() {
+    check_call(
+        "thermal_voltage_bound",
+        "",
+        "y=v; repeat ($vt(300) > 0.025 && $vt(300) < 0.026 ? 2 : 0) y=y+v;",
+        &[(2.0, 6.0, 3.0)],
+    );
+}
+
+#[test]
+fn a_loop_tests_its_condition_before_and_after_each_iteration() {
+    check_call(
+        "condition_calls",
+        "analog function integer next_test; inout a; integer a;
+           begin a=a+1; next_test=a<3; end endfunction",
+        "y=v; for (i=0;next_test(i);flag=2*i) y=y+v; y=y+i+flag;",
+        &[(2.0, 13.0, 3.0)],
+    );
+}
+
+#[test]
+fn a_function_of_a_parameter_can_guard_a_charge_contribution() {
+    let (_scratch, library) = compiled(
+        "charge_guard",
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         parameter real enabled=1; real previous;
+         analog function integer positive; input x; output y; real x,y;
+           begin y=x; positive=x>0; end endfunction
+         analog begin previous=V(p,n);
+           if (positive(enabled, previous)) I(p,n) <+ ddt(V(p,n));
+         end endmodule",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    for (enabled, capacitance) in [(-1.0, 0.0), (1.0, 1.0)] {
+        let mut device = Device::setup(descriptor, 300.15, &[("enabled", enabled)], &[]).unwrap();
+        let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].reactive,
+            2.0 * capacitance,
+            "charge",
+        );
+        near(
+            point.jacobian_entries(1.0).unwrap()[0].reactive,
+            capacitance,
+            "capacitance",
+        );
+    }
+}
+
+#[test]
+fn a_noise_call_preserves_the_values_of_earlier_operands() {
+    let (_scratch, library) = compiled(
+        "noise_arguments",
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         integer i;
+         analog function integer inc; inout a; integer a;
+           begin a=a+1; inc=1; end endfunction
+         analog begin i=0;
+           I(p,n) <+ i*V(p,n) + white_noise(i)
+                     + flicker_noise(inc(i) ? i : 0, inc(i) ? i : 0);
+         end endmodule",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+    near(
+        point.residuals().unwrap()[0].resistive,
+        0.0,
+        "current before the calls",
+    );
+    let densities = point.noise_densities(2.0).unwrap();
+    near(densities[0], 0.0, "white noise before the calls");
+    near(densities[1], 0.25, "flicker power 1, exponent 2");
+}

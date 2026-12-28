@@ -132,17 +132,16 @@ contribution or a named block (4.7.1). A call takes one argument per
 argument of the function, in the order they are declared, and a variable
 alone where the argument is an `output` or an `inout` one (4.7.2.2,
 4.7.2.3). A function that calls itself, directly or through other analog
-functions, is reported at the call (4.7.3). Every call is then inlined into
-the analog block: a copy of each variable of the function, the arguments
-bound to theirs first, an `output` argument at zero and an `inout` argument
-at the value of its variable, the statements of the body, and the `output`
-and `inout` arguments written back, so that the HIR the stage hands on holds
-no call and the derivative of a call is exact. Where a call stands in a place
-that is read only sometimes, in an `else if` condition, in an alternative of
-`? :` or in the condition of a loop, what it needs is written where that
-place is read. A module may have 1024 bodies inlined in all and calls nested
-32 deep; past either, a call is reported and left out. The fixtures
-`smooth_abs.va`, `horner.va` and `soft_step.va` cover a function with an
+functions, is reported at the call (4.7.3). Each inlined call gets its own
+variables. Arguments bind in declaration order. An `output` starts at zero
+and an `inout` starts with the value of its actual argument. At return, each
+output and each inout assigned on the executed path is written back
+(4.7.2.2–4.7.2.3). AD differentiates the inlined body. Calls in an `else if`
+condition or a short-circuited operand run when evaluation reaches them.
+Logical and conditional expressions containing an analog operator evaluate
+all their operands (4.2.3). A module may have 1024 bodies inlined in all
+and calls nested 32 deep. A call beyond either limit gets a diagnostic.
+The fixtures `smooth_abs.va`, `horner.va` and `soft_step.va` cover a function with an
 `output` argument, one with an `inout` argument and local variables, nested
 calls and one function called at two places; `tests/ad.rs` finds the stamp
 of `soft_step.va` the same as that of the model with its functions written
@@ -197,15 +196,16 @@ when the model runs is zero, so that a parameter exponent of zero or one has
 a finite second derivative at a base of zero. A `ddx` with respect to the flow of a branch, and one whose first
 argument holds `ddt`, are reported where they stand.
 
-`compactc::ad` also unrolls the loops of a module (5.9): the statement of a
-loop is lowered once for each time the loop runs it, as often as the loop
-counts when the module is compiled. A loop counts then only where its count
-and its condition depend on nothing but constants and on variables the analog
-block assigns from them. When the count depends on a branch signal or an
-overridable module parameter, the compiler reports the loop at its source and
-names what the count depends on. The loops of a module may run 1024
-iterations in all, a nested loop counting each of its own with those of the
-loops it is nested in; past that a loop is reported and left out. An analog
+`compactc::ad` unrolls each loop by lowering its body once per iteration
+(5.9). A `repeat` count is evaluated once and
+rounded like an integer assignment (4.2.1.1, 5.9.1). A `while` or `for`
+condition is evaluated at every test, including the final false test. A
+bound may use constants, variables assigned from constants, and `$vt` at an
+explicit constant temperature. A bound that depends on a branch signal, an
+overridable module parameter, or the circuit temperature produces a
+diagnostic naming the dependency at the loop. The compiler counts iterations
+across all loops, including nested loops, and reports the loop that would
+exceed the module limit of 1024. An analog
 operator stands in no loop (4.5.15) and a contribution in none (5.9), which
 the semantic stage reports; what a loop is left with is assignments, `if`,
 `case` and the functions it calls, which need no derivative rule of their

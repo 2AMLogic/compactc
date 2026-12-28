@@ -100,6 +100,9 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
             for part in [&loop_stmt.initial, &loop_stmt.step].into_iter().flatten() {
                 statements(part, out);
             }
+            for step in &loop_stmt.condition_steps {
+                statements(step, out);
+            }
             statements(&loop_stmt.body, out);
         }
         StmtKind::Null | StmtKind::Invalid => {}
@@ -5049,44 +5052,20 @@ fn a_call_in_the_condition_or_the_step_of_a_loop_is_read_at_every_iteration() {
         })
         .collect();
     assert_eq!(loops.len(), 3, "{}", analyzed.render(&out));
-    // Each of the three loops reads what its call returns from a variable:
-    // the count of the repeat loop once, before the loop, and the condition
-    // of the other two at every iteration, from a variable the iteration
-    // writes again at its end.
     let [for_loop, while_loop, repeat_loop] = &loops[..] else {
         panic!("three loops")
     };
     assert_eq!(
         (for_loop.kind, while_loop.kind, repeat_loop.kind),
-        (LoopKind::While, LoopKind::While, LoopKind::Repeat)
+        (LoopKind::For, LoopKind::While, LoopKind::Repeat)
     );
     for loop_stmt in [for_loop, while_loop, repeat_loop] {
-        let ExprKind::Var(condition) = loop_stmt.condition.kind else {
-            panic!("a variable: {:?}", loop_stmt.condition)
-        };
-        let name = module[condition].name.name.as_str();
-        if name == "again" {
-            assert!(loop_stmt.initial.is_none() && loop_stmt.step.is_none());
-            let StmtKind::Block(iteration) = &loop_stmt.body.kind else {
-                panic!("a block")
-            };
-            let StmtKind::Assignment { target, value } = &iteration.last().expect("one").kind
-            else {
-                panic!("an assignment")
-            };
-            assert_eq!(module[*target].name.name, "again");
-            let _ = value;
-        } else {
-            assert_eq!(name, "f");
-            assert_eq!(loop_stmt.kind, LoopKind::Repeat);
-        }
+        assert!(!loop_stmt.condition_steps.is_empty());
     }
+    assert!(for_loop.initial.is_some() && for_loop.step.is_some());
+    // Four sites (three tests and a step), each with one inlined body.
     let names = assigned_names(module, &module.analog[0].statement);
-    let copies = names.iter().filter(|(name, _)| *name == "f").count();
-    // Six executions in the HIR (including the repeat count), two writes each.
-    assert_eq!(copies, 12, "{names:?}");
-    let again = names.iter().filter(|(name, _)| *name == "again").count();
-    assert_eq!(again, 4, "{names:?}");
+    assert_eq!(names.iter().filter(|(name, _)| *name == "f").count(), 8);
 }
 
 #[test]
@@ -5103,4 +5082,61 @@ fn a_second_function_definition_is_reported_at_its_name() {
         message,
         "`twice` is declared a second time in the same scope"
     );
+}
+
+#[test]
+fn analog_operator_guards_follow_dependencies_through_function_calls() {
+    let functions = "analog function integer outer; input a; real a;
+        begin outer=positive(a); end endfunction
+      analog function integer positive; input a; real a;
+        begin positive=a>0; end endfunction
+      analog function real ambient; input a; real a;
+        begin ambient=inner_temp(a); end endfunction
+      analog function real inner_temp; input a; real a;
+        begin inner_temp=a+$vt(); end endfunction\n";
+    for (guard, valid) in [
+        ("positive(3.0)", true),
+        ("outer(r)", true),
+        ("outer(V(a,b))", false),
+        ("ambient(3)", false),
+    ] {
+        let text = with_functions(functions, &format!("if ({guard}) I(a,b) <+ ddt(V(a,b));"));
+        let (out, _, analyzed) = lower("guard.va", &text);
+        assert_eq!(
+            !analyzed.has_errors(),
+            valid,
+            "{guard}: {}",
+            analyzed.render(&out)
+        );
+        if !valid {
+            let diagnostics: Vec<_> = analyzed.diagnostics().iter().collect();
+            let [diagnostic] = diagnostics.as_slice() else {
+                panic!("{}", analyzed.render(&out))
+            };
+            assert_eq!(diagnostic.kind, Kind::InvalidContext);
+            assert!(diagnostic.message.contains("under a condition"), "{guard}");
+        }
+    }
+}
+
+#[test]
+fn nested_calls_in_loop_conditions_expand_one_body_per_call_site() {
+    let mut functions = String::from(
+        "analog function integer f0; input v; integer v; begin f0=0; end endfunction\n",
+    );
+    for level in 1..=7 {
+        let inner = level - 1;
+        functions.push_str(&format!(
+            "analog function integer f{level}; input v; integer v;
+             begin while(f{inner}(v)) v=0; f{level}=0; end endfunction\n"
+        ));
+    }
+    let text = with_functions(&functions, "while(f7(1)) x=0;");
+    let (out, _, analyzed) = lower("nested.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let count = all_statements(model(&analyzed))
+        .iter()
+        .filter(|s| matches!(s.kind, StmtKind::Loop(_)))
+        .count();
+    assert_eq!(count, 8);
 }
