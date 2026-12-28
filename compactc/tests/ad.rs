@@ -3,8 +3,9 @@
 //! reversed access; what can and cannot pass through `ddt`; the sharing of
 //! equivalent subexpressions; the values of variables after conditional
 //! statements; the alternative an arm that does not run never evaluates; the
-//! values the `analog initial` blocks give the analog block, computed once
-//! at setup; and what is reported of what the lowering does not take. The
+//! values the declarations and the `analog initial` blocks give the analog
+//! block, computed once at setup; and what is reported of what the lowering
+//! does not take. The
 //! Jacobian tests differentiate the same DAGs: the stamps of linear, grounded,
 //! shared-node, internal-node and control branches with the signs of the
 //! incidence; the closed form of the derivative of every function; the arm a
@@ -31,6 +32,8 @@ const VCCS: &str = include_str!("fixtures/analog/vccs.va");
 const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
 const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
 const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
+const INITIALIZED_RESISTOR: &str = include_str!("fixtures/osdi/initialized_resistor.va");
+const DECLARED_RESISTOR: &str = include_str!("fixtures/osdi/declared_resistor.va");
 
 const FIXTURES: [(&str, &str); 5] = [
     ("resistor.va", RESISTOR),
@@ -1857,6 +1860,283 @@ fn an_analog_initial_block_reads_param_given_and_branches_as_the_analog_block_do
                 .0,
             expected,
         );
+    }
+}
+
+#[test]
+fn a_value_declared_with_a_variable_is_in_place_before_the_analog_initial_blocks_run() {
+    // `x` is declared with a parameter expression and read by an initial
+    // block; `g` is declared with a value the initial block replaces; `h`
+    // is declared with a value no block touches. The analog block reads
+    // all three through setup inputs.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  parameter real p = 2.0;\n",
+        "  real x = p * 2.0, g = 1.0, h = 5.0;\n",
+        "  analog initial g = x + 1.0;\n",
+        "  analog begin\n",
+        "    I(a, b) <+ (g + x + h) * V(a, b);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, lowered) = lower("declared.va", text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let (x, g, h) = (
+        module.var("x").unwrap(),
+        module.var("g").unwrap(),
+        module.var("h").unwrap(),
+    );
+    let ab = between(module, "a", "b");
+
+    // The declared value of x is the value the initial block reads: g is
+    // left with x + 1 over that expression, and h with its declared value.
+    let setup: Vec<(sema::VarId, NodeId)> = lowered.setup_values().collect();
+    assert_eq!(
+        setup.iter().map(|(var, _)| *var).collect::<Vec<_>>(),
+        [x, g, h]
+    );
+    let [(_, value_of_x), (_, value_of_g), (_, value_of_h)] = &setup[..] else {
+        panic!("three values to set up")
+    };
+    assert_eq!(kind(lowered, *value_of_h), &NodeKind::Const(5.0));
+    assert_eq!(binary(lowered, *value_of_x).0, BinaryOp::Mul);
+    assert_eq!(
+        input(lowered, binary(lowered, *value_of_x).1),
+        parameter(module, "p")
+    );
+    let (op, lhs, rhs) = binary(lowered, *value_of_g);
+    assert_eq!(op, BinaryOp::Add);
+    let (product, one) = split(lowered, (lhs, rhs), |kind| {
+        matches!(kind, NodeKind::Binary { .. })
+    });
+    assert_eq!(
+        product, *value_of_x,
+        "the initial block read the declared value"
+    );
+    assert_eq!(kind(lowered, one), &NodeKind::Const(1.0));
+    assert!(lowered[*value_of_g].time_invariant);
+
+    // The analog block reads each variable as an input the instance set up.
+    let contribution = lowered.contribution(ab).unwrap();
+    let static_part = contribution.static_part.unwrap();
+    let reads = reachable(lowered, static_part);
+    for var in [x, g, h] {
+        let node = find(lowered, |kind| *kind == NodeKind::Input(Input::Setup(var)));
+        assert!(reads.contains(&node), "the contribution reads {var:?}");
+        assert!(lowered[node].time_invariant);
+    }
+
+    // The value of the parameter is the instance's: each evaluation gives
+    // what its own p asks for. (p*2) + (p*2 + 1) + 5 = 4p + 6, times V.
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 0.5);
+    for (p, expected) in [(3.0, 18.0), (0.5, 8.0)] {
+        inputs.set(parameter(module, "p"), p);
+        let evaluated = lowered.evaluate(&inputs);
+        close(evaluated.value(*value_of_x), 2.0 * p);
+        close(evaluated.value(*value_of_g), 2.0 * p + 1.0);
+        close(evaluated.value(*value_of_h), 5.0);
+        close(
+            evaluated.contribution(lowered, ab).unwrap().0,
+            expected * 0.5,
+        );
+    }
+}
+
+#[test]
+fn a_declared_value_is_converted_as_an_assignment_converts_it() {
+    // A real declared as an integer rounds to the nearest integer, ties
+    // away from zero; an integer declared as a real is a real.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  integer up = 2.5, down = -2.5, below = 7;\n",
+        "  real whole = 3;\n",
+        "  analog I(a, b) <+ (up * 100.0 + down * 10.0 + below + whole) * V(a, b);\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, lowered) = lower("rounded.va", text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let setup: Vec<(sema::VarId, NodeId)> = lowered.setup_values().collect();
+    assert_eq!(setup.len(), 4);
+    // A real rounds through a node of the DAG where an integer is declared;
+    // an integer needs no node, and the real takes the integer as it is.
+    for (name, expected_kind) in [
+        ("up", true),
+        ("down", true),
+        ("below", false),
+        ("whole", false),
+    ] {
+        let (var, node) = setup
+            .iter()
+            .find(|(var, _)| module[*var].name.name == name)
+            .unwrap();
+        assert_eq!(
+            matches!(kind(lowered, *node), NodeKind::ToInteger(_)),
+            expected_kind,
+            "{name}"
+        );
+        assert_eq!(module[*var].ty == Type::Integer, name != "whole", "{name}");
+    }
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 1.0);
+    let evaluated = lowered.evaluate(&inputs);
+    for (name, expected) in [("up", 3.0), ("down", -3.0), ("below", 7.0), ("whole", 3.0)] {
+        let (_, node) = setup
+            .iter()
+            .find(|(var, _)| module[*var].name.name == name)
+            .unwrap();
+        close(evaluated.value(*node), expected);
+    }
+    // 300 - 30 + 7 + 3 = 280.
+    close(evaluated.contribution(lowered, ab).unwrap().0, 280.0);
+
+    // A named block declares a variable as the module does: its value is
+    // set up once, and the analog block reads it there on every entry.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  analog begin : scope\n",
+        "    real t = 4.0;\n",
+        "    I(a, b) <+ t * V(a, b);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, lowered) = lower("scoped.va", text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let t = module.var("t").unwrap();
+    assert_eq!(module[t].depth, 1);
+    let [(var, value)] = lowered.setup_values().collect::<Vec<_>>()[..] else {
+        panic!("one value to set up")
+    };
+    assert_eq!(var, t);
+    assert_eq!(kind(lowered, value), &NodeKind::Const(4.0));
+    let mut inputs = Inputs::new();
+    let ab = between(module, "a", "b");
+    inputs.set(potential(ab), 2.0);
+    close(
+        lowered
+            .evaluate(&inputs)
+            .contribution(lowered, ab)
+            .unwrap()
+            .0,
+        8.0,
+    );
+}
+
+#[test]
+fn the_declared_resistor_is_the_initialized_resistor() {
+    // The fixture that declares its values and the fixture whose `analog
+    // initial` blocks assign them are the same device: the in-process
+    // evaluation of each gives the closed form of the conductance
+    // g = p * T + 1 in its residuals and its Jacobian, at every bias,
+    // temperature and instance parameter tried.
+    let (declared_out, declared_analyzed, declared) = lower("declared.va", DECLARED_RESISTOR);
+    let (initialized_out, initialized_analyzed, initialized) =
+        lower("initialized.va", INITIALIZED_RESISTOR);
+    assert!(!declared.has_errors(), "{}", declared.render(&declared_out));
+    assert!(
+        !initialized.has_errors(),
+        "{}",
+        initialized.render(&initialized_out)
+    );
+    let (declared_module, initialized_module) = (
+        last_module(&declared_analyzed),
+        last_module(&initialized_analyzed),
+    );
+    // The only value the analog block reads is g, over p and the
+    // temperature, in both.
+    for (lowered, module) in [
+        (&declared, declared_module),
+        (&initialized, initialized_module),
+    ] {
+        let setup: Vec<(sema::VarId, NodeId)> = lowered.setup_values().collect();
+        assert_eq!(
+            setup.iter().map(|(var, _)| *var).collect::<Vec<_>>(),
+            [module.var("g").unwrap()]
+        );
+        let (op, lhs, rhs) = binary(lowered, setup[0].1);
+        assert_eq!(op, BinaryOp::Add);
+        let (product, one) = split(lowered, (lhs, rhs), |kind| {
+            matches!(
+                kind,
+                NodeKind::Binary {
+                    op: BinaryOp::Mul,
+                    ..
+                }
+            )
+        });
+        assert_eq!(kind(lowered, one), &NodeKind::Const(1.0));
+        assert_eq!(
+            sorted([binary(lowered, product).1, binary(lowered, product).2]),
+            sorted([
+                find(lowered, |kind| *kind
+                    == NodeKind::Input(parameter(module, "p"))),
+                find(lowered, |kind| *kind == NodeKind::Input(Input::Temperature))
+            ])
+        );
+    }
+    let options = ad::Options::default();
+    let devices = [
+        (
+            declared.differentiate(declared_module, &options),
+            declared_module,
+        ),
+        (
+            initialized.differentiate(initialized_module, &options),
+            initialized_module,
+        ),
+    ];
+    for (device, _) in &devices {
+        assert!(!device.jacobian().has_errors());
+    }
+    let nodes = [
+        circuit_node(declared_module, "a"),
+        circuit_node(declared_module, "b"),
+    ];
+    for (temperature, p) in [(300.15, 2e-3), (273.15, 1e-3), (400.0, 4e-3)] {
+        let conductance = p * temperature + 1.0;
+        for bias in [[1.0, 0.0], [-0.3, 0.9], [0.5, 0.5]] {
+            let v = bias[0] - bias[1];
+            for (device, module) in &devices {
+                let mut inputs = Inputs::new();
+                inputs.set(Input::Temperature, temperature);
+                inputs.set(parameter(module, "p"), p);
+                inputs.set(potential(between(module, "a", "b")), v);
+                let evaluated = device.lowered().evaluate(&inputs);
+                let stamp = dense(device.jacobian(), &evaluated, &nodes);
+                for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    near(
+                        Some(stamp[row][col].0),
+                        if row == col {
+                            conductance
+                        } else {
+                            -conductance
+                        },
+                        "the Jacobian",
+                    );
+                    near(Some(stamp[row][col].1), 0.0, "no charge");
+                }
+                let found = residuals(device.jacobian(), &evaluated, &nodes);
+                near(Some(found[0].0), conductance * v, "the residual at a");
+                near(Some(found[1].0), -conductance * v, "the residual at b");
+                near(Some(found[0].1), 0.0, "no charge in the residual");
+            }
+        }
     }
 }
 
@@ -4771,6 +5051,7 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
             span: at_origin(),
             ty: Type::Real,
             depth: 0,
+            initial: None,
         }],
         analog: vec![Analog {
             initial: false,
@@ -4924,6 +5205,34 @@ fn a_hir_built_by_hand_is_lowered_or_reported_without_a_panic() {
     assert!(!lowered.has_errors());
     let derivative = lowered.contribution(branch).unwrap().static_part;
     assert_eq!(kind(&lowered, derivative.unwrap()), &NodeKind::Const(1.0));
+
+    // A declared value the semantic stage would not make, holding an
+    // access function, is reported where it stands and leaves the variable
+    // at zero; one it would make is the value the analog block reads.
+    let mut module = hand_made(vec![contributes(variable())]);
+    module.vars[0].initial = Some(voltage());
+    let lowered = ad::lower(&module, &options);
+    assert_eq!(kinds(&lowered), [Kind::Unsupported]);
+    assert!(lowered.setup_values().next().is_none());
+    close(
+        lowered
+            .evaluate(&Inputs::new())
+            .contribution(&lowered, branch)
+            .unwrap()
+            .0,
+        0.0,
+    );
+    module.vars[0].initial = Some(real(2.0));
+    let lowered = ad::lower(&module, &options);
+    assert!(!lowered.has_errors());
+    close(
+        lowered
+            .evaluate(&Inputs::new())
+            .contribution(&lowered, branch)
+            .unwrap()
+            .0,
+        2.0,
+    );
 }
 
 #[test]

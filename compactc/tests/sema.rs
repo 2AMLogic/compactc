@@ -2141,35 +2141,24 @@ fn a_parsed_construct_outside_the_supported_subset_is_reported_with_its_span() {
     assert!(value.is_invalid());
     assert_eq!(value.span, diagnostic.span.expect("a span"));
 
-    // An initial value in a declaration is parsed and not lowered.
-    for (declaration, needle, message) in [
-        (
-            "real z = 0;",
-            "0",
-            "the semantic stage does not lower an initial value in the declaration of a variable yet",
-        ),
-        (
-            "electrical c = 0;",
-            "0",
-            "the semantic stage does not lower an initial value in the declaration of a net yet",
-        ),
-    ] {
-        let text = format!(
-            concat!(
-                "`include \"disciplines.vams\"\n",
-                "module m(a);\n",
-                "  inout a;\n",
-                "  electrical a;\n",
-                "  {}\n",
-                "  analog V(a) <+ 0;\n",
-                "endmodule\n",
-            ),
-            declaration
-        );
-        let (kind, at, found) = one_diagnostic(&text);
-        assert_eq!((kind, found.as_str()), (Kind::Unsupported, message));
-        assert_eq!(at, place(&text, needle));
-    }
+    // An initial value in the declaration of a net is parsed and not
+    // lowered: the message says why.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  electrical c = 0;\n",
+        "  analog V(a) <+ 0;\n",
+        "endmodule\n",
+    );
+    let (kind, at, found) = one_diagnostic(text);
+    assert_eq!(kind, Kind::Unsupported);
+    assert_eq!(at, place(text, "0"));
+    assert_eq!(
+        found,
+        "the semantic stage does not lower an initial value in the declaration of a net: the interface gives an unknown no starting value, so the solver would never read it"
+    );
 
     // A statement the parser does not read reaches the stage as it is: the
     // stage stands it, reports it again with its span, and leaves a hole.
@@ -2253,6 +2242,289 @@ fn an_analog_initial_block_takes_no_contribution_and_no_access() {
         out.source_map().snippet(analog.span),
         Some("analog V(a) <+ x;")
     );
+}
+
+/// The initial value of the variable `name` of `module`.
+fn declared<'a>(module: &'a Module, name: &str) -> &'a Expr {
+    module
+        .vars
+        .iter()
+        .find(|var| var.name.name == name)
+        .expect(name)
+        .initial
+        .as_ref()
+        .unwrap_or_else(|| panic!("{name} keeps its initial value"))
+}
+
+/// Where a span starts: its one-based line and column.
+fn starts(out: &Preprocessed, span: sema::Span) -> (usize, usize) {
+    let map = out.source_map();
+    let loc = map.lookup(span.lo).expect("the span starts in a file");
+    (loc.line, loc.column)
+}
+
+#[test]
+fn a_variable_declared_with_a_value_keeps_it_typed_and_converted() {
+    // The value is typed as an assignment to the variable converts it
+    // (5.7): an integer becomes a real, and a real rounds to an integer,
+    // ties away from zero; a parameter expression stays over the parameter,
+    // and what an assignment of an `analog initial` block may read may be
+    // read here too. A variable declared without one keeps none.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  parameter real p = 2.0;\n",
+        "  real g = p * 2.0 + 1.0;\n",
+        "  real whole = 3;\n",
+        "  integer rounded = 2.5, negative = -2.5, from_real = 7.0;\n",
+        "  real thermal = $vt;\n",
+        "  real bare, later;\n",
+        "  analog V(a) <+ g + whole + rounded + negative + from_real + thermal + bare + later;\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("declared.va", text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    assert_eq!(module.vars.len(), 8);
+    let (names, types): (Vec<&str>, Vec<Type>) = module
+        .vars
+        .iter()
+        .map(|var| (var.name.name.as_str(), var.ty))
+        .unzip();
+    assert_eq!(
+        names,
+        [
+            "g",
+            "whole",
+            "rounded",
+            "negative",
+            "from_real",
+            "thermal",
+            "bare",
+            "later"
+        ]
+    );
+    assert_eq!(
+        types,
+        [
+            Type::Real,
+            Type::Real,
+            Type::Integer,
+            Type::Integer,
+            Type::Integer,
+            Type::Real,
+            Type::Real,
+            Type::Real,
+        ]
+    );
+
+    // The span is the value alone, where it is written.
+    let g = declared(module, "g");
+    assert_eq!(g.ty, Type::Real);
+    assert_eq!(starts(&out, g.span), place(text, "p * 2.0"));
+    let sum = binary(g);
+    assert_eq!(sum.op, sema::BinaryOp::Add);
+    assert_eq!(
+        (
+            binary(sum.lhs).op,
+            reads_parameter(module, binary(sum.lhs).lhs)
+        ),
+        (sema::BinaryOp::Mul, Some("p"))
+    );
+    assert!(matches!(sum.rhs.kind, ExprKind::Const(Number::Real(1.0))));
+
+    // An integer value for a real, and a real for an integer: each through
+    // a conversion the stage inserted, of the type of the variable.
+    let whole = declared(module, "whole");
+    assert_eq!(whole.ty, Type::Real);
+    let ExprKind::Convert { to, operand } = &whole.kind else {
+        panic!("a conversion: {whole:?}")
+    };
+    assert_eq!(*to, Type::Real);
+    assert!(matches!(
+        unconverted(operand).kind,
+        ExprKind::Const(Number::Int(3))
+    ));
+    for (name, value) in [("rounded", 2.5), ("from_real", 7.0)] {
+        let initial = declared(module, name);
+        assert_eq!(initial.ty, Type::Integer, "{name}");
+        let ExprKind::Convert { to, operand } = &initial.kind else {
+            panic!("a conversion: {initial:?}")
+        };
+        assert_eq!(*to, Type::Integer, "{name}");
+        let ExprKind::Const(Number::Real(found)) = unconverted(operand).kind else {
+            panic!("a real: {operand:?}")
+        };
+        assert_eq!(found, value, "{name}");
+    }
+    // The rounding is the conversion's, not the stage's: `-2.5` stays the
+    // negation of a real under it, and the span covers the minus.
+    let negative = declared(module, "negative");
+    let ExprKind::Convert { operand, .. } = &negative.kind else {
+        panic!("a conversion: {negative:?}")
+    };
+    assert!(matches!(
+        &operand.kind,
+        ExprKind::Unary { op: sema::UnaryOp::Minus, operand }
+            if matches!(operand.kind, ExprKind::Const(Number::Real(2.5)))
+    ));
+    assert_eq!(starts(&out, negative.span), place(text, "-2.5"));
+
+    // The thermal voltage, which an instance computes from its temperature
+    // when it is set up, as in an `analog initial` block.
+    let (function, args) = call(declared(module, "thermal"));
+    assert_eq!((function, args.len()), (Function::Vt, 0));
+    for bare in ["bare", "later"] {
+        assert!(
+            module
+                .vars
+                .iter()
+                .find(|var| var.name.name == bare)
+                .expect(bare)
+                .initial
+                .is_none(),
+            "{bare}"
+        );
+    }
+}
+
+#[test]
+fn an_initial_value_that_reads_what_only_the_solution_or_an_assignment_gives_is_reported() {
+    // No access function, no analog operator and no variable stands in the
+    // initial value of a declaration: each is reported where it stands and
+    // the variable keeps no initial value. The value cannot name the
+    // variable it belongs to, as a parameter default cannot.
+    for (declaration, needle, kind, message) in [
+        (
+            "real x = V(a);",
+            "V(a)",
+            Kind::InvalidContext,
+            "an access function shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "real x = I(a);",
+            "I(a)",
+            Kind::InvalidContext,
+            "an access function shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "real x = 1.0 + ddt(2.0);",
+            "ddt(2.0)",
+            Kind::InvalidContext,
+            "the analog operator `ddt` shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "real x = transition(2.0);",
+            "transition(2.0)",
+            Kind::InvalidContext,
+            "the analog operator `transition` shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "real x = x;",
+            "x;",
+            Kind::Undeclared,
+            "`x` is not a declared parameter or variable",
+        ),
+    ] {
+        let text = format!(
+            concat!(
+                "`include \"disciplines.vams\"\n",
+                "module m(a);\n",
+                "  inout a;\n",
+                "  electrical a;\n",
+                "  {}\n",
+                "  analog V(a) <+ x;\n",
+                "endmodule\n",
+            ),
+            declaration
+        );
+        let (found, at, rendered) = one_diagnostic(&text);
+        assert_eq!((found, rendered.as_str()), (kind, message), "{declaration}");
+        // The position is the access, the operator or the name alone.
+        assert_eq!(at, place(&text, needle), "{declaration}");
+        let (out, _, analyzed) = lower("m.va", &text);
+        let module = model(&analyzed);
+        let [var] = &module.vars[..] else {
+            panic!("one variable: {}", analyzed.render(&out))
+        };
+        assert!(var.initial.is_none(), "{declaration}");
+        // The access made no branch of the module.
+        assert_eq!(module.branches.len(), 1, "{declaration}");
+    }
+
+    // A variable declared before is read in an assignment, and not in the
+    // initial value of a declaration: `y` and `x` are reported at their
+    // names, and the variables they would give a value keep none.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  real y = 1.0, x = y + 1.0, z = x;\n",
+        "  analog V(a) <+ x + y + z;\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert_eq!(
+        anchors(&out, &analyzed),
+        [(Kind::InvalidContext, 5, 21), (Kind::InvalidContext, 5, 34),],
+        "{}",
+        analyzed.render(&out)
+    );
+    assert_eq!(
+        analyzed.render(&out).lines().filter(|line| line.starts_with("m.va")).collect::<Vec<_>>(),
+        [
+            "m.va:5:21: error: `y` is a variable and shall not be read in the initial value of a variable declaration: the value is in place before any assignment runs, so it shall be a constant or parameter expression",
+            "m.va:5:34: error: `x` is a variable and shall not be read in the initial value of a variable declaration: the value is in place before any assignment runs, so it shall be a constant or parameter expression",
+        ]
+    );
+    let module = model(&analyzed);
+    assert_eq!(
+        module
+            .vars
+            .iter()
+            .map(|var| var.initial.is_some())
+            .collect::<Vec<_>>(),
+        [true, false, false]
+    );
+}
+
+#[test]
+fn a_variable_of_a_named_block_keeps_its_declared_value() {
+    // A named block declares a variable as the module does (5.3.2): its
+    // value is kept with the depth of the block, and the module's
+    // variables keep theirs.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a);\n",
+        "  inout a;\n",
+        "  electrical a;\n",
+        "  real g = 1.0;\n",
+        "  analog begin : block\n",
+        "    real t = 2.0;\n",
+        "    I(a) <+ (g + t) * V(a);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, _, analyzed) = lower("m.va", text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    assert_eq!(
+        module
+            .vars
+            .iter()
+            .map(|var| (var.name.name.as_str(), var.depth))
+            .collect::<Vec<_>>(),
+        [("g", 0), ("t", 1)]
+    );
+    for name in ["g", "t"] {
+        assert!(
+            matches!(declared(module, name).kind, ExprKind::Const(_)),
+            "{name}"
+        );
+    }
 }
 
 #[test]

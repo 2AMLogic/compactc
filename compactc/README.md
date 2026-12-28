@@ -117,12 +117,17 @@ is written, the HIR holds the one branch, and the accesses differ in
 orientation alone, so that `V(p, n)` and `I(n, p) <+` meet on one branch with
 opposite orientations. A named branch stays a branch of its own, so that two
 named branches over the same terminals, such as the junction and the
-capacitance of the diode, remain distinguishable. What cannot be resolved or
-typed is reported where it stands, with the file, line and column, and left
-out of the HIR; the other analog operators, the initial values of
-declarations and a statement the parser could not read are reported the same
-way. The models under `tests/fixtures/analog` pass through all three stages
-with no diagnostic.
+capacitance of the diode, remain distinguishable. A variable declared with
+a value, `real x = 0.0;` (3.2), keeps it typed and converted to its type as
+an assignment converts it (5.7): the value may name parameters and read what
+an assignment of an `analog initial` block may read, but no variable, no
+access function and no analog operator, each reported where it stands. An
+initial value in the declaration of a net is reported too, as the interface
+gives an unknown no starting value. What cannot be resolved or typed is
+reported where it stands, with the file, line and column, and left out of
+the HIR; the other analog operators and a statement the parser could not
+read are reported the same way. The models under `tests/fixtures/analog`
+pass through all three stages with no diagnostic.
 
 **System names.** The stages accept the system functions `$vt`,
 `$temperature`, `$param_given`, `$simparam("name" [, default])` (9.15) and
@@ -286,11 +291,17 @@ parameter by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
 
-The `analog initial` blocks run in source order on fresh instance storage
+The values variables are declared with (3.2) come first, then the
+`analog initial` blocks in source order, on fresh instance storage: a block
+reads what a declaration gave a variable, and its assignment replaces it
 (5.2.1). After applying the parameter overrides and setting the temperature,
 `setup_instance` stores the values needed by `eval`, including values read
-only by a system task's condition or message. Initial assignments can read
-`$mfactor` and the setup-time `$simparam` table. System tasks in an
+only by a system task's condition or message. A declared value and an
+initial assignment can read `$mfactor` and the setup-time `$simparam` table.
+A value of a variable declared in a named block is set up the same way,
+once, and not on each entry to the block. An integer remainder by zero or a
+power by a negative exponent in a declared value fails the setup with the
+fatal flag, as one in an initial block does. System tasks in an
 `analog initial` block currently produce a compilation diagnostic.
 Each instance of a shared model keeps its own values across evaluations.
 To use a changed
@@ -412,6 +423,25 @@ takes the newly expected value; that the C computes the value in
 temperature again; that a model with no instance parameter initializes from
 its model parameters, with the effective default and with the model line;
 and that an empty initial block lowers and compiles to no value.
+
+The resistor of `declared_resistor.va` is the same device written with a
+declared value: `x` is declared `p * $temperature`, `g` is declared `1.0`, and
+one `analog initial` block reads `x` to replace the `1.0` with `x + 1`. Its
+tests check that the in-process evaluation of both fixtures gives the closed
+form `g = p * T + 1` in its residuals and its Jacobian at three biases, three
+temperatures and three instance parameters; that the loaded libraries agree
+on every residual and every Jacobian entry, with the parameter at its
+default, on the model line and on the instance line; that two instances of
+its model, with different overrides of `p` and different temperatures, keep
+their own conductances while their evaluations interleave; and that the
+conductance is computed once in `setup_instance`. A real declared as an
+integer rounds to the nearest integer, ties away from zero, through the same
+node of the DAG an assignment rounds through, and an integer declared as a
+real is a real. `tests/ngspice_setup.rs` loads both resistors into ngspice
+behind 12 ohm: they give the same operating point to within `1e-12 + 1e-9`
+relative, and both the closed form at 300.15 K; and two instances of one
+model with `p = 2m` and `p = 4m` solved in one circuit, with a third under a
+model line giving `p = 1m`, each give their own closed form.
 
 The `branch_equations` integration tests check the added current rows and
 columns against closed forms and finite differences. With an external ngspice
@@ -571,8 +601,8 @@ three give the same results, which `tests/sema.rs`, `tests/ad.rs` and
   `Evaluated::failed` in-process. A loaded library’s `eval` includes
   `OSDI_EVAL_FATAL` (§6.6.2) alongside any task flags from that evaluation.
   `setup_model` reports a failed default or bound as an out-of-bounds
-  error on its parameter. If an `analog initial` block reaches either error,
-  `setup_instance` sets the fatal flag. An executed assignment reports its error even if a
+  error on its parameter. If a declared value or an `analog initial` block
+  reaches either error, `setup_instance` sets the fatal flag. An executed assignment reports its error even if a
   later statement overwrites the variable. A skipped statement, ternary
   arm or short-circuited operand produces no error.
 - The logical shifts `<<` and `>>` fill with zeros and take their count as

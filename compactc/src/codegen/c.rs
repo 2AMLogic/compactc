@@ -27,8 +27,9 @@
 //! parameter whose default or bound holds such a node as out of bounds
 //! (§5.8, §6.8.1).
 //!
-//! The `analog initial` blocks of a module (Accellera Verilog-AMS LRM, 5.2.1)
-//! supply initial values to the analog block. On fresh instance storage,
+//! The values the variables are declared with (Accellera Verilog-AMS LRM,
+//! 3.2) and the `analog initial` blocks of a module (5.2.1) supply initial
+//! values to the analog block. On fresh instance storage,
 //! `setup_instance` computes the values needed by the analog outputs after
 //! setting the effective parameters and temperature. Each call to `eval`
 //! reads the values stored in that instance.
@@ -580,10 +581,10 @@ impl<'a> Model<'a> {
         c_name(&ident.name, ident.span)
     }
 
-    /// The values the `analog initial` blocks give the analog block
-    /// (Accellera Verilog-AMS LRM, 5.2.1), in the order the variables are
-    /// declared: the node of each, and the base of the C name of its
-    /// variable, `s_<base>` in the instance holding the value.
+    /// The values the declarations and the `analog initial` blocks give the
+    /// analog block (Accellera Verilog-AMS LRM, 3.2, 5.2.1), in the order
+    /// the variables are declared: the node of each, and the base of the C
+    /// name of its variable, `s_<base>` in the instance holding the value.
     fn setup(&self) -> Vec<(NodeId, String)> {
         self.lowered()
             .setup_values()
@@ -1958,7 +1959,7 @@ impl Model<'_> {
         for (_, name) in self.setup() {
             let _ = writeln!(
                 out,
-                "    double s_{}; /* the value `{}` holds after the `analog initial` blocks (5.2.1) */",
+                "    double s_{}; /* the value `{}` holds after its declaration and the `analog initial` blocks (3.2, 5.2.1) */",
                 name,
                 c_comment(&name),
             );
@@ -2644,7 +2645,7 @@ impl Model<'_> {
         if !setup_text.is_empty() {
             let _ = writeln!(
                 out,
-                "    /* The `analog initial` blocks, once per instance, after its parameters and its temperature are set (5.2.1). */"
+                "    /* The values the variables hold after their declarations and the `analog initial` blocks, once per instance, after its parameters and its temperature are set (3.2, 5.2.1). */"
             );
             out.push_str(&setup_text);
             for (node, name) in &setup {

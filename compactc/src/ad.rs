@@ -85,12 +85,13 @@
 //!
 //! An assignment names the value of its expression (5.7), so a variable is
 //! replaced by the expression last assigned to it, and a variable nothing
-//! has assigned yet stands at the value the `analog initial` blocks left it
-//! with, or at zero. An `if` statement (5.8.1) runs one of its arms: after
-//! it, a variable an arm assigns holds the value of the arm that ran, and a
-//! variable an arm does not assign keeps the value it had. Each is a
-//! selection, `condition ? then : otherwise`, over the values of the two
-//! paths. A `case` statement (5.8.3) is a chain of the same selections,
+//! has assigned yet stands at the value its declaration and the `analog
+//! initial` blocks left it with, or at zero. An `if` statement (5.8.1) runs
+//! one of its arms: after it, a variable an arm assigns holds the value of
+//! the arm that ran, and a variable an arm does not assign keeps the value
+//! it had. Each is a selection, `condition ? then : otherwise`, over the
+//! values of the two paths. A `case` statement (5.8.3) is a chain of the
+//! same selections,
 //! each over the equality of the selector with one of its labels, with its
 //! `default` item last. A contribution inside an arm contributes its value
 //! where the arm runs and nothing elsewhere.
@@ -104,11 +105,13 @@
 //!
 //! # Setup values
 //!
+//! A variable declared with a value holds it before anything else (3.2).
 //! The `analog initial` blocks of a module run once, before the simulation,
-//! and act as one block in the order they are written (5.2.1). Their
-//! assignments are lowered first, each variable holding the value of its
-//! last assignment. These expressions can read the instance multiplier and
-//! simulator parameters supplied at setup. [`Lowered::setup_values`] lists
+//! and act as one block in the order they are written (5.2.1): each reads
+//! that value, and their assignments leave each variable the value of its
+//! last assignment, over the declared value where no block assigns it.
+//! These expressions can read the instance multiplier and simulator
+//! parameters supplied at setup. [`Lowered::setup_values`] lists
 //! the initial values needed by contributions, noise sources and tasks.
 //! A simulator computes each once at instance setup. The analog block
 //! reads it as [`Input::Setup`],
@@ -132,9 +135,10 @@
 //!
 //! The inputs are the branch signals the model reads, its parameters, the
 //! circuit temperature (`$temperature`, 9.15), whether a parameter was given
-//! (`$param_given`, clause 9) and the values the `analog initial` blocks
-//! left the variables with; `$vt` is a node over the temperature it is
-//! given, or over the circuit temperature (clause 9). A simulation
+//! (`$param_given`, clause 9) and the values the declarations and the
+//! `analog initial` blocks left the variables with; `$vt` is a node over the
+//! temperature it is given, or over the circuit temperature (clause 9). A
+//! simulation
 //! parameter (`$simparam`, 9.15) is an input, `nan` where the simulator
 //! supplies none. A call with a default tests the presence of the name
 //! independently of its value, which can itself be NaN. The
@@ -444,10 +448,11 @@ pub enum Input {
     /// `$simparam` (Accellera Verilog-AMS LRM, 9.15): `nan` where it
     /// supplies none. A call with a default separately tests presence.
     SimParam(SimParamId),
-    /// The value a variable holds after the `analog initial` blocks (Accellera
-    /// Verilog-AMS LRM, 5.2.1), which an instance computes once, when it is
-    /// set up, from [`Lowered::setup_values`], and which stays constant in
-    /// time as a parameter does.
+    /// The value a variable holds after its declaration and the
+    /// `analog initial` blocks (Accellera Verilog-AMS LRM, 3.2, 5.2.1),
+    /// which an instance computes once, when it is set up, from
+    /// [`Lowered::setup_values`], and which stays constant in time as a
+    /// parameter does.
     Setup(VarId),
 }
 
@@ -787,11 +792,12 @@ impl Lowered {
         &self.messages
     }
 
-    /// The variables the analog block reads with the value the `analog
-    /// initial` blocks left them, in the order they are declared, with the
-    /// node of each value (Accellera Verilog-AMS LRM, 5.2.1): what an
-    /// instance computes once, when it is set up, over its parameters, its
-    /// temperature and simulator inputs, and what the analog block then reads
+    /// The variables the analog block reads with the value its declaration
+    /// and the `analog initial` blocks left it, in the order they are
+    /// declared, with the node of each value (Accellera Verilog-AMS LRM,
+    /// 3.2, 5.2.1): what an instance computes once, when it is set up, over
+    /// its parameters, its temperature and simulator inputs, and what the
+    /// analog block then reads
     /// as [`Input::Setup`]. Only values that reach an output, including a
     /// noise source, task condition, task argument or integer error check, need instance storage.
     pub fn setup_values(&self) -> impl Iterator<Item = (VarId, NodeId)> + '_ {
@@ -844,9 +850,10 @@ impl Lowered {
 
     /// The DAG evaluated at `inputs`, from its contributions, from the
     /// noise sources and from the roots the Jacobian extraction added. The
-    /// `analog initial` blocks are evaluated first, once, and [`Input::Setup`]
-    /// reads what they gave, as an instance set up once does. A node the
-    /// evaluation does not reach, because a selection passes it over, has no
+    /// declared values and the `analog initial` blocks are evaluated first,
+    /// once, and [`Input::Setup`] reads what they gave, as an instance set
+    /// up once does. A node the evaluation does not reach, because a
+    /// selection passes it over, has no
     /// value.
     /// Checks from executed statements run even if their assigned values have no users.
     /// A task's arguments and their checks are evaluated when its conditions hold.
@@ -1467,12 +1474,24 @@ impl<'a> Builder<'a> {
     }
 
     fn run(&mut self) {
-        // The `analog initial` blocks run first, in the order they are
-        // written, and act as one block (5.2.1): what they leave each
-        // variable with is computed once, when an instance is set up.
+        // A variable declared with a value holds it before anything else
+        // (3.2). The `analog initial` blocks run first, in the order they
+        // are written, and act as one block (5.2.1): each reads that value
+        // and replaces it as it assigns the variable, and what they leave
+        // each variable with is computed once, when an instance is set up.
         self.initial = true;
-        let mut env: Env = vec![None; self.module.vars.len()];
-        for block in self.module.analog_initial() {
+        let module = self.module;
+        let none = Vec::new();
+        let mut env: Env = module
+            .vars
+            .iter()
+            .map(|var| {
+                var.initial
+                    .as_ref()
+                    .map(|initial| self.expr(initial, &none))
+            })
+            .collect();
+        for block in module.analog_initial() {
             self.statement(&block.statement, &mut env);
         }
         self.initial = false;
@@ -1484,8 +1503,8 @@ impl<'a> Builder<'a> {
                     needed: false,
                 });
         }
-        let mut env: Env = vec![None; self.module.vars.len()];
-        for block in self.module.analog() {
+        let mut env: Env = vec![None; module.vars.len()];
+        for block in module.analog() {
             self.statement(&block.statement, &mut env);
         }
     }
