@@ -1464,11 +1464,11 @@ impl Model<'_> {
                         // The row of a flow source balances flows. That of a
                         // probe or a potential source balances potentials,
                         // which also labels a switched source.
-                        let flow_source = self
-                            .lowered()
-                            .contribution(branch)
-                            .is_some_and(|c| c.side == Side::Flow && c.potential_when.is_none());
-                        let residual = if flow_source { flow } else { potential };
+                        let residual = if self.lowered().is_flow_source(branch) {
+                            flow
+                        } else {
+                            potential
+                        };
                         (flow.as_str(), residual.as_str(), true)
                     }
                 };

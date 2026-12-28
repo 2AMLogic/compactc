@@ -443,3 +443,93 @@ fn a_thermal_branch_takes_its_units_from_its_discipline() {
         assert_eq!(flow.residual_units(), Some(residual_units));
     }
 }
+
+#[test]
+fn a_charge_of_a_sibling_arm_does_not_reach_a_source_switch() {
+    let module = |body: &str| {
+        format!(
+            r#"`include "disciplines.vams"
+            module sibling(p,n,ctl);
+              inout p,n,ctl; electrical p,n,ctl;
+              branch (p,n) b;
+              parameter integer mode = 0;
+              analog {body}
+            endmodule"#
+        )
+    };
+    let driver = "begin if (V(ctl) > 0) V(b) <+ 1; else V(b) <+ -1; end";
+    let bodies = [
+        format!("if (mode) I(b) <+ ddt(V(b)); else {driver}"),
+        format!("if (!mode) {driver} else I(b) <+ ddt(V(b));"),
+    ];
+    let scratch = Scratch::new("branch-sibling-charge");
+    let output = scratch.path().join("sibling.osdi");
+    for (index, body) in bodies.iter().enumerate() {
+        codegen::compile_source("sibling.va", &module(body), &output, &Default::default()).unwrap();
+        let library = Library::open(&output).unwrap();
+        for mode in [0., 1.] {
+            for (control, level) in [(2., 1.), (-2., -1.)] {
+                let descriptor = library.descriptor(0).unwrap();
+                let params = [("mode", mode)];
+                let mut device = Device::setup(descriptor, 300., &params, &[]).unwrap();
+                let mut point = device.evaluate(&[3., 0., control, 0.25]).unwrap();
+                // The row of the branch: i - ddt(V) with `mode`, else V - level.
+                let (resistive, reactive, stamps) = if mode == 1. {
+                    (0.25, -3., [(0., -1.), (0., 1.), (0., 0.), (1., 0.)])
+                } else {
+                    (3. - level, 0., [(1., 0.), (-1., 0.), (0., 0.), (0., 0.)])
+                };
+                let row = point.residuals().unwrap()[3];
+                assert_eq!((row.resistive, row.reactive), (resistive, reactive));
+                let stamp = point.jacobian().unwrap();
+                for (col, expected) in stamps.into_iter().enumerate() {
+                    let found = stamp.get(&(3, col)).copied().unwrap_or_default();
+                    assert_eq!(
+                        (found.resistive, found.reactive),
+                        expected,
+                        "{index} mode={mode} control={control} col={col}"
+                    );
+                }
+            }
+        }
+    }
+    // These switches can be reached by a charge, which they would discard.
+    for body in [
+        "begin if (mode) I(b) <+ ddt(V(b)); if (V(ctl) > 0) V(b) <+ 1; else V(b) <+ -1; end",
+        "begin if (mode) V(b) <+ ddt(I(b)); if (V(ctl) > 0) I(b) <+ 1; else I(b) <+ -1; end",
+        "if (mode) begin I(b) <+ ddt(V(b)); if (V(ctl) > 0) V(b) <+ 1; end",
+    ] {
+        let error =
+            codegen::compile_source("sibling.va", &module(body), &output, &Default::default())
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("discards"), "{body}: {error}");
+    }
+}
+
+#[test]
+fn a_noise_only_flow_source_has_flow_residual_units() {
+    let scratch = Scratch::new("branch-noise-units");
+    let output = scratch.path().join("noise.osdi");
+    for (write, residual_units) in [
+        ("I(b) <+ white_noise(4);", "A"),
+        ("I(b) <+ 0 + white_noise(4);", "A"),
+        ("", "V"),
+    ] {
+        let text = format!(
+            r#"`include "disciplines.vams"
+            module noise(p,n,q);
+              inout p,n,q; electrical p,n,q;
+              branch (p,n) b;
+              analog begin {write} I(q) <+ 2 * I(b); end
+            endmodule"#
+        );
+        codegen::compile_source("noise.va", &text, &output, &Default::default()).unwrap();
+        let library = Library::open(&output).unwrap();
+        let descriptor = library.descriptor(0).unwrap();
+        let flow = descriptor.nodes().nth(3).unwrap();
+        assert!(flow.raw().is_flow);
+        assert_eq!(flow.units(), Some("A"), "{write}");
+        assert_eq!(flow.residual_units(), Some(residual_units), "{write}");
+    }
+}

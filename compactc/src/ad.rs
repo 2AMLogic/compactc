@@ -533,6 +533,12 @@ impl Lowered {
         self.contributions.get(branch.0).and_then(|c| c.as_ref())
     }
 
+    /// Whether the equation of the branch balances flows, and not potentials
+    /// as that of a probe, a potential source or a switched source does.
+    pub(crate) fn is_flow_source(&self, branch: BranchId) -> bool {
+        is_flow_source(self.contribution(branch), &self.noise, branch)
+    }
+
     /// What went wrong, in the order it was found.
     pub fn diagnostics(&self) -> &Diagnostics {
         &self.diags
@@ -950,6 +956,31 @@ struct Guard {
 /// The value each variable holds at one point of the analog block.
 type Env = Vec<Option<Form>>;
 
+/// What the path being lowered has made of the source of one branch.
+#[derive(Clone, Copy)]
+struct Source {
+    /// The source type: a node that is one where the branch is a potential
+    /// source and zero where it is a flow source, which it is until a
+    /// contribution says otherwise.
+    potential: NodeId,
+    /// Whether the path may retain a charge contributed to the flow, and to
+    /// the potential. A charge of a sibling arm does not reach the path.
+    charged: [bool; 2],
+}
+
+/// Whether the branch is a flow source, whose equation balances flows. A
+/// noise source alone makes one; a branch nothing contributes to does not.
+fn is_flow_source(
+    contribution: Option<&Contribution>,
+    noise: &[NoiseSource],
+    branch: BranchId,
+) -> bool {
+    match contribution {
+        Some(contribution) => contribution.side == Side::Flow,
+        None => noise.iter().any(|source| source.branch == branch),
+    }
+}
+
 struct Builder<'a> {
     module: &'a Module,
     nodes: Vec<Node>,
@@ -960,10 +991,8 @@ struct Builder<'a> {
     contributions: Vec<Option<Contribution>>,
     /// Branches with a potential contribution or a current probe anywhere in the block.
     currents: HashSet<BranchId>,
-    /// The source type of each branch on the path being lowered: a node that
-    /// is one where the branch is a potential source and zero where it is a
-    /// flow source, which it is until a contribution says otherwise.
-    sources: Vec<NodeId>,
+    /// The source of each branch on the path being lowered.
+    sources: Vec<Source>,
     /// The latest contribution that changed the source type of each branch,
     /// where a type that cannot be reconciled is reported.
     switched: Vec<Span>,
@@ -991,7 +1020,11 @@ impl<'a> Builder<'a> {
         };
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
         builder.one = builder.constant(&Number::Real(1.0), module.span);
-        builder.sources = vec![builder.zero; module.branches.len()];
+        let flow = Source {
+            potential: builder.zero,
+            charged: [false; 2],
+        };
+        builder.sources = vec![flow; module.branches.len()];
         builder
     }
 
@@ -1196,7 +1229,7 @@ impl<'a> Builder<'a> {
                 if let Some(value) = value {
                     let form = self.expr(value, env);
                     self.contribute(target, form, stmt.span);
-                } else if self.sources[target.branch.0] != self.zero {
+                } else if self.sources[target.branch.0].potential != self.zero {
                     // A noise-only flow write can still replace a potential source.
                     self.contribute(target, Form::zero(), stmt.span);
                 }
@@ -1296,7 +1329,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) {
         let depth = self.guards.len();
-        let mut path: Vec<(NodeId, Env, Vec<NodeId>)> = Vec::with_capacity(conditions.len());
+        let mut path: Vec<(NodeId, Env, Vec<Source>)> = Vec::with_capacity(conditions.len());
         let entry = self.sources.clone();
         for (condition, first) in conditions.iter().zip(branches) {
             let condition = *condition;
@@ -1331,12 +1364,16 @@ impl<'a> Builder<'a> {
         *env = skipped;
     }
 
-    /// Reconciles the source types of the arm `condition` runs, `taken`,
+    /// Reconciles the sources of the arm `condition` runs, `taken`,
     /// with those of the other arms. They may differ only where the
     /// condition is fixed for the whole simulation.
-    fn join_sources(&mut self, condition: NodeId, taken: Vec<NodeId>, span: Span) {
+    fn join_sources(&mut self, condition: NodeId, taken: Vec<Source>, span: Span) {
         for (branch, taken) in taken.into_iter().enumerate() {
             let skipped = self.sources[branch];
+            for (charged, taken) in self.sources[branch].charged.iter_mut().zip(taken.charged) {
+                *charged |= taken;
+            }
+            let (taken, skipped) = (taken.potential, skipped.potential);
             if taken == skipped {
                 continue;
             }
@@ -1344,7 +1381,7 @@ impl<'a> Builder<'a> {
                 self.unsupported(self.switched[branch], "switching a branch between potential and flow under a bias-dependent condition is not supported");
                 continue;
             }
-            self.sources[branch] = self.select(condition, taken, skipped, span);
+            self.sources[branch].potential = self.select(condition, taken, skipped, span);
         }
     }
 
@@ -1428,6 +1465,10 @@ impl<'a> Builder<'a> {
             charge: None,
         });
         self.switch_source(&mut retained, target, conditional, span);
+        if charge.is_some() {
+            let side = usize::from(target.side == Side::Potential);
+            self.sources[target.branch.0].charged[side] = true;
+        }
         retained.static_part = self.sum(retained.static_part, static_part, span);
         retained.charge = self.sum(retained.charge, charge, span);
         self.contributions[target.branch.0] = Some(retained);
@@ -1442,7 +1483,7 @@ impl<'a> Builder<'a> {
         conditional: bool,
         span: Span,
     ) {
-        let potential = self.sources[target.branch.0];
+        let potential = self.sources[target.branch.0].potential;
         let (kind, differs) = match target.side {
             Side::Potential if potential == self.one => return,
             Side::Flow if potential == self.zero => return,
@@ -1453,15 +1494,21 @@ impl<'a> Builder<'a> {
             }
             Side::Flow => (self.zero, potential),
         };
-        self.sources[target.branch.0] = kind;
+        self.sources[target.branch.0].potential = kind;
         self.switched[target.branch.0] = span;
-        if conditional && retained.charge.is_some() {
+        let other = usize::from(target.side == Side::Flow);
+        let charged = std::mem::take(&mut self.sources[target.branch.0].charged[other]);
+        if conditional && charged {
             self.unsupported(span, "a bias-dependent condition discards a contribution with `ddt`, and what is left cannot be written as the time derivative of a charge");
             return;
         }
         let discard = self.guarded(differs, span);
         retained.static_part = self.clear_when(discard, retained.static_part, span);
-        retained.charge = self.clear_when(discard, retained.charge, span);
+        // Under a condition, a charge this path does not hold is that of a
+        // sibling arm, and stays as it is.
+        if charged || self.guards.is_empty() {
+            retained.charge = self.clear_when(discard, retained.charge, span);
+        }
         if target.side == Side::Potential {
             // Noise contributed to the flow is discarded on the same paths.
             let active = self.guarded(self.one, span);
@@ -1482,8 +1529,9 @@ impl<'a> Builder<'a> {
     /// Gives every retained contribution the source type its branch has at
     /// the end of the analog block.
     fn settle_sources(&mut self) {
-        for (contribution, &potential) in self.contributions.iter_mut().zip(&self.sources) {
+        for (contribution, source) in self.contributions.iter_mut().zip(&self.sources) {
             if let Some(contribution) = contribution {
+                let potential = source.potential;
                 (contribution.side, contribution.potential_when) = if potential == self.zero {
                     (Side::Flow, None)
                 } else if potential == self.one {
@@ -2486,11 +2534,8 @@ impl<'a> Differentiator<'a> {
             // An unsourced current probe is an ideal ammeter (LRM 5.4.2.1).
             // The current row enforces V - S - ddt(Q) = 0 for a potential
             // source, or i - S - ddt(Q) = 0 for a probed current source.
-            let voltage_source = match contribution {
-                Some(c) => c.side == Side::Potential,
-                None => !self.dag.noise.iter().any(|source| source.branch == branch),
-            };
-            let lhs = if voltage_source {
+            let flow_source = is_flow_source(contribution.as_ref(), &self.dag.noise, branch);
+            let lhs = if !flow_source {
                 let voltage = self.dag.signal(branch, Side::Potential, span);
                 match contribution.and_then(|c| c.potential_when) {
                     Some(condition) => self.dag.select(condition, voltage, current, span),
