@@ -33,6 +33,10 @@
 //! selection that reads it is. The schedule therefore orders each node after
 //! its operands and after the conditions of its arms.
 //!
+//! A `$limit` call is a leaf here: the block that calls the limiting
+//! function computes its access function and its arguments itself, ahead of
+//! every block that reads the value it stored ([`super::c`]).
+//!
 //! [`Lowered::evaluate`]: crate::ad::Lowered::evaluate
 
 use crate::ad::{Lowered, NodeId, NodeKind};
@@ -86,7 +90,7 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
         reached[node.0] = true;
         // A selection reaches all three of its operands: the condition, and
         // each arm as the `if` of the nodes under it names it.
-        stack.extend(lowered[node].kind.operands());
+        stack.extend(reads(lowered, node));
     }
 
     // The users of a node, and the arm of a selection an edge to it enters.
@@ -110,7 +114,7 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
             ],
             _ => [None, None, None],
         };
-        for (operand, arm) in lowered[node].kind.operands().into_iter().zip(labels) {
+        for (operand, arm) in reads(lowered, node).into_iter().zip(labels) {
             users[operand.0].push((node, arm));
         }
     }
@@ -144,7 +148,7 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
     // its own, apart from the arm of a selection that reads it.
     for node in reached_nodes(&reached) {
         let NodeKind::Select { condition, .. } = &lowered[node].kind else {
-            for operand in lowered[node].kind.operands() {
+            for operand in reads(lowered, node) {
                 debug_assert!(
                     arms[operand.0].iter().all(|arm| arms[node.0].contains(arm)),
                     "{node:?} reads {operand:?} outside its `if`"
@@ -153,12 +157,9 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
             continue;
         };
         let condition = *condition;
-        for (operand, then) in
-            lowered[node]
-                .kind
-                .operands()
-                .into_iter()
-                .zip([None, Some(true), Some(false)])
+        for (operand, then) in reads(lowered, node)
+            .into_iter()
+            .zip([None, Some(true), Some(false)])
         {
             let own = then.map(|then| Arm { condition, then });
             debug_assert!(
@@ -185,7 +186,7 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
 fn ordered(lowered: &Lowered, reached: &[bool], arms: &[Vec<Arm>]) -> Vec<NodeId> {
     let needs = |node: NodeId| {
         let conditions = arms[node.0].iter().map(|arm| arm.condition);
-        lowered[node].kind.operands().into_iter().chain(conditions)
+        reads(lowered, node).into_iter().chain(conditions)
     };
     let mut order = Vec::new();
     let mut visited = vec![false; reached.len()];
@@ -212,6 +213,17 @@ fn ordered(lowered: &Lowered, reached: &[bool], arms: &[Vec<Arm>]) -> Vec<NodeId
         }
     }
     order
+}
+
+/// The nodes `node` reads that the block computing it computes too. A
+/// `$limit` call reads none here: the block that calls the limiting function
+/// reaches its access function and its arguments itself, and every other
+/// block reads the value the call stored ([`super::c`]).
+fn reads(lowered: &Lowered, node: NodeId) -> Vec<NodeId> {
+    match &lowered[node].kind {
+        NodeKind::Limit { .. } => Vec::new(),
+        kind => kind.operands(),
+    }
 }
 
 /// The reached nodes, in the order of the DAG.

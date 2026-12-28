@@ -7,7 +7,8 @@
 
 mod common;
 
-use std::ffi::c_void;
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{fn_addr_eq, null_mut};
@@ -35,6 +36,8 @@ const TABLE_RESISTOR: &str = include_str!("fixtures/osdi/table_resistor.va");
 const MOSFET: &str = include_str!("fixtures/osdi/mosfet.va");
 const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
 const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
+const LIMITED_DIODE: &str = include_str!("fixtures/osdi/limited_diode.va");
+const UNLIMITED_DIODE: &str = include_str!("fixtures/osdi/unlimited_diode.va");
 
 /// The analytical tolerance of the tests: a residual or an entry of the
 /// loaded library agrees with the closed form to within this relative error.
@@ -5194,4 +5197,843 @@ fn the_mosfet_matches_the_square_law_and_its_jacobian_the_finite_differences() {
             }
         }
     }
+}
+
+// ---- `$limit` ----
+
+/// The thermal voltage of the junction fixtures at 300.15 K, `$vt`.
+fn vte() -> f64 {
+    P_K * 300.15 / P_Q
+}
+
+/// The current of the junction fixtures at `vd`, its slope, and the charge:
+/// `is (exp(vd / vte) - 1)` over the plain exponential, and `cjo vd`.
+fn junction(vd: f64) -> (f64, f64, f64) {
+    let exponential = (vd / vte()).exp();
+    (
+        1e-14 * (exponential - 1.0),
+        1e-14 * exponential / vte(),
+        1e-12 * vd,
+    )
+}
+
+/// The critical voltage of the junction fixtures, as 9.17.3 gives it.
+fn vcrit() -> f64 {
+    vte() * (vte() / (2f64.sqrt() * 1e-14)).ln()
+}
+
+/// One call the library made of a limiting function.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Call {
+    /// The function the library named.
+    name: &'static str,
+    /// Whether the library asked for an initial value (OSDI v0.3 §6.5.10).
+    init: bool,
+    /// The value of the access function in this iteration.
+    new: f64,
+    /// The value the state slot held.
+    old: f64,
+    arg1: f64,
+    arg2: f64,
+}
+
+thread_local! {
+    static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+    /// The largest change `pnjlim` lets through: beyond it the value moves
+    /// halfway from the old to the new, and says it limited.
+    static STEP: Cell<f64> = const { Cell::new(f64::INFINITY) };
+    /// The value `pnjlim` gives when asked for an initial one.
+    static INITIAL: Cell<f64> = const { Cell::new(0.0) };
+}
+
+/// A limiting function that moves halfway from the old value to the new one
+/// when the two are further apart than `STEP`, and gives `INITIAL` for an
+/// initial value: the simplest function with the contract of §4.2.
+unsafe extern "C" fn pnjlim(
+    init: bool,
+    limit: *mut bool,
+    new: f64,
+    old: f64,
+    arg1: f64,
+    arg2: f64,
+) -> f64 {
+    CALLS.with(|calls| {
+        calls.borrow_mut().push(Call {
+            name: "pnjlim",
+            init,
+            new,
+            old,
+            arg1,
+            arg2,
+        })
+    });
+    let (value, limited) = if init {
+        (INITIAL.with(Cell::get), true)
+    } else if (new - old).abs() > STEP.with(Cell::get) {
+        (old + 0.5 * (new - old), true)
+    } else {
+        (new, false)
+    };
+    unsafe { *limit = limited };
+    value
+}
+
+/// A limiting function that limits nothing: the new value, and never the flag.
+unsafe extern "C" fn fetlim(
+    init: bool,
+    limit: *mut bool,
+    new: f64,
+    old: f64,
+    arg1: f64,
+    arg2: f64,
+) -> f64 {
+    CALLS.with(|calls| {
+        calls.borrow_mut().push(Call {
+            name: "fetlim",
+            init,
+            new,
+            old,
+            arg1,
+            arg2,
+        })
+    });
+    unsafe { *limit = false };
+    new
+}
+
+/// `pnjlim` as the LRM writes it, `spicepnjlim` of 9.17.3: above the
+/// critical voltage and a change wider than two thermal voltages, the old
+/// value plus a thermal voltage times the logarithm of the change, or the
+/// critical voltage where that has no value; from an old value that is not
+/// positive, the thermal voltage times the logarithm of the new one over it.
+unsafe extern "C" fn spicepnjlim(
+    init: bool,
+    limit: *mut bool,
+    new: f64,
+    old: f64,
+    vt: f64,
+    vcrit: f64,
+) -> f64 {
+    CALLS.with(|calls| {
+        calls.borrow_mut().push(Call {
+            name: "pnjlim",
+            init,
+            new,
+            old,
+            arg1: vt,
+            arg2: vcrit,
+        })
+    });
+    let mut value = new;
+    let mut limited = false;
+    if init {
+        (value, limited) = (INITIAL.with(Cell::get), true);
+    } else if new > vcrit && (new - old).abs() > vt + vt {
+        value = if old > 0.0 {
+            let arg = 1.0 + (new - old) / vt;
+            if arg > 0.0 {
+                old + vt * arg.ln()
+            } else {
+                vcrit
+            }
+        } else {
+            vt * (new / vt).ln()
+        };
+        limited = true;
+    }
+    unsafe { *limit = limited };
+    value
+}
+
+/// The calls the library made since the last look.
+fn calls() -> Vec<Call> {
+    CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+}
+
+fn step(value: f64) {
+    STEP.with(|step| step.set(value));
+}
+
+fn initial(value: f64) {
+    INITIAL.with(|initial| initial.set(value));
+}
+
+/// The names of the limiting functions of the library, with the number of
+/// their arguments and whether a callback is installed.
+fn limiters(library: &Library) -> Vec<(String, u32, bool)> {
+    library
+        .lim_functions()
+        .iter()
+        .map(|entry| {
+            let name = unsafe { CStr::from_ptr(entry.name) }
+                .to_string_lossy()
+                .into_owned();
+            (name, entry.num_args, entry.func_ptr.is_some())
+        })
+        .collect()
+}
+
+/// A module over `a` and `c` whose current follows `vd1` and whose charge
+/// follows `vd2`: the two lines that set them are `limit`.
+fn twice(limit: &str) -> String {
+    format!(
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "`include \"constants.vams\"\n",
+            "module twice(a, c);\n",
+            "  inout a, c;\n",
+            "  electrical a, c;\n",
+            "  parameter real is = 1e-14;\n",
+            "  parameter real vth = 0.5;\n",
+            "  real vd1, vd2, vte, vcrit;\n",
+            "  analog begin\n",
+            "    vte = $vt;\n",
+            "    vcrit = vte * ln(vte / (sqrt(2.0) * is));\n",
+            "{limit}",
+            "    I(a, c) <+ 1e-3 * vd1;\n",
+            "    I(a, c) <+ ddt(1e-6 * vd2);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        limit = limit,
+    )
+}
+
+const TWO_CALLS: &str = concat!(
+    "    vd1 = $limit(V(a, c), \"pnjlim\", vte, vcrit);\n",
+    "    vd2 = $limit(V(a, c), \"fetlim\", vth);\n",
+);
+
+#[test]
+fn limit_compiles_to_the_limiting_table_with_a_state_slot_per_call() {
+    let scratch = Scratch::new("codegen-limit-table");
+    let compile = |name: &str, text: &str| {
+        let path = scratch.path().join(format!("{name}.osdi"));
+        let c = codegen::c_source_text(&format!("{name}.va"), text, &strict_c_options()).unwrap();
+        codegen::compile_source(&format!("{name}.va"), text, &path, &strict_c_options())
+            .unwrap_or_else(|err| panic!("{name} compiles: {err}"));
+        (Library::open(&path).unwrap(), c)
+    };
+    // One call: the table names its function with the number of its
+    // arguments and a pointer the simulator fills in, the descriptor names
+    // as many state slots, and every node whose residual reads the call
+    // names its two terms of the limiting right-hand side.
+    let (library, c) = compile("limited_diode", LIMITED_DIODE);
+    for written in [
+        "uint32_t OSDI_LIM_TABLE_LEN = 1u;",
+        "OsdiLimFunction OSDI_LIM_TABLE[1] = {",
+        "    { \"pnjlim\", 2u, 0 }, /* limited_diode */",
+        "typedef double (*OsdiLimFn)(bool init, bool *limit, double new_val, double old_val, double arg1, double arg2);",
+        "    uint32_t state_idx[1]; /* §5.1.19: where the simulator keeps the $limit state, one slot per call */",
+        "    double resist_limit_rhs[2]; /* §5.4.6: the resistive term of the limiting right-hand side */",
+        "    double react_limit_rhs[2]; /* §5.4.7: the reactive term of the limiting right-hand side */",
+        "        1u, (uint32_t)offsetof(m0_Instance, state_idx), /* §5.1.18, §5.1.19 */",
+        "        m0_load_limit_rhs_resist, m0_load_limit_rhs_react, /* §5.1.31, §5.1.32 */",
+        "    do { /* $limit(pnjlim), state slot 0 */",
+        "    if ((info->flags & OSDI_CALC_RESIST_LIM_RHS) != 0u) {",
+        "    if ((info->flags & OSDI_CALC_REACT_LIM_RHS) != 0u) {",
+        "            if (limited) { flags |= OSDI_EVAL_LIM; } /* §6.6.1 */",
+        "            info->next_state[in->state_idx[0]] = lim",
+    ] {
+        assert!(c.contains(written), "{written:?} is not in the C:\n{c}");
+    }
+    // The callback is called with the value of the access function, then
+    // the value of the state slot, then the arguments (§4.2).
+    let call = c
+        .lines()
+        .find(|line| line.contains("= OSDI_LIM_TABLE[0].func_ptr("))
+        .expect("the call");
+    assert!(
+        call.contains(".func_ptr((info->flags & OSDI_INIT_LIM) != 0u, &limited, a"),
+        "{call}"
+    );
+    assert!(
+        call.contains(", info->prev_state[in->state_idx[0]], a"),
+        "{call}"
+    );
+    assert_eq!(limiters(&library), [("pnjlim".to_owned(), 2, false)]);
+    assert!(
+        !library.set_limit_function("fetlim", fetlim),
+        "no fetlim here"
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let raw = descriptor.raw();
+    assert_eq!(raw.num_states, 1);
+    assert_ne!(raw.state_idx_off, NO_OFFSET);
+    assert!(raw.load_limit_rhs_resist.is_some());
+    assert!(raw.load_limit_rhs_react.is_some());
+    for node in descriptor.nodes() {
+        assert_ne!(node.raw().resist_limit_rhs_off, NO_OFFSET);
+        assert_ne!(node.raw().react_limit_rhs_off, NO_OFFSET);
+    }
+    // Two calls: two entries in the order of the calls, and two slots.
+    let (library, c) = compile("twice", &twice(TWO_CALLS));
+    assert!(c.contains("    { \"pnjlim\", 2u, 0 }, /* twice */"));
+    assert!(c.contains("    { \"fetlim\", 1u, 0 }, /* twice */"));
+    assert!(c.contains("uint32_t OSDI_LIM_TABLE_LEN = 2u;"));
+    assert_eq!(
+        limiters(&library),
+        [
+            ("pnjlim".to_owned(), 2, false),
+            ("fetlim".to_owned(), 1, false)
+        ]
+    );
+    assert_eq!(library.descriptor(0).unwrap().raw().num_states, 2);
+
+    // Without a `$limit` the library exports no table, the descriptor
+    // names no slot and the nodes no term, and the limiting loads are the
+    // no-op of the library.
+    let (library, c) = compile("unlimited_diode", UNLIMITED_DIODE);
+    for absent in [
+        "OSDI_LIM_TABLE",
+        "OsdiLimFunction",
+        "OSDI_ENABLE_LIM",
+        "uint32_t state_idx[",
+        "resist_limit_rhs[",
+    ] {
+        assert!(!c.contains(absent), "{absent} is in the C:\n{c}");
+    }
+    assert!(c.contains(
+        "/* The limiting right-hand side (§3.8, §3.9): no device has a $limit function. */"
+    ));
+    assert!(c.contains("        0u, OSDI_NO_OFFSET, /* §5.1.18, §5.1.19: no state */"));
+    assert!(c.contains("        compactc_no_limit, compactc_no_limit, /* §5.1.31, §5.1.32 */"));
+    assert!(c.contains("OSDI_NO_OFFSET, OSDI_NO_OFFSET, false },"));
+    assert!(limiters(&library).is_empty());
+    let descriptor = library.descriptor(0).unwrap();
+    let raw = descriptor.raw();
+    assert_eq!((raw.num_states, raw.state_idx_off), (0, NO_OFFSET));
+    assert!(raw.load_limit_rhs_resist.is_some());
+    for node in descriptor.nodes() {
+        assert_eq!(node.raw().resist_limit_rhs_off, NO_OFFSET);
+        assert_eq!(node.raw().react_limit_rhs_off, NO_OFFSET);
+    }
+    // A library where one module has a `$limit` and another has none: the
+    // table holds the one call, and the module without keeps the no-op.
+    let (library, c) = compile(
+        "mixed_limit",
+        &format!("{LIMITED_DIODE}\n{UNLIMITED_DIODE}"),
+    );
+    assert!(c.contains(
+        "/* The limiting right-hand side (§3.8, §3.9): for a module without a $limit function. */"
+    ));
+    assert_eq!(limiters(&library).len(), 1);
+    let with = library.descriptor(0).unwrap().raw();
+    let without = library.descriptor(1).unwrap().raw();
+    assert_eq!((with.num_states, without.num_states), (1, 0));
+    assert!(!fn_addr_eq(
+        with.load_limit_rhs_resist.unwrap(),
+        without.load_limit_rhs_resist.unwrap(),
+    ));
+}
+
+#[test]
+fn without_a_callback_or_the_flag_a_limit_gives_the_access_function() {
+    // Limiting off (§6.5.9): no state is read, and the model is the one
+    // without `$limit`, as `Device::evaluate` always evaluated it.
+    let (_scratch, library) = compiled("limited-diode", LIMITED_DIODE);
+    let (_plain, unlimited) = compiled("unlimited-diode", UNLIMITED_DIODE);
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let mut plain = Device::setup(unlimited.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    assert_eq!(device.state(), [0.0]);
+    for bias in [[0.3, 0.0], [0.65, 0.2], [-1.0, 0.0]] {
+        let mut point = device.evaluate(&bias).unwrap();
+        let mut expected = plain.evaluate(&bias).unwrap();
+        assert_eq!(point.flags(), 0);
+        assert!(!point.limited());
+        let residuals = point.residuals().unwrap();
+        let reference = expected.residuals().unwrap();
+        near(
+            residuals[0].resistive,
+            reference[0].resistive,
+            "the current",
+        );
+        near(residuals[0].reactive, reference[0].reactive, "the charge");
+        assert_eq!(point.jacobian().unwrap(), expected.jacobian().unwrap());
+        assert!(point
+            .stored_limit_rhs()
+            .iter()
+            .all(|v| v == &Values::default()));
+        assert_eq!(device.state(), [0.0]);
+    }
+    // With the flag and no callback, the same: the simulator left the
+    // pointer null for a function it does not know (§4.2.2).
+    let mut point = device.evaluate_limited(&[0.65, 0.2], false).unwrap();
+    let mut expected = plain.evaluate(&[0.65, 0.2]).unwrap();
+    assert!(!point.limited());
+    assert!(calls().is_empty());
+    near(
+        point.residuals().unwrap()[0].resistive,
+        expected.residuals().unwrap()[0].resistive,
+        "the current",
+    );
+    let mut rhs = [0.0; 3];
+    let mut reference = [0.0; 3];
+    point.load_spice_rhs(&mut rhs, Some(1.5)).unwrap();
+    expected.load_spice_rhs(&mut reference, Some(1.5)).unwrap();
+    for (found, expected) in rhs.iter().zip(reference) {
+        near(*found, expected, "the SPICE right-hand side");
+    }
+    assert_eq!(device.state(), [0.0]);
+    // A device without `$limit` has no state to set.
+    assert!(plain.state().is_empty());
+    assert_eq!(
+        plain.set_state(&[1.0]),
+        Err(EvalError::StateCount {
+            expected: 0,
+            actual: 1
+        })
+    );
+}
+
+#[test]
+fn a_limiting_function_that_changes_nothing_leaves_the_stamp_of_the_model_without_limit() {
+    // A callback that returns the value it is given: the converged point of
+    // 9.17.3, where `$limit` is the value of its access function. The
+    // currents, the charges and the Jacobian are those of the model without
+    // `$limit`, the terms of the limiting right-hand side are zero, and no
+    // flag says the solution moved.
+    let (_scratch, library) = compiled("limited-diode", LIMITED_DIODE);
+    let (_plain, unlimited) = compiled("unlimited-diode", UNLIMITED_DIODE);
+    assert!(library.set_limit_function("pnjlim", fetlim));
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let mut plain = Device::setup(unlimited.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // The first evaluation reads the zero the slot starts at; each one
+    // after reads what the one before wrote.
+    let mut previous = 0.0;
+    for bias in [[0.3, 0.0], [0.65, 0.2], [-1.0, 0.0]] {
+        let mut point = device.evaluate_limited(&bias, false).unwrap();
+        let mut expected = plain.evaluate(&bias).unwrap();
+        assert_eq!(point.flags(), 0);
+        assert!(!point.limited());
+        assert_eq!(point.residuals().unwrap(), expected.residuals().unwrap());
+        assert_eq!(point.jacobian().unwrap(), expected.jacobian().unwrap());
+        for alpha in [None, Some(1.0), Some(2.5)] {
+            let mut rhs = [0.0; 3];
+            let mut reference = [0.0; 3];
+            point.load_spice_rhs(&mut rhs, alpha).unwrap();
+            expected.load_spice_rhs(&mut reference, alpha).unwrap();
+            assert_eq!(rhs, reference, "the SPICE right-hand side at {bias:?}");
+        }
+        let (mut r, mut q) = ([0.0; 3], [0.0; 3]);
+        point.load_limit_rhs(&mut r, &mut q).unwrap();
+        assert_eq!((r, q), ([0.0; 3], [0.0; 3]));
+        assert!(point
+            .stored_limit_rhs()
+            .iter()
+            .all(|v| v == &Values::default()));
+        // The call was made with the bias and the state, and its value is
+        // the state of the next iteration.
+        assert_eq!(
+            calls(),
+            [Call {
+                name: "fetlim",
+                init: false,
+                new: bias[0] - bias[1],
+                old: previous,
+                arg1: vte(),
+                arg2: vcrit(),
+            }],
+            "at {bias:?}"
+        );
+        assert_eq!(device.state(), [bias[0] - bias[1]]);
+        previous = bias[0] - bias[1];
+    }
+}
+
+#[test]
+fn a_reducing_limiting_function_moves_the_linearization_to_the_limited_value() {
+    let (_scratch, library) = compiled("limited-diode", LIMITED_DIODE);
+    assert!(library.set_limit_function("pnjlim", pnjlim));
+    step(0.1);
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // The state starts at zero, so a change from zero wider than the step
+    // is halved: the model is evaluated at 0.4 V for a bias of 0.8 V.
+    let bias = [0.8, 0.0];
+    let point = device.evaluate_limited(&bias, false).unwrap();
+    assert!(point.limited());
+    assert_eq!(point.flags(), eval_ret::LIM);
+    assert_eq!(point.state(), [0.4]);
+    assert_eq!(
+        calls(),
+        [Call {
+            name: "pnjlim",
+            init: false,
+            new: 0.8,
+            old: 0.0,
+            arg1: vte(),
+            arg2: vcrit(),
+        }]
+    );
+    drop(point);
+    // The next iteration reads that state: from 0.4, halfway to 0.8 is 0.6.
+    drop(device.evaluate_limited(&bias, false).unwrap());
+    assert_eq!(calls().len(), 1);
+    assert_eq!(device.state().len(), 1);
+    near(
+        device.state()[0],
+        0.6,
+        "the state after the second iteration",
+    );
+    // A state the caller restores is the one read (§5.10.4).
+    device.set_state(&[0.5]).unwrap();
+    assert_eq!(device.state(), [0.5]);
+    assert_eq!(
+        device.set_state(&[0.5, 0.5]),
+        Err(EvalError::StateCount {
+            expected: 1,
+            actual: 2
+        })
+    );
+    let mut point = device.evaluate_limited(&bias, false).unwrap();
+    // From 0.5, halfway to 0.8 is 0.65: the model is evaluated there, and
+    // the change the function made is -0.15 V.
+    let (limited, delta) = (0.65, 0.65 - 0.8);
+    assert_eq!(point.state().len(), 1);
+    near(point.state()[0], limited, "the state after the call");
+    let made = calls();
+    assert_eq!((made.len(), made[0].old, made[0].new), (1, 0.5, 0.8));
+    let (current, slope, charge) = junction(limited);
+    // The residuals at the limited value: the current and the charge of
+    // the junction at 0.65 V, leaving a and entering c.
+    let residuals = point.residuals().unwrap();
+    near(
+        residuals[0].resistive,
+        current,
+        "the current at the limited voltage",
+    );
+    near(
+        residuals[1].resistive,
+        -current,
+        "the current at the limited voltage",
+    );
+    near(
+        residuals[0].reactive,
+        charge,
+        "the charge at the limited voltage",
+    );
+    near(
+        residuals[1].reactive,
+        -charge,
+        "the charge at the limited voltage",
+    );
+    // The Jacobian there: the slope of the current and the capacitance.
+    let jacobian = point.jacobian().unwrap();
+    near(
+        jacobian[&(0, 0)].resistive,
+        slope,
+        "dI/dV at the limited voltage",
+    );
+    near(
+        jacobian[&(0, 1)].resistive,
+        -slope,
+        "dI/dV at the limited voltage",
+    );
+    near(jacobian[&(0, 0)].reactive, 1e-12, "dQ/dV");
+    // The terms of the limiting right-hand side (§2.4): the derivative of
+    // each residual with respect to the call, times the change, by hand.
+    let stored = point.stored_limit_rhs();
+    for (found, resistive, reactive) in [
+        (stored[0], slope * delta, 1e-12 * delta),
+        (stored[1], -slope * delta, -1e-12 * delta),
+    ] {
+        near(found.resistive, resistive, "the resistive term");
+        near(found.reactive, reactive, "the reactive term");
+    }
+    let (mut r, mut q) = ([0.0; 3], [0.0; 3]);
+    point.load_limit_rhs(&mut r, &mut q).unwrap();
+    near(
+        r[0],
+        slope * delta,
+        "the resistive term through the mapping",
+    );
+    near(
+        r[1],
+        -slope * delta,
+        "the resistive term through the mapping",
+    );
+    near(q[0], 1e-12 * delta, "the reactive term through the mapping");
+    near(
+        q[1],
+        -1e-12 * delta,
+        "the reactive term through the mapping",
+    );
+    assert_eq!((r[2], q[2]), (0.0, 0.0), "the ground row");
+    // The SPICE right-hand side is J x plus the terms minus the residual:
+    // for the current, g (0.8 + delta) - I(0.65), the linearization taken
+    // from the limited value; and with the reactive part times alpha, the
+    // same for the charge.
+    let mut rhs = [0.0; 3];
+    point.load_spice_rhs(&mut rhs, None).unwrap();
+    let resistive = slope * limited - current;
+    near(rhs[0], resistive, "the SPICE right-hand side at a");
+    near(rhs[1], -resistive, "the SPICE right-hand side at c");
+    assert_eq!(rhs[2], 0.0);
+    let mut rhs = [0.0; 3];
+    point.load_spice_rhs(&mut rhs, Some(2.0)).unwrap();
+    near(
+        rhs[0],
+        resistive + 2.0 * charge,
+        "the transient right-hand side at a",
+    );
+    near(
+        rhs[1],
+        -resistive - 2.0 * charge,
+        "the transient right-hand side at c",
+    );
+    drop(point);
+    // The finite differences of the residuals agree with the Jacobian at
+    // every bias: limiting off, the model is evaluated at a plain voltage.
+    let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+    assert!(report.passed(), "{report:?}");
+
+    // With INIT_LIM (§6.5.10) the function is asked for an initial value,
+    // which is what the model is evaluated at and what the state holds.
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    initial(0.1);
+    let point = device.evaluate_limited(&bias, true).unwrap();
+    assert!(point.limited());
+    assert_eq!(point.state(), [0.1]);
+    assert!(
+        calls()[0].init,
+        "the first evaluation asks for an initial value"
+    );
+    drop(point);
+    let point = device.evaluate_limited(&bias, false).unwrap();
+    assert!(!calls()[0].init);
+    assert_eq!(
+        point.state()[0],
+        0.1 + 0.5 * (0.8 - 0.1),
+        "from the initial value, halfway"
+    );
+    drop(point);
+    step(f64::INFINITY);
+    initial(0.0);
+}
+
+#[test]
+fn a_newton_iteration_with_limiting_reaches_the_point_the_equations_satisfy() {
+    // The junction in series with 1 kOhm across 5 V, as a simulator solves
+    // it: each iteration evaluates the device where the limiting function
+    // puts the voltage, and takes the SPICE right-hand side from there
+    // (§2.4). With `pnjlim` of 9.17.3 the iteration reaches the one point
+    // the equations satisfy, where the function limits nothing more and the
+    // flag of §6.6.1 is clear.
+    let (_scratch, library) = compiled("limited-diode", LIMITED_DIODE);
+    assert!(library.set_limit_function("pnjlim", spicepnjlim));
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let (source, resistance) = (5.0, 1e3);
+    // The point itself, by bisection on the current: the source less the
+    // drop over the resistance is the junction's voltage.
+    let (mut low, mut high) = (0.0, source);
+    for _ in 0..200 {
+        let middle = 0.5 * (low + high);
+        if junction(middle).0 > (source - middle) / resistance {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let solved = 0.5 * (low + high);
+    let mut b = 0.0;
+    let mut iterations = 0;
+    loop {
+        iterations += 1;
+        assert!(iterations < 100, "no convergence from {b}");
+        let state = device.state()[0];
+        let mut point = device.evaluate_limited(&[b, 0.0], iterations == 1).unwrap();
+        // The source and the resistance add their J x - I: the source
+        // voltage over the resistance, and the node's own conductance.
+        let mut rhs = [0.0; 3];
+        point.load_spice_rhs(&mut rhs, None).unwrap();
+        let conductance = point.jacobian().unwrap()[&(0, 0)].resistive;
+        let next = (rhs[0] + source / resistance) / (conductance + 1.0 / resistance);
+        eprintln!(
+            "iteration {iterations}: b = {b:e}, state {state:e}, limited {}",
+            point.limited()
+        );
+        let settled = !point.limited() && (next - b).abs() <= 1e-12 * b.abs().max(1.0);
+        drop(point);
+        b = next;
+        if settled {
+            break;
+        }
+    }
+    near(b, solved, "the operating point with limiting");
+    near(
+        device.state()[0],
+        solved,
+        "the state at the operating point",
+    );
+    near(
+        junction(b).0,
+        junction(solved).0,
+        "the current at the operating point",
+    );
+    assert!(iterations > 5, "{iterations}");
+}
+
+#[test]
+fn a_limit_runs_where_the_conditions_that_lead_to_it_hold() {
+    // Under a condition of the bias and under one of a parameter: where it
+    // does not hold the call is not made, nothing is written to the state,
+    // and the model is the one without `$limit` there.
+    let text = twice(concat!(
+        "    if (V(a, c) > 0.5) vd1 = $limit(V(a, c), \"fetlim\", vth); else vd1 = V(a, c);\n",
+        "    if (vth > 0.25) vd2 = $limit(V(a, c), \"fetlim\", vth); else vd2 = V(a, c);\n",
+    ));
+    let (_scratch, library) = compiled("conditional-limit", &text);
+    assert!(library.set_limit_function("fetlim", fetlim));
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    assert_eq!(library.descriptor(0).unwrap().raw().num_states, 2);
+    // Below half a volt the first call does not run; the second does.
+    let mut point = device.evaluate_limited(&[0.3, 0.0], false).unwrap();
+    assert!(!point.limited());
+    assert_eq!(calls().len(), 1);
+    near(point.residuals().unwrap()[0].resistive, 3e-4, "the current");
+    assert_eq!(device.state(), [0.0, 0.3]);
+    // Above it, both run.
+    let mut point = device.evaluate_limited(&[0.8, 0.0], false).unwrap();
+    assert_eq!(calls().len(), 2);
+    near(point.residuals().unwrap()[0].resistive, 8e-4, "the current");
+    near(point.residuals().unwrap()[0].reactive, 8e-7, "the charge");
+    assert_eq!(device.state(), [0.8, 0.8]);
+    // With the parameter below its threshold the second call never runs.
+    let mut device =
+        Device::setup(library.descriptor(0).unwrap(), 300.15, &[("vth", 0.1)], &[]).unwrap();
+    let mut point = device.evaluate_limited(&[0.8, 0.0], false).unwrap();
+    assert_eq!(calls().len(), 1);
+    near(
+        point.residuals().unwrap()[0].reactive,
+        8e-7,
+        "the unlimited charge",
+    );
+    assert!(point
+        .stored_limit_rhs()
+        .iter()
+        .all(|v| v == &Values::default()));
+    drop(point);
+    assert_eq!(device.state(), [0.8, 0.0]);
+}
+
+#[test]
+fn two_calls_on_one_branch_keep_a_state_and_a_callback_each() {
+    let (_scratch, library) = compiled("twice", &twice(TWO_CALLS));
+    assert!(library.set_limit_function("pnjlim", pnjlim));
+    assert!(library.set_limit_function("fetlim", fetlim));
+    step(0.1);
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate_limited(&[0.8, 0.0], false).unwrap();
+    assert!(point.limited());
+    // Each call saw the bias and the zero its own slot held, and each
+    // wrote its own value: `pnjlim` moved halfway, `fetlim` did not move.
+    // The one-argument function is given a zero for the argument it lacks.
+    assert_eq!(
+        calls(),
+        [
+            Call {
+                name: "pnjlim",
+                init: false,
+                new: 0.8,
+                old: 0.0,
+                arg1: vte(),
+                arg2: vcrit(),
+            },
+            Call {
+                name: "fetlim",
+                init: false,
+                new: 0.8,
+                old: 0.0,
+                arg1: 0.5,
+                arg2: 0.0,
+            }
+        ]
+    );
+    // The current is taken at 0.4 V with a change of -0.4 V, and the
+    // charge at 0.8 V with no change.
+    let residuals = point.residuals().unwrap();
+    near(
+        residuals[0].resistive,
+        4e-4,
+        "the current at the limited voltage",
+    );
+    near(residuals[0].reactive, 8e-7, "the charge");
+    let stored = point.stored_limit_rhs();
+    near(
+        stored[0].resistive,
+        -4e-4,
+        "the resistive term of the first call",
+    );
+    near(
+        stored[1].resistive,
+        4e-4,
+        "the resistive term of the first call",
+    );
+    assert_eq!((stored[0].reactive, stored[1].reactive), (0.0, 0.0));
+    // g (0.8 - 0.4) - I(0.4) = 0 for the current, and for the charge
+    // alpha times its J x and its term alone, which §3.11 adds without the
+    // charge itself: alpha c 0.8 with no change.
+    let mut rhs = [0.0; 3];
+    point.load_spice_rhs(&mut rhs, Some(1.0)).unwrap();
+    near(rhs[0], 8e-7, "the SPICE right-hand side at a");
+    near(rhs[1], -8e-7, "the SPICE right-hand side at c");
+    drop(point);
+    assert_eq!(device.state(), [0.4, 0.8]);
+    step(f64::INFINITY);
+}
+
+#[test]
+fn a_reverse_access_in_a_limit_is_negated_before_the_call() {
+    // `$limit(V(c, a), ...)`: the callback limits the access function in
+    // the orientation it is written in, the negation of the branch signal,
+    // and the Jacobian passes through both the call and the negation.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module rev(a, c);\n",
+        "  inout a, c;\n",
+        "  electrical a, c;\n",
+        "  analog I(a, c) <+ $limit(V(c, a), \"fetlim\", 0.5);\n",
+        "endmodule\n",
+    );
+    let (_scratch, library) = compiled("reverse-limit", text);
+    assert!(library.set_limit_function("fetlim", pnjlim));
+    step(0.1);
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // V(c, a) is -0.5 V; from a state of zero, halfway is -0.25 V.
+    let mut point = device.evaluate_limited(&[0.75, 0.25], false).unwrap();
+    assert!(point.limited());
+    assert_eq!(
+        calls(),
+        [Call {
+            name: "pnjlim",
+            init: false,
+            new: -0.5,
+            old: 0.0,
+            arg1: 0.5,
+            arg2: 0.0,
+        }]
+    );
+    let residuals = point.residuals().unwrap();
+    near(
+        residuals[0].resistive,
+        -0.25,
+        "the current at the limited voltage",
+    );
+    near(
+        residuals[1].resistive,
+        0.25,
+        "the current at the limited voltage",
+    );
+    // The change is +0.25 V in the orientation of the call, and the
+    // derivative of the current with respect to the call is one.
+    let stored = point.stored_limit_rhs();
+    near(stored[0].resistive, 0.25, "the resistive term at a");
+    near(stored[1].resistive, -0.25, "the resistive term at c");
+    // J x with the terms minus the residual is the linearization at the
+    // limited value: g (-0.25) - I(-0.25) = 0 for a unit conductance.
+    let mut rhs = [0.0; 3];
+    point.load_spice_rhs(&mut rhs, None).unwrap();
+    assert_eq!((rhs[0], rhs[1]), (0.0, 0.0));
+    drop(point);
+    step(f64::INFINITY);
 }

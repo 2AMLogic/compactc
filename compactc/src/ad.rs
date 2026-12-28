@@ -382,6 +382,38 @@
 //! tells the simulator is for the stage that evaluates the DAG, and OSDI
 //! v0.3 carries none of it ([`crate::codegen`]).
 //!
+//! # `$limit`
+//!
+//! `$limit(access, "name", args)` (9.17.3) is a [`NodeKind::Limit`] node
+//! over the node of its access function and the nodes of its arguments. Its
+//! value is the access function's value, limited from iteration to iteration
+//! by the built-in function of the simulator the string names: what the
+//! simulator returns for it, which depends on the value of the previous
+//! iteration and is its business alone. Nothing here calls that function.
+//! [`Lowered::evaluate`] gives the node the value of its access function, as
+//! the generated library does where the simulator disables limiting (OSDI
+//! v0.3 §6.5.9), and [`Lowered::limits`] lists the calls with the conditions
+//! that lead to each, which a stage that calls the limiting function runs
+//! where every one of them holds (§3.8-§3.9, [`crate::codegen`]). Every
+//! call of the source is a node of its own, however alike two are written,
+//! and so keeps a previous value of its access function of its own.
+//!
+//! The model is evaluated at the limited value, and its Jacobian is the one
+//! it has there: the derivative of a `Limit` node with respect to its access
+//! function is one, whatever its arguments, so the chain rule gives every
+//! entry the derivative it would have without `$limit`. The SPICE
+//! right-hand side of §2.4 needs more: evaluated at a limited value, the
+//! linearization is taken from there, and the term that moves it there is
+//! the derivative of each residual with respect to the `Limit` node times
+//! the change the limiting function made. [`Jacobian::limit_gradient`] gives
+//! that derivative of each residual part for each call, the two parts apart
+//! as [`Jacobian::residual`] does, and [`Jacobian::limits`] counts the
+//! calls. A residual that reads a call through a selection has the
+//! derivative of the arm that runs, and the generated library multiplies it
+//! by a change of zero where the call did not run.
+//!
+//! [`Jacobian::residual`]: Jacobian::residual
+//!
 //! # Diagnostics
 //!
 //! What the lowering does not take is reported where it stands: a statement
@@ -412,7 +444,7 @@ use crate::sema::{
     Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt, StmtKind, Task, Terminal, Type,
     UnaryOp, VarId,
 };
-pub use crate::sema::{Format, NoiseFunction, NoisePoint, SimParamId, TaskKind};
+pub use crate::sema::{Format, LimitFunction, NoiseFunction, NoisePoint, SimParamId, TaskKind};
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
@@ -526,6 +558,20 @@ pub enum NodeKind {
     },
     /// `limexp`, kept apart from `exp` (Accellera Verilog-AMS LRM, 4.5.13).
     Limexp(NodeId),
+    /// `$limit(access, "name", args)` (Accellera Verilog-AMS LRM, 9.17.3):
+    /// the value of `value`, the access function, as a built-in limiting
+    /// function of the simulator `function` limits it from iteration to
+    /// iteration, over `args`. The evaluation gives the value of the access
+    /// function; the derivative with respect to `value` is one.
+    Limit {
+        /// The limiting function of the simulator.
+        function: LimitFunction,
+        /// The access function whose value is limited, in the orientation it
+        /// is written in.
+        value: NodeId,
+        /// The arguments of the limiting function after its name.
+        args: Vec<NodeId>,
+    },
     /// `$vt`: the thermal voltage at the temperature given, or at the
     /// circuit temperature when none is (Accellera Verilog-AMS LRM, clause
     /// 9).
@@ -578,6 +624,9 @@ impl NodeKind {
                 vec![*operand]
             }
             Binary { lhs, rhs, .. } | IntBinary { lhs, rhs, .. } => vec![*lhs, *rhs],
+            Limit { value, args, .. } => std::iter::once(*value)
+                .chain(args.iter().copied())
+                .collect(),
             Select {
                 condition,
                 then,
@@ -588,7 +637,7 @@ impl NodeKind {
         }
     }
 
-    fn key(&self) -> Key {
+    fn key(&self, span: Span) -> Key {
         use NodeKind::*;
         match self {
             Const(value) => Key::Const(value.to_bits()),
@@ -596,6 +645,11 @@ impl NodeKind {
             SimParamGiven(id) => Key::SimParamGiven(*id),
             Unary { op, operand } => Key::Unary(*op, *operand),
             Binary { op, lhs, rhs } => Key::Binary(*op, *lhs, *rhs),
+            Limit {
+                function,
+                value,
+                args,
+            } => Key::Limit(*function, *value, args.clone(), span),
             Select {
                 condition,
                 then,
@@ -612,7 +666,9 @@ impl NodeKind {
     }
 }
 
-/// What tells two nodes apart: a node's kind with its constant by its bits.
+/// What tells two nodes apart: a node's kind, with its constant by its bits
+/// and a `$limit` call by where it is written, so that every call of the
+/// source is a node of its own.
 #[derive(Hash, PartialEq, Eq)]
 enum Key {
     Const(u64),
@@ -620,6 +676,7 @@ enum Key {
     SimParamGiven(SimParamId),
     Unary(UnaryOp, NodeId),
     Binary(BinaryOp, NodeId, NodeId),
+    Limit(LimitFunction, NodeId, Vec<NodeId>, Span),
     Select(NodeId, NodeId, NodeId),
     Function(MathFunction, Vec<NodeId>),
     Limexp(NodeId),
@@ -720,6 +777,20 @@ pub struct BoundStep {
     pub span: Span,
 }
 
+/// A `$limit` call of the analog block (Accellera Verilog-AMS LRM, 9.17.3)
+/// over the DAG: the node of the call, and where it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LimitCall {
+    /// The node of the call, a [`NodeKind::Limit`]: the value the limiting
+    /// function gave for its access function.
+    pub node: NodeId,
+    /// The conditions of the statements that lead to the call, and the way
+    /// each goes: the call runs where every one of them holds.
+    pub conditions: Vec<(NodeId, bool)>,
+    /// From the name of the function to the closing parenthesis.
+    pub span: Span,
+}
+
 /// What becomes of a variable in the `analog initial` blocks (Accellera
 /// Verilog-AMS LRM, 5.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -746,6 +817,9 @@ pub struct Lowered {
     /// The `$bound_step` calls of the analog block, in the order they are
     /// written.
     bounds: Vec<BoundStep>,
+    /// The `$limit` calls of the analog block, in the order of the DAG; the
+    /// index of each is its state slot.
+    limits: Vec<LimitCall>,
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
     setup: Vec<Option<Setup>>,
@@ -847,6 +921,22 @@ impl Lowered {
     /// the generated library then names a step bound, and none otherwise.
     pub fn has_bound_step(&self) -> bool {
         !self.bounds.is_empty()
+    }
+
+    /// The `$limit` calls of the analog block (Accellera Verilog-AMS LRM,
+    /// 9.17.3), in the order of the DAG: each with the node of the call and
+    /// the conditions that lead to it. The index of a call is its state
+    /// slot, where the simulator keeps the value of the access function
+    /// from one iteration to the next for it (OSDI v0.3 §5.1.18-§5.1.19).
+    /// Every call of the source is one entry, however alike two are written.
+    pub fn limits(&self) -> &[LimitCall] {
+        &self.limits
+    }
+
+    /// Whether the analog block holds a `$limit`: the descriptor of the
+    /// generated library then names state slots, and none otherwise.
+    pub fn has_limits(&self) -> bool {
+        !self.limits.is_empty()
     }
 
     /// The variables the analog block reads with the value its declaration
@@ -1037,7 +1127,20 @@ impl Lowered {
                     .chain(std::iter::once(step.bound))
                     .chain(step.checks.iter().copied())
             }));
-        for root in self.output_roots().chain(task_roots) {
+        // The access function and the arguments of a `$limit` may be the
+        // only readers of a setup value.
+        let limit_roots: Vec<NodeId> = self
+            .limits
+            .iter()
+            .flat_map(|limit| {
+                limit
+                    .conditions
+                    .iter()
+                    .map(|&(node, _)| node)
+                    .chain(self.nodes[limit.node.0].kind.operands())
+            })
+            .collect();
+        for root in self.output_roots().chain(task_roots).chain(limit_roots) {
             live[root.0] = true;
         }
         // Each node comes after its operands, so one reverse pass suffices.
@@ -1156,6 +1259,10 @@ impl Lowered {
                 math(*function, &args)
             }
             NodeKind::Limexp(operand) => limexp(value(*operand)),
+            // No limiting function is called here: the value of the access
+            // function, as the generated library gives it where the
+            // simulator disables limiting (OSDI v0.3 §6.5.9).
+            NodeKind::Limit { value: limited, .. } => value(*limited),
             NodeKind::Vt { temp } => {
                 let temperature = match temp {
                     Some(temp) => value(*temp),
@@ -1272,6 +1379,10 @@ impl From<CircuitNode> for Unknown {
 pub struct Jacobian {
     entries: Vec<Entry>,
     residuals: BTreeMap<Unknown, Residual>,
+    /// For each `$limit` call of the module, by state slot, the derivative of
+    /// every residual that reads the call, which is none for a call that no
+    /// residual reads.
+    limits: Vec<BTreeMap<Unknown, Residual>>,
     diags: Diagnostics,
 }
 
@@ -1299,6 +1410,24 @@ impl Jacobian {
         self.residuals
             .iter()
             .map(|(&row, residual)| (row, residual))
+    }
+
+    /// How many `$limit` calls the module holds, which is
+    /// [`Lowered::limits`](crate::ad::Lowered::limits) in length: the state
+    /// slots of the instance (OSDI v0.3 §5.1.18), each the index of a call.
+    pub fn limits(&self) -> usize {
+        self.limits.len()
+    }
+
+    /// The derivative of the residual of `row` with respect to the `$limit`
+    /// call of state slot `slot`: its static part and its charge, as
+    /// [`Self::residual`] gives the residual itself, and either absent
+    /// where the residual does not read the call through that part. `None`
+    /// when the slot is none of the module or no residual of the row reads
+    /// the call. The SPICE right-hand side of OSDI v0.3 §2.4 adds each part
+    /// times the change the limiting function made.
+    pub fn limit_gradient(&self, slot: usize, row: impl Into<Unknown>) -> Option<&Residual> {
+        self.limits.get(slot)?.get(&row.into())
     }
 
     /// What went wrong, in the order it was found.
@@ -1584,6 +1713,7 @@ struct Builder<'a> {
     noise: Vec<NoiseSource>,
     messages: Vec<Message>,
     bounds: Vec<BoundStep>,
+    limits: Vec<LimitCall>,
     guards: Vec<Guard>,
     checks: Checks,
     /// For each variable, what the `analog initial` blocks made of it, when
@@ -1599,7 +1729,7 @@ struct Builder<'a> {
     reaches: Vec<Vec<bool>>,
     /// The derivative of a node with respect to a probe, once computed:
     /// `None` when it is zero.
-    derivatives: HashMap<(NodeId, usize), Option<NodeId>>,
+    derivatives: HashMap<(NodeId, Seed), Option<NodeId>>,
     diags: Diagnostics,
 }
 
@@ -1618,6 +1748,7 @@ impl<'a> Builder<'a> {
             noise: Vec::new(),
             messages: Vec::new(),
             bounds: Vec::new(),
+            limits: Vec::new(),
             guards: Vec::new(),
             checks: Checks::default(),
             setup: vec![None; module.vars.len()],
@@ -1689,6 +1820,7 @@ impl<'a> Builder<'a> {
             noise: self.noise,
             messages: self.messages,
             bounds: self.bounds,
+            limits: self.limits,
             setup: self.setup,
             roots,
             checks: self.checks,
@@ -1713,6 +1845,7 @@ impl<'a> Builder<'a> {
             checks,
             messages,
             bounds,
+            limits,
             setup,
             diags,
             ..
@@ -1720,7 +1853,7 @@ impl<'a> Builder<'a> {
         let keys = nodes
             .iter()
             .enumerate()
-            .map(|(index, node)| (node.kind.key(), NodeId(index)))
+            .map(|(index, node)| (node.kind.key(node.span), NodeId(index)))
             .collect();
         let mut builder = Self {
             module,
@@ -1736,6 +1869,7 @@ impl<'a> Builder<'a> {
             checks,
             messages,
             bounds,
+            limits,
             guards: Vec::new(),
             setup,
             initial: false,
@@ -1764,7 +1898,7 @@ impl<'a> Builder<'a> {
     }
 
     fn intern(&mut self, kind: NodeKind, span: Span) -> NodeId {
-        let key = kind.key();
+        let key = kind.key(span);
         if let Some(&id) = self.keys.get(&key) {
             return id;
         }
@@ -1791,6 +1925,10 @@ impl<'a> Builder<'a> {
             }
             NodeKind::Function { args, .. } => {
                 args.iter().all(|arg| self.nodes[arg.0].time_invariant)
+            }
+            NodeKind::Limit { value, args, .. } => {
+                self.nodes[value.0].time_invariant
+                    && args.iter().all(|arg| self.nodes[arg.0].time_invariant)
             }
             NodeKind::Vt { temp } => temp.is_none_or(|temp| self.nodes[temp.0].time_invariant),
         };
@@ -2557,6 +2695,35 @@ impl<'a> Builder<'a> {
                 args,
             } if expr.ty == Type::Integer => self.integer_abs(args, span, env),
             ExprKind::Call { function, args } => self.call(*function, args, span, env),
+            ExprKind::Limit(limit) => {
+                // The access function is lowered as any probe, in the
+                // orientation it is written in, and the call runs where the
+                // statements that lead to it hold.
+                let value = self.probe(&limit.probe);
+                let Some(args) = self.arguments(&limit.args, "$limit", env) else {
+                    return Form::zero();
+                };
+                let kind = NodeKind::Limit {
+                    function: limit.function,
+                    value,
+                    args,
+                };
+                let known = self.keys.contains_key(&kind.key(limit.span));
+                let node = self.intern(kind, limit.span);
+                if !known {
+                    let conditions = self
+                        .guards
+                        .iter()
+                        .map(|guard| (guard.condition, guard.when_true))
+                        .collect();
+                    self.limits.push(LimitCall {
+                        node,
+                        conditions,
+                        span: limit.span,
+                    });
+                }
+                Form::of(node)
+            }
             ExprKind::Nature(_) => {
                 self.unsupported(
                     span,
@@ -3066,7 +3233,7 @@ impl<'a> Builder<'a> {
             .collect();
         let mut derivative = None;
         for (index, leaves) in meeting {
-            let of_probe = self.derivative(operand, index);
+            let of_probe = self.derivative(operand, Seed::Probe(index));
             let of_voltage = self.signed(of_probe, leaves == positive, span);
             derivative = self.sum(derivative, of_voltage, span);
         }
@@ -3115,9 +3282,22 @@ impl<'a> Differentiator<'a> {
     }
 }
 
+/// What a derivative is taken with respect to: a branch signal, by its
+/// index among the probes, or the node of a `$limit` call, whose value
+/// stands in place of the branch signal it limits wherever the model reads
+/// the call.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Seed {
+    /// A branch signal the DAG reads.
+    Probe(usize),
+    /// The node of a `$limit` call.
+    Node(NodeId),
+}
+
 /// The differentiation of a DAG: the derivative of a node with respect to a
-/// probe it reads, by the chain rule over each node. The lowering takes the
-/// derivative of a `ddx` as it goes, and the stamp extraction that of every
+/// probe it reads, by the chain rule over each node, and with respect to a
+/// `$limit` call it reads, the same way. The lowering takes the derivative
+/// of a `ddx` as it goes, and the stamp extraction that of every
 /// contribution once the DAG is whole; both find the same derivative nodes
 /// in the same DAG.
 impl Builder<'_> {
@@ -3186,17 +3366,46 @@ impl Builder<'_> {
         }
     }
 
-    /// The derivative of `root` with respect to the probe `probe`: `None`
-    /// when `root` does not read the probe. The nodes `root` reads are
-    /// differentiated first, each once, however many derivatives read it.
-    /// The pass follows no recursion, however deep the DAG.
-    fn derivative(&mut self, root: NodeId, probe: usize) -> Option<NodeId> {
-        if !self.reaches[probe][root.0] {
+    /// Which nodes read the `$limit` call `seed`: the call itself, and
+    /// every node that reads a node that does. Each node comes after its
+    /// operands, so one forward pass finds them all.
+    fn readers_of(&self, seed: NodeId) -> Vec<bool> {
+        let mut live = vec![false; self.nodes.len()];
+        live[seed.0] = true;
+        for index in seed.0 + 1..self.nodes.len() {
+            live[index] = self.nodes[index]
+                .kind
+                .operands()
+                .iter()
+                .any(|operand| live[operand.0]);
+        }
+        live
+    }
+
+    /// Whether `node` reads `seed`: `live` says which nodes read a `$limit`
+    /// call, and is not consulted for a probe.
+    fn reads(&self, node: NodeId, seed: Seed, live: &[bool]) -> bool {
+        match seed {
+            Seed::Probe(probe) => self.reaches[probe][node.0],
+            Seed::Node(_) => live[node.0],
+        }
+    }
+
+    /// The derivative of `root` with respect to `seed`: `None` when `root`
+    /// does not read it. The nodes `root` reads are differentiated first,
+    /// each once, however many derivatives read it. The pass follows no
+    /// recursion, however deep the DAG.
+    fn derivative(&mut self, root: NodeId, seed: Seed) -> Option<NodeId> {
+        let live = match seed {
+            Seed::Probe(_) => Vec::new(),
+            Seed::Node(seed) => self.readers_of(seed),
+        };
+        if !self.reads(root, seed, &live) {
             return None;
         }
         let mut stack = vec![(root, false)];
         while let Some((node, ready)) = stack.pop() {
-            if !self.reaches[probe][node.0] || self.derivatives.contains_key(&(node, probe)) {
+            if !self.reads(node, seed, &live) || self.derivatives.contains_key(&(node, seed)) {
                 continue;
             }
             if !ready {
@@ -3210,28 +3419,38 @@ impl Builder<'_> {
                         .map(|operand| (operand, false)),
                 );
             } else {
-                let derivative = self.rule(node, probe);
-                self.derivatives.insert((node, probe), derivative);
+                let derivative = self.rule(node, seed);
+                self.derivatives.insert((node, seed), derivative);
             }
         }
-        self.derivatives[&(root, probe)]
+        self.derivatives[&(root, seed)]
     }
 
-    /// The derivative of `node` with respect to the probe `probe`, by the
-    /// chain rule over the derivatives of the nodes it reads, which are
-    /// computed already.
-    fn rule(&mut self, node: NodeId, probe: usize) -> Option<NodeId> {
+    /// The derivative of `node` with respect to `seed`, by the chain rule
+    /// over the derivatives of the nodes it reads, which are computed
+    /// already.
+    fn rule(&mut self, node: NodeId, seed: Seed) -> Option<NodeId> {
         let span = self.nodes[node.0].span;
         let kind = self.nodes[node.0].kind.clone();
         let d: Vec<Option<NodeId>> = kind
             .operands()
             .iter()
-            .map(|operand| self.derivatives.get(&(*operand, probe)).copied().flatten())
+            .map(|operand| self.derivatives.get(&(*operand, seed)).copied().flatten())
             .collect();
         let one = self.one;
         match kind {
             NodeKind::Const(_) | NodeKind::SimParamGiven(_) => None,
-            NodeKind::Input(input) => (input == self.probes[probe].0).then_some(one),
+            NodeKind::Input(input) => match seed {
+                Seed::Probe(probe) => (input == self.probes[probe].0).then_some(one),
+                Seed::Node(_) => None,
+            },
+            // The model is evaluated at the limited value: the derivative
+            // with respect to the access function passes through the call,
+            // and the call is the unit of its own derivative.
+            NodeKind::Limit { .. } => match seed {
+                Seed::Node(seed) if seed == node => Some(one),
+                _ => d[0],
+            },
             NodeKind::Unary {
                 op: UnaryOp::Minus, ..
             } => self.signed(d[0], false, span),
@@ -3628,8 +3847,10 @@ impl<'a> Differentiator<'a> {
                 let slope = Form {
                     static_part: value
                         .static_part
-                        .and_then(|id| self.dag.derivative(id, probe)),
-                    charge: value.charge.and_then(|id| self.dag.derivative(id, probe)),
+                        .and_then(|id| self.dag.derivative(id, Seed::Probe(probe))),
+                    charge: value
+                        .charge
+                        .and_then(|id| self.dag.derivative(id, Seed::Probe(probe))),
                 };
                 if slope == Form::zero() {
                     continue;
@@ -3661,6 +3882,38 @@ impl<'a> Differentiator<'a> {
                     .flatten()
             })
             .collect();
+        // The term that moves the linearization of §2.4 to the limited value
+        // is the derivative of each residual with respect to the `$limit`
+        // call times the change the limiting function made: the derivative of
+        // every residual that reads the call, for each call, by state slot.
+        let limits: Vec<NodeId> = self.dag.limits.iter().map(|call| call.node).collect();
+        let mut gradients = Vec::with_capacity(limits.len());
+        for limit in limits {
+            let gradient: BTreeMap<Unknown, Residual> = residuals
+                .iter()
+                .filter_map(|(row, residual)| {
+                    let static_part = residual
+                        .static_part
+                        .and_then(|id| self.dag.derivative(id, Seed::Node(limit)));
+                    let charge = residual
+                        .charge
+                        .and_then(|id| self.dag.derivative(id, Seed::Node(limit)));
+                    (static_part.is_some() || charge.is_some()).then_some((
+                        *row,
+                        Residual {
+                            static_part,
+                            charge,
+                        },
+                    ))
+                })
+                .collect();
+            roots.extend(gradient.values().flat_map(|residual| {
+                [residual.static_part, residual.charge]
+                    .into_iter()
+                    .flatten()
+            }));
+            gradients.push(gradient);
+        }
         roots.sort_unstable();
         roots.dedup();
         let entries = entries
@@ -3678,6 +3931,7 @@ impl<'a> Differentiator<'a> {
             jacobian: Jacobian {
                 entries,
                 residuals,
+                limits: gradients,
                 diags,
             },
         }

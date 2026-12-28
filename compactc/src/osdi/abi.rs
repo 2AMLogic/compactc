@@ -453,11 +453,19 @@ pub mod log {
 /// built-in `$limit` callback. Other arities take `num_args` trailing `f64`
 /// arguments. The result is the value of `$limit`; `limit` is set to `true`
 /// when `new_val` is not returned, and `init` asks for an initial value.
+///
+/// The two values come in the order of the worked example of §8, the value
+/// of the branch in the current iteration first and the stored one of the
+/// iteration before next: that is what ngspice 47 reads (measured,
+/// 2026-12-28). The prose of §4.2 names them the other way round, `old_val`
+/// before `new_val`, and in that order the simulator limits from the wrong
+/// value and a diode limited with `pnjlim` settles where its equations are
+/// not satisfied.
 pub type LimFn = unsafe extern "C" fn(
     init: bool,
     limit: *mut bool,
-    old_val: f64,
     new_val: f64,
+    old_val: f64,
     arg1: f64,
     arg2: f64,
 ) -> f64;

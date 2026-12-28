@@ -14,13 +14,17 @@ use std::ptr::NonNull;
 use libloading::Library as DynamicLibrary;
 
 use super::abi::{
-    self, symbol, OsdiDescriptor, OsdiJacobianEntry, OsdiLimFunction, OsdiLogFn, OsdiNode,
+    self, symbol, LimFn, OsdiDescriptor, OsdiJacobianEntry, OsdiLimFunction, OsdiLogFn, OsdiNode,
     OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, Version,
 };
 
 // Multiple opens of the same file can share a single §4.1.1 callback slot.
 // Exclude writes to that slot while a device can call through it.
 pub(super) static LOG_SLOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+// The same holds for the §4.2.2 table of `$limit` functions: an
+// installation excludes an evaluation that reads the table, and the other
+// way round.
+pub(super) static LIM_SLOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// A loaded OSDI device library.
 ///
@@ -693,13 +697,57 @@ impl Library {
     /// The library's built-in `$limit` functions, in the order of
     /// `OSDI_LIM_TABLE` (§4.2.2); empty when it uses none.
     ///
-    /// Their `func_ptr` fields are what the simulator writes.
+    /// Their `func_ptr` fields are what the simulator writes, with
+    /// [`Self::set_limit_function`]: null until then.
     pub fn lim_functions(&self) -> &[OsdiLimFunction] {
         // SAFETY: the table stays mapped while `self` lives.
         self.lim_functions.map_or(&[], |pointer| unsafe {
             // SAFETY: the table stays mapped while `self` lives.
             pointer.as_ref()
         })
+    }
+
+    /// Installs `function` as the implementation of the built-in `$limit`
+    /// function the library names `name` (§4.2.2, §5.12.3): what a
+    /// simulator does when it loads a library, before any evaluation that
+    /// applies `$limit` (OSDI v0.3 §6.5.9). Every entry of the table whose
+    /// name is `name` gets it, whatever the number of its arguments: the
+    /// caller checks that, as §5.12.2 asks it to.
+    ///
+    /// A library loaded and never given a function keeps a null pointer
+    /// there, and its `$limit` calls give the value of their access
+    /// function unchanged (§4.2.2).
+    ///
+    /// Returns `false` when the library uses no such function, and writes
+    /// nothing.
+    pub fn set_limit_function(&self, name: &str, function: LimFn) -> bool {
+        let _guard = LIM_SLOT.write().unwrap();
+        let Some(table) = self.lim_functions else {
+            return false;
+        };
+        let entries: Vec<usize> = self
+            .lim_functions()
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                // SAFETY: `name` is a string of the library, terminated as
+                // §5.12.1 gives it; it stays mapped while `self` lives.
+                !entry.name.is_null()
+                    && unsafe { CStr::from_ptr(entry.name) }.to_bytes() == name.as_bytes()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let table = table.cast::<OsdiLimFunction>().as_ptr();
+        for entry in &entries {
+            // SAFETY: the table holds as many entries as this iteration read
+            // (§4.2.2) and stays mapped while `self` lives; its `func_ptr` is
+            // what the simulator writes (§5.12.3), here under the lock that
+            // excludes every evaluation reading it.
+            unsafe {
+                std::ptr::addr_of_mut!((*table.add(*entry)).func_ptr).write(Some(function));
+            }
+        }
+        !entries.is_empty()
     }
 
     /// Installs `log` as the library's `osdi_log` callback (§4.1), through

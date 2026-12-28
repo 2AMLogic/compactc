@@ -92,8 +92,44 @@
 //!
 //! The callbacks whose bodies read nothing of the module come once per
 //! library, not once per module, and every descriptor that needs one names
-//! it: the limiting right-hand side, as no device has a `$limit` function,
+//! it: the limiting right-hand side of a module without a `$limit` function,
 //! and `load_noise` of a module without a noise source ([`no_ops`]).
+//!
+//! `$limit(access, "name", args)` (Accellera Verilog-AMS LRM, 9.17.3) is
+//! one entry of the library's `OSDI_LIM_TABLE` (§4.2, §5.12), with the
+//! string that names the function and the number of its arguments, and one
+//! state slot of the instance (§5.1.18-§5.1.19): the simulator writes the
+//! callback into the entry at load time and keeps the value of the access
+//! function from the iteration before in the slot. A library that uses none
+//! exports no table and names no slot. `eval` computes each call once, in
+//! a block of its own ahead of the expressions that read it and where the
+//! conditions that lead to it hold. With `ENABLE_LIM` (§6.5.9) and a
+//! callback the simulator wrote, the call gives the callback the value of
+//! the access function, then the value of the slot, then the arguments (two
+//! trailing arguments whatever the entry names, as §4.2 gives the callback
+//! one signature: one the call does not have is zero),
+//! with `INIT_LIM` (§6.5.10) as its `init`: the order of the worked
+//! example of §8, which ngspice 47 reads, where the prose of §4.2 names the
+//! stored value first (measured, 2026-12-28: in that order the same diode
+//! comes to an operating point its equations do not satisfy). What the
+//! callback returns is written to the slot of `next_state` and is what
+//! every expression reads, and the flag `OSDI_EVAL_LIM` is added when the
+//! callback says it limited (§6.6.1).
+//! Without the flag or without a callback the call gives the value of the
+//! access function and touches no state: the simulator prints a warning and
+//! leaves the pointer null for a function it does not know (§4.2.2).
+//!
+//! The model is evaluated at the limited value, and the SPICE right-hand
+//! side of §2.4 is taken from there: besides `J x` minus the residual,
+//! `load_spice_rhs_dc` and `load_spice_rhs_tran` add, for every call, the
+//! derivative of the residual of the row with respect to the call times the
+//! change the limiting function made, resistive as it stands and reactive
+//! times `alpha` (§3.10-§3.11); `load_limit_rhs_resist` and
+//! `load_limit_rhs_react` add those terms alone through the node mapping
+//! (§3.8-§3.9), from what `eval` stored under `CALC_RESIST_LIM_RHS` and
+//! `CALC_REACT_LIM_RHS` (§6.5.7-§6.5.8) at the offsets of §5.4.6-§5.4.7.
+//! The Jacobian entries are the ones the model has at the limited value.
+//! A call that did not run has a change of zero and adds nothing.
 //!
 //! [`crate::ad`]: crate::ad
 //! [`Options::log_noise_density`]: super::Options::log_noise_density
@@ -599,6 +635,26 @@ impl<'a> Model<'a> {
     /// descriptor names a step bound (§5.1.20) and `eval` stores one.
     fn has_bound_step(&self) -> bool {
         self.lowered().has_bound_step()
+    }
+
+    /// The `$limit` calls of the module, in the order of their state slots.
+    fn limits(&self) -> &[ad::LimitCall] {
+        self.lowered().limits()
+    }
+
+    /// Whether the analog block holds a `$limit`: the descriptor then names
+    /// state slots, and limiting loads of the module's own.
+    fn has_limits(&self) -> bool {
+        self.lowered().has_limits()
+    }
+
+    /// The derivative of the residual of the unknown at `index` with
+    /// respect to the `$limit` call of state slot `slot`: its static part
+    /// and its charge, each `None` where the residual does not read the
+    /// call through that part.
+    fn limit_gradient(&self, slot: usize, index: usize) -> Option<&Residual> {
+        let (_, unknown) = self.unknowns().nth(index)?;
+        self.dag.jacobian().limit_gradient(slot, unknown)
     }
 
     fn setup_name(&self, var: crate::sema::VarId) -> String {
@@ -1242,9 +1298,13 @@ struct Run {
 fn runs(lowered: &Lowered, schedule: &Schedule, roots: &[NodeId]) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for &node in &schedule.nodes {
-        // A constant or an input is written where it is read, unless a root.
-        let inline = matches!(lowered[node].kind, NodeKind::Const(_) | NodeKind::Input(_))
-            && !roots.contains(&node);
+        // A constant, an input or a `$limit` call is written where it is
+        // read, unless a root; the call is computed in a block of its own
+        // and read from what it stored.
+        let inline = matches!(
+            lowered[node].kind,
+            NodeKind::Const(_) | NodeKind::Input(_) | NodeKind::Limit { .. }
+        ) && !roots.contains(&node);
         if inline {
             continue;
         }
@@ -1346,7 +1406,7 @@ impl<'a> Block<'a> {
     fn inline(&self, node: NodeId) -> bool {
         matches!(
             self.model.lowered()[node].kind,
-            NodeKind::Const(_) | NodeKind::Input(_)
+            NodeKind::Const(_) | NodeKind::Input(_) | NodeKind::Limit { .. }
         )
     }
 
@@ -1605,6 +1665,9 @@ impl<'a> Block<'a> {
                 Ok(format!("{}({args})", c_function(*function)))
             }
             NodeKind::Limexp(operand) => Ok(format!("compactc_limexp({})", self.value(*operand)?)),
+            // Computed once per evaluation in the block of its call, which
+            // runs ahead of every other.
+            NodeKind::Limit { .. } => Ok(format!("lim{}", node.0)),
             NodeKind::Vt { temp } => {
                 let temperature = match temp {
                     Some(temp) => self.value(*temp)?,
@@ -1782,6 +1845,7 @@ pub(super) fn library(models: &[Model<'_>], source: &str) -> Result<String, Vec<
     let _ = writeln!(out);
     out.push_str(&prelude());
     no_ops(&mut out, models);
+    lim_table(&mut out, models);
     for (index, model) in models.iter().enumerate() {
         model.write(index, &mut out)?;
     }
@@ -1790,26 +1854,38 @@ pub(super) fn library(models: &[Model<'_>], source: &str) -> Result<String, Vec<
 }
 
 /// Writes the callbacks whose bodies read neither the model nor the
-/// instance, once for the library rather than once per module. No device
-/// has a `$limit` function (§3.8, §3.9), so both limiting slots of every
-/// descriptor name one no-op. The `load_noise` of a module without a noise
-/// source (§3.5) writes nothing, so the descriptors of those modules name
-/// one no-op, written only when there is such a module. A module with
-/// sources has a `load_noise` of its own, which writes its densities.
+/// instance, once for the library rather than once per module. Both
+/// limiting slots of the descriptor of a module without a `$limit` function
+/// name one no-op (§3.8, §3.9), written when there is such a module; a
+/// library where every module has a `$limit` has none to name it. The
+/// `load_noise` of a module without a noise source (§3.5) writes nothing,
+/// so the descriptors of those modules name one no-op, written only when
+/// there is such a module. A module with sources has a `load_noise` of its
+/// own, which writes its densities.
 fn no_ops(out: &mut String, models: &[Model<'_>]) {
     let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "/* The limiting right-hand side (§3.8, §3.9): no device has a $limit function. */"
-    );
-    let _ = writeln!(
-        out,
-        "static void compactc_no_limit(void *inst, void *model, double *dst) {{"
-    );
-    let _ = writeln!(out, "    (void)inst;");
-    let _ = writeln!(out, "    (void)model;");
-    let _ = writeln!(out, "    (void)dst;");
-    let _ = writeln!(out, "}}");
+    // Every module with a `$limit` names limiting loads of its own: the
+    // no-op is written for the modules without one, and by no library
+    // where there is none.
+    if models.iter().any(|model| !model.has_limits()) {
+        let _ = writeln!(
+            out,
+            "/* The limiting right-hand side (§3.8, §3.9): {}. */",
+            if models.iter().any(Model::has_limits) {
+                "for a module without a $limit function"
+            } else {
+                "no device has a $limit function"
+            }
+        );
+        let _ = writeln!(
+            out,
+            "static void compactc_no_limit(void *inst, void *model, double *dst) {{"
+        );
+        let _ = writeln!(out, "    (void)inst;");
+        let _ = writeln!(out, "    (void)model;");
+        let _ = writeln!(out, "    (void)dst;");
+        let _ = writeln!(out, "}}");
+    }
     if models.iter().any(|model| model.noise().is_empty()) {
         let _ = writeln!(out);
         let _ = writeln!(
@@ -1827,6 +1903,76 @@ fn no_ops(out: &mut String, models: &[Model<'_>]) {
         let _ = writeln!(out, "    (void)ln_noise_dens;");
         let _ = writeln!(out, "}}");
     }
+}
+
+/// Writes the built-in `$limit` functions the library uses (§4.2, §5.12),
+/// once for the library: the table has one entry per call of every module,
+/// in the order of the modules and of the state slots within each, with the
+/// string that names the function, the number of its arguments and a
+/// pointer the simulator fills in at load time, null until then. A library
+/// that uses none exports nothing of it: a simulator takes a missing length
+/// as zero (§4.2.1).
+fn lim_table(out: &mut String, models: &[Model<'_>]) {
+    let mut entries = Vec::new();
+    for model in models {
+        for call in model.limits() {
+            let NodeKind::Limit { function, args, .. } = &model.lowered()[call.node].kind else {
+                unreachable!("a `$limit` call is a Limit node")
+            };
+            entries.push(format!(
+                "    {{ {}, {}u, 0 }}, /* {} */",
+                c_string(function.as_str()),
+                args.len(),
+                c_comment(model.name())
+            ));
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/* §6.5, §6.6: the flags of the limiting right-hand side. */"
+    );
+    for (name, value) in [
+        ("OSDI_EVAL_LIM", "1u"),
+        ("OSDI_CALC_RESIST_LIM_RHS", "64u"),
+        ("OSDI_CALC_REACT_LIM_RHS", "128u"),
+        ("OSDI_ENABLE_LIM", "256u"),
+        ("OSDI_INIT_LIM", "512u"),
+    ] {
+        let _ = writeln!(out, "#define {name} {value}");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/* §4.2: the callback of a built-in $limit function, which the simulator writes into the table at load time; called with two trailing arguments whatever the number the entry names, a missing one being zero. */"
+    );
+    let _ = writeln!(
+        out,
+        "typedef double (*OsdiLimFn)(bool init, bool *limit, double new_val, double old_val, double arg1, double arg2);"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "/* §5.12 */");
+    let _ = writeln!(out, "typedef struct OsdiLimFunction {{");
+    let _ = writeln!(out, "    const char *name;");
+    let _ = writeln!(out, "    uint32_t num_args;");
+    let _ = writeln!(out, "    OsdiLimFn func_ptr;");
+    let _ = writeln!(out, "}} OsdiLimFunction;");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "/* §4.2.1, §4.2.2 */");
+    let _ = writeln!(out, "uint32_t OSDI_LIM_TABLE_LEN = {}u;", entries.len());
+    let _ = writeln!(
+        out,
+        "OsdiLimFunction OSDI_LIM_TABLE[{}] = {{",
+        entries.len()
+    );
+    for entry in entries {
+        out.push_str(&entry);
+        out.push('\n');
+    }
+    let _ = writeln!(out, "}};");
 }
 
 /// Writes the exported symbols: the version, the count and the descriptors
@@ -1882,6 +2028,24 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         } else {
             "OSDI_NO_OFFSET".to_owned()
         };
+        // A module with a `$limit` keeps one state slot per call, at the
+        // indices the simulator writes into its instance data (§5.1.18-§5.1.19),
+        // and loads the limiting right-hand side from what `eval` stored;
+        // one without names the no-op of the library.
+        let (states, state_idx, state_comment) = if model.has_limits() {
+            (
+                format!("{}u", model.limits().len()),
+                format!("(uint32_t)offsetof({p}Instance, state_idx)"),
+                "",
+            )
+        } else {
+            ("0u".to_owned(), "OSDI_NO_OFFSET".to_owned(), ": no state")
+        };
+        let limit_loads = if model.has_limits() {
+            format!("{p}load_limit_rhs_resist, {p}load_limit_rhs_react")
+        } else {
+            "compactc_no_limit, compactc_no_limit".to_owned()
+        };
         let _ = writeln!(out, "    /* {} */", c_comment(model.name()));
         let _ = writeln!(out, "    {{");
         let _ = writeln!(out, "        {}, /* §5.1.1 */", c_string(model.name()));
@@ -1933,7 +2097,7 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         );
         let _ = writeln!(
             out,
-            "        0u, OSDI_NO_OFFSET, /* §5.1.18, §5.1.19: no state */"
+            "        {states}, {state_idx}, /* §5.1.18, §5.1.19{state_comment} */"
         );
         let _ = writeln!(
             out,
@@ -1951,10 +2115,7 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
             out,
             "        {load_noise}, {p}load_residual_resist, {p}load_residual_react, /* §5.1.27-5.1.29 */"
         );
-        let _ = writeln!(
-            out,
-            "        compactc_no_limit, compactc_no_limit, /* §5.1.31, §5.1.32 */"
-        );
+        let _ = writeln!(out, "        {limit_loads}, /* §5.1.31, §5.1.32 */");
         let _ = writeln!(
             out,
             "        {p}load_spice_rhs_dc, {p}load_spice_rhs_tran, /* §5.1.30, §5.1.33 */"
@@ -2098,6 +2259,26 @@ impl Model<'_> {
             let _ = writeln!(out, "    double jacobian_resist[{entries}]; /* dI/dV */");
             let _ = writeln!(out, "    double jacobian_react[{entries}]; /* dQ/dV */");
         }
+        // One state slot per `$limit` call, at the indices the simulator
+        // writes into the instance data (§5.1.19), and the terms of the
+        // limiting right-hand side that `eval` stores for the loads.
+        if self.has_limits() {
+            let _ = writeln!(
+                out,
+                "    uint32_t state_idx[{}]; /* §5.1.19: where the simulator keeps the $limit state, one slot per call */",
+                self.limits().len()
+            );
+            if nodes > 0 {
+                let _ = writeln!(
+                    out,
+                    "    double resist_limit_rhs[{nodes}]; /* §5.4.6: the resistive term of the limiting right-hand side */"
+                );
+                let _ = writeln!(
+                    out,
+                    "    double react_limit_rhs[{nodes}]; /* §5.4.7: the reactive term of the limiting right-hand side */"
+                );
+            }
+        }
         if !noise.is_empty() {
             let _ = writeln!(
                 out,
@@ -2131,6 +2312,19 @@ impl Model<'_> {
                     ),
                     None => "OSDI_NO_OFFSET".to_owned(),
                 };
+                // A node whose residual reads a `$limit` call keeps the
+                // term of the limiting right-hand side of that part (§5.4.6-§5.4.7).
+                let limit_offset = |charge: bool, field: &str| {
+                    let part = (0..self.limits().len()).find_map(|slot| {
+                        let gradient = jacobian.limit_gradient(slot, node)?;
+                        if charge {
+                            gradient.charge
+                        } else {
+                            gradient.static_part
+                        }
+                    });
+                    offset(part, field)
+                };
                 let (units, residual_units, is_flow) = match node {
                     Unknown::Voltage(_) => ("V", "A", false),
                     Unknown::Current(branch) => {
@@ -2148,12 +2342,14 @@ impl Model<'_> {
                 };
                 let _ = writeln!(
                     out,
-                    "    {{ {}, {}, {}, {}, {}, OSDI_NO_OFFSET, OSDI_NO_OFFSET, {is_flow} }},",
+                    "    {{ {}, {}, {}, {}, {}, {}, {}, {is_flow} }},",
                     c_string(&self.unknown_name(node)),
                     c_string(units),
                     c_string(residual_units),
                     offset(residual.and_then(|r| r.static_part), "resist_residual"),
                     offset(residual.and_then(|r| r.charge), "react_residual"),
+                    limit_offset(false, "resist_limit_rhs"),
+                    limit_offset(true, "react_limit_rhs"),
                 );
             }
             let _ = writeln!(out, "}};");
@@ -2846,11 +3042,12 @@ impl Model<'_> {
         Ok(())
     }
 
-    /// Writes `eval` (§3.4): the residuals of the unknowns, the entries of
-    /// the Jacobian and the arguments of the noise sources, those the flags
-    /// ask for, each multiplied by the multiplier of the instance (6.3.6);
-    /// then the messages of the tasks, where the rule lets them report; and
-    /// the fatal flag where a simulation parameter is missing.
+    /// Writes `eval` (§3.4): the `$limit` calls, each once; the residuals
+    /// of the unknowns, the entries of the Jacobian, the arguments of the
+    /// noise sources and the terms of the limiting right-hand side, those
+    /// the flags ask for, each multiplied by the multiplier of the instance
+    /// (6.3.6); then the messages of the tasks, where the rule lets them
+    /// report; and the fatal flag where a simulation parameter is missing.
     fn write_eval(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         let jacobian = self.dag.jacobian();
         let nodes = self
@@ -2858,6 +3055,20 @@ impl Model<'_> {
             .map(|(index, node)| (index, jacobian.residual(node).cloned()))
             .collect::<Vec<_>>();
         let messages = self.lowered().messages();
+        // For each `$limit` call, by state slot, the derivative of every
+        // residual that reads it: what the change the limiting function
+        // made is multiplied by in the right-hand side of §2.4.
+        let gradients: Vec<Vec<(usize, Residual)>> = (0..self.limits().len())
+            .map(|slot| {
+                self.unknowns()
+                    .filter_map(|(index, _)| {
+                        self.limit_gradient(slot, index)
+                            .cloned()
+                            .map(|gradient| (index, gradient))
+                    })
+                    .collect()
+            })
+            .collect();
         let roots = nodes
             .iter()
             .filter_map(|(_, residual)| residual.as_ref())
@@ -2872,9 +3083,19 @@ impl Model<'_> {
                     .iter()
                     .flat_map(|entry| [entry.static_part, entry.charge].into_iter().flatten()),
             )
+            .chain(gradients.iter().flatten().flat_map(|(_, gradient)| {
+                [gradient.static_part, gradient.charge]
+                    .into_iter()
+                    .flatten()
+            }))
             .collect::<Vec<_>>();
         let checks = self.lowered().checks();
         let (text, mut used) = self.eval_block(&roots, &checks.analog, "v", "    ")?;
+        // The `$limit` calls run first, each once, and every expression
+        // reads what they stored.
+        let mut limit_text = String::new();
+        let read = self.write_limits(&mut limit_text)?;
+        used.extend(read);
         // The arguments of the noise sources are computed under their flag
         // alone, in a block of their own: a noise analysis alone reads them.
         let noise = self.noise();
@@ -2908,7 +3129,8 @@ impl Model<'_> {
         let missing: Vec<usize> = self.required_sim_params(Some(&used.sim_params)).collect();
         let scaled = !noise.is_empty()
             || !jacobian.entries().is_empty()
-            || nodes.iter().any(|(_, residual)| residual.is_some());
+            || nodes.iter().any(|(_, residual)| residual.is_some())
+            || self.has_limits();
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -2950,6 +3172,7 @@ impl Model<'_> {
                 );
             }
         }
+        out.push_str(&limit_text);
         out.push_str(&text);
         // What a residual or an entry holds, multiplied by the multiplier: m
         // devices in parallel draw m times the current and the charge.
@@ -2986,6 +3209,51 @@ impl Model<'_> {
             "react_residual",
             &|residual| residual.as_ref().and_then(|r| r.charge),
         ));
+        // The terms of the limiting right-hand side (§2.4, §6.5.7-§6.5.8):
+        // for each call, the derivative of the residual of the row with
+        // respect to the call times the change the limiting function made,
+        // zero where the call did not run.
+        if self.has_limits() {
+            for (flag, field, charge) in [
+                ("OSDI_CALC_RESIST_LIM_RHS", "resist_limit_rhs", false),
+                ("OSDI_CALC_REACT_LIM_RHS", "react_limit_rhs", true),
+            ] {
+                let mut stores = String::new();
+                for (index, _) in &nodes {
+                    let terms: Vec<String> = gradients
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, rows)| {
+                            let (_, gradient) = rows.iter().find(|(row, _)| row == index)?;
+                            let part = if charge {
+                                gradient.charge
+                            } else {
+                                gradient.static_part
+                            }?;
+                            Some(format!("v{} * dlim{}", part.0, self.limits()[slot].node.0))
+                        })
+                        .collect();
+                    if terms.is_empty() {
+                        continue;
+                    }
+                    let sum = terms.join(" + ");
+                    let _ = writeln!(
+                        stores,
+                        "        in->{field}[{index}] = {};",
+                        if scaled {
+                            format!("mfactor * ({sum})")
+                        } else {
+                            sum
+                        }
+                    );
+                }
+                if !stores.is_empty() {
+                    let _ = writeln!(out, "    if ((info->flags & {flag}) != 0u) {{");
+                    out.push_str(&stores);
+                    let _ = writeln!(out, "    }}");
+                }
+            }
+        }
         // Every entry is stored, zero where it has no resistive part, as
         // `load_jacobian_tran` adds `jacobian_resist` for all of them.
         if !jacobian.entries().is_empty() {
@@ -3059,6 +3327,99 @@ impl Model<'_> {
         let _ = writeln!(out, "    return flags;");
         let _ = writeln!(out, "}}");
         Ok(())
+    }
+
+    /// Writes the `$limit` calls, each once and in the order of its state
+    /// slot: where the conditions that lead to the call hold, its access
+    /// function and its arguments are computed, and with `ENABLE_LIM`
+    /// (§6.5.9) and a callback the simulator wrote, the callback gives the
+    /// value every expression reads; it is given the value of the access
+    /// function, the value of the state slot and the arguments, with
+    /// `INIT_LIM` (§6.5.10) as its `init`. The value goes back into the
+    /// slot of `next_state` (§5.10.5), and the flag of §6.6.1 is added when
+    /// the callback says it limited. Otherwise the call gives the value of
+    /// the access function and touches no state. A call that does not run
+    /// stores zero, which nothing reads, and a change of zero, which adds
+    /// nothing. Gives what the calls read.
+    fn write_limits(&self, out: &mut String) -> Result<Used, Vec<Diagnostic>> {
+        let mut used = Used::default();
+        for (slot, call) in self.limits().iter().enumerate() {
+            let NodeKind::Limit {
+                function,
+                value,
+                args,
+            } = &self.lowered()[call.node].kind
+            else {
+                unreachable!("a `$limit` call is a Limit node")
+            };
+            let node = call.node.0;
+            let name = function.as_str();
+            let mut roots = vec![*value];
+            roots.extend(args.iter().copied());
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "    double lim{node} = 0.0; /* $limit({name}): the value every expression reads */"
+            );
+            let _ = writeln!(
+                out,
+                "    double dlim{node} = 0.0; /* the change the limiting function made (§2.4) */"
+            );
+            let _ = writeln!(out, "    do {{ /* $limit({name}), state slot {slot} */");
+            // Short-circuit the path in source order, as the tasks and the
+            // step bounds do: the call runs where every condition holds.
+            for &(condition, when_true) in &call.conditions {
+                let (text, read) = self.eval_block(&[condition], &[], "t", "            ")?;
+                used.extend(read);
+                let _ = writeln!(out, "        {{");
+                out.push_str(&text);
+                let skip_if = if when_true { "==" } else { "!=" };
+                let _ = writeln!(
+                    out,
+                    "            if (t{} {skip_if} 0.0) break;",
+                    condition.0
+                );
+                let _ = writeln!(out, "        }}");
+            }
+            let (text, read) = self.eval_block(&roots, &[], "a", "        ")?;
+            used.extend(read);
+            out.push_str(&text);
+            let _ = writeln!(out, "        lim{node} = a{};", value.0);
+            let _ = writeln!(
+                out,
+                "        if ((info->flags & OSDI_ENABLE_LIM) != 0u && OSDI_LIM_TABLE[{slot}].func_ptr != 0 && info->prev_state != 0 && info->next_state != 0) {{ /* §6.5.9; §4.2.2: no callback, no limiting */"
+            );
+            let _ = writeln!(out, "            bool limited = false;");
+            // §4.2 names the stored value before the current one, and its
+            // worked example of §8 passes the current value third, which is
+            // what ngspice 47 reads (measured, 2026-12-28).
+            let _ = write!(
+                out,
+                "            lim{node} = OSDI_LIM_TABLE[{slot}].func_ptr((info->flags & OSDI_INIT_LIM) != 0u, &limited, a{}, info->prev_state[in->state_idx[{slot}]]",
+                value.0
+            );
+            for arg in args {
+                let _ = write!(out, ", a{}", arg.0);
+            }
+            // §4.2 gives the callback one signature, with two trailing
+            // arguments: one the call does not have is zero.
+            for _ in args.len()..2 {
+                let _ = write!(out, ", 0.0");
+            }
+            let _ = writeln!(out, ");");
+            let _ = writeln!(out, "            dlim{node} = lim{node} - a{};", value.0);
+            let _ = writeln!(
+                out,
+                "            if (limited) {{ flags |= OSDI_EVAL_LIM; }} /* §6.6.1 */"
+            );
+            let _ = writeln!(
+                out,
+                "            info->next_state[in->state_idx[{slot}]] = lim{node};"
+            );
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "    }} while (0);");
+        }
+        Ok(used)
     }
 
     /// Evaluate a DAG block under its caller's guard. Its inputs are
@@ -3191,8 +3552,9 @@ impl Model<'_> {
     }
 
     /// Writes the loads (§3.5-§3.14): the residuals into the right-hand side
-    /// through the node mapping, the SPICE right-hand side, and the entries
-    /// of the Jacobian into the matrices the simulator addresses.
+    /// through the node mapping, the SPICE right-hand side with the terms
+    /// of the limiting right-hand side, the loads of those terms alone, and
+    /// the entries of the Jacobian into the matrices the simulator addresses.
     fn write_loads(&self, p: &str, out: &mut String) {
         let jacobian = self.dag.jacobian();
         let nodes = self
@@ -3206,6 +3568,20 @@ impl Model<'_> {
                 .enumerate()
                 .filter(|(_, entry)| self.unknown(entry.row) == Some(index))
                 .collect::<Vec<_>>()
+        };
+        // Which residuals read a `$limit` call through each part: their
+        // rows carry a term of the limiting right-hand side.
+        let slots = self.limits().len();
+        let reads_limit = |index: usize, charge: bool| {
+            (0..slots).any(|slot| {
+                self.limit_gradient(slot, index).is_some_and(|gradient| {
+                    if charge {
+                        gradient.charge.is_some()
+                    } else {
+                        gradient.static_part.is_some()
+                    }
+                })
+            })
         };
         self.write_load_noise(p, out);
         for (name, field, reactive) in [
@@ -3248,6 +3624,41 @@ impl Model<'_> {
                 let _ = writeln!(out, "    (void)dst;");
             }
             let _ = writeln!(out, "}}");
+        }
+        // The terms of the limiting right-hand side alone (§3.8-§3.9), from
+        // what `eval` stored, for the rows whose residual reads a `$limit`
+        // call through that part.
+        if self.has_limits() {
+            for (name, field, charge) in [
+                ("load_limit_rhs_resist", "resist_limit_rhs", false),
+                ("load_limit_rhs_react", "react_limit_rhs", true),
+            ] {
+                let rows: Vec<usize> = self
+                    .unknowns()
+                    .map(|(index, _)| index)
+                    .filter(|index| reads_limit(*index, charge))
+                    .collect();
+                let _ = writeln!(out);
+                let _ = writeln!(
+                    out,
+                    "static void {p}{name}(void *inst, void *model, double *dst) {{"
+                );
+                if rows.is_empty() {
+                    let _ = writeln!(out, "    (void)inst;");
+                    let _ = writeln!(out, "    (void)model;");
+                    let _ = writeln!(out, "    (void)dst;");
+                } else {
+                    let _ = writeln!(out, "    const {p}Instance *in = inst;");
+                    let _ = writeln!(out, "    (void)model;");
+                    for index in rows {
+                        let _ = writeln!(
+                            out,
+                            "    dst[in->node_mapping[{index}]] += in->{field}[{index}];"
+                        );
+                    }
+                }
+                let _ = writeln!(out, "}}");
+            }
         }
         // The entries with a reactive part, which alone the transient loads
         // scale by alpha.
@@ -3324,9 +3735,18 @@ impl Model<'_> {
                     } else {
                         String::new()
                     };
+                    // Evaluated at a limited value, the linearization is
+                    // taken from there: the terms of §2.4 that move it.
+                    let mut limit = String::new();
+                    if reads_limit(*index, false) {
+                        limit.push_str(&format!(" + in->resist_limit_rhs[{index}]"));
+                    }
+                    if transient && reads_limit(*index, true) {
+                        limit.push_str(&format!(" + alpha * in->react_limit_rhs[{index}]"));
+                    }
                     let _ = writeln!(
                         out,
-                        "    dst[in->node_mapping[{index}]] += {product}{current};"
+                        "    dst[in->node_mapping[{index}]] += {product}{current}{limit};"
                     );
                 }
             }

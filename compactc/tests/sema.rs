@@ -11,9 +11,9 @@ use compactc::preproc::preprocess;
 use compactc::preproc::{preprocess_source, Options as SourceOptions, Preprocessed};
 use compactc::sema::{
     self, AnalogOperator, Analyzed, BranchKind, CaseItem, Direction, Exclusion, Expr, ExprKind,
-    Format, Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, NoisePoint, Number,
-    Orientation, Part, Probe, Range, Side, Stmt, StmtKind, Task, TaskKind, Terminal, Type,
-    ValueRange,
+    Format, Function, Kind, Limit, LimitFunction, MathFunction, Module, NodeKind, NoiseFunction,
+    NoisePoint, Number, Orientation, Part, Probe, Range, Side, Stmt, StmtKind, Task, TaskKind,
+    Terminal, Type, ValueRange,
 };
 use compactc::syntax;
 
@@ -130,6 +130,7 @@ fn expressions<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
             expressions(otherwise, out);
         }
         ExprKind::Call { args, .. } => args.iter().for_each(|arg| expressions(arg, out)),
+        ExprKind::Limit(limit) => limit.args.iter().for_each(|arg| expressions(arg, out)),
         ExprKind::Convert { operand, .. } => expressions(operand, out),
         ExprKind::Const(_)
         | ExprKind::Param(_)
@@ -5600,4 +5601,194 @@ fn discontinuity_and_bound_step_are_lowered_with_their_argument_rules() {
         panic!("the statement")
     };
     assert_eq!(statement.kind, StmtKind::Invalid);
+}
+
+#[test]
+fn limit_lowers_its_access_function_its_function_and_its_arguments() {
+    // Each call keeps the access function as it is written, the limiting
+    // function the string names, and the arguments that function takes,
+    // converted to reals (9.17.3).
+    let text = framed(concat!(
+        "    x = $limit(V(a, b), \"pnjlim\", $vt, 0.7);\n",
+        "    x = $limit(V(b, a), \"fetlim\", r);\n",
+        "    x = $limit(V(a), \"fetlim\", 1);\n",
+        "    x = $limit(V(a, b), \"pnjlim\", r, x) + $limit(V(a, b), \"fetlim\", 0.5);\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let limits: Vec<&Limit> = all_expressions(module)
+        .into_iter()
+        .filter_map(|expr| match &expr.kind {
+            ExprKind::Limit(limit) => {
+                assert_eq!(expr.ty, Type::Real);
+                Some(limit)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(limits.len(), 5);
+    assert_eq!(
+        limits
+            .iter()
+            .map(|limit| limit.function)
+            .collect::<Vec<_>>(),
+        [
+            LimitFunction::Pnjlim,
+            LimitFunction::Fetlim,
+            LimitFunction::Fetlim,
+            LimitFunction::Pnjlim,
+            LimitFunction::Fetlim,
+        ]
+    );
+    assert_eq!(
+        limits
+            .iter()
+            .map(|limit| limit.args.len())
+            .collect::<Vec<_>>(),
+        [2, 1, 1, 2, 1]
+    );
+    assert_eq!(LimitFunction::Pnjlim.as_str(), "pnjlim");
+    assert_eq!(LimitFunction::Fetlim.as_str(), "fetlim");
+    assert_eq!(
+        LimitFunction::Pnjlim.arity(),
+        (2, "the step size vte and the critical voltage vcrit")
+    );
+    assert_eq!(LimitFunction::Fetlim.arity(), (1, "the threshold voltage"));
+    // The access keeps its side and the orientation it is written in, and
+    // the branch of a later call is the one the first access declared.
+    assert_eq!(limits[0].probe.side, Side::Potential);
+    assert_eq!(limits[0].probe.orientation, Orientation::Forward);
+    assert_eq!(limits[1].probe.orientation, Orientation::Reverse);
+    assert_eq!(limits[1].probe.branch, limits[0].probe.branch);
+    assert_eq!(limits[2].probe.side, Side::Potential);
+    assert_eq!(limits[3].probe.branch, limits[0].probe.branch);
+    // The arguments are typed as any expression: `$vt`, a parameter, an
+    // integer converted to a real, and a variable.
+    assert!(matches!(
+        &limits[0].args[0].kind,
+        ExprKind::Call {
+            function: Function::Vt,
+            args
+        } if args.is_empty()
+    ));
+    assert!(matches!(&limits[1].args[0].kind, ExprKind::Param(_)));
+    assert!(matches!(
+        &limits[2].args[0].kind,
+        ExprKind::Convert { to: Type::Real, .. }
+    ));
+    assert!(matches!(&limits[3].args[1].kind, ExprKind::Var(_)));
+    for limit in limits {
+        assert!(limit.args.iter().all(|arg| arg.ty == Type::Real));
+    }
+
+    // Everything else a `$limit` could be written as is reported where it
+    // stands: an access function that is not one, a user-defined analog
+    // function or a name the compiler does not write, another count of
+    // arguments, no name at all, and the call as a statement or bare.
+    for (body, kind, needle, message) in [
+        (
+            "x = $limit(x, \"pnjlim\", $vt, 0.7);",
+            Kind::TypeMismatch,
+            "x, \"pnjlim\"",
+            "the first argument of `$limit` shall be an access function applied to a branch",
+        ),
+        (
+            "x = $limit(2.5, \"fetlim\", r);",
+            Kind::TypeMismatch,
+            "2.5, \"fetlim\"",
+            "the first argument of `$limit` shall be an access function",
+        ),
+        (
+            "x = $limit(-V(a, b), \"fetlim\", r);",
+            Kind::TypeMismatch,
+            "-V(a, b)",
+            "the first argument of `$limit` shall be an access function",
+        ),
+        (
+            "x = $limit(V(a, b), mylim, $vt, 0.7);",
+            Kind::Unsupported,
+            "mylim",
+            "`$limit` names a built-in limiting function of the simulator as a string, `\"pnjlim\"` or `\"fetlim\"`; a user-defined analog function as the limiting function is not compiled",
+        ),
+        (
+            "x = $limit(V(a, b), \"xyzlim\", $vt, 0.7);",
+            Kind::Unsupported,
+            "\"xyzlim\"",
+            "`$limit` names the limiting function `xyzlim` of the simulator, which the compiler does not write: `\"pnjlim\"` and `\"fetlim\"` are the ones it names",
+        ),
+        (
+            "x = $limit(V(a, b), \"pnjlim\", $vt);",
+            Kind::InvalidCall,
+            "$limit(V(a, b)",
+            "`$limit` with `\"pnjlim\"` takes 2 arguments after the name, the step size vte and the critical voltage vcrit, found 1",
+        ),
+        (
+            "x = $limit(V(a, b), \"fetlim\", r, 0.5);",
+            Kind::InvalidCall,
+            "$limit(V(a, b)",
+            "`$limit` with `\"fetlim\"` takes 1 argument after the name, the threshold voltage, found 2",
+        ),
+        (
+            "x = $limit(V(a, b), \"pnjlim\", $vt, 0.7, r);",
+            Kind::InvalidCall,
+            "$limit(V(a, b)",
+            "`$limit` with `\"pnjlim\"` takes 2 arguments after the name",
+        ),
+        (
+            "x = $limit(V(a, b), 2.5, $vt);",
+            Kind::TypeMismatch,
+            "2.5, $vt",
+            "`$limit` names a built-in limiting function of the simulator as a string",
+        ),
+        (
+            "x = $limit(V(a, b));",
+            Kind::InvalidCall,
+            "$limit(V(a, b))",
+            "`$limit` names the limiting function of the simulator as a string after the access function",
+        ),
+        (
+            "x = $limit();",
+            Kind::InvalidCall,
+            "$limit()",
+            "`$limit` takes an access function, the name of a limiting function of the simulator and its arguments",
+        ),
+        (
+            "x = $limit;",
+            Kind::InvalidCall,
+            "$limit",
+            "`$limit` takes its arguments in parentheses, as in `$limit(V(a, c), \"pnjlim\", vte, vcrit)`",
+        ),
+        (
+            "$limit(V(a, b), \"pnjlim\", $vt, 0.7);",
+            Kind::InvalidCall,
+            "$limit",
+            "`$limit` is a system function and stands in an expression",
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.contains(message), "{body}: {reported}");
+    }
+    // The access function is what an `analog initial` block cannot hold.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  parameter real r = 1.0;\n",
+        "  real x;\n",
+        "  analog initial begin\n",
+        "    x = $limit(V(a, b), \"fetlim\", r);\n",
+        "  end\n",
+        "  analog begin\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (found, at, reported) = one_diagnostic(text);
+    assert_eq!(found, Kind::InvalidContext, "{reported}");
+    assert_eq!(at, place(text, "V(a, b)"), "{reported}");
+    assert!(reported.contains("an access function"), "{reported}");
 }

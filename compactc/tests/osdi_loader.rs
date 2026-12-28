@@ -964,7 +964,8 @@ fn unsafe_layouts_and_unavailable_loads_return_errors() {
         let err = result.unwrap_err();
         match fault {
             "jac_node" | "collapse_node" => assert_eq!(err, EvalError::InvalidNode(3)),
-            "states" => assert_eq!(err, EvalError::States(1)),
+            // A state index where the node mapping lives (§5.1.19).
+            "states" => assert_eq!(err, EvalError::InvalidOffset("node_mapping_offset", 0)),
             "eval_flags" => assert_eq!(err, EvalError::Evaluation(eval_ret::FATAL)),
             "null_load" => assert_eq!(err, EvalError::MissingCallback("load_jacobian_react")),
             _ => assert!(
