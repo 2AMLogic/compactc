@@ -533,3 +533,33 @@ fn a_noise_only_flow_source_has_flow_residual_units() {
         assert_eq!(flow.residual_units(), Some(residual_units), "{write}");
     }
 }
+
+#[test]
+fn ddx_holds_a_branch_current_fixed_and_keeps_its_column() {
+    let text = r#"`include "disciplines.vams"
+        module ddx_current(p,n);
+          inout p,n; electrical p,n;
+          branch (p,n) meter;
+          branch (p,n) load;
+          analog I(load) <+ ddx(I(meter) * V(p), V(p));
+        endmodule"#;
+    let scratch = Scratch::new("branch-ddx");
+    let output = scratch.path().join("ddx.osdi");
+    codegen::compile_source("ddx.va", text, &output, &Default::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300., &[], &[]).unwrap();
+    let mut point = device.evaluate(&[3., 1., 0.5]).unwrap();
+    let residuals: Vec<f64> = point
+        .residuals()
+        .unwrap()
+        .iter()
+        .map(|residual| residual.resistive)
+        .collect();
+    assert_eq!(residuals, [1., -1., 2.]);
+    let stamp = point.jacobian().unwrap();
+    for (row, col, expected) in [(0, 2, 2.), (1, 2, -2.), (0, 0, 0.), (1, 0, 0.)] {
+        let value = stamp.get(&(row, col)).copied().unwrap_or_default();
+        assert_eq!(value.resistive, expected, "({row}, {col})");
+    }
+}

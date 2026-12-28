@@ -6,10 +6,11 @@
 //! own, and a charge, whose time derivative the simulator adds. Both share
 //! one directed acyclic graph of nodes, in which equivalent subexpressions
 //! are one node. The noise functions a contribution adds (4.6.4) are nodes
-//! of the same DAG, apart from the contributions. The clauses cited are those
-//! of the published Accellera Verilog-AMS LRM, with the clause numbers of
-//! Accellera Std VAMS-2023 and of version 2.4, which agree for every clause
-//! cited.
+//! of the same DAG, apart from the contributions. A `ddx` in the model is a
+//! node of the same DAG: the derivative the chain rule below makes, written
+//! where the model reads it. The clauses cited are those of the published
+//! Accellera Verilog-AMS LRM, with the clause numbers of Accellera Std
+//! VAMS-2023 and of version 2.4, which agree for every clause cited.
 //!
 //! ```
 //! use compactc::ad::{self, Input, NodeKind};
@@ -223,6 +224,89 @@
 //! the rest of the DAG, and [`Lowered::evaluate`] reaches them from the
 //! contributions.
 //!
+//! # `ddx`
+//!
+//! `ddx(e, V(p))` is the derivative of `e` with respect to the voltage of
+//! `p` (4.5.6), and the lowering writes it as a node of the DAG with the
+//! rules above, so that it shares its subexpressions with `e` and with the
+//! Jacobian: for `e` reading `V(p, n)` alone, `ddx(e, V(p))` is the node the
+//! stamp gives the `(p, p)` entry of a contribution of `e`. The second
+//! argument names one node voltage, and a branch current that `e` reads is an
+//! unknown of its own, held fixed. A voltage to the ground, `V(p)`, and a voltage to a ground declared
+//! explicitly, `V(p, g)`, are the same unknown whichever way round the
+//! branch is written, and `V(g, p)` is its negative. The first argument may
+//! read the voltage of `p` through every branch that meets it, and each
+//! branch potential the DAG reads contributes its derivative with the sign
+//! of its incidence, `+1` where `p` is the terminal the branch starts from
+//! and `-1` where it is the one it ends at: the derivative of
+//! `k V(p, n) V(p, q)` with respect to `V(p)` is `k (V(p, q) + V(p, n))`,
+//! and with respect to `V(n)` is `-k V(p, q)`. An expression that reads no
+//! branch meeting `p` gives zero, and so contributes nothing. The second
+//! argument is not read for its value, and adds no input to the DAG.
+//!
+//! ```
+//! use compactc::ad::{self, Input, Inputs};
+//! use compactc::preproc::{preprocess_source, Options as SourceOptions};
+//! use compactc::sema::{self, Side, Terminal};
+//! use compactc::syntax;
+//!
+//! let out = preprocess_source(
+//!     "ddx.va",
+//!     concat!(
+//!         "`include \"disciplines.vams\"\n",
+//!         "module m(p, n, q);\n",
+//!         "  inout p, n, q;\n",
+//!         "  electrical p, n, q;\n",
+//!         "  parameter real k = 2.0;\n",
+//!         "  analog begin\n",
+//!         "    I(p, n) <+ ddx(k * V(p, n) * V(p, q), V(p));\n",
+//!         "    I(q, n) <+ ddx(k * V(p, n) * V(p, q), V(n));\n",
+//!         "  end\n",
+//!         "endmodule\n",
+//!     ),
+//!     &SourceOptions::default(),
+//! )
+//! .unwrap();
+//! let parsed = syntax::parse(&out, &syntax::Options::default());
+//! let analyzed = sema::analyze(parsed.items(), &sema::Options::default());
+//! let [module] = analyzed.modules() else { panic!("one module") };
+//!
+//! let lowered = ad::lower(module, &ad::Options::default());
+//! assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+//! // The DAG reads the two potentials the first argument reads, and neither
+//! // of the second arguments: those name an unknown, and read no value.
+//! let branch = |from: &str, to: &str| {
+//!     let (from, to) = (module.node(from).unwrap(), module.node(to).unwrap());
+//!     module
+//!         .branches
+//!         .iter()
+//!         .position(|branch| {
+//!             (branch.from, branch.to) == (Terminal::Node(from), Terminal::Node(to))
+//!         })
+//!         .map(sema::BranchId)
+//!         .expect("the unnamed branch")
+//! };
+//! let mut inputs = Inputs::new();
+//! inputs.set(Input::Probe { branch: branch("p", "n"), side: Side::Potential }, 2.0);
+//! inputs.set(Input::Probe { branch: branch("p", "q"), side: Side::Potential }, 1.0);
+//! inputs.set(Input::Param(module.param("k").unwrap()), 2.0);
+//! assert_eq!(lowered.inputs().len(), 3);
+//! let evaluated = lowered.evaluate(&inputs);
+//! let current = |from: &str, to: &str| {
+//!     evaluated.contribution(&lowered, branch(from, to)).unwrap().0
+//! };
+//! // k (V(p, q) + V(p, n)) = 2 (1 + 2), and -k V(p, q) = -2.
+//! assert_eq!(current("p", "n"), Some(6.0));
+//! assert_eq!(current("q", "n"), Some(-2.0));
+//! ```
+//!
+//! A second argument across two nets that are not the ground names no one
+//! unknown, and the semantic stage reports it there. What the lowering
+//! reports where it stands is a `ddx` with respect to the flow of a branch,
+//! as the second argument takes node voltages only, and one
+//! whose first argument holds `ddt`, which is neither a static expression
+//! nor the time derivative of a charge.
+//!
 //! # Noise sources
 //!
 //! The noise functions `white_noise` and `flicker_noise` (4.6.4) add a
@@ -244,10 +328,11 @@
 //! What the lowering does not take is reported where it stands: a statement
 //! or an expression the semantic stage left out, `analog initial` (5.2.1),
 //! whose values persist between evaluations; `casex` and `casez`, which
-//! compare bits; the analog operators other than `ddt` and `limexp`; the
-//! integer operators; a bias-dependent change of source type; a flow through
-//! a port (`I(<p>)`); and a noise source contributed to a potential, or one
-//! whose power or factor holds `ddt`. One pass records at most
+//! compare bits; the analog operators other than `ddt`, `ddx` and `limexp`;
+//! a `ddx` with respect to the flow of a branch or of an expression that
+//! holds `ddt`; the integer operators; a bias-dependent change of source
+//! type; a flow through a port (`I(<p>)`); and a noise source contributed
+//! to a potential, or one whose power or factor holds `ddt`. One pass records at most
 //! [`Options::max_diagnostics`] of them and counts the rest. Nothing in a HIR
 //! makes a pass panic or loop.
 //!
@@ -998,6 +1083,14 @@ struct Builder<'a> {
     switched: Vec<Span>,
     noise: Vec<NoiseSource>,
     guards: Vec<Guard>,
+    /// The branch signals the DAG reads, in the order of its inputs, and
+    /// the node of each.
+    probes: Vec<(Input, NodeId)>,
+    /// For each probe, whether each node of the DAG reads it.
+    reaches: Vec<Vec<bool>>,
+    /// The derivative of a node with respect to a probe, once computed:
+    /// `None` when it is zero.
+    derivatives: HashMap<(NodeId, usize), Option<NodeId>>,
     diags: Diagnostics,
 }
 
@@ -1016,6 +1109,9 @@ impl<'a> Builder<'a> {
             switched: vec![module.span; module.branches.len()],
             noise: Vec::new(),
             guards: Vec::new(),
+            probes: Vec::new(),
+            reaches: Vec::new(),
+            derivatives: HashMap::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
         };
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
@@ -1094,8 +1190,20 @@ impl<'a> Builder<'a> {
             switched: Vec::new(),
             noise,
             guards: Vec::new(),
+            probes: Vec::new(),
+            reaches: Vec::new(),
+            derivatives: HashMap::new(),
             diags,
         };
+        // A node reads a probe when it is the probe, or reads a node that
+        // does; the nodes come in order, so the nodes it reads are done.
+        for index in 0..builder.nodes.len() {
+            if let NodeKind::Input(input @ Input::Probe { .. }) = builder.nodes[index].kind {
+                builder.probes.push((input, NodeId(index)));
+                builder.reaches.push(vec![false; index]);
+            }
+            builder.reach(NodeId(index));
+        }
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
         builder.one = builder.constant(&Number::Real(1.0), module.span);
         builder
@@ -1138,6 +1246,10 @@ impl<'a> Builder<'a> {
         };
         if let NodeKind::Input(input) = kind {
             self.inputs.push(input);
+            if matches!(input, Input::Probe { .. }) {
+                self.probes.push((input, NodeId(self.nodes.len())));
+                self.reaches.push(vec![false; self.nodes.len()]);
+            }
         }
         let id = NodeId(self.nodes.len());
         self.nodes.push(Node {
@@ -1146,7 +1258,24 @@ impl<'a> Builder<'a> {
             span,
         });
         self.keys.insert(key, id);
+        self.reach(id);
         id
+    }
+
+    /// Records which probes the node `id`, just added to the DAG, reads:
+    /// the probe it is, or any a node it reads does. The nodes a node reads
+    /// come before it, so they are done.
+    fn reach(&mut self, id: NodeId) {
+        for (probe, (input, _)) in self.probes.iter().enumerate() {
+            let reached = match &self.nodes[id.0].kind {
+                NodeKind::Input(found) => found == input,
+                kind => kind
+                    .operands()
+                    .into_iter()
+                    .any(|operand| self.reaches[probe][operand.0]),
+            };
+            self.reaches[probe].push(reached);
+        }
     }
 
     fn constant(&mut self, number: &Number, span: Span) -> NodeId {
@@ -1954,6 +2083,20 @@ impl<'a> Builder<'a> {
                     let operand = self.argument(args, "limexp", env);
                     Form::maybe(operand.map(|operand| self.intern(NodeKind::Limexp(operand), span)))
                 }
+                AnalogOperator::Ddx => {
+                    let operand = self.argument(args, "ddx", env);
+                    let Some(variable) = args.get(1) else {
+                        self.unsupported(
+                            span,
+                            "`ddx` names no branch signal to differentiate with respect to",
+                        );
+                        return Form::zero();
+                    };
+                    match operand {
+                        Some(operand) => self.ddx(operand, variable, span),
+                        None => Form::zero(),
+                    }
+                }
                 _ => {
                     self.unsupported(
                         span,
@@ -2018,6 +2161,76 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `ddx(operand, V(p))`: the derivative of `operand` with respect to the
+    /// voltage of one terminal (4.5.6), as the sum of what each branch
+    /// potential the DAG reads that names the terminal contributes, with the
+    /// sign of its incidence ([`Self::derivative`]). The second argument
+    /// names one unknown, and reads no value: a voltage to the ground is the
+    /// voltage of its net, and `V(g, p)` the negative of it. The derivative
+    /// is the number zero when nothing `operand` reads names the terminal.
+    /// A variable the lowering does not take is reported, and gives no
+    /// value.
+    fn ddx(&mut self, operand: NodeId, variable: &Expr, span: Span) -> Form {
+        let ExprKind::Probe(probe) = &variable.kind else {
+            self.unsupported(
+                variable.span,
+                "the second argument of `ddx` is an expression the semantic stage left out, and no unknown",
+            );
+            return Form::zero();
+        };
+        if probe.side != Side::Potential {
+            self.unsupported(
+                span,
+                "the lowering does not support `ddx` with respect to the flow of a branch yet",
+            );
+            return Form::zero();
+        }
+        let path = &self.module.branches[probe.branch.0];
+        let (node, forward) = match (path.from, path.to) {
+            (Terminal::Node(node), Terminal::Ground) => (node, true),
+            (Terminal::Ground, Terminal::Node(node)) => (node, false),
+            (Terminal::Node(_), Terminal::Node(_)) | (Terminal::Ground, Terminal::Ground) => {
+                self.unsupported(
+                    variable.span,
+                    "`ddx` is taken with respect to a potential across two nets, which is not one unknown of the circuit",
+                );
+                return Form::zero();
+            }
+        };
+        let positive = forward != (probe.orientation == Orientation::Reverse);
+        // Every probe of a potential that meets the terminal: its branch
+        // reads the voltage with +1 where the terminal is the one the branch
+        // starts from, and -1 where it is the one it ends at.
+        let meeting: Vec<(usize, bool)> = self
+            .probes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (input, _))| {
+                let Input::Probe {
+                    branch,
+                    side: Side::Potential,
+                } = *input
+                else {
+                    return None;
+                };
+                let path = &self.module.branches[branch.0];
+                [(path.from, true), (path.to, false)]
+                    .into_iter()
+                    .find(|(terminal, _)| *terminal == Terminal::Node(node))
+                    .map(|(_, leaves)| (index, leaves))
+            })
+            .collect();
+        let mut derivative = None;
+        for (index, leaves) in meeting {
+            let of_probe = self.derivative(operand, index);
+            let of_voltage = self.signed(of_probe, leaves == positive, span);
+            derivative = self.sum(derivative, of_voltage, span);
+        }
+        // A partial that is zero is a value all the same: an expression
+        // that reads it negates it and divides by it.
+        Form::of(derivative.unwrap_or(self.zero))
+    }
+
     fn converted(&mut self, to: Type, operand: Form, span: Span) -> Form {
         match to {
             Type::Real => operand,
@@ -2041,75 +2254,42 @@ struct Differentiator<'a> {
     dag: Builder<'a>,
     /// Diagnostics of stamp extraction, separate from the lowering pass.
     diags: Diagnostics,
-    /// The branch signals in the order of their first use in the DAG.
-    probes: Vec<(BranchId, Side)>,
-    /// For each probe, whether each node of the lowering reads it.
-    reaches: Vec<Vec<bool>>,
-    /// The derivative of a node of the lowering with respect to a probe,
-    /// once computed: `None` when it is zero.
-    derivatives: HashMap<(NodeId, usize), Option<NodeId>>,
 }
 
 impl<'a> Differentiator<'a> {
     fn over(module: &'a Module, lowered: Lowered, options: &Options) -> Self {
-        let dag = Builder::over(module, lowered);
         Self {
             module,
-            dag,
+            dag: Builder::over(module, lowered),
             diags: Diagnostics::with_limit(options.max_diagnostics),
-            probes: Vec::new(),
-            reaches: Vec::new(),
-            derivatives: HashMap::new(),
         }
     }
 
     fn run(mut self) -> Differentiated {
         let equations = self.equations();
-        self.probes = self
-            .dag
-            .inputs
-            .iter()
-            .filter_map(|input| match *input {
-                Input::Probe { branch, side } => Some((branch, side)),
-                _ => None,
-            })
-            .collect();
-        // A node reads a probe when it is the probe, or reads a node that
-        // does; the nodes come in order, so the nodes it reads are done.
-        self.reaches = self
-            .probes
-            .iter()
-            .map(|&(branch, side)| {
-                let probe = Input::Probe { branch, side };
-                let mut reaches = vec![false; self.dag.nodes.len()];
-                for (index, node) in self.dag.nodes.iter().enumerate() {
-                    reaches[index] = match &node.kind {
-                        NodeKind::Input(input) => *input == probe,
-                        kind => kind
-                            .operands()
-                            .into_iter()
-                            .any(|operand| reaches[operand.0]),
-                    };
-                }
-                reaches
-            })
-            .collect();
         self.stamp(equations)
     }
+}
 
+/// The differentiation of a DAG: the derivative of a node with respect to a
+/// probe it reads, by the chain rule over each node. The lowering takes the
+/// derivative of a `ddx` as it goes, and the stamp extraction that of every
+/// contribution once the DAG is whole; both find the same derivative nodes
+/// in the same DAG.
+impl Builder<'_> {
     /// The node, negated when `positive` is false. The negation of a
     /// negation is its operand.
     fn signed(&mut self, node: Option<NodeId>, positive: bool, span: Span) -> Option<NodeId> {
         node.map(|node| match positive {
             true => node,
-            false => self.negated(node, span),
+            false => self.opposite(node, span),
         })
     }
 
     /// `factor` times a derivative. A factor of one is left out, and so is a
     /// derivative of one, as multiplying by one changes no value.
-    fn scaled(&mut self, factor: NodeId, derivative: Option<NodeId>, span: Span) -> Option<NodeId> {
-        let one = self.dag.one;
+    fn times(&mut self, factor: NodeId, derivative: Option<NodeId>, span: Span) -> Option<NodeId> {
+        let one = self.one;
         let derivative = derivative?;
         if factor == one {
             return Some(derivative);
@@ -2117,35 +2297,32 @@ impl<'a> Differentiator<'a> {
         if derivative == one {
             return Some(factor);
         }
-        Some(self.dag.binary(BinaryOp::Mul, factor, derivative, span))
+        Some(self.binary(BinaryOp::Mul, factor, derivative, span))
     }
 
     /// `derivative / denominator`.
-    fn divided(
+    fn divided_by(
         &mut self,
         derivative: Option<NodeId>,
         denominator: NodeId,
         span: Span,
     ) -> Option<NodeId> {
-        derivative.map(|derivative| {
-            self.dag
-                .binary(BinaryOp::Div, derivative, denominator, span)
-        })
+        derivative.map(|derivative| self.binary(BinaryOp::Div, derivative, denominator, span))
     }
 
     /// The constant `value`.
-    fn constant(&mut self, value: f64, span: Span) -> NodeId {
-        self.dag.intern(NodeKind::Const(value), span)
+    fn scalar(&mut self, value: f64, span: Span) -> NodeId {
+        self.intern(NodeKind::Const(value), span)
     }
 
     /// `operand * operand`.
     fn square(&mut self, operand: NodeId, span: Span) -> NodeId {
-        self.dag.binary(BinaryOp::Mul, operand, operand, span)
+        self.binary(BinaryOp::Mul, operand, operand, span)
     }
 
-    /// The function `function` over `args`.
-    fn call(&mut self, function: MathFunction, args: &[NodeId], span: Span) -> NodeId {
-        self.dag.intern(
+    /// The node of the mathematical function `function` over `args`.
+    fn of_function(&mut self, function: MathFunction, args: &[NodeId], span: Span) -> NodeId {
+        self.intern(
             NodeKind::Function {
                 function,
                 args: args.to_vec(),
@@ -2155,13 +2332,13 @@ impl<'a> Differentiator<'a> {
     }
 
     /// `-node`. The negation of a negation is its operand.
-    fn negated(&mut self, node: NodeId, span: Span) -> NodeId {
-        match self.dag.nodes[node.0].kind {
+    fn opposite(&mut self, node: NodeId, span: Span) -> NodeId {
+        match self.nodes[node.0].kind {
             NodeKind::Unary {
                 op: UnaryOp::Minus,
                 operand,
             } => operand,
-            _ => self.dag.negated(node, span),
+            _ => self.negated(node, span),
         }
     }
 
@@ -2181,7 +2358,7 @@ impl<'a> Differentiator<'a> {
             if !ready {
                 stack.push((node, true));
                 stack.extend(
-                    self.dag.nodes[node.0]
+                    self.nodes[node.0]
                         .kind
                         .operands()
                         .into_iter()
@@ -2200,46 +2377,41 @@ impl<'a> Differentiator<'a> {
     /// chain rule over the derivatives of the nodes it reads, which are
     /// computed already.
     fn rule(&mut self, node: NodeId, probe: usize) -> Option<NodeId> {
-        let span = self.dag.nodes[node.0].span;
-        let kind = self.dag.nodes[node.0].kind.clone();
+        let span = self.nodes[node.0].span;
+        let kind = self.nodes[node.0].kind.clone();
         let d: Vec<Option<NodeId>> = kind
             .operands()
             .iter()
             .map(|operand| self.derivatives.get(&(*operand, probe)).copied().flatten())
             .collect();
-        let one = self.dag.one;
+        let one = self.one;
         match kind {
             NodeKind::Const(_) => None,
-            NodeKind::Input(Input::Probe { branch, side })
-                if (branch, side) == self.probes[probe] =>
-            {
-                Some(one)
-            }
-            NodeKind::Input(_) => None,
+            NodeKind::Input(input) => (input == self.probes[probe].0).then_some(one),
             NodeKind::Unary {
                 op: UnaryOp::Minus, ..
             } => self.signed(d[0], false, span),
             NodeKind::Unary { .. } => None,
             NodeKind::Binary {
                 op: BinaryOp::Add, ..
-            } => self.dag.sum(d[0], d[1], span),
+            } => self.sum(d[0], d[1], span),
             NodeKind::Binary {
                 op: BinaryOp::Sub, ..
-            } => self.dag.difference(d[0], d[1], span),
+            } => self.difference(d[0], d[1], span),
             NodeKind::Binary {
                 op: BinaryOp::Mul,
                 lhs,
                 rhs,
             } => {
-                let of_lhs = self.scaled(rhs, d[0], span);
-                let of_rhs = self.scaled(lhs, d[1], span);
-                self.dag.sum(of_lhs, of_rhs, span)
+                let of_lhs = self.times(rhs, d[0], span);
+                let of_rhs = self.times(lhs, d[1], span);
+                self.sum(of_lhs, of_rhs, span)
             }
             NodeKind::Binary {
                 op: BinaryOp::Div,
                 rhs,
                 ..
-            } => self.quotient(node, rhs, d[0], d[1], span),
+            } => self.quotient_derivative(node, rhs, d[0], d[1], span),
             NodeKind::Binary {
                 op: BinaryOp::Rem,
                 lhs,
@@ -2250,13 +2422,13 @@ impl<'a> Differentiator<'a> {
             NodeKind::Function { function, args } => self.function(node, function, &args, &d, span),
             NodeKind::Limexp(operand) => {
                 let slope = self.limexp_slope(operand, span);
-                self.scaled(slope, d[0], span)
+                self.times(slope, d[0], span)
             }
             NodeKind::Vt { temp } => match temp {
                 None => None,
                 Some(_) => {
-                    let boltzmann = self.constant(P_K / P_Q, span);
-                    self.scaled(boltzmann, d[0], span)
+                    let boltzmann = self.scalar(P_K / P_Q, span);
+                    self.times(boltzmann, d[0], span)
                 }
             },
             NodeKind::Round(_) | NodeKind::Trunc(_) => None,
@@ -2273,11 +2445,11 @@ impl<'a> Differentiator<'a> {
         otherwise: Option<NodeId>,
         span: Span,
     ) -> Option<NodeId> {
-        let zero = self.dag.zero;
+        let zero = self.zero;
         match (then, otherwise) {
             (None, None) => None,
             (then, otherwise) if then == otherwise => then,
-            (then, otherwise) => Some(self.dag.select(
+            (then, otherwise) => Some(self.select(
                 condition,
                 then.unwrap_or(zero),
                 otherwise.unwrap_or(zero),
@@ -2288,7 +2460,7 @@ impl<'a> Differentiator<'a> {
 
     /// `(u / v)' = (u' - (u / v) v') / v`, with the quotient `u / v` the
     /// node `node` itself.
-    fn quotient(
+    fn quotient_derivative(
         &mut self,
         node: NodeId,
         denominator: NodeId,
@@ -2299,11 +2471,11 @@ impl<'a> Differentiator<'a> {
         let numerator = match of_denominator {
             None => of_numerator,
             Some(of_denominator) => {
-                let quotient = self.scaled(node, Some(of_denominator), span);
-                self.dag.difference(of_numerator, quotient, span)
+                let quotient = self.times(node, Some(of_denominator), span);
+                self.difference(of_numerator, quotient, span)
             }
         };
-        self.divided(numerator, denominator, span)
+        self.divided_by(numerator, denominator, span)
     }
 
     /// `(u % v)' = u' - n v'`, with `n` the whole quotient the remainder
@@ -2323,11 +2495,11 @@ impl<'a> Differentiator<'a> {
         let Some(of_rhs) = of_rhs else {
             return of_lhs;
         };
-        let multiple = self.dag.binary(BinaryOp::Sub, lhs, node, span);
-        let quotient = self.dag.binary(BinaryOp::Div, multiple, rhs, span);
-        let whole = self.dag.rounded(quotient, span);
-        let of_multiple = self.scaled(whole, Some(of_rhs), span);
-        self.dag.difference(of_lhs, of_multiple, span)
+        let multiple = self.binary(BinaryOp::Sub, lhs, node, span);
+        let quotient = self.binary(BinaryOp::Div, multiple, rhs, span);
+        let whole = self.rounded(quotient, span);
+        let of_multiple = self.times(whole, Some(of_rhs), span);
+        self.difference(of_lhs, of_multiple, span)
     }
 
     /// The derivative of the mathematical function `function` of `args`,
@@ -2341,64 +2513,64 @@ impl<'a> Differentiator<'a> {
         span: Span,
     ) -> Option<NodeId> {
         use MathFunction::*;
-        let (one, zero) = (self.dag.one, self.dag.zero);
+        let (one, zero) = (self.one, self.zero);
         let (x, y) = (args[0], args.get(1).copied().unwrap_or(zero));
         let (dx, dy) = (d[0], d.get(1).copied().flatten());
         match function {
-            Ln => self.divided(dx, x, span),
+            Ln => self.divided_by(dx, x, span),
             Ln1p => {
-                let sum = self.dag.binary(BinaryOp::Add, one, x, span);
-                self.divided(dx, sum, span)
+                let sum = self.binary(BinaryOp::Add, one, x, span);
+                self.divided_by(dx, sum, span)
             }
             Log => {
-                let decade = self.constant(10.0f64.ln(), span);
-                let denominator = self.dag.binary(BinaryOp::Mul, x, decade, span);
-                self.divided(dx, denominator, span)
+                let decade = self.scalar(10.0f64.ln(), span);
+                let denominator = self.binary(BinaryOp::Mul, x, decade, span);
+                self.divided_by(dx, denominator, span)
             }
-            Exp => self.scaled(node, dx, span),
+            Exp => self.times(node, dx, span),
             Expm1 => {
-                let exponential = self.call(Exp, &[x], span);
-                self.scaled(exponential, dx, span)
+                let exponential = self.of_function(Exp, &[x], span);
+                self.times(exponential, dx, span)
             }
             Sqrt => {
-                let two = self.constant(2.0, span);
-                let twice = self.dag.binary(BinaryOp::Mul, two, node, span);
-                self.divided(dx, twice, span)
+                let two = self.scalar(2.0, span);
+                let twice = self.binary(BinaryOp::Mul, two, node, span);
+                self.divided_by(dx, twice, span)
             }
             Abs => {
-                let negative = self.dag.binary(BinaryOp::Lt, x, zero, span);
+                let negative = self.binary(BinaryOp::Lt, x, zero, span);
                 let negated = self.signed(dx, false, span);
                 self.chosen(negative, negated, dx, span)
             }
             Floor | Ceil => None,
             Min => {
-                let condition = self.dag.binary(BinaryOp::Le, x, y, span);
+                let condition = self.binary(BinaryOp::Le, x, y, span);
                 self.chosen(condition, dx, dy, span)
             }
             Max => {
-                let condition = self.dag.binary(BinaryOp::Ge, x, y, span);
+                let condition = self.binary(BinaryOp::Ge, x, y, span);
                 self.chosen(condition, dx, dy, span)
             }
             Pow => self.power(node, x, y, dx, dy, span),
             Sin => {
-                let cosine = self.call(Cos, &[x], span);
-                self.scaled(cosine, dx, span)
+                let cosine = self.of_function(Cos, &[x], span);
+                self.times(cosine, dx, span)
             }
             Cos => {
-                let sine = self.call(Sin, &[x], span);
-                let negated = self.negated(sine, span);
-                self.scaled(negated, dx, span)
+                let sine = self.of_function(Sin, &[x], span);
+                let negated = self.opposite(sine, span);
+                self.times(negated, dx, span)
             }
             Tan => {
-                let cosine = self.call(Cos, &[x], span);
+                let cosine = self.of_function(Cos, &[x], span);
                 let squared = self.square(cosine, span);
-                self.divided(dx, squared, span)
+                self.divided_by(dx, squared, span)
             }
             Asin => {
                 let square = self.square(x, span);
-                let argument = self.dag.difference(Some(one), Some(square), span);
-                let root = self.call(Sqrt, &[argument?], span);
-                self.divided(dx, root, span)
+                let argument = self.difference(Some(one), Some(square), span);
+                let root = self.of_function(Sqrt, &[argument?], span);
+                self.divided_by(dx, root, span)
             }
             Acos => {
                 let sine = self.function(node, Asin, args, d, span);
@@ -2406,63 +2578,64 @@ impl<'a> Differentiator<'a> {
             }
             Atan => {
                 let square = self.square(x, span);
-                let sum = self.dag.binary(BinaryOp::Add, one, square, span);
-                self.divided(dx, sum, span)
+                let sum = self.binary(BinaryOp::Add, one, square, span);
+                self.divided_by(dx, sum, span)
             }
             Atan2 => {
                 // The arguments are `y` and `x`: (x y' - y x') / (x^2 + y^2).
                 let (y, x) = (args[0], args[1]);
                 let (of_y, of_x) = (d[0], d.get(1).copied().flatten());
-                let by_y = self.scaled(x, of_y, span);
-                let by_x = self.scaled(y, of_x, span);
-                let numerator = self.dag.difference(by_y, by_x, span);
+                let by_y = self.times(x, of_y, span);
+                let by_x = self.times(y, of_x, span);
+                let numerator = self.difference(by_y, by_x, span);
                 let square_x = self.square(x, span);
                 let square_y = self.square(y, span);
-                let squares = self.dag.sum(Some(square_x), Some(square_y), span);
-                self.divided(numerator, squares?, span)
+                let squares = self.sum(Some(square_x), Some(square_y), span);
+                self.divided_by(numerator, squares?, span)
             }
             Hypot => {
-                let of_x = self.scaled(x, dx, span);
-                let of_y = self.scaled(y, dy, span);
-                let numerator = self.dag.sum(of_x, of_y, span);
-                self.divided(numerator, node, span)
+                let of_x = self.times(x, dx, span);
+                let of_y = self.times(y, dy, span);
+                let numerator = self.sum(of_x, of_y, span);
+                self.divided_by(numerator, node, span)
             }
             Sinh => {
-                let hyperbolic = self.call(Cosh, &[x], span);
-                self.scaled(hyperbolic, dx, span)
+                let hyperbolic = self.of_function(Cosh, &[x], span);
+                self.times(hyperbolic, dx, span)
             }
             Cosh => {
-                let hyperbolic = self.call(Sinh, &[x], span);
-                self.scaled(hyperbolic, dx, span)
+                let hyperbolic = self.of_function(Sinh, &[x], span);
+                self.times(hyperbolic, dx, span)
             }
             Tanh => {
-                let hyperbolic = self.call(Cosh, &[x], span);
+                let hyperbolic = self.of_function(Cosh, &[x], span);
                 let squared = self.square(hyperbolic, span);
-                self.divided(dx, squared, span)
+                self.divided_by(dx, squared, span)
             }
             Asinh => {
                 let square = self.square(x, span);
-                let argument = self.dag.binary(BinaryOp::Add, square, one, span);
-                let root = self.call(Sqrt, &[argument], span);
-                self.divided(dx, root, span)
+                let argument = self.binary(BinaryOp::Add, square, one, span);
+                let root = self.of_function(Sqrt, &[argument], span);
+                self.divided_by(dx, root, span)
             }
             Acosh => {
                 let square = self.square(x, span);
-                let argument = self.dag.difference(Some(square), Some(one), span);
-                let root = self.call(Sqrt, &[argument?], span);
-                self.divided(dx, root, span)
+                let argument = self.difference(Some(square), Some(one), span);
+                let root = self.of_function(Sqrt, &[argument?], span);
+                self.divided_by(dx, root, span)
             }
             Atanh => {
                 let square = self.square(x, span);
-                let denominator = self.dag.difference(Some(one), Some(square), span);
-                self.divided(dx, denominator?, span)
+                let denominator = self.difference(Some(one), Some(square), span);
+                self.divided_by(dx, denominator?, span)
             }
         }
     }
 
     /// `(x^y)' = y x^(y-1) x' + x^y ln(x) y'`, with the power the node `node`
-    /// itself. A constant exponent of zero makes the power one, and of one
-    /// makes it the base.
+    /// itself. A literal exponent of zero makes the power one, and of one
+    /// makes it the base; an exponent known only when the model runs is
+    /// tested there ([`Self::unless_constant_power`]).
     fn power(
         &mut self,
         node: NodeId,
@@ -2472,43 +2645,61 @@ impl<'a> Differentiator<'a> {
         dy: Option<NodeId>,
         span: Span,
     ) -> Option<NodeId> {
-        let one = self.dag.one;
+        let one = self.one;
         let by_x = dx.and_then(|dx| {
-            let slope = match self.dag.nodes[y.0].kind {
+            let slope = match self.nodes[y.0].kind {
                 NodeKind::Const(0.0) => return None,
                 NodeKind::Const(1.0) => return Some(dx),
                 NodeKind::Const(exponent) => {
-                    let below = self.constant(exponent - 1.0, span);
-                    let power = self.call(MathFunction::Pow, &[x, below], span);
-                    self.dag.binary(BinaryOp::Mul, y, power, span)
+                    let below = self.scalar(exponent - 1.0, span);
+                    let power = self.of_function(MathFunction::Pow, &[x, below], span);
+                    self.binary(BinaryOp::Mul, y, power, span)
                 }
                 _ => {
-                    let below = self.dag.difference(Some(y), Some(one), span)?;
-                    let power = self.call(MathFunction::Pow, &[x, below], span);
-                    self.dag.binary(BinaryOp::Mul, y, power, span)
+                    let below = self.difference(Some(y), Some(one), span)?;
+                    let power = self.of_function(MathFunction::Pow, &[x, below], span);
+                    let slope = self.binary(BinaryOp::Mul, y, power, span);
+                    self.unless_constant_power(x, y, slope, span)
                 }
             };
-            self.scaled(slope, Some(dx), span)
+            self.times(slope, Some(dx), span)
         });
         let by_y = dy.and_then(|dy| {
-            let logarithm = self.call(MathFunction::Ln, &[x], span);
-            let factor = self.dag.binary(BinaryOp::Mul, node, logarithm, span);
-            self.scaled(factor, Some(dy), span)
+            let logarithm = self.of_function(MathFunction::Ln, &[x], span);
+            let factor = self.binary(BinaryOp::Mul, node, logarithm, span);
+            self.times(factor, Some(dy), span)
         });
-        self.dag.sum(by_x, by_y, span)
+        self.sum(by_x, by_y, span)
+    }
+
+    /// `slope`, the slope `y x^(y-1)` of a power over its base, or zero
+    /// where the exponent is zero: the power is then constant, and the
+    /// product is `0 * inf` at a base of zero. An exponent that reads a
+    /// branch signal keeps the slope at every other base, as its derivative
+    /// there, `1 / x` at an exponent of zero, is not zero.
+    fn unless_constant_power(&mut self, x: NodeId, y: NodeId, slope: NodeId, span: Span) -> NodeId {
+        let zero = self.zero;
+        let mut condition = self.binary(BinaryOp::Eq, y, zero, span);
+        if self.reaches.iter().any(|reaches| reaches[y.0]) {
+            let at_zero = self.binary(BinaryOp::Eq, x, zero, span);
+            condition = self.select(at_zero, condition, zero, span);
+        }
+        self.select(condition, zero, slope, span)
     }
 
     /// The slope of `limexp` (4.5.13): the exponential below the limit of
     /// the exponential, and the constant slope of the line from there on.
     fn limexp_slope(&mut self, operand: NodeId, span: Span) -> NodeId {
         let limit = f64::MAX.ln();
-        let below = self.constant(limit, span);
-        let below = self.dag.binary(BinaryOp::Lt, operand, below, span);
-        let exponential = self.call(MathFunction::Exp, &[operand], span);
-        let above = self.constant(limit.exp(), span);
-        self.dag.select(below, exponential, above, span)
+        let below = self.scalar(limit, span);
+        let below = self.binary(BinaryOp::Lt, operand, below, span);
+        let exponential = self.of_function(MathFunction::Exp, &[operand], span);
+        let above = self.scalar(limit.exp(), span);
+        self.select(below, exponential, above, span)
     }
+}
 
+impl<'a> Differentiator<'a> {
     /// Create the residual terms before finding probe dependencies, so that
     /// the implicit voltage and current on the left are differentiated by
     /// exactly the same rules as the expressions in the source. Each term
@@ -2549,7 +2740,7 @@ impl<'a> Differentiator<'a> {
                 Side::Flow,
                 Form {
                     static_part: self.dag.difference(Some(lhs), value.static_part, span),
-                    charge: self.signed(value.charge, false, span),
+                    charge: self.dag.signed(value.charge, false, span),
                 },
             ));
         }
@@ -2571,9 +2762,9 @@ impl<'a> Differentiator<'a> {
     }
 
     fn accumulate(&mut self, dest: &mut Residual, value: Form, positive: bool, span: Span) {
-        let static_part = self.signed(value.static_part, positive, span);
+        let static_part = self.dag.signed(value.static_part, positive, span);
         dest.static_part = self.dag.sum(dest.static_part, static_part, span);
-        let charge = self.signed(value.charge, positive, span);
+        let charge = self.dag.signed(value.charge, positive, span);
         dest.charge = self.dag.sum(dest.charge, charge, span);
     }
 
@@ -2586,16 +2777,20 @@ impl<'a> Differentiator<'a> {
             for (row, positive) in rows.into_iter().flatten() {
                 self.accumulate(residuals.entry(row).or_default(), value, positive, span);
             }
-            for probe in 0..self.probes.len() {
+            for probe in 0..self.dag.probes.len() {
                 let slope = Form {
-                    static_part: value.static_part.and_then(|id| self.derivative(id, probe)),
-                    charge: value.charge.and_then(|id| self.derivative(id, probe)),
+                    static_part: value
+                        .static_part
+                        .and_then(|id| self.dag.derivative(id, probe)),
+                    charge: value.charge.and_then(|id| self.dag.derivative(id, probe)),
                 };
                 if slope == Form::zero() {
                     continue;
                 }
-                let (source, signal) = self.probes[probe];
-                let cols = self.incidence(source, signal);
+                let (Input::Probe { branch, side }, _) = self.dag.probes[probe] else {
+                    continue;
+                };
+                let cols = self.incidence(branch, side);
                 for (row, leaves) in rows.into_iter().flatten() {
                     for (col, positive) in cols.into_iter().flatten() {
                         self.accumulate(
