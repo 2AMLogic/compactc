@@ -2168,6 +2168,10 @@ impl<'a> Builder<'a> {
                 let otherwise = self.expr_under(condition, false, otherwise, env);
                 self.selected(condition, then, otherwise, span)
             }
+            ExprKind::Call {
+                function: Function::Math(MathFunction::Abs),
+                args,
+            } if expr.ty == Type::Integer => self.integer_abs(args, span, env),
             ExprKind::Call { function, args } => self.call(*function, args, span, env),
             ExprKind::Nature(_) => {
                 self.unsupported(
@@ -2544,6 +2548,23 @@ impl<'a> Builder<'a> {
                 Form::of(self.intern(NodeKind::Input(Input::Given(id)), span))
             }
         }
+    }
+
+    /// `abs` of an integer: a choice between the operand and its integer
+    /// negation, which wraps, so the result is an integer of 32 bits.
+    fn integer_abs(&mut self, args: &[Expr], span: Span, env: &Env) -> Form {
+        let Some(operand) = self.argument(args, "abs", env) else {
+            return Form::zero();
+        };
+        let negative = self.binary(BinaryOp::Lt, operand, self.zero, span);
+        let negated = self.intern(
+            NodeKind::IntUnary {
+                op: UnaryOp::Minus,
+                operand,
+            },
+            span,
+        );
+        Form::of(self.select(negative, negated, operand, span))
     }
 
     /// The first argument of a call, when it holds no `ddt`: `None` when it

@@ -4166,8 +4166,9 @@ fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Outside>) -> Option<
                 return None;
             }
             match expr.ty {
-                // `abs`, `min` and `max` of integers.
-                Type::Integer => integer(value as i64),
+                // `abs`, `min` and `max` of integers, which wrap as the
+                // negation does: `abs(-2147483648)` is `-2147483648`.
+                Type::Integer => Some(Number::Int((value as i64 as i32).into())),
                 Type::Real => Some(Number::Real(value)),
             }
         }

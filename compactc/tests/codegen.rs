@@ -3271,3 +3271,62 @@ fn a_bias_dependent_integer_expression_jumps_with_no_slope_inside_its_intervals(
         );
     }
 }
+
+#[test]
+fn literal_bits_and_abs_of_the_minimum_agree_in_defaults_and_in_a_loaded_library() {
+    let source = r#"`include "disciplines.vams"
+module bits(c1,c2,c3,c4,c5,c6,c7,c8,g);
+    inout electrical c1,c2,c3,c4,c5,c6,c7,c8,g;
+    parameter integer m = -2147483648;
+    parameter integer masked = 1 & 32'h8000_0000;
+    parameter integer smasked = 1 & 32'sh8000_0000;
+    parameter integer high = 32'h8000_0000 >> 31;
+    parameter integer magnitude = abs(m);
+    integer x;
+    analog begin
+        x = abs(m);
+        I(c1,g) <+ 1 & 32'h8000_0000;
+        I(c2,g) <+ 1 & 32'sh8000_0000;
+        I(c3,g) <+ 32'h8000_0000 >> 31;
+        I(c4,g) <+ x;
+        I(c5,g) <+ x + 0;
+        I(c6,g) <+ x == x + 0;
+        I(c7,g) <+ x === 2147483647;
+        I(c8,g) <+ abs(m) < 0;
+    end
+endmodule"#;
+    let folded = folded_defaults(source);
+    let (_scratch, library) = compiled("bits", source);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (name, expected) in [
+        ("masked", 0),
+        ("smasked", 0),
+        ("high", 1),
+        ("magnitude", i32::MIN),
+    ] {
+        assert!(folded.contains(&(name.to_owned(), expected)), "{name}");
+        assert_eq!(
+            device.model_parameter(name).unwrap(),
+            f64::from(expected),
+            "{name}"
+        );
+    }
+    let values = residuals_by_name(&mut device, descriptor);
+    let min = f64::from(i32::MIN);
+    for (node, expected) in [
+        ("c1", 0.0),
+        ("c2", 0.0),
+        ("c3", 1.0),
+        ("c4", min),
+        ("c5", min),
+        ("c6", 1.0),
+        ("c7", 0.0),
+        ("c8", 1.0),
+    ] {
+        assert!(
+            values.contains(&(node.to_owned(), expected)),
+            "{node}: {values:?}"
+        );
+    }
+}

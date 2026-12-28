@@ -700,7 +700,15 @@ impl<'a, 'd> Lexer<'a, 'd> {
                 value |= !mask;
             }
         }
-        let number = match if signed {
+        // The integers of the language are signed and 32 bits wide (3.2): a
+        // literal of at most 32 bits whose top bit is set is the negative
+        // integer of those bits, so `32'h8000_0000` is -2147483648.
+        if bits <= 32 {
+            if let Ok(word) = u32::try_from(value) {
+                value = i128::from(word as i32) as u128;
+            }
+        }
+        let number = match if signed || bits <= 32 {
             i64::try_from(value as i128)
         } else {
             i64::try_from(value)
