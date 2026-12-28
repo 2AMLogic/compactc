@@ -649,6 +649,10 @@ impl NodeKind {
                 function,
                 value,
                 args,
+                // The span keeps each `$limit` of the source its own node. A
+                // construct that lowers one expression twice (a loop or an
+                // analog function, #85) would merge the calls, their state slot
+                // and the conditions of the first: give it a call-site key.
             } => Key::Limit(*function, *value, args.clone(), span),
             Select {
                 condition,

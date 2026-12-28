@@ -1846,8 +1846,11 @@ pub(super) fn library(models: &[Model<'_>], source: &str) -> Result<String, Vec<
     out.push_str(&prelude());
     no_ops(&mut out, models);
     lim_table(&mut out, models);
+    // Where the block of each module starts in the table of `lim_table`.
+    let mut lim_base = 0;
     for (index, model) in models.iter().enumerate() {
-        model.write(index, &mut out)?;
+        model.write(index, lim_base, &mut out)?;
+        lim_base += model.limits().len();
     }
     exports(&mut out, models);
     Ok(out)
@@ -2131,14 +2134,19 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
 
 impl Model<'_> {
     /// Writes the module: its data, its tables and its routines.
-    fn write(&self, index: usize, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+    fn write(
+        &self,
+        index: usize,
+        lim_base: usize,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
         let prefix = format!("m{index}_");
         self.write_structs(index, &prefix, out);
         self.write_tables(&prefix, out);
         self.write_access(&prefix, out);
         self.write_setup_model(&prefix, out)
             .and_then(|()| self.write_setup_instance(&prefix, out))
-            .and_then(|()| self.write_eval(&prefix, out))?;
+            .and_then(|()| self.write_eval(&prefix, lim_base, out))?;
         self.write_loads(&prefix, out);
         Ok(())
     }
@@ -3048,7 +3056,12 @@ impl Model<'_> {
     /// the flags ask for, each multiplied by the multiplier of the instance
     /// (6.3.6); then the messages of the tasks, where the rule lets them
     /// report; and the fatal flag where a simulation parameter is missing.
-    fn write_eval(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+    fn write_eval(
+        &self,
+        p: &str,
+        lim_base: usize,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
         let jacobian = self.dag.jacobian();
         let nodes = self
             .unknowns()
@@ -3094,7 +3107,7 @@ impl Model<'_> {
         // The `$limit` calls run first, each once, and every expression
         // reads what they stored.
         let mut limit_text = String::new();
-        let read = self.write_limits(&mut limit_text)?;
+        let read = self.write_limits(lim_base, &mut limit_text)?;
         used.extend(read);
         // The arguments of the noise sources are computed under their flag
         // alone, in a block of their own: a noise analysis alone reads them.
@@ -3339,9 +3352,12 @@ impl Model<'_> {
     /// slot of `next_state` (§5.10.5), and the flag of §6.6.1 is added when
     /// the callback says it limited. Otherwise the call gives the value of
     /// the access function and touches no state. A call that does not run
-    /// stores zero, which nothing reads, and a change of zero, which adds
-    /// nothing. Gives what the calls read.
-    fn write_limits(&self, out: &mut String) -> Result<Used, Vec<Diagnostic>> {
+    /// under limiting keeps the value of its state slot; its local value is
+    /// zero, which nothing reads, with a change of zero, which adds
+    /// nothing. The table is the library's: the module's entries start at
+    /// `lim_base`, while the state slots are its own. Gives what the calls
+    /// read.
+    fn write_limits(&self, lim_base: usize, out: &mut String) -> Result<Used, Vec<Diagnostic>> {
         let mut used = Used::default();
         for (slot, call) in self.limits().iter().enumerate() {
             let NodeKind::Limit {
@@ -3353,6 +3369,7 @@ impl Model<'_> {
                 unreachable!("a `$limit` call is a Limit node")
             };
             let node = call.node.0;
+            let entry = lim_base + slot;
             let name = function.as_str();
             let mut roots = vec![*value];
             roots.extend(args.iter().copied());
@@ -3365,6 +3382,15 @@ impl Model<'_> {
                 out,
                 "    double dlim{node} = 0.0; /* the change the limiting function made (§2.4) */"
             );
+            // A guard leaves the block below ahead of its write: carry the
+            // slot over first, so that it is defined when the simulator's
+            // two state buffers differ (§5.10.5).
+            if !call.conditions.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    if ((info->flags & OSDI_ENABLE_LIM) != 0u && OSDI_LIM_TABLE[{entry}].func_ptr != 0 && info->prev_state != 0 && info->next_state != 0) {{ info->next_state[in->state_idx[{slot}]] = info->prev_state[in->state_idx[{slot}]]; }}"
+                );
+            }
             let _ = writeln!(out, "    do {{ /* $limit({name}), state slot {slot} */");
             // Short-circuit the path in source order, as the tasks and the
             // step bounds do: the call runs where every condition holds.
@@ -3387,7 +3413,7 @@ impl Model<'_> {
             let _ = writeln!(out, "        lim{node} = a{};", value.0);
             let _ = writeln!(
                 out,
-                "        if ((info->flags & OSDI_ENABLE_LIM) != 0u && OSDI_LIM_TABLE[{slot}].func_ptr != 0 && info->prev_state != 0 && info->next_state != 0) {{ /* §6.5.9; §4.2.2: no callback, no limiting */"
+                "        if ((info->flags & OSDI_ENABLE_LIM) != 0u && OSDI_LIM_TABLE[{entry}].func_ptr != 0 && info->prev_state != 0 && info->next_state != 0) {{ /* §6.5.9; §4.2.2: no callback, no limiting */"
             );
             let _ = writeln!(out, "            bool limited = false;");
             // §4.2 names the stored value before the current one, and its
@@ -3395,7 +3421,7 @@ impl Model<'_> {
             // what ngspice 47 reads (measured, 2026-12-28).
             let _ = write!(
                 out,
-                "            lim{node} = OSDI_LIM_TABLE[{slot}].func_ptr((info->flags & OSDI_INIT_LIM) != 0u, &limited, a{}, info->prev_state[in->state_idx[{slot}]]",
+                "            lim{node} = OSDI_LIM_TABLE[{entry}].func_ptr((info->flags & OSDI_INIT_LIM) != 0u, &limited, a{}, info->prev_state[in->state_idx[{slot}]]",
                 value.0
             );
             for arg in args {

@@ -455,7 +455,11 @@ returns is written to the slot of `next_state` and is what the model is
 evaluated at, and `OSDI_EVAL_LIM` is added to the flags when the callback
 says it limited (§6.6.1). Without the flag or without a callback the call
 gives the value of the access function and touches no state: the simulator
-leaves the pointer null for a function it does not know (§4.2.2).
+leaves the pointer null for a function it does not know (§4.2.2). Under
+limiting, a call whose conditions do not hold carries its slot of
+`prev_state` over to `next_state`, so the state is defined when the two
+buffers differ (§5.10.5). The table is the library's, with the entries of
+each module in one block in module order; the slots are each module's own.
 
 The two values come in the order of the worked example of §8, the value of
 the current iteration before the stored one, and not in the order the prose

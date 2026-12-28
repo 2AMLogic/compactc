@@ -18,8 +18,8 @@ use common::Scratch;
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
     access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, Descriptor, Device,
-    EvalError, Library, OsdiInitInfo, OsdiNodePair, OsdiSimInfo, OsdiSimParas, Part, SetupError,
-    Tolerance, Values, Version, NO_OFFSET,
+    EvalError, Library, LimFn, OsdiInitInfo, OsdiNodePair, OsdiSimInfo, OsdiSimParas, Part,
+    SetupError, Tolerance, Values, Version, NO_OFFSET,
 };
 
 const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
@@ -5528,6 +5528,77 @@ fn limit_compiles_to_the_limiting_table_with_a_state_slot_per_call() {
 }
 
 #[test]
+fn each_module_of_a_library_calls_its_own_entries_of_the_limiting_table() {
+    // The table is the library's and the state slots are a module's: the
+    // second module's call is entry 1 of the table and state slot 0.
+    let module = |name: &str, function: &str, args: &str| {
+        format!(
+            concat!(
+                "module {}(a, c);\n",
+                "  inout a, c;\n",
+                "  electrical a, c;\n",
+                "  analog I(a, c) <+ 1e-3 * $limit(V(a, c), \"{}\", {});\n",
+                "endmodule\n",
+            ),
+            name, function, args
+        )
+    };
+    let pn = module("a_mod", "pnjlim", "0.025, 0.6");
+    let fet = module("b_mod", "fetlim", "0.5");
+    let scratch = Scratch::new("codegen-limit-modules");
+    for (case, modules, functions) in [
+        ("pn-first", [&pn, &fet], ["pnjlim", "fetlim"]),
+        ("fet-first", [&fet, &pn], ["fetlim", "pnjlim"]),
+    ] {
+        let text = format!(
+            "`include \"disciplines.vams\"\n{}{}",
+            modules[0], modules[1]
+        );
+        let c = codegen::c_source_text("pair.va", &text, &strict_c_options()).unwrap();
+        for (entry, function) in functions.iter().enumerate() {
+            let body = c
+                .split_once(&format!("static uint32_t m{entry}_eval("))
+                .unwrap()
+                .1;
+            let call = body
+                .lines()
+                .find(|line| line.contains("].func_ptr((info->flags"))
+                .unwrap();
+            assert!(
+                call.contains(&format!("OSDI_LIM_TABLE[{entry}].func_ptr("))
+                    && call.contains("info->prev_state[in->state_idx[0]]"),
+                "{function}: {call}"
+            );
+        }
+        // Each callback installed alone limits the module naming it, only.
+        for (installed, function) in functions.iter().enumerate() {
+            let path = scratch.path().join(format!("{case}-{function}.osdi"));
+            codegen::compile_source("pair.va", &text, &path, &strict_c_options()).unwrap();
+            let library = Library::open(&path).unwrap();
+            let callback: LimFn = if *function == "pnjlim" {
+                pnjlim
+            } else {
+                fetlim
+            };
+            assert!(library.set_limit_function(function, callback));
+            for index in 0..2 {
+                let descriptor = library.descriptor(index).unwrap();
+                let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+                calls();
+                drop(device.evaluate_limited(&[0.8, 0.0], false).unwrap());
+                let called: Vec<_> = calls().iter().map(|call| call.name).collect();
+                let expected: &[&str] = if index == installed {
+                    std::slice::from_ref(function)
+                } else {
+                    &[]
+                };
+                assert_eq!(called, expected, "{case}: module {index}");
+            }
+        }
+    }
+}
+
+#[test]
 fn without_a_callback_or_the_flag_a_limit_gives_the_access_function() {
     // Limiting off (§6.5.9): no state is read, and the model is the one
     // without `$limit`, as `Device::evaluate` always evaluated it.
@@ -5898,6 +5969,10 @@ fn a_limit_runs_where_the_conditions_that_lead_to_it_hold() {
     near(point.residuals().unwrap()[0].resistive, 8e-4, "the current");
     near(point.residuals().unwrap()[0].reactive, 8e-7, "the charge");
     assert_eq!(device.state(), [0.8, 0.8]);
+    // Below again: the call that does not run keeps what its slot held.
+    drop(device.evaluate_limited(&[0.3, 0.0], false).unwrap());
+    assert_eq!(calls().len(), 1);
+    assert_eq!(device.state(), [0.8, 0.3]);
     // With the parameter below its threshold the second call never runs.
     let mut device =
         Device::setup(library.descriptor(0).unwrap(), 300.15, &[("vth", 0.1)], &[]).unwrap();
