@@ -64,8 +64,18 @@
 //! 4.2) wrap where a result does not fit, and a quotient by zero is zero. A
 //! remainder by zero and a power by a negative exponent have no value: in a
 //! constant default or bound they are reported and fail the compilation,
-//! and elsewhere `eval` returns `OSDI_EVAL_FATAL` where the evaluation
-//! reaches them (§6.6.2), as `compactc/README.md` records.
+//! and in an analog equation they set `OSDI_EVAL_FATAL` when reached in
+//! instance setup or evaluation (§6.6.2).
+//!
+//! The `analog initial` blocks run in source order when a fresh instance is
+//! set up (Accellera Verilog-AMS LRM, 5.2.1). A later block can read a value
+//! assigned by an earlier one. After resolving the instance overrides and
+//! temperature, `setup_instance` computes the values needed for evaluation
+//! and stores them in that instance. Each call to `eval` reads those stored
+//! values. To use changed parameters or temperature, set up fresh instance
+//! storage (§3.3). Each instance of a shared model has its own values.
+//! The semantic stage reports contributions, access functions and analog
+//! operators in an initial block at their source locations.
 //!
 //! A parameter is a model parameter unless the attribute `type` says
 //! `instance` (§6.2.6-6.2.7): `(* type = "instance" *) parameter real w =
