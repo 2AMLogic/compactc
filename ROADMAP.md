@@ -77,6 +77,13 @@ in-process. No speed or accuracy figure exists for the result.
     runs a noise analysis and ngspice gives a compiled resistor the spectrum
     of its built-in one
     ([`compactc/tests/ngspice_noise.rs`](compactc/tests/ngspice_noise.rs)).
+  - **Analog functions and loops** (#71): `analog function` declarations
+    typed with their `input`, `output` and `inout` arguments and every call
+    inlined, and `repeat`, `while` and `for` loops unrolled as the module is
+    compiled, with their fixtures under
+    `compactc/tests/fixtures/analog`
+    ([`compactc/src/sema.rs`](compactc/src/sema.rs),
+    [`compactc/src/ad.rs`](compactc/src/ad.rs)).
   - Noise tables (#94): `noise_table` and `noise_table_log` (4.6.4.3,
     4.6.4.4) with their table written inline as an assignment pattern
     `'{f1, p1, f2, p2, ...}`, which the lexer and the parser read

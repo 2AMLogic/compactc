@@ -3062,6 +3062,552 @@ fn a_noise_source_keeps_the_positive_terminal_its_contribution_names() {
     assert_eq!(nodes, [pair(0, 1), pair(1, 0)]);
 }
 
+const SMOOTH_ABS: &str = include_str!("fixtures/analog/smooth_abs.va");
+const HORNER: &str = include_str!("fixtures/analog/horner.va");
+const SOFT_STEP: &str = include_str!("fixtures/analog/soft_step.va");
+const FOR_SERIES: &str = include_str!("fixtures/analog/for_series.va");
+const REPEAT_SERIES: &str = include_str!("fixtures/analog/repeat_series.va");
+const WHILE_SERIES: &str = include_str!("fixtures/analog/while_series.va");
+
+/// The conductance of every fixture, `g` at its default.
+const FIXTURE_G: f64 = 1e-3;
+
+/// The fixtures with analog functions and loops, each over `v = V(p, n)`
+/// with the defaults of its parameters (`g` = 1e-3): the current it
+/// contributes and the slope of that current, as closed forms the test
+/// computes on its own, and the biases to check them at, on both sides of
+/// every condition the model holds and away from its kinks.
+type Law = (
+    &'static str,
+    &'static str,
+    fn(f64) -> f64,
+    fn(f64) -> f64,
+    &'static [f64],
+);
+
+fn fixture_laws() -> Vec<Law> {
+    vec![
+        (
+            "smooth_abs",
+            SMOOTH_ABS,
+            |v| {
+                let a = 0.2;
+                FIXTURE_G
+                    * if v > a {
+                        2.0 * v
+                    } else if v < -a {
+                        -2.0 * v
+                    } else {
+                        (v * v + a * a) / (2.0 * a) + v * v / a
+                    }
+            },
+            |v| {
+                let a = 0.2;
+                FIXTURE_G
+                    * if v > a {
+                        2.0
+                    } else if v < -a {
+                        -2.0
+                    } else {
+                        3.0 * v / a
+                    }
+            },
+            &[-0.6, -0.1, 0.05, 0.5],
+        ),
+        (
+            "horner",
+            HORNER,
+            |v| {
+                let (c0, c1, c2, c3, k) = (0.5, 1.0, 0.25, 0.125, 0.5);
+                FIXTURE_G * (c0 + c1 * v + c2 * v * v + c3 * v * v * v) + k * v * v.abs()
+            },
+            |v| {
+                let (c1, c2, c3, k) = (1.0, 0.25, 0.125, 0.5);
+                FIXTURE_G * (c1 + 2.0 * c2 * v + 3.0 * c3 * v * v) + 2.0 * k * v.abs()
+            },
+            &[-0.7, -0.3, 0.25, 0.8],
+        ),
+        (
+            "soft_step",
+            SOFT_STEP,
+            |v| {
+                let step = |x: f64| (1.0 + (x + 0.5).exp()).ln() - (1.0 + (-x + 0.5).exp()).ln();
+                FIXTURE_G * (step(v) + 0.5 * step(2.0 * v))
+            },
+            |v| {
+                let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
+                let slope = |x: f64| sigmoid(x + 0.5) + sigmoid(-x + 0.5);
+                FIXTURE_G * (slope(v) + slope(2.0 * v))
+            },
+            &[-1.5, -0.4, 0.6, 2.0],
+        ),
+        (
+            "for_series",
+            FOR_SERIES,
+            |v| FIXTURE_G * (0..5).map(|i| v.powi(i) / (i + 1) as f64).sum::<f64>(),
+            |v| {
+                FIXTURE_G
+                    * (1..5)
+                        .map(|i| i as f64 * v.powi(i - 1) / (i + 1) as f64)
+                        .sum::<f64>()
+            },
+            &[-0.7, -0.3, 0.1, 0.8],
+        ),
+        (
+            "repeat_series",
+            REPEAT_SERIES,
+            |v| FIXTURE_G * ((0..4).map(|i| (v / 2.0).powi(i)).sum::<f64>() - 2.0),
+            |v| {
+                FIXTURE_G
+                    * (1..4)
+                        .map(|i| i as f64 * (v / 2.0).powi(i - 1) / 2.0)
+                        .sum::<f64>()
+            },
+            &[-0.7, -0.3, 0.1, 0.8],
+        ),
+        (
+            "while_series",
+            WHILE_SERIES,
+            |v| FIXTURE_G * (0..6).map(|i| (-v).powi(i) / (i + 1) as f64).sum::<f64>(),
+            |v| {
+                FIXTURE_G
+                    * (1..6)
+                        .map(|i| -(-v).powi(i - 1) * i as f64 / (i + 1) as f64)
+                        .sum::<f64>()
+            },
+            &[-0.7, -0.3, 0.1, 0.8],
+        ),
+    ]
+}
+
+#[test]
+fn the_function_and_loop_fixtures_compile_and_their_stamps_pass_the_finite_difference_check() {
+    let scratch = Scratch::new("codegen_functions_loops");
+    for (name, text, current, slope, biases) in fixture_laws() {
+        let output = scratch.path().join(format!("{name}.osdi"));
+        codegen::compile_source(&format!("{name}.va"), text, &output, &Options::default())
+            .unwrap_or_else(|err| panic!("{name} compiles: {err}"));
+        let library = Library::open(&output).unwrap();
+        let descriptor = library.descriptor(0).unwrap();
+        assert_eq!(node_names(descriptor), ["p", "n"], "{name}");
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        for v in biases {
+            let bias = [*v, 0.0];
+            let mut point = device.evaluate(&bias).unwrap();
+            // The tolerance: every residual and every entry within 1e-12
+            // relative of its closed form.
+            let residuals = point.residuals().unwrap();
+            near(
+                residuals[0].resistive,
+                current(*v),
+                &format!("{name} at {v}: the current leaving p"),
+            );
+            near(
+                residuals[1].resistive,
+                -current(*v),
+                &format!("{name} at {v}: the current entering n"),
+            );
+            let entries = point.jacobian_entries(1.0).unwrap();
+            assert_eq!(entries.len(), 4, "{name}");
+            for (index, entry) in entries.iter().enumerate() {
+                let sign = if index == 0 || index == 3 { 1.0 } else { -1.0 };
+                near(
+                    entry.resistive,
+                    sign * slope(*v),
+                    &format!("{name} at {v}: the conductance of entry {index}"),
+                );
+                near(
+                    entry.reactive,
+                    0.0,
+                    &format!("{name} at {v}: no capacitance"),
+                );
+            }
+            // The finite differences of the residuals agree with the stamp
+            // at every entry and both parts, with the default tolerance.
+            let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+            assert!(report.passed(), "{name} at {v}: {report:?}");
+            assert_eq!(report.checked, 8, "{name}");
+        }
+    }
+}
+
+/// Compile a two-terminal model and check both the branch current and its
+/// voltage derivative in the loaded library.
+fn check_call(name: &str, declarations: &str, body: &str, points: &[(f64, f64, f64)]) {
+    let text = format!(
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         real v, y; integer flag, i;
+         {declarations}
+         analog begin v = V(p,n); {body} I(p,n) <+ y; end
+         endmodule"
+    );
+    let (_scratch, library) = compiled(name, &text);
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(param_names(descriptor), ["m"]);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for &(v, current, slope) in points {
+        let mut point = device.evaluate(&[v, 0.0]).unwrap();
+        near(point.residuals().unwrap()[0].resistive, current, name);
+        near(
+            point.jacobian_entries(1.0).unwrap()[0].resistive,
+            slope,
+            name,
+        );
+    }
+}
+
+#[test]
+fn repeat_evaluates_a_call_in_its_count_once() {
+    check_call(
+        "repeat_count",
+        "analog function integer twice;
+           inout count; integer count; parameter integer factor = 2 from [1:4];
+           begin count = count + 1; twice = factor * count; end
+         endfunction",
+        "i = 1; y = 0; repeat (twice(i)) y = y + v; y = y + i;",
+        &[(-2.0, -6.0, 4.0), (2.0, 10.0, 4.0)],
+    );
+}
+
+#[test]
+fn nested_calls_copy_outputs_to_the_current_invocation() {
+    check_call(
+        "nested_outputs",
+        "analog function real bump;
+           input x; inout t; output q; real x,t,q;
+           begin t = t + x; q = 2*x; bump = t; end
+         endfunction
+         analog function real outer;
+           input x; real x,t,q,r;
+           begin t = 2*x; r = bump(x,t,q); outer = t + 2*r + 4*q; end
+         endfunction",
+        "y = outer(v);",
+        &[(-2.0, -34.0, 17.0), (2.0, 34.0, 17.0)],
+    );
+}
+
+#[test]
+fn each_execution_of_a_call_starts_with_a_zero_result() {
+    check_call(
+        "return_value",
+        "analog function real only_pos; input x; real x;
+           begin if (x > 0) only_pos = x; end endfunction",
+        "y = 0; repeat (2) begin y = y + only_pos(v); v = -v; end",
+        &[(-2.0, 2.0, -1.0), (2.0, 2.0, 1.0)],
+    );
+}
+
+const CLEAR_FLAG: &str = "analog function integer clear_flag;
+    input x; output f; integer x,f; begin f = 0; clear_flag = x; end endfunction";
+
+#[test]
+fn a_conditional_tests_its_condition_once() {
+    check_call(
+        "conditional_output",
+        CLEAR_FLAG,
+        "flag = v > 0; y = flag ? clear_flag(3,flag) * v : 9*v; y = y + flag;",
+        &[(-2.0, -18.0, 9.0), (2.0, 6.0, 3.0)],
+    );
+}
+
+#[test]
+fn logical_operands_short_circuit_calls_and_normalize_their_result() {
+    for (name, operator, points) in [
+        ("logical_and", "&&", [(-2.0, -2.0, 1.0), (2.0, 4.0, 2.0)]),
+        ("logical_or", "||", [(-2.0, -4.0, 2.0), (2.0, 6.0, 3.0)]),
+    ] {
+        check_call(
+            name,
+            CLEAR_FLAG,
+            &format!("flag = 1; i = (v > 0) {operator} clear_flag(7,flag); y = (2*i + flag)*v;"),
+            &points,
+        );
+    }
+}
+
+#[test]
+fn case_reads_the_selector_once_and_stops_at_the_first_matching_label() {
+    check_call(
+        "case_labels",
+        CLEAR_FLAG,
+        "flag = v; case (flag)
+            default: y = 5*v;
+            1, clear_flag(2,flag): y = 3*v;
+            clear_flag(3,flag): y = 4*v;
+         endcase
+         y = y + flag;",
+        &[
+            (1.0, 4.0, 3.0),
+            (2.0, 6.0, 3.0),
+            (3.0, 12.0, 4.0),
+            (4.0, 20.0, 5.0),
+        ],
+    );
+}
+
+#[test]
+fn local_parameters_shadow_model_parameters_in_the_loaded_device() {
+    let (_scratch, library) = compiled(
+        "local_parameters",
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         parameter real m = 3;
+         (* type = \"instance\" *) parameter real w = 1;
+         analog function real scale; input x; real x;
+           parameter real m = 2*w from (0:inf), va_m = m + 1;
+           begin scale = (va_m + $param_given(m))*x; end
+         endfunction
+         analog begin : evaluate
+           parameter real t = m;
+           I(p,n) <+ t*V(p,n) + scale(V(p,n));
+         end
+         endmodule",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    // The local va_m does not occupy the public alias for the declared m.
+    assert_eq!(param_names(descriptor), ["w", "m", "va_m"]);
+    // The local bound follows the instance override but has no parameter
+    // ID in OSDI's public table.
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[], &[("w", -1.0)]).err(),
+        Some(EvalError::Setup {
+            stage: "setup_instance",
+            flags: eval_ret::FATAL,
+            errors: vec![],
+            messages: vec![],
+        })
+    );
+    for (model, instance, slope) in [
+        (vec![], vec![], 6.0),
+        (vec![("va_m", 5.0)], vec![("w", 3.0), ("m", 2.0)], 24.0),
+    ] {
+        let mut device = Device::setup(descriptor, 300.15, &model, &instance).unwrap();
+        let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            2.0 * slope,
+            "current",
+        );
+        near(
+            point.jacobian_entries(1.0).unwrap()[0].resistive,
+            slope,
+            "slope",
+        );
+    }
+}
+
+#[test]
+fn functions_and_constant_loop_counts_can_be_initialized_at_instance_setup() {
+    let (_scratch, library) = compiled(
+        "initialized_calls",
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         parameter real k = 3;
+         analog function real scale; input x; real x;
+           parameter real k = 2*k from (0:10);
+           begin scale = k*x; end
+         endfunction
+         integer count; real g, y;
+         analog initial begin count = 2; g = scale(1); end
+         analog begin y = 0; repeat (count) y = y + g*V(p,n); I(p,n) <+ y; end
+         endmodule",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(param_names(descriptor), ["m", "k"]);
+    let mut device = Device::setup(descriptor, 300.15, &[("k", 4.0)], &[]).unwrap();
+    let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+    near(point.residuals().unwrap()[0].resistive, 32.0, "current");
+    near(
+        point.jacobian_entries(1.0).unwrap()[0].resistive,
+        16.0,
+        "slope",
+    );
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("k", 6.0)], &[]).err(),
+        Some(EvalError::Setup {
+            stage: "setup_instance",
+            flags: eval_ret::FATAL,
+            errors: vec![],
+            messages: vec![],
+        })
+    );
+}
+
+#[test]
+fn an_unwritten_inout_preserves_writes_by_another_argument() {
+    let functions = "analog function real twice; inout a; real a;
+          begin a = 2*a; twice = a; end endfunction
+        analog function real keep_first; inout a; input x; real a,x;
+          begin keep_first = x; end endfunction
+        analog function real keep_last; input x; inout a; real a,x;
+          begin keep_last = x; end endfunction";
+    for (name, call) in [
+        ("first_inout", "keep_first(y,twice(y))"),
+        ("last_inout", "keep_last(twice(y),y)"),
+    ] {
+        check_call(
+            name,
+            functions,
+            &format!("y=v; i={call};"),
+            &[(2.0, 4.0, 2.0)],
+        );
+    }
+}
+
+#[test]
+fn inout_copy_back_follows_nested_assignments_on_the_executed_path() {
+    // Copy-in rounds y to an integer. Only a write, even one that leaves
+    // the integer unchanged, should round the caller's real variable.
+    check_call(
+        "conditional_inout",
+        "analog function integer touch; inout a; input write_it; integer a,write_it;
+           begin if (write_it) a = a; touch = a; end endfunction
+         analog function integer forward_it; inout b; input write_it; integer b,write_it;
+           begin forward_it = touch(b,write_it); end endfunction",
+        "y=v+0.25; i=forward_it(y,v<0); y=y+v;",
+        &[(-2.0, -4.0, 1.0), (2.0, 4.25, 2.0)],
+    );
+}
+
+#[test]
+fn inout_write_tracking_restarts_each_time_a_call_site_executes() {
+    check_call(
+        "repeated_inout",
+        "real a;
+         analog function real assign_first; inout x; input assign_it; integer x,assign_it;
+           begin if (assign_it) x=2*x; assign_first=x; end endfunction",
+        "flag=1; y=0; repeat (2) begin a=v+0.25; i=assign_first(a,flag); y=y+a; flag=0; end",
+        &[(2.0, 6.25, 1.0), (-2.0, -5.75, 1.0)],
+    );
+}
+
+#[test]
+fn intrinsic_arguments_keep_the_value_seen_at_evaluation() {
+    check_call(
+        "intrinsic_arguments",
+        "analog function integer inc; inout a; integer a;
+           begin a=a+1; inc=1; end endfunction",
+        "i=0; y=min((inc(i) ? i : 0), (inc(i) ? i : 0))*v;",
+        &[(-2.0, -2.0, 1.0), (2.0, 2.0, 1.0)],
+    );
+}
+
+#[test]
+fn analog_operators_require_evaluation_of_logical_and_conditional_operands() {
+    for (name, expression, slope) in [
+        ("eager_and", "0 && clear_flag(limexp(v),flag)", 1.0),
+        ("eager_or", "(limexp(v)>0) || clear_flag(1,flag)", 2.0),
+        (
+            "eager_conditional",
+            "flag ? flag : clear_flag(ddx(v,V(p)),flag)",
+            2.0,
+        ),
+        (
+            "eager_condition",
+            "limexp(v)>0 ? clear_flag(1,flag) : clear_flag(2,flag)",
+            2.0,
+        ),
+    ] {
+        check_call(
+            name,
+            CLEAR_FLAG,
+            &format!("flag=1; i={expression}; y=(1+i+4*flag)*v;"),
+            &[(2.0, 2.0 * slope, slope)],
+        );
+    }
+}
+
+#[test]
+fn fractional_repeat_counts_use_integer_assignment_rounding() {
+    for (name, count, iterations) in [
+        ("below_half", "2.49", 2.0),
+        ("half", "2.5", 3.0),
+        ("above_half", "2.75", 3.0),
+        ("negative", "-2.5", 0.0),
+    ] {
+        check_call(
+            name,
+            "",
+            &format!("y=v; repeat ({count}) y=y+v;"),
+            &[(2.0, 2.0 * (1.0 + iterations), 1.0 + iterations)],
+        );
+    }
+}
+
+#[test]
+fn a_fixed_thermal_voltage_can_determine_a_loop_count() {
+    check_call(
+        "thermal_voltage_bound",
+        "",
+        "y=v; repeat ($vt(300) > 0.025 && $vt(300) < 0.026 ? 2 : 0) y=y+v;",
+        &[(2.0, 6.0, 3.0)],
+    );
+}
+
+#[test]
+fn a_loop_tests_its_condition_before_and_after_each_iteration() {
+    check_call(
+        "condition_calls",
+        "analog function integer next_test; inout a; integer a;
+           begin a=a+1; next_test=a<3; end endfunction",
+        "y=v; for (i=0;next_test(i);flag=2*i) y=y+v; y=y+i+flag;",
+        &[(2.0, 13.0, 3.0)],
+    );
+}
+
+#[test]
+fn a_function_of_a_parameter_can_guard_a_charge_contribution() {
+    let (_scratch, library) = compiled(
+        "charge_guard",
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         parameter real enabled=1; real previous;
+         analog function integer positive; input x; output y; real x,y;
+           begin y=x; positive=x>0; end endfunction
+         analog begin previous=V(p,n);
+           if (positive(enabled, previous)) I(p,n) <+ ddt(V(p,n));
+         end endmodule",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    for (enabled, capacitance) in [(-1.0, 0.0), (1.0, 1.0)] {
+        let mut device = Device::setup(descriptor, 300.15, &[("enabled", enabled)], &[]).unwrap();
+        let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].reactive,
+            2.0 * capacitance,
+            "charge",
+        );
+        near(
+            point.jacobian_entries(1.0).unwrap()[0].reactive,
+            capacitance,
+            "capacitance",
+        );
+    }
+}
+
+#[test]
+fn a_noise_call_preserves_the_values_of_earlier_operands() {
+    let (_scratch, library) = compiled(
+        "noise_arguments",
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         integer i;
+         analog function integer inc; inout a; integer a;
+           begin a=a+1; inc=1; end endfunction
+         analog begin i=0;
+           I(p,n) <+ i*V(p,n) + white_noise(i)
+                     + flicker_noise(inc(i) ? i : 0, inc(i) ? i : 0);
+         end endmodule",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+    near(
+        point.residuals().unwrap()[0].resistive,
+        0.0,
+        "current before the calls",
+    );
+    let densities = point.noise_densities(2.0).unwrap();
+    near(densities[0], 0.0, "white noise before the calls");
+    near(densities[1], 0.25, "flicker power 1, exponent 2");
+}
+
 /// The currents, the entries of the Jacobian and the noise densities of the
 /// noisy resistor at 1 V, as the instance `m` multiplies it: `None` leaves
 /// the multiplier alone.
@@ -3398,6 +3944,181 @@ fn inline_model(
 }
 
 #[test]
+fn a_task_in_a_loop_captures_function_arguments_before_copy_back() {
+    let scratch = Scratch::new("loop-task-arguments");
+    let library = inline_model(
+        &scratch,
+        r#"analog function real twice; inout a; real a;
+             begin a = 2*a; twice = a; end endfunction
+           analog function real report_step; inout x; real x;
+             begin $display("%g to %g", x, twice(x)); report_step = x; end endfunction
+           real value, result;"#,
+        "value = V(p,n); repeat (2) result = report_step(value); I(p,n) <+ result;",
+        &Options::default(),
+    );
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+    for gain in [1.0, 4.0, 1.0] {
+        let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            gain * 2.0,
+            "current",
+        );
+        near(
+            point.jacobian_entries(1.0).unwrap()[0].resistive,
+            gain,
+            "slope",
+        );
+    }
+    assert_eq!(
+        device.messages(),
+        [
+            ("2 to 4\n".to_owned(), log::LVL_DISPLAY),
+            ("4 to 8\n".to_owned(), log::LVL_DISPLAY),
+        ]
+    );
+}
+
+#[test]
+fn a_call_in_a_finish_number_runs_before_the_fatal_message() {
+    let scratch = Scratch::new("fatal-argument");
+    let library = inline_model(
+        &scratch,
+        "integer i;
+         analog function integer inc; inout n; integer n;
+           begin n = n + 1; inc = n; end endfunction",
+        r#"i = 0; $fatal(inc(i), "after %d", i);"#,
+        &Options::default(),
+    );
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+    assert_eq!(
+        device.evaluate(&[0.0, 0.0]).err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+    assert_eq!(
+        device.messages(),
+        [("after 1\n".to_owned(), log::LVL_FATAL)]
+    );
+}
+
+#[test]
+fn nested_task_arguments_follow_the_outer_task_and_the_fatal_latch() {
+    let scratch = Scratch::new("nested-task-phase");
+    let library = inline_model(
+        &scratch,
+        r#"analog function integer bump; inout n; integer n;
+             begin n = n + 1; bump = n; end endfunction
+           analog function integer report; input early; integer early, n;
+             begin
+               n = 0;
+               if (early) $fatal(1, "early");
+               $fatal(bump(n), "after %d", n);
+               report = n;
+             end endfunction"#,
+        r#"$display("count %d", report(V(p,n) > 0));"#,
+        &strict_c_options(),
+    );
+    for (bias, fatal, count) in [(1.0, "early\n", 0), (-1.0, "after 1\n", 1)] {
+        let mut device = Device::setup(library.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+        assert_eq!(device.evaluate(&[bias, 0.0]).unwrap().flags(), 0);
+        assert!(device.messages().is_empty());
+        // At the first repeat only the first fatal reached can evaluate its arguments.
+        for voltage in [bias, -bias, -bias] {
+            assert_eq!(
+                device.evaluate(&[voltage, 0.0]).err(),
+                Some(EvalError::Evaluation(eval_ret::FATAL)),
+            );
+        }
+        assert_eq!(
+            device.messages(),
+            [
+                (fatal.to_owned(), log::LVL_FATAL),
+                (format!("count {count}\n"), log::LVL_DISPLAY),
+                ("count 0\n".to_owned(), log::LVL_DISPLAY),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_simulation_parameter_is_required_when_its_function_is_called() {
+    let scratch = Scratch::new("function-simparam");
+    let functions = r#"analog function real required_gain; input x; real x;
+                         required_gain = x * $simparam("gain"); endfunction
+                       analog function real optional_gain; input x; real x;
+                         optional_gain = x * $simparam("gain", 3); endfunction"#;
+    for (function, required) in [("optional_gain", false), ("required_gain", true)] {
+        let library = inline_model(
+            &scratch,
+            functions,
+            &format!("I(p,n) <+ {function}(V(p,n));"),
+            &Options::default(),
+        );
+        let descriptor = library.descriptor(0).unwrap();
+        let without = Device::setup(descriptor, 300.0, &[], &[]);
+        if required {
+            let error = without.err().expect("gain is required");
+            assert!(error.to_string().contains("gain"), "{error}");
+        } else {
+            let mut device = without.unwrap();
+            near(
+                device.evaluate(&[2.0, 0.0]).unwrap().residuals().unwrap()[0].resistive,
+                6.0,
+                "default gain",
+            );
+        }
+        let mut device = Device::setup_with(descriptor, 300.0, &[], &[], &[("gain", 4.0)]).unwrap();
+        near(
+            device.evaluate(&[2.0, 0.0]).unwrap().residuals().unwrap()[0].resistive,
+            8.0,
+            "supplied gain",
+        );
+    }
+}
+
+#[test]
+fn a_simparam_skips_all_function_evaluation_when_the_value_is_supplied() {
+    let scratch = Scratch::new("simparam-fallback-call");
+    let library = inline_model(
+        &scratch,
+        r#"integer i; real y;
+           analog function integer bump; inout n; integer n;
+             begin n = n + 1; bump = n; end endfunction
+           analog function integer checked; input x, d; integer x, d;
+             checked = x + 7 % d; endfunction"#,
+        r#"i = 0;
+           y = $simparam("gain", checked(bump(i), V(p,n) > 0));
+           I(p,n) <+ (i+y)*V(p,n);"#,
+        &strict_c_options(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    for (params, gain) in [(&[("gain", 4.0)][..], 4.0), (&[][..], 2.0)] {
+        let mut device = Device::setup_with(descriptor, 300.0, &[], &[], params).unwrap();
+        for bias in [2.0, -2.0] {
+            if params.is_empty() && bias < 0.0 {
+                assert_eq!(
+                    device.evaluate(&[bias, 0.0]).err(),
+                    Some(EvalError::Evaluation(eval_ret::FATAL)),
+                );
+            } else {
+                let mut point = device.evaluate(&[bias, 0.0]).unwrap();
+                assert_eq!(point.flags(), 0);
+                near(
+                    point.residuals().unwrap()[0].resistive,
+                    gain * bias,
+                    "current",
+                );
+                near(
+                    point.jacobian_entries(1.0).unwrap()[0].resistive,
+                    gain,
+                    "slope",
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_task_reading_branch_current_waits_for_that_current_to_repeat() {
     let scratch = Scratch::new("task-branch-current");
     let library = inline_model(
@@ -3523,39 +4244,45 @@ fn fatal_latches_across_bias_changes_and_combines_with_finish_and_stop() {
 #[test]
 fn a_finish_reports_executed_integer_errors_in_the_same_evaluation() {
     let scratch = Scratch::new("task-integer-errors");
-    let library = inline_model(
-        &scratch,
-        "parameter integer d = 0;",
-        r#"
+    for remainder in ["7 % d", "rem7(d)"] {
+        let library = inline_model(
+            &scratch,
+            "parameter integer d = 0;
+             analog function integer rem7; input x; integer x; rem7 = 7 % x; endfunction",
+            &format!(
+                r#"
         I(p,n) <+ (V(p,n) > 1) && (7 % d);
-        $display("%d", (V(p,n) > 0) && $simparam("gain", 7 % d));
+        $display("%d", (V(p,n) > 0) && $simparam("gain", {remainder}));
         $finish;
-        "#,
-        &Options::default(),
-    );
-    let descriptor = library.descriptor(0).unwrap();
-    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
-    // At 2 V the contribution fails immediately. At 1 V only the task
-    // argument fails, on the first repeat when the task actually runs.
-    // At 0 V both remainders short-circuit, including after a prior error.
-    for (bias, first, repeated) in [
-        (2.0, eval_ret::FATAL, eval_ret::FINISH | eval_ret::FATAL),
-        (1.0, 0, eval_ret::FINISH | eval_ret::FATAL),
-        (0.0, 0, eval_ret::FINISH),
-    ] {
-        for expected in [first, repeated] {
-            let flags = match device.evaluate(&[bias, 0.0]) {
-                Ok(point) => point.flags(),
-                Err(EvalError::Evaluation(flags)) => flags,
-                Err(error) => panic!("unexpected evaluation error: {error}"),
-            };
-            assert_eq!(flags, expected, "at {bias} V");
+        "#
+            ),
+            &Options::default(),
+        );
+        let descriptor = library.descriptor(0).unwrap();
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        // At 2 V the contribution fails immediately. At 1 V only the task
+        // argument fails, on the first repeat when the task actually runs.
+        // At 0 V both remainders short-circuit, including after a prior error.
+        for (bias, first, repeated) in [
+            (2.0, eval_ret::FATAL, eval_ret::FINISH | eval_ret::FATAL),
+            (1.0, 0, eval_ret::FINISH | eval_ret::FATAL),
+            (0.0, 0, eval_ret::FINISH),
+        ] {
+            for expected in [first, repeated] {
+                let flags = match device.evaluate(&[bias, 0.0]) {
+                    Ok(point) => point.flags(),
+                    Err(EvalError::Evaluation(flags)) => flags,
+                    Err(error) => panic!("unexpected evaluation error: {error}"),
+                };
+                assert_eq!(flags, expected, "at {bias} V");
+            }
         }
-    }
-    // An enabled task reads the supplied gain and skips its failing default.
-    let mut device = Device::setup_with(descriptor, 300.15, &[], &[], &[("gain", 0.0)]).unwrap();
-    for expected in [0, eval_ret::FINISH] {
-        assert_eq!(device.evaluate(&[1.0, 0.0]).unwrap().flags(), expected);
+        // An enabled task reads the supplied gain and skips its failing default.
+        let mut device =
+            Device::setup_with(descriptor, 300.15, &[], &[], &[("gain", 0.0)]).unwrap();
+        for expected in [0, eval_ret::FINISH] {
+            assert_eq!(device.evaluate(&[1.0, 0.0]).unwrap().flags(), expected);
+        }
     }
 }
 
@@ -4615,6 +5342,77 @@ endmodule"#;
     }
 }
 
+#[test]
+fn loop_counts_follow_signed_integer_arithmetic() {
+    // 7/2 truncates to 3, so the count is 3*2 - 1 + 7%4 = 8; real division
+    // would give 9. The sum past the largest integer wraps to a negative one.
+    check_call(
+        "integer_loop_count",
+        "integer j;",
+        "j = 7 / 2; y = 0; repeat (j*2 - 1 + 7 % 4) y = y + v;
+         i = 2147483647; i = i + 1;
+         for (j = 0; j < (i < 0 ? 2 : 5); j = j + 1) y = y + v;",
+        &[(-2.0, -20.0, 10.0), (2.0, 20.0, 10.0)],
+    );
+}
+
+#[test]
+fn a_scoped_parameter_reports_an_integer_operator_without_a_value() {
+    let fatal_setup = Some(EvalError::Setup {
+        stage: "setup_instance",
+        flags: eval_ret::FATAL,
+        errors: vec![],
+        messages: vec![],
+    });
+    for (name, declaration) in [
+        (
+            "local_bound",
+            "parameter integer k = 1 from [0 : 7 % d + 10];",
+        ),
+        (
+            "local_default",
+            "parameter integer k = 1 + 7 % d from [0:10];",
+        ),
+    ] {
+        let (_scratch, library) = compiled(
+            name,
+            &format!(
+                "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+                 parameter integer d = 3;
+                 analog begin : b
+                   {declaration}
+                   I(p,n) <+ k*V(p,n);
+                 end
+                 endmodule"
+            ),
+        );
+        let descriptor = library.descriptor(0).unwrap();
+        Device::setup(descriptor, 300.15, &[("d", 2.0)], &[]).unwrap();
+        assert_eq!(
+            Device::setup(descriptor, 300.15, &[("d", 0.0)], &[]).err(),
+            fatal_setup,
+            "{name}"
+        );
+    }
+    // With no range there is no bound to check, and setup still reports the
+    // initializer.
+    let (_scratch, library) = compiled(
+        "local_unbounded",
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         parameter integer d = 3;
+         analog begin : b
+           parameter integer k = 7 % d;
+           I(p,n) <+ k*V(p,n);
+         end
+         endmodule",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("d", 0.0)], &[]).err(),
+        fatal_setup
+    );
+}
+
 // ---- `$port_connected`, `$bound_step`, `$discontinuity` and the `$` math functions ----
 
 #[test]
@@ -4858,28 +5656,35 @@ fn the_step_bound_is_stored_through_the_offset_the_descriptor_names() {
 #[test]
 fn a_step_bound_and_its_checks_run_in_a_time_domain_analysis_alone() {
     let scratch = Scratch::new("codegen-bound-step-analysis");
-    let library = inline_model(
-        &scratch,
-        "",
-        r#"
+    for remainder in ["7 % (V(p,n) > 0.5)", "rem7(V(p,n) > 0.5)"] {
+        let library = inline_model(
+            &scratch,
+            "analog function integer rem7; input x; integer x; rem7 = 7 % x; endfunction",
+            &format!(
+                r#"
         I(p,n) <+ V(p,n);
-        $bound_step(1n * (7 % (V(p,n) > 0.5) + 1));
-    "#,
-        &strict_c_options(),
-    );
-    let descriptor = library.descriptor(0).unwrap();
-    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
-    let point = device.evaluate_transient(&[1.0, 0.0]).unwrap();
-    assert_eq!(point.bound_step(), Some(1e-9));
-    // The same instance at DC: no bound is left over, and the remainder by
-    // zero of the hint is not fatal.
-    for bias in [-1.0, 1.0] {
-        let point = device.evaluate(&[bias, 0.0]).unwrap();
-        assert_eq!(point.bound_step(), Some(f64::INFINITY), "at {bias} V");
-        assert_eq!(point.flags(), 0, "at {bias} V");
+        $bound_step(1n * ({remainder} + 1));
+    "#
+            ),
+            &strict_c_options(),
+        );
+        let descriptor = library.descriptor(0).unwrap();
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        let point = device.evaluate_transient(&[1.0, 0.0]).unwrap();
+        assert_eq!(point.bound_step(), Some(1e-9));
+        // The same instance at DC: no bound is left over, and the remainder by
+        // zero of the hint is not fatal.
+        for bias in [-1.0, 1.0] {
+            let point = device.evaluate(&[bias, 0.0]).unwrap();
+            assert_eq!(point.bound_step(), Some(f64::INFINITY), "at {bias} V");
+            assert_eq!(point.flags(), 0, "at {bias} V");
+        }
+        // A transient analysis runs the argument, and so its check.
+        assert_eq!(
+            device.evaluate_transient(&[-1.0, 0.0]).err(),
+            Some(EvalError::Evaluation(eval_ret::FATAL)),
+        );
     }
-    // A transient analysis runs the argument, and so its check.
-    assert!(device.evaluate_transient(&[-1.0, 0.0]).is_err());
 }
 
 #[test]
@@ -5006,6 +5811,87 @@ fn a_dollar_spelled_mathematical_function_compiles_as_its_keyword() {
     // The C is that of the keyword: libm, and no `$` anywhere.
     assert!(c.contains("sqrt(") && c.contains("log("), "{c}");
     assert!(!c.contains("$ln") && !c.contains("$sqrt"), "{c}");
+}
+
+#[test]
+fn a_call_in_bound_step_is_inlined_inside_a_loop() {
+    let scratch = Scratch::new("codegen-bound-step-call");
+    // The call writes its `inout` argument, so the bound and the current
+    // show that it ran once for each iteration.
+    let library = inline_model(
+        &scratch,
+        r#"analog function real shrink; inout n; input x; real n, x;
+             begin n = n + 1; shrink = 1e-9 * x / n; end endfunction
+           real count;"#,
+        "count = 0; repeat (2) $bound_step(shrink(count, V(p,n))); I(p,n) <+ count*V(p,n);",
+        &Options::default(),
+    );
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate_transient(&[4.0, 0.0]).unwrap();
+    near(point.bound_step().expect("a step bound"), 2e-9, "bound");
+    near(point.residuals().unwrap()[0].resistive, 8.0, "current");
+    let mut point = device.evaluate(&[4.0, 0.0]).unwrap();
+    assert_eq!(point.bound_step(), Some(f64::INFINITY));
+    near(point.residuals().unwrap()[0].resistive, 0.0, "DC current");
+}
+
+#[test]
+fn a_declared_initial_value_counts_a_loop_and_reads_a_block_parameter() {
+    check_call(
+        "initial_values",
+        "integer k = 3;",
+        "y = 0; repeat (k) y = y + v;
+         begin : b
+           parameter real g = 2.0;
+           real h = 2*g;
+           y = y + h*v;
+         end",
+        &[(-2.0, -14.0, 7.0), (2.0, 14.0, 7.0)],
+    );
+}
+
+#[test]
+fn the_mosfet_and_function_and_loop_models_share_one_osdi_library() {
+    let scratch = Scratch::new("codegen-mixed-models");
+    let output = scratch.path().join("mixed_models.osdi");
+    let source = format!("{MOSFET}\n{HORNER}\n{FOR_SERIES}");
+    let compiled =
+        codegen::compile_source("mixed_models.va", &source, &output, &Options::default()).unwrap();
+    assert_eq!(compiled.modules, ["mosfet", "horner", "for_series"]);
+    let library = Library::open(&output).unwrap();
+    assert_eq!(library.len(), 3);
+
+    // Saturation for the MOSFET, a positive bias for the cubic, and the
+    // series at one volt, all with the models' default parameters.
+    for (index, (name, bias, column, current, slope)) in [
+        ("mosfet", &[3.0, 2.0, 0.0, 0.0][..], 1, 4e-4, 4e-4),
+        ("horner", &[2.0, 0.0], 0, 2.0045, 2.0035),
+        (
+            "for_series",
+            &[1.0, 0.0],
+            0,
+            FIXTURE_G * (1.0 + 0.5 + 1.0 / 3.0 + 0.25 + 0.2),
+            FIXTURE_G * (0.5 + 2.0 / 3.0 + 0.75 + 0.8),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let descriptor = library.descriptor(index).unwrap();
+        assert_eq!(descriptor.name(), Some(name));
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        let mut point = device.evaluate(bias).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            &format!("{name} current"),
+        );
+        near(
+            point.jacobian().unwrap()[&(0, column)].resistive,
+            slope,
+            &format!("{name} slope"),
+        );
+    }
 }
 
 /// The four-terminal MOSFET of `mosfet.va` as the test computes it on its

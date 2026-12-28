@@ -1,7 +1,9 @@
 //! Running decks through ngspice and comparing the plots.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -10,6 +12,40 @@ use crate::deck::{Analysis, Deck, RawFormat};
 use crate::error::Error;
 use crate::ngspice::{output_tail, run_process, status_text, Ngspice, ProcessError, WorkDir};
 use crate::raw::RawData;
+
+/// Compiles a Verilog-A source with an external OpenVAF executable.
+///
+/// Kills the compiler if it takes longer than 60 seconds. A timeout or an
+/// unsuccessful exit reports the tail of the captured output.
+pub fn compile_openvaf(
+    compiler: impl AsRef<OsStr>,
+    source: &Path,
+    library: &Path,
+) -> io::Result<()> {
+    let timeout = Duration::from_secs(60);
+    let output = run_process(
+        Command::new(compiler).arg("-o").arg(library).arg(source),
+        timeout,
+    )
+    .map_err(|err| match err {
+        ProcessError::Spawn(source) | ProcessError::Wait(source) => source,
+        ProcessError::Timeout { stdout, stderr } => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "OpenVAF timed out after {timeout:?}. Last output\n{}",
+                output_tail(&stdout, &stderr)
+            ),
+        ),
+    })?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "OpenVAF ended with {}. Last output\n{}",
+            status_text(&output.status),
+            output_tail(&output.stdout, &output.stderr)
+        )));
+    }
+    Ok(())
+}
 
 /// Runs decks through an external ngspice binary, one analysis per run.
 ///
@@ -206,7 +242,6 @@ fn io_error(operation: &'static str, source: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     use crate::compare::Tolerance;
     use crate::deck::DeckError;
@@ -273,16 +308,7 @@ endmodule
 "#,
         )
         .unwrap();
-        let output = run_process(
-            Command::new(compiler).arg("-o").arg(&library).arg(&model),
-            Duration::from_secs(60),
-        )
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            output_tail(&output.stdout, &output.stderr)
-        );
+        compile_openvaf(compiler, &model, &library).expect("run OPENVAF_BIN");
         let libraries = vec![library.clone()];
         // Exercise a real relative library path as well as the absolute one.
         #[cfg(unix)]

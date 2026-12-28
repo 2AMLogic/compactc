@@ -1,0 +1,135 @@
+// compactc test fixture: the long-channel drain current of the EPFL-EKV
+// MOSFET model, version 2.6, n-channel.
+//
+// Written from the equations of M. Bucher, C. Lallement, C. Enz,
+// F. Theodoloz and F. Krummenacher, "The EPFL-EKV MOSFET Model Equations
+// for Simulation, Model Version 2.6", technical report, Electronics
+// Laboratories, EPFL, June 1997, revision I September 1997, revision II
+// July 1998, with the corrections of March 1999. Archived copy:
+// https://web.archive.org/web/20031210201558/http://legwww.epfl.ch:80/ekv/pdf/ekv_v262.pdf
+// The numbers in parentheses below are its equation numbers. Written from
+// scratch for the compactc tests; no released Verilog-A form of the model
+// was read.
+//
+// What it holds:
+//   (7)         thermal voltage, with the constants k and q of (6)
+//   (22)-(24)   voltages referred to the bulk
+//   (33)        effective gate voltage, without matching and reverse
+//               short-channel terms
+//   (38)        pinch-off voltage, with gamma' = GAMMA
+//   (39)        slope factor
+//   (41)-(42)   large-signal interpolation function, inverted numerically
+//   (44), (57)  forward and reverse normalized currents
+//   (60)-(62)   mobility reduction due to the vertical field, with eta = 1/2
+//   (69)-(71), (74), (75)
+//               slope factor and normalized inversion and depletion charges,
+//               which (62) reads
+//   (58), (65), (66)
+//               transconductance factor, specific current and drain current
+//
+// Mobility reduction: the standard E0 formulation (60)-(62). The optional
+// THETA formulation (63)-(64) is left out.
+//
+// Temperature: vto, gamma, phi, kp and e0 are taken as the values at the
+// temperature of the simulation, which enters through the thermal voltage
+// alone. The temperature dependence of the parameters, (8), (9) and
+// (17)-(21), is left out.
+//
+// Left out:
+//   - p-channel devices (5.2.1)
+//   - parameters derived from process parameters, (10)-(16), and the
+//     clipping of parameters to their ranges (5.2.3); a value outside its
+//     range is an error here
+//   - effective width and length (25)-(26): Weff = w, Leff = l
+//   - device matching (27)-(29) and reverse short-channel effect (30)-(32)
+//   - charge sharing for short and narrow channels (34)-(37). With LETA and
+//     WETA zero the full model still smooths gamma' by (37), which here is
+//     GAMMA itself
+//   - velocity saturation, channel-length modulation and equivalent channel
+//     length (45)-(56): Leq = l, and i'r of (66) is ir of (57), its limit
+//     for a long channel
+//   - series and parallel device numbers NS and NP (the simulator's
+//     multiplier serves for NP)
+//   - impact ionization current (67)-(68)
+//   - all charges as contributions, transcapacitances and capacitances
+//     (76)-(84), so the device stores nothing
+//   - non-quasi-static model (85)-(91), noise (92)-(94) and operating point
+//     information (section 9)
+//   - the extrinsic device: series resistances, junctions and overlaps
+//
+// Equation (42) has no closed inverse and the report does not give the
+// approximation its simulation code uses. Here y = sqrt(1/4 + i) - 1/2 of
+// (41) is found from 2 y + ln y = v by Newton's method on u = ln y, started
+// at ln(v/2) for v > 1 and at v below, with six steps, which reach the
+// rounding of double precision for every v. The steps are written out as
+// compactc compiles no loop.
+//
+// The parameter defaults are those of the tables of section 4; w and l have
+// none there and are 10 um here.
+
+`include "disciplines.vams"
+
+`define EKV_STEP(u, v) u = u - (2.0 * exp(u) + u - (v)) / (2.0 * exp(u) + 1.0);
+
+// i = F(v): (41) gives i = y^2 + y.
+`define EKV_F(i, v) \
+  if ((v) > 1.0) u = ln(0.5 * (v)); else u = (v); \
+  `EKV_STEP(u, v) `EKV_STEP(u, v) `EKV_STEP(u, v) \
+  `EKV_STEP(u, v) `EKV_STEP(u, v) `EKV_STEP(u, v) \
+  y = exp(u); \
+  i = y * y + y;
+
+module ekv26(d, g, s, b);
+  inout d, g, s, b;
+  electrical d, g, s, b;
+  (* type = "instance", units = "m" *)
+  parameter real w = 10.0u from (0:inf);
+  (* type = "instance", units = "m" *)
+  parameter real l = 10.0u from (0:inf);
+  (* units = "V" *) parameter real vto = 0.5;
+  (* units = "V^0.5" *) parameter real gamma = 1.0 from [0:inf);
+  (* units = "V" *) parameter real phi = 0.7 from [0.1:inf);
+  (* units = "A/V^2" *) parameter real kp = 50.0u from (0:inf);
+  (* units = "F/m^2" *) parameter real cox = 0.7m from (0:inf);
+  (* units = "V/m" *) parameter real e0 = 1.0e12 from [1.0e5:inf);
+
+  real vt, vgp, vp, n, vf, vr, u, y, i_f, i_r;
+  real nq, xf, xr, qi, qb, field, beta;
+
+  analog begin
+    // (6), (7): the constants are those of the report, not those of $vt.
+    vt = 1.3807e-23 * $temperature / 1.602e-19;
+
+    // (33), and (38) and (39) with bulk-referred voltages (22)-(24).
+    vgp = V(g, b) - vto + phi + gamma * sqrt(phi);
+    if (vgp > 0.0)
+      vp = vgp - phi - gamma * (sqrt(vgp + gamma * gamma / 4.0) - gamma / 2.0);
+    else
+      vp = -phi;
+    n = 1.0 + gamma / (2.0 * sqrt(vp + phi + 4.0 * vt));
+
+    // (44) and (57).
+    vf = (vp - V(s, b)) / vt;
+    vr = (vp - V(d, b)) / vt;
+    `EKV_F(i_f, vf)
+    `EKV_F(i_r, vr)
+
+    // (69)-(71), (74), (75).
+    nq = 1.0 + gamma / (2.0 * sqrt(vp + phi + 1.0e-6));
+    xf = sqrt(0.25 + i_f);
+    xr = sqrt(0.25 + i_r);
+    qi = -nq * (4.0 / 3.0 * (xf * xf + xf * xr + xr * xr) / (xf + xr) - 1.0);
+    if (vgp > 0.0)
+      qb = -gamma * sqrt(vp + phi + 1.0e-6) / vt - (nq - 1.0) / nq * qi;
+    else
+      qb = -vgp / vt;
+
+    // (58), (60)-(62); field is COX / (E0 eps_si), eps_si of (4).
+    field = cox / (e0 * 104.5e-12);
+    beta = kp * w / l * (1.0 + field * gamma * sqrt(phi))
+         / (1.0 + field * vt * abs(qb + 0.5 * qi));
+
+    // (65), (66).
+    I(d, s) <+ 2.0 * n * beta * vt * vt * (i_f - i_r);
+  end
+endmodule

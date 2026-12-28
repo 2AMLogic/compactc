@@ -220,6 +220,37 @@ fn each_value_is_the_one_held_at_the_end_of_the_analog_block() {
 }
 
 #[test]
+fn an_inlined_function_keeps_its_locals_out_of_the_operating_point_table() {
+    let text = module(
+        r#"parameter real gain = 1;
+           (* units="V" *) real report;
+           analog function real scale;
+               input x;
+               real x;
+               parameter real report = 2 * gain from (0:10);
+               (* units="V" *) real measured;
+               begin measured = report * x; scale = measured; end
+           endfunction"#,
+        "report = scale(V(p,n)); I(p,n) <+ V(p,n);",
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.raw().num_params, 2); // m, gain
+    assert_eq!(opvar_names(descriptor), ["report"]);
+    let mut device = Device::setup(descriptor, 300.15, &[("gain", 3.0)], &[]).unwrap();
+    let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+    assert_eq!(point.opvar("report").unwrap(), 12.0);
+    assert!(matches!(
+        Device::setup(descriptor, 300.15, &[("gain", 5.0)], &[]),
+        Err(EvalError::Setup {
+            stage: "setup_instance",
+            flags: eval_ret::FATAL,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn a_name_that_clashes_without_regard_to_case_is_exported_as_va_name() {
     let text = module(
         r#"

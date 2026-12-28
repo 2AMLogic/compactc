@@ -6,12 +6,14 @@
 //! and maps every byte of the result back to the file, line and column it
 //! came from; [`syntax`], which cuts that text into tokens and reads the
 //! declarations of natures, disciplines and modules from it, with the analog
-//! block of each module: its statements, its contributions to branches and
-//! the expressions they hold, all with the source they were written in; and
+//! functions and the analog block of each module: its statements, among
+//! them the loops, its contributions to branches and the expressions they
+//! hold, all with the source they were written in; and
 //! [`sema`], which resolves every name of those declarations, types every
 //! expression as real or integer, checks the parameters, the assignments,
-//! the contributions and the intrinsic functions, and lowers each module to
-//! a typed HIR; [`ad`], which writes every contribution of a module as a
+//! the contributions and the intrinsic functions, inlines every call of an
+//! analog function and lowers each module to a typed HIR; [`ad`], which
+//! unrolls the loops and writes every contribution of a module as a
 //! static expression and a charge over its branch signals, parameters and
 //! temperature, in one expression DAG, and differentiates them into the node
 //! Jacobian of the module; and [`codegen`], which compiles the modules of a

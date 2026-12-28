@@ -77,24 +77,32 @@
 //!   statement or a `begin ... end` block; blocks named and nested, with
 //!   the `integer`, `real` and `parameter` declarations a named block holds
 //!   (5.3.1, A.2.8); `if`, `else if` and `else` (5.8.1); `case` with its
-//!   labels and its `default` (5.8.3); assignments to variables (5.7); the
-//!   null statement; and contributions `I(a, b) <+ expr;` and `V(a, b) <+
-//!   expr;` to a named branch, to a net and the ground, or from one net to
-//!   another (5.6.1). `I(<p>)`, the flow through a port, is read in an
-//!   expression alone (5.4.3).
+//!   labels and its `default` (5.8.3); the loops `repeat (n)`, `while (c)`
+//!   and `for (i = a; c; i = b)` (5.9, A.6.8), each with one statement;
+//!   assignments to variables (5.7); the null statement; and contributions
+//!   `I(a, b) <+ expr;` and `V(a, b) <+ expr;` to a named branch, to a net
+//!   and the ground, or from one net to another (5.6.1). `I(<p>)`, the flow
+//!   through a port, is read in an expression alone (5.4.3).
+//! - **Analog functions** `analog function [real|integer] name; ...`
+//!   (4.7.1, A.2.6), with the `input`, `output` and `inout` declarations of
+//!   their arguments, the `parameter`, `integer` and `real` declarations of
+//!   their body, and its one statement, read as the statement of an analog
+//!   block is. Which argument has which type is for resolution to find.
 //! - **Expressions** as far as those hold them: the literals, names, calls
 //!   and operators of 4.2, the mathematical functions of 4.3, the analog
-//!   operators of 4.5 such as `ddt` and `limexp`, and the system functions
-//!   of clause 9 such as `$vt` and `$param_given`. Which name stands for a
-//!   parameter, a variable, an access function or a branch is not decided
-//!   here.
+//!   operators of 4.5 such as `ddt` and `limexp`, the system functions of
+//!   clause 9 such as `$vt` and `$param_given`, and the calls of the analog
+//!   functions of the module, read as any call is. Which name stands for a
+//!   parameter, a variable, an access function, a branch or an analog
+//!   function is not decided here.
 //! - **System task enables**, `$strobe("x is %g", x);` and `$finish;`
 //!   (A.6.9), with their arguments read as expressions and kept with the
 //!   task. Which of them the stages after this one lower is for them to
 //!   say.
-//! - **Not read, but reported and kept in the tree**: loops (5.9), event
-//!   controls (5.10), indirect contributions (5.6.7), elements of arrays,
-//!   and `analog function` declarations (4.7.1).
+//! - **Not read, but reported and kept in the tree**: `forever` loops,
+//!   which no analog statement is (A.6.8), `return` statements, which only
+//!   Accellera Std VAMS-2023 adds (A.6.4), event controls (5.10), indirect
+//!   contributions (5.6.7), and elements of arrays.
 //!
 //! # Source
 //!
@@ -133,12 +141,13 @@ pub use crate::preproc::{
     BytePos, Diagnostic, Diagnostics, FileId, Kind, Loc, Severity, SourceFile, SourceMap, Span,
 };
 pub use ast::{
-    AccessBranch, AnalogBlock, Assignment, Attribute, BinaryOp, Block, BlockItem, Bound,
-    BranchDecl, BranchTerminals, CaseItem, CaseKind, CaseStmt, Contribution, Declarator, Direction,
-    DisciplineDecl, DisciplineItem, Domain, Exclusion, Expr, ExprKind, GroundDecl, Ident, IfArm,
-    IfStmt, Item, ModuleDecl, ModuleItem, NatureAttribute, NatureDecl, NatureParent, NodeDecl,
-    Parameter, ParameterDecl, Port, PortDecl, Range, Side, SignalAccess, Stmt, StmtKind,
-    SystemTask, Type, UnaryOp, Unsupported, ValueRange, VarDecl,
+    AccessBranch, AnalogBlock, AnalogFunction, Assignment, Attribute, BinaryOp, Block, BlockItem,
+    Bound, BranchDecl, BranchTerminals, CaseItem, CaseKind, CaseStmt, Contribution, Declarator,
+    Direction, DisciplineDecl, DisciplineItem, Domain, Exclusion, Expr, ExprKind, FunctionArgument,
+    GroundDecl, Ident, IfArm, IfStmt, Item, LoopKind, LoopStmt, ModuleDecl, ModuleItem,
+    NatureAttribute, NatureDecl, NatureParent, NodeDecl, Parameter, ParameterDecl, Port, PortDecl,
+    Range, Side, SignalAccess, Stmt, StmtKind, SystemTask, Type, UnaryOp, Unsupported, ValueRange,
+    VarDecl,
 };
 pub use token::{Keyword, Number, Punct, Token, TokenKind};
 

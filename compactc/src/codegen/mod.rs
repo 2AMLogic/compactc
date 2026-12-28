@@ -184,6 +184,10 @@ pub struct Options {
     /// bundled with compactc
     /// ([`preproc::Options::search_paths`](crate::preproc::Options)).
     pub search_paths: Vec<PathBuf>,
+    /// Macros defined before the first line of the source, by name and
+    /// replacement text
+    /// ([`preproc::Options::defines`](crate::preproc::Options)).
+    pub defines: Vec<(String, String)>,
     /// The C compiler, with the name it is run by. `None` takes the one `CC`
     /// names, else the first of `cc`, `gcc` and `clang` that runs.
     pub compiler: Option<OsString>,
@@ -205,6 +209,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             search_paths: Vec::new(),
+            defines: Vec::new(),
             compiler: None,
             c_flags: Vec::new(),
             max_diagnostics: 100,
@@ -319,6 +324,7 @@ pub fn c_source_text(name: &str, text: &str, options: &Options) -> Result<String
 fn generate(name: &str, text: &str, options: &Options) -> Result<(String, Vec<String>), Error> {
     let sources = SourceOptions {
         search_paths: options.search_paths.clone(),
+        defines: options.defines.clone(),
         max_diagnostics: options.max_diagnostics,
         ..SourceOptions::default()
     };
@@ -400,6 +406,14 @@ fn compile_text(
         std::process::id(),
         sequence()
     ));
+    // An output that cannot be written is told apart from a compiler that
+    // fails by making the file of the moment before the compiler does.
+    std::fs::File::create_new(&staged)
+        .and_then(|_| std::fs::remove_file(&staged))
+        .map_err(|source| Error::Write {
+            path: output.to_path_buf(),
+            source,
+        })?;
     let compiler = toolchain::compiler(options.compiler.as_ref())
         .map_err(|error| Error::Toolchain(error.to_string()))?;
     let source =
@@ -418,6 +432,12 @@ fn compile_text(
     if let Err(error) = compiled {
         let _ = std::fs::remove_file(&staged);
         return Err(Error::Toolchain(error.to_string()));
+    }
+    if !staged.is_file() {
+        return Err(Error::Toolchain(format!(
+            "the C compiler {} reported success and wrote no library",
+            compiler.to_string_lossy()
+        )));
     }
     std::fs::rename(&staged, output).map_err(|source| {
         let _ = std::fs::remove_file(&staged);
