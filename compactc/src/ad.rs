@@ -82,14 +82,15 @@
 //!
 //! An assignment names the value of its expression (5.7), so a variable is
 //! replaced by the expression last assigned to it, and a variable nothing
-//! has assigned yet stands at zero. An `if` statement (5.8.1) runs one of
-//! its arms: after it, a variable an arm assigns holds the value of the arm
-//! that ran, and a variable an arm does not assign keeps the value it had.
-//! Each is a selection, `condition ? then : otherwise`, over the values of
-//! the two paths. A `case` statement (5.8.3) is a chain of the same
-//! selections, each over the equality of the selector with one of its
-//! labels, with its `default` item last. A contribution inside an arm
-//! contributes its value where the arm runs and nothing elsewhere.
+//! has assigned yet stands at the value the `analog initial` blocks left it
+//! with, or at zero. An `if` statement (5.8.1) runs one of its arms: after
+//! it, a variable an arm assigns holds the value of the arm that ran, and a
+//! variable an arm does not assign keeps the value it had. Each is a
+//! selection, `condition ? then : otherwise`, over the values of the two
+//! paths. A `case` statement (5.8.3) is a chain of the same selections,
+//! each over the equality of the selector with one of its labels, with its
+//! `default` item last. A contribution inside an arm contributes its value
+//! where the arm runs and nothing elsewhere.
 //!
 //! A selection evaluates its condition and the one alternative it chooses,
 //! and nothing of the other (4.2), so an arm that does not run is not
@@ -97,6 +98,21 @@
 //! built-in potential is not evaluated above it, where its argument is
 //! negative. The logical operators (4.2) are lowered the same way, as each
 //! stops at the operand that settles it.
+//!
+//! # Setup values
+//!
+//! The `analog initial` blocks of a module run once, before the simulation,
+//! and act as one block in the order they are written (5.2.1). Their
+//! assignments are lowered first, each variable holding the value of its
+//! last assignment. These expressions can read the instance multiplier and
+//! simulator parameters supplied at setup. [`Lowered::setup_values`] lists
+//! the initial values needed by contributions, noise sources and tasks.
+//! A simulator computes each once at instance setup. The analog block
+//! reads it as [`Input::Setup`],
+//! which stays constant in time as a parameter does. A variable assigned in
+//! both blocks holds the setup value until the analog block assigns it.
+//! The lowering reports contributions, access functions, analog operators
+//! and any statements or expressions left out by the semantic stage.
 //!
 //! # The DAG
 //!
@@ -112,17 +128,17 @@
 //! `ddt`.
 //!
 //! The inputs are the branch signals the model reads, its parameters, the
-//! circuit temperature (`$temperature`, 9.15) and whether a parameter was
-//! given (`$param_given`, clause 9); `$vt` is a node over the temperature it
-//! is given, or over the circuit temperature (clause 9). A simulation
+//! circuit temperature (`$temperature`, 9.15), whether a parameter was given
+//! (`$param_given`, clause 9) and the values the `analog initial` blocks
+//! left the variables with; `$vt` is a node over the temperature it is
+//! given, or over the circuit temperature (clause 9). A simulation
 //! parameter (`$simparam`, 9.15) is an input, `nan` where the simulator
 //! supplies none. A call with a default tests the presence of the name
 //! independently of its value, which can itself be NaN. The
 //! multiplier of the instance (`$mfactor`, 6.3.6) is an input: the DAG
 //! describes one device, and the scaling of 6.3.6 is the generated library's
-//! `eval`, not this stage. Every node has a real value. An integer expression of the language is a real here whose
-//! integer division truncates and whose conversion to an integer rounds to
-//! the nearest integer (4.2).
+//! `eval`. Every node has a real value. Integer division truncates, and
+//! conversion to an integer rounds to the nearest integer (4.2).
 //!
 //! # The Jacobian
 //!
@@ -330,14 +346,15 @@
 //! # Diagnostics
 //!
 //! What the lowering does not take is reported where it stands: a statement
-//! or an expression the semantic stage left out, `analog initial` (5.2.1),
-//! whose values persist between evaluations; `casex` and `casez`, which
+//! or an expression the semantic stage left out; `casex` and `casez`, which
 //! compare bits; the analog operators other than `ddt`, `ddx` and `limexp`;
 //! a `ddx` with respect to the flow of a branch or of an expression that
-//! holds `ddt`; the integer operators; a branch contributed to on both of
-//! its sides; a contributed signal read back; and a noise source contributed
-//! to a potential, or one whose power or factor holds `ddt`. The stamp
-//! extraction reports its own the
+//! holds `ddt`; the integer operators; a branch contributed to on both of its sides; a
+//! contributed signal read back; and a noise source contributed to a
+//! potential, or one whose power or factor holds `ddt`. In an `analog
+//! initial` block, a contribution, an access function and an analog
+//! operator, which need the solution the block runs before, are reported
+//! where they stand as well. The stamp extraction reports its own the
 //! same way: a contribution to the potential of a branch, which is a branch
 //! equation over the flow of that branch rather than the residual of a node,
 //! and a contribution that reads the flow of a branch, whose unknown is a
@@ -346,6 +363,8 @@
 //! makes a pass panic or loop.
 //!
 //! [`sema::analyze`]: crate::sema::analyze
+//! [`Lowered::setup_values`]: Lowered::setup_values
+//! [`Input::Setup`]: Input::Setup
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Index;
@@ -355,7 +374,7 @@ use crate::sema::NodeId as CircuitNode;
 use crate::sema::{
     AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, MathFunction,
     Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt, StmtKind, Task, Terminal, Type,
-    UnaryOp,
+    UnaryOp, VarId,
 };
 pub use crate::sema::{Format, NoiseFunction, SimParamId, TaskKind};
 
@@ -408,6 +427,11 @@ pub enum Input {
     /// `$simparam` (Accellera Verilog-AMS LRM, 9.15): `nan` where it
     /// supplies none. A call with a default separately tests presence.
     SimParam(SimParamId),
+    /// The value a variable holds after the `analog initial` blocks (Accellera
+    /// Verilog-AMS LRM, 5.2.1), which an instance computes once, when it is
+    /// set up, from [`Lowered::setup_values`], and which stays constant in
+    /// time as a parameter does.
+    Setup(VarId),
 }
 
 /// What a node of the DAG is.
@@ -602,6 +626,16 @@ pub enum MessagePart {
     },
 }
 
+/// What becomes of a variable in the `analog initial` blocks (Accellera
+/// Verilog-AMS LRM, 5.2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Setup {
+    /// The node of the value the blocks left it with.
+    value: NodeId,
+    /// Whether an output of the finished DAG reads this value.
+    needed: bool,
+}
+
 /// What one lowering pass made of a module.
 #[derive(Debug)]
 pub struct Lowered {
@@ -613,6 +647,9 @@ pub struct Lowered {
     /// The system tasks of the analog block that report or end the
     /// simulation, in the order they are written.
     messages: Vec<Message>,
+    /// For each variable, what the `analog initial` blocks made of it, when
+    /// they assign it.
+    setup: Vec<Option<Setup>>,
     /// The roots the Jacobian extraction added, which the evaluation reaches
     /// with the contributions: the nodes of its entries and of its residuals.
     /// A lowering pass alone leaves none.
@@ -664,9 +701,23 @@ impl Lowered {
 
     /// The system tasks of the analog block that report or end the
     /// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7), in the order they
-    /// are written, with the node of each argument they displays.
+    /// are written, with the node of each argument they display.
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// The variables the analog block reads with the value the `analog
+    /// initial` blocks left them, in the order they are declared, with the
+    /// node of each value (Accellera Verilog-AMS LRM, 5.2.1): what an
+    /// instance computes once, when it is set up, over its parameters, its
+    /// temperature and simulator inputs, and what the analog block then reads
+    /// as [`Input::Setup`]. Only values that reach an output, including a
+    /// noise source, task condition or task argument, need instance storage.
+    pub fn setup_values(&self) -> impl Iterator<Item = (VarId, NodeId)> + '_ {
+        self.setup.iter().enumerate().filter_map(|(index, setup)| {
+            let setup = setup.as_ref()?;
+            setup.needed.then_some((VarId(index), setup.value))
+        })
     }
 
     /// The contributions to the branches of the module, in the order of the
@@ -705,13 +756,33 @@ impl Lowered {
     }
 
     /// The DAG evaluated at `inputs`, from its contributions, from the
-    /// noise sources and from the roots the Jacobian extraction added. A
-    /// node the evaluation does not reach, because a selection passes it
-    /// over, has no value.
+    /// noise sources and from the roots the Jacobian extraction added. The
+    /// `analog initial` blocks are evaluated first, once, and [`Input::Setup`]
+    /// reads what they gave, as an instance set up once does. A node the
+    /// evaluation does not reach, because a selection passes it over, has no
+    /// value.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
-        let roots = self
-            .contributions
+        self.reach(
+            self.setup_values().map(|(_, node)| node),
+            inputs,
+            &mut values,
+        );
+        self.reach(self.output_roots(), inputs, &mut values);
+        for message in &self.messages {
+            let enabled = message.conditions.iter().all(|&(condition, when_true)| {
+                self.reach(std::iter::once(condition), inputs, &mut values);
+                (values[condition.0] != Some(0.0)) == when_true
+            });
+            if enabled {
+                self.reach(message.arguments(), inputs, &mut values);
+            }
+        }
+        Evaluated { values }
+    }
+
+    fn output_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.contributions
             .iter()
             .flatten()
             .flat_map(|contribution| {
@@ -724,27 +795,50 @@ impl Lowered {
                     .into_iter()
                     .flatten()
             }))
-            .chain(self.roots.iter().copied());
-        self.evaluate_roots(roots, inputs, &mut values);
-        for message in &self.messages {
-            let enabled = message.conditions.iter().all(|&(condition, when_true)| {
-                self.evaluate_roots([condition], inputs, &mut values);
-                (values[condition.0] != Some(0.0)) == when_true
-            });
-            if enabled {
-                self.evaluate_roots(message.arguments(), inputs, &mut values);
-            }
-        }
-        Evaluated { values }
+            .chain(self.roots.iter().copied())
     }
 
-    fn evaluate_roots(
+    /// Both arms of a selection can run at different biases. Follow every
+    /// operand here, even though evaluation at one bias chooses a single arm.
+    fn mark_needed_setup(&mut self) {
+        if self.setup.iter().all(Option::is_none) {
+            return;
+        }
+        let mut live = vec![false; self.nodes.len()];
+        // Task arguments and guards may be the only consumers of setup values.
+        let task_roots = self.messages.iter().flat_map(|message| {
+            message
+                .conditions
+                .iter()
+                .map(|&(node, _)| node)
+                .chain(message.arguments())
+        });
+        for root in self.output_roots().chain(task_roots) {
+            live[root.0] = true;
+        }
+        // Each node comes after its operands, so one reverse pass suffices.
+        for (index, node) in self.nodes.iter().enumerate().rev() {
+            if let NodeKind::Input(Input::Setup(var)) = node.kind {
+                self.setup[var.0]
+                    .as_mut()
+                    .expect("setup input has a value")
+                    .needed = live[index];
+            } else if live[index] {
+                for operand in node.kind.operands() {
+                    live[operand.0] = true;
+                }
+            }
+        }
+    }
+
+    /// Evaluates the nodes `roots` reach, each after every node it reads.
+    fn reach(
         &self,
-        roots: impl IntoIterator<Item = NodeId>,
+        roots: impl Iterator<Item = NodeId>,
         inputs: &Inputs,
         values: &mut [Option<f64>],
     ) {
-        let mut stack: Vec<Visit> = roots.into_iter().map(Visit::Enter).collect();
+        let mut stack: Vec<Visit> = roots.map(Visit::Enter).collect();
         while let Some(visit) = stack.pop() {
             let NodeId(index) = visit.node();
             if values[index].is_some() {
@@ -788,6 +882,10 @@ impl Lowered {
         let value = |id: NodeId| values[id.0].unwrap_or(f64::NAN);
         match &self.nodes[index].kind {
             NodeKind::Const(value) => *value,
+            // The value the `analog initial` blocks gave, evaluated first.
+            NodeKind::Input(Input::Setup(var)) => self.setup[var.0]
+                .map(|setup| value(setup.value))
+                .unwrap_or(f64::NAN),
             NodeKind::Input(input) => inputs.get(*input),
             NodeKind::SimParamGiven(id) => {
                 f64::from(inputs.values.contains_key(&Input::SimParam(*id)))
@@ -1008,7 +1106,9 @@ impl Visit {
     }
 }
 
-/// The values the inputs of a DAG take at one evaluation.
+/// The values the inputs of a DAG take at one evaluation. A [`Input::Setup`]
+/// is not one to set: the evaluation gives it the value the `analog initial`
+/// blocks computed from these.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inputs {
     values: HashMap<Input, f64>,
@@ -1135,6 +1235,12 @@ struct Builder<'a> {
     messages: Vec<Message>,
     probed: HashMap<(BranchId, Side), Span>,
     guards: Vec<Guard>,
+    /// For each variable, what the `analog initial` blocks made of it, when
+    /// they assign it.
+    setup: Vec<Option<Setup>>,
+    /// Whether the statements being lowered stand in an `analog initial`
+    /// block, which runs before the circuit has a solution.
+    initial: bool,
     /// The branch signals the DAG reads, in the order of its inputs, and
     /// the node of each.
     probes: Vec<(Input, NodeId)>,
@@ -1160,6 +1266,8 @@ impl<'a> Builder<'a> {
             messages: Vec::new(),
             probed: HashMap::new(),
             guards: Vec::new(),
+            setup: vec![None; module.vars.len()],
+            initial: false,
             probes: Vec::new(),
             reaches: Vec::new(),
             derivatives: HashMap::new(),
@@ -1171,13 +1279,22 @@ impl<'a> Builder<'a> {
     }
 
     fn run(&mut self) {
+        // The `analog initial` blocks run first, in the order they are
+        // written, and act as one block (5.2.1): what they leave each
+        // variable with is computed once, when an instance is set up.
+        self.initial = true;
+        let mut env: Env = vec![None; self.module.vars.len()];
         for block in self.module.analog_initial() {
-            if !is_noop(&block.statement) {
-                self.unsupported(
-                    block.span,
-                    "the lowering does not support `analog initial` yet: the values it sets persist between evaluations, which neither a static expression nor a charge carries",
-                );
-            }
+            self.statement(&block.statement, &mut env);
+        }
+        self.initial = false;
+        for (var, value) in self.setup.iter_mut().zip(env) {
+            *var = value
+                .and_then(|value| value.static_part)
+                .map(|value| Setup {
+                    value,
+                    needed: false,
+                });
         }
         let mut env: Env = vec![None; self.module.vars.len()];
         for block in self.module.analog() {
@@ -1210,15 +1327,18 @@ impl<'a> Builder<'a> {
     /// The DAG with the roots `roots` added to the ones the contributions
     /// give, which the evaluation reaches as well.
     fn finish_with(self, roots: Vec<NodeId>) -> Lowered {
-        Lowered {
+        let mut lowered = Lowered {
             nodes: self.nodes,
             inputs: self.inputs,
             contributions: self.contributions,
             noise: self.noise,
             messages: self.messages,
+            setup: self.setup,
             roots,
             diags: self.diags,
-        }
+        };
+        lowered.mark_needed_setup();
+        lowered
     }
 
     /// The builder over the DAG a lowering pass made, which a differentiation
@@ -1233,6 +1353,7 @@ impl<'a> Builder<'a> {
             contributions,
             noise,
             messages,
+            setup,
             diags,
             ..
         } = lowered;
@@ -1253,6 +1374,8 @@ impl<'a> Builder<'a> {
             messages,
             probed: HashMap::new(),
             guards: Vec::new(),
+            setup,
+            initial: false,
             probes: Vec::new(),
             reaches: Vec::new(),
             derivatives: HashMap::new(),
@@ -1413,6 +1536,13 @@ impl<'a> Builder<'a> {
                 value,
                 noise,
             } => {
+                if self.initial {
+                    self.unsupported(
+                        stmt.span,
+                        "a contribution stands in an `analog initial` block, which runs before the circuit has a solution to contribute to",
+                    );
+                    return;
+                }
                 if let Some(value) = value {
                     let form = self.expr(value, env);
                     self.contribute(target, form, stmt.span);
@@ -1491,6 +1621,15 @@ impl<'a> Builder<'a> {
                     }
                 }
                 self.choose(&conditions, &branches, fallback, env, stmt.span);
+            }
+            StmtKind::Task(task) if self.initial => {
+                self.unsupported(
+                    task.span,
+                    format!(
+                        "the lowering does not support `{}` in an `analog initial` block yet",
+                        task.kind.as_str()
+                    ),
+                );
             }
             StmtKind::Task(task) => self.task(task, env),
             StmtKind::Invalid => {
@@ -1584,15 +1723,35 @@ impl<'a> Builder<'a> {
     }
 
     fn merge(&mut self, condition: NodeId, taken: Env, skipped: Env, env: &mut Env, span: Span) {
-        for (slot, (a, b)) in env.iter_mut().zip(taken.into_iter().zip(skipped)) {
+        for (index, (slot, (a, b))) in env
+            .iter_mut()
+            .zip(taken.into_iter().zip(skipped))
+            .enumerate()
+        {
+            // A path that assigns a variable nothing leaves it at the value
+            // it had: the one the `analog initial` blocks gave it, or zero.
             *slot = match (a, b) {
                 (Some(a), Some(b)) if a == b => Some(a),
                 (Some(a), Some(b)) => Some(self.selected(condition, a, b, span)),
-                (Some(a), None) => Some(self.selected(condition, a, Form::zero(), span)),
-                (None, Some(b)) => Some(self.selected(condition, Form::zero(), b, span)),
+                (Some(a), None) => {
+                    let fallback = Form::maybe(self.setup_input(VarId(index)));
+                    Some(self.selected(condition, a, fallback, span))
+                }
+                (None, Some(b)) => {
+                    let fallback = Form::maybe(self.setup_input(VarId(index)));
+                    Some(self.selected(condition, fallback, b, span))
+                }
                 (None, None) => None,
             };
         }
+    }
+
+    /// Read an initial assignment through an instance input. A variable
+    /// without an initial assignment has no setup input.
+    fn setup_input(&mut self, var: VarId) -> Option<NodeId> {
+        self.setup.get(var.0)?.as_ref()?;
+        let span = self.module.vars[var.0].span;
+        Some(self.intern(NodeKind::Input(Input::Setup(var)), span))
     }
 
     /// The value a variable takes after a conditional statement: the value of
@@ -1768,9 +1927,19 @@ impl<'a> Builder<'a> {
             ExprKind::Param(id) => Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span)),
             ExprKind::Var(id) => match env.get(id.0).copied().flatten() {
                 Some(form) => form,
-                None => Form::of(self.zero),
+                None => Form::of(self.setup_input(*id).unwrap_or(self.zero)),
             },
-            ExprKind::Probe(probe) => Form::of(self.probe(probe)),
+            ExprKind::Probe(probe) => {
+                if self.initial {
+                    self.unsupported(
+                        span,
+                        "an access function reads the solution of the circuit, which does not exist when an `analog initial` block runs",
+                    );
+                    Form::zero()
+                } else {
+                    Form::of(self.probe(probe))
+                }
+            }
             ExprKind::Unary { op, operand } => {
                 let operand = self.expr(operand, env);
                 self.unary(*op, operand, span)
@@ -2060,6 +2229,16 @@ impl<'a> Builder<'a> {
                         span,
                     )
                 }))
+            }
+            Function::Operator(operator) if self.initial => {
+                self.unsupported(
+                    span,
+                    format!(
+                        "the analog operator `{}` reads the solution of the circuit, which does not exist when an `analog initial` block runs",
+                        operator.as_str()
+                    ),
+                );
+                Form::zero()
             }
             Function::Operator(operator) => match operator {
                 AnalogOperator::Ddt => match args.first() {
@@ -2840,14 +3019,6 @@ impl<'a> Differentiator<'a> {
     fn report(&mut self, span: Span, message: &'static str) {
         self.diags
             .push(Diagnostic::error(Kind::Unsupported, Some(span), message));
-    }
-}
-
-fn is_noop(stmt: &Stmt) -> bool {
-    match &stmt.kind {
-        StmtKind::Null => true,
-        StmtKind::Block(statements) => statements.iter().all(is_noop),
-        _ => false,
     }
 }
 

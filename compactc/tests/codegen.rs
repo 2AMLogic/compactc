@@ -1,7 +1,8 @@
 //! Compiles models to OSDI v0.3 libraries with the host C toolchain, loads
 //! them with `Library`, and checks what they do through `Device`: the
 //! metadata of their descriptors, their parameters as the setup routines
-//! apply them, and their residuals and Jacobians against closed forms the
+//! apply them, the values their `analog initial` blocks give each instance
+//! once at setup, and their residuals and Jacobians against closed forms the
 //! test computes on its own.
 
 mod common;
@@ -9,17 +10,19 @@ mod common;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr::fn_addr_eq;
+use std::ptr::{fn_addr_eq, null_mut};
 use std::sync::OnceLock;
 
 use common::Scratch;
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
-    eval_ret, init_error, jacobian_entry, log, param, Descriptor, Device, EvalError, Library,
-    OsdiNodePair, SetupError, Tolerance, Values, Version, NO_OFFSET,
+    access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, Descriptor, Device,
+    EvalError, Library, OsdiInitInfo, OsdiNodePair, OsdiSimInfo, OsdiSimParas, SetupError,
+    Tolerance, Values, Version, NO_OFFSET,
 };
 
 const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
+const INITIALIZED_RESISTOR: &str = include_str!("fixtures/osdi/initialized_resistor.va");
 const GMIN_RESISTOR: &str = include_str!("fixtures/osdi/gmin_resistor.va");
 const REPORTER: &str = include_str!("fixtures/osdi/reporter.va");
 const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
@@ -58,6 +61,7 @@ struct Libraries {
     // Keeps the directory alive.
     _scratch: Scratch,
     resistor: PathBuf,
+    initialized_resistor: PathBuf,
     capacitor: PathBuf,
     diode: PathBuf,
     noisy_resistor: PathBuf,
@@ -85,6 +89,7 @@ fn libraries() -> &'static Libraries {
         };
         Libraries {
             resistor: compile("resistor", RESISTOR),
+            initialized_resistor: compile("initialized_resistor", INITIALIZED_RESISTOR),
             capacitor: compile("capacitor", CAPACITOR),
             diode: compile("diode", DIODE),
             noisy_resistor: compile("noisy_resistor", NOISY_RESISTOR),
@@ -1461,6 +1466,315 @@ fn param_given_and_the_scope_of_a_parameter_are_kept() {
     );
 }
 
+/// The conductance a resistor sets up once from a coefficient `p` and the
+/// ambient temperature, as the test computes it on its own: the two initial
+/// blocks of `initialized_resistor.va` give `g = p * $temperature + 1`.
+fn conductance(p: f64, temperature: f64) -> f64 {
+    p * temperature + 1.0
+}
+
+/// Checks one evaluation of a two-terminal conductance `g` at `bias`: the
+/// resistive residuals `(+gV, -gV)`, no charge, the Jacobian rows `(g, -g)`
+/// and `(-g, g)`, and the Jacobian against finite differences.
+fn check_conductance(device: &mut Device<'_>, g: f64, bias: [f64; 2], what: &str) {
+    let v = bias[0] - bias[1];
+    let mut point = device.evaluate(&bias).unwrap();
+    let residual = point.residuals().unwrap();
+    near(
+        residual[0].resistive,
+        g * v,
+        &format!("{what}: the current leaves the first node"),
+    );
+    near(
+        residual[1].resistive,
+        -g * v,
+        &format!("{what}: the current enters the second"),
+    );
+    near(residual[0].reactive, 0.0, &format!("{what}: no charge"));
+    near(residual[1].reactive, 0.0, &format!("{what}: no charge"));
+    let jacobian = point.jacobian().unwrap();
+    assert_eq!(jacobian.len(), 4, "{what}");
+    for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let entry = jacobian[&(row, col)];
+        near(
+            entry.resistive,
+            if row == col { g } else { -g },
+            &format!("{what}: the entry ({row}, {col})"),
+        );
+        near(entry.reactive, 0.0, &format!("{what}: no capacitance"));
+    }
+    let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+    assert!(report.passed(), "{what}: {report:?}");
+}
+
+#[test]
+fn the_initial_blocks_of_a_fixture_give_each_instance_its_own_conductance_at_setup() {
+    let library = Library::open(&libraries().initialized_resistor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.name(), Some("initialized_resistor"));
+    assert_eq!(node_names(descriptor), ["a", "b"]);
+    assert_eq!(param_names(descriptor), ["p", "m"]);
+    assert_eq!(
+        descriptor.param_opvar().next().unwrap().kind(),
+        param::KIND_INST
+    );
+    // The conductance is constant in time, as a parameter is.
+    for entry in descriptor.jacobian_entries() {
+        assert_eq!(
+            entry.flags,
+            jacobian_entry::RESIST | jacobian_entry::RESIST_CONST
+        );
+    }
+
+    // One instance: at two distinct biases, and again at the first.
+    let (p, temperature) = (2e-3, 300.15);
+    let mut device = Device::setup(descriptor, temperature, &[], &[("p", p)]).unwrap();
+    for (bias, what) in [
+        ([1.0, 0.0], "at 1 V"),
+        ([-0.3, 0.9], "at -1.2 V"),
+        ([1.0, 0.0], "at 1 V again"),
+    ] {
+        check_conductance(&mut device, conductance(p, temperature), bias, what);
+    }
+
+    // Fresh instances inherit the model-line value, override it, or take
+    // the declared default when neither line supplies one.
+    let (pa, ta, pb, tb) = (1e-3, 300.15, 4e-3, 273.15);
+    let mut device = Device::setup(descriptor, ta, &[("p", pb)], &[]).unwrap();
+    check_conductance(
+        &mut device,
+        conductance(pb, ta),
+        [0.5, 0.0],
+        "p on the model line",
+    );
+    let mut device = Device::setup(descriptor, tb, &[("p", pb)], &[("p", pa)]).unwrap();
+    check_conductance(
+        &mut device,
+        conductance(pa, tb),
+        [0.5, 0.0],
+        "the instance line wins",
+    );
+    let mut device = Device::setup(descriptor, ta, &[], &[]).unwrap();
+    check_conductance(
+        &mut device,
+        conductance(1e-3, ta),
+        [0.5, 0.0],
+        "the default",
+    );
+
+    // The C computes the value once, in setup_instance, and eval reads it
+    // there: neither the parameter nor the temperature is named again.
+    let c = codegen::c_source_text(
+        "initialized_resistor.va",
+        INITIALIZED_RESISTOR,
+        &Options::default(),
+    )
+    .unwrap();
+    let setup = c.find("static void m0_setup_instance(").unwrap();
+    let eval = c.find("static uint32_t m0_eval(").unwrap();
+    let stored = c.find("in->s_g = ").expect("the conductance is stored");
+    assert!(
+        setup < stored && stored < eval,
+        "stored by setup_instance:\n{c}"
+    );
+    assert!(c.contains(
+        "double s_g; /* the value `g` holds after the `analog initial` blocks (5.2.1) */"
+    ));
+    let body = &c[eval..];
+    assert!(
+        body.contains("in->s_g"),
+        "eval reads the stored value:\n{body}"
+    );
+    assert!(
+        !body.contains("in->temperature") && !body.contains("in->p_p"),
+        "and computes it again:\n{body}"
+    );
+}
+
+#[test]
+fn a_switched_capacitor_omits_resistive_offsets_and_overwritten_setup_work() {
+    let source = r#"`include "disciplines.vams"
+module cap(a, b);
+  inout a, b;
+  electrical a, b;
+  parameter real p = 1.0;
+  real c, current;
+  analog initial c = sqrt(p);
+  analog begin
+    if (V(a, b) > 0.0) c = 5.0;
+    c = 2.0;
+    if (p) current = c * ddt(V(a, b));
+    I(a, b) <+ current;
+  end
+endmodule
+"#;
+    let options = Options::default();
+    let c = codegen::c_source_text("cap.va", source, &options).unwrap();
+    assert!(!c.contains("double s_c;"));
+    assert!(!c.contains("sqrt("));
+
+    let scratch = Scratch::new("charge-only-setup");
+    let output = scratch.path().join("cap.osdi");
+    codegen::compile_source("cap.va", source, &output, &options).unwrap();
+    let library = Library::open(output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    for node in descriptor.nodes() {
+        assert_eq!(node.raw().resist_residual_off, NO_OFFSET);
+        assert_ne!(node.raw().react_residual_off, NO_OFFSET);
+    }
+    let mut device = Device::setup(descriptor, 300.0, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[1.5, 0.0]).unwrap();
+    let residuals = point.residuals().unwrap();
+    assert_eq!((residuals[0].reactive, residuals[1].reactive), (3.0, -3.0));
+}
+
+#[test]
+fn initialized_instances_share_one_model_and_keep_their_own_conductances() {
+    let library = Library::open(&libraries().initialized_resistor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let raw = descriptor.raw();
+    assert_eq!(node_names(descriptor), ["a", "b"]);
+    assert_eq!((raw.num_terminals, raw.num_states), (2, 0));
+    let param = descriptor.param_opvar().next().unwrap();
+    assert_eq!(
+        (param.name(), param.kind(), param.ty()),
+        (Some("p"), param::KIND_INST, param::TY_REAL)
+    );
+
+    let mut model = zeroed(raw.model_size);
+    let model = model.as_mut_ptr().cast();
+    let mut instances = [zeroed(raw.instance_size), zeroed(raw.instance_size)];
+    let mut end = null_mut();
+    let mut params = OsdiSimParas {
+        names: &raw mut end,
+        vals: null_mut(),
+        names_str: &raw mut end,
+        vals_str: null_mut(),
+    };
+    let mut result = OsdiInitInfo {
+        flags: 0,
+        num_errors: 0,
+        errors: null_mut(),
+    };
+    // SAFETY: the model and instance buffers are aligned, zeroed and sized
+    // by the descriptor. The empty parameter lists are null-terminated.
+    unsafe { raw.setup_model.unwrap()(null_mut(), model, &mut params, &mut result) };
+    assert_eq!((result.flags, result.num_errors), (0, 0));
+
+    let mapping = raw.node_mapping_offset as usize;
+    assert!(mapping.is_multiple_of(align_of::<u32>()));
+    assert!(mapping + size_of::<[u32; 2]>() <= raw.instance_size as usize);
+    let settings = [(2e-3, 300.0), (3e-3, 400.0)];
+    for (instance, (p, temperature)) in instances.iter_mut().zip(settings) {
+        let inst = instance.as_mut_ptr().cast::<c_void>();
+        // SAFETY: parameter zero is the fixture's scalar real instance
+        // parameter. The mapping fits the buffer and addresses the two
+        // voltage slots supplied to eval below.
+        unsafe {
+            let ptr = raw.access.unwrap()(inst, model, 0, access_flag::SET | access_flag::INSTANCE);
+            assert!(!ptr.is_null());
+            ptr.cast::<f64>().write(p);
+            raw.setup_instance.unwrap()(
+                null_mut(),
+                inst,
+                model,
+                temperature,
+                raw.num_terminals,
+                &mut params,
+                &mut result,
+            );
+            assert_eq!((result.flags, result.num_errors), (0, 0));
+            inst.byte_add(mapping).cast::<[u32; 2]>().write([0, 1]);
+        }
+    }
+
+    for (index, voltage) in [(0, 1.0), (1, 1.0), (0, -1.5), (1, -1.5), (0, 1.0)] {
+        let inst = instances[index].as_mut_ptr().cast();
+        let mut bias = [voltage, 0.0];
+        let mut info = OsdiSimInfo {
+            paras: params,
+            abstime: 0.0,
+            prev_solve: bias.as_mut_ptr(),
+            prev_state: null_mut(),
+            next_state: null_mut(),
+            flags: calc::RESIST_RESIDUAL | calc::ANALYSIS_DC | calc::ANALYSIS_STATIC,
+        };
+        let mut current = [0.0; 2];
+        // SAFETY: both instances were set up on this model. The fixture has
+        // no states and its two nodes map into both bias and current.
+        unsafe {
+            assert_eq!(raw.eval.unwrap()(null_mut(), inst, model, &mut info), 0);
+            raw.load_residual_resist.unwrap()(inst, model, current.as_mut_ptr());
+        }
+        let (p, temperature) = settings[index];
+        let expected = conductance(p, temperature) * voltage;
+        near(current[0], expected, "current at a");
+        near(current[1], -expected, "current at b");
+    }
+}
+
+#[test]
+fn a_model_with_only_model_parameter_declarations_initializes_from_them() {
+    let scratch = Scratch::new("codegen-initial-model");
+    let output = scratch.path().join("model-parameters.osdi");
+    // k is a model parameter, and the blocks read whether the model line
+    // gave it: the conductance is k * $temperature, and 1 more where it did.
+    let source = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module thermal(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  parameter real k = 2.0;\n",
+        "  real g, given;\n",
+        "  analog initial g = k * $temperature;\n",
+        "  analog initial given = $param_given(k);\n",
+        "  analog I(a, b) <+ (g + given) * V(a, b);\n",
+        "endmodule\n",
+    );
+    codegen::compile_source("thermal.va", source, &output, &Options::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(param_names(descriptor), ["m", "k"]);
+    assert_eq!(descriptor.raw().num_instance_params, 1);
+    // The closed form with the effective default, which nothing gave, and
+    // with the model parameter.
+    let mut device = Device::setup(descriptor, 350.0, &[], &[]).unwrap();
+    check_conductance(
+        &mut device,
+        2.0 * 350.0,
+        [1.0, -1.0],
+        "the default of k, which nothing gave",
+    );
+    let mut device = Device::setup(descriptor, 300.15, &[("k", 0.5)], &[]).unwrap();
+    check_conductance(
+        &mut device,
+        0.5 * 300.15 + 1.0,
+        [1.0, -1.0],
+        "k on the model line",
+    );
+
+    // An empty initial block gives no value to set up, and compiles all the
+    // same.
+    let output = scratch.path().join("empty.osdi");
+    let source = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module empty(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  real x;\n",
+        "  analog initial ;\n",
+        "  analog initial begin end\n",
+        "  analog I(a, b) <+ V(a, b) / 1k;\n",
+        "endmodule\n",
+    );
+    let c = codegen::c_source_text("empty.va", source, &Options::default()).unwrap();
+    assert!(!c.contains("double s_") && !c.contains("in->s_"), "{c}");
+    codegen::compile_source("empty.va", source, &output, &Options::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    check_conductance(&mut device, 1e-3, [1.0, 0.0], "the empty block");
+}
+
 #[test]
 fn every_module_of_a_file_becomes_a_descriptor() {
     let scratch = Scratch::new("codegen-modules");
@@ -1921,6 +2235,44 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
         );
     }
 
+    // Initial-block diagnostics point to the unsupported statement or expression.
+    for (name, body, needle, message) in [
+        (
+            "initial-task.va",
+            "analog initial $display(x);",
+            "$display(x);",
+            "the lowering does not support `$display` in an `analog initial` block yet",
+        ),
+        (
+            "initial-access.va",
+            "analog initial x = V(p, n);",
+            "V(p, n)",
+            "an access function shall not be used in an `analog initial` block",
+        ),
+        (
+            "initial-operator.va",
+            "analog initial x = ddt(1.0);",
+            "ddt(1.0)",
+            "the analog operator `ddt` shall not be used in an `analog initial` block",
+        ),
+        (
+            "initial-contribution.va",
+            "analog initial I(p, n) <+ 1.0;",
+            "I(p, n) <+ 1.0;",
+            "a contribution shall not stand in an `analog initial` block",
+        ),
+    ] {
+        let text = format!(
+            "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  real x;\n  {body}\n  analog I(p, n) <+ 1.0;\nendmodule\n"
+        );
+        let rendered = compile(name, &text);
+        let at = format!("{} error: {}", place(&text, needle), message);
+        assert!(
+            rendered.contains(&at),
+            "{name}: {at:?} is not in:\n{rendered}"
+        );
+    }
+
     // The path is free again once a good source compiles to it.
     codegen::compile_source("resistor.va", RESISTOR, &output, &Options::default()).unwrap();
     assert!(output.is_file());
@@ -2054,6 +2406,7 @@ fn the_libraries_depend_only_on_the_c_runtime_and_libm() {
     assert!(!first.is_empty(), "the resistor needs the C runtime");
     for (name, path) in [
         ("resistor", &libraries.resistor),
+        ("initialized_resistor", &libraries.initialized_resistor),
         ("capacitor", &libraries.capacitor),
         ("diode", &libraries.diode),
     ] {
@@ -2479,6 +2832,52 @@ fn inline_model(
     let path = scratch.path().join("dut.osdi");
     codegen::compile_source("dut.va", &text, &path, options).unwrap();
     Library::open(&path).unwrap()
+}
+
+#[test]
+fn task_guards_and_arguments_read_values_saved_at_instance_setup() {
+    let scratch = Scratch::new("initial-task-inputs");
+    let library = inline_model(
+        &scratch,
+        r#"real enabled, value;
+           analog initial begin
+             enabled = $simparam("report", 0.0);
+             value = $mfactor * $simparam("gain");
+           end"#,
+        r#"if (enabled) $display("value=%g", value);"#,
+        &Options::default(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    for (params, reports) in [
+        (vec![("gain", 4.0), ("report", 1.0)], true),
+        (vec![("gain", 4.0)], false),
+    ] {
+        let mut device =
+            Device::setup_with(descriptor, 300.0, &[], &[("m", 3.0)], &params).unwrap();
+        device.evaluate(&[1.0, 0.0]).unwrap();
+        assert!(device.messages().is_empty());
+        device.evaluate(&[1.0, 0.0]).unwrap();
+        if reports {
+            assert_eq!(
+                device.messages(),
+                [("value=12\n".to_owned(), log::LVL_DISPLAY)]
+            );
+        } else {
+            assert!(device.messages().is_empty());
+        }
+    }
+    let error = Device::setup(descriptor, 300.0, &[], &[])
+        .err()
+        .expect("gain is required at instance setup");
+    assert!(matches!(
+        error,
+        EvalError::Setup {
+            stage: "setup_instance",
+            flags: eval_ret::FATAL,
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("gain"));
 }
 
 #[test]

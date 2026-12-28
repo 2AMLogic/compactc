@@ -163,13 +163,20 @@ and never moved into a charge. Variables follow their assignments through
 `if`, `else if`, `else` and `case`, each merged into a selection over the
 values of the two paths, and a selection evaluates the one alternative it
 chooses and nothing of the other, so the `sqrt` the diode evaluates below its
-built-in potential is not evaluated above it. `analog initial`, `casex` and
-`casez`, the analog operators other than `ddt`, `ddx` and `limexp`, the
-integer operators, a branch contributed to on both of its sides and a
-contributed signal read back are reported the same way. The tests under
-`tests/ad.rs` lower the models of `tests/fixtures/analog` and evaluate their
-DAGs at biases on both sides of the diode's barrier against values the test
-computes on its own.
+built-in potential is not evaluated above it. The `analog initial` blocks
+are lowered first, in the order they are written, and act as one: what they
+leave a variable with is a setup value, which the analog block reads before
+it assigns the variable as an input an instance computes once when it is set
+up, from its parameters and its temperature (`Lowered::setup_values`), and
+which passes through `ddt` as a parameter does. `casex` and `casez`, the
+analog operators other than `ddt`, `ddx` and `limexp`, the integer operators, a
+branch contributed to on both of its sides and a contributed signal read back
+are reported the same way, as is a contribution, an access function or an
+analog operator in an `analog initial` block, which needs the solution the
+block runs before. The tests under `tests/ad.rs`
+lower the models of `tests/fixtures/analog` and evaluate their DAGs at biases
+on both sides of the diode's barrier against values the test computes on its
+own.
 
 `ddx(e, V(p))` is the derivative of `e` with respect to the voltage of `p`
 (4.5.6), written by the lowering as a node of the same DAG with the rules the
@@ -256,6 +263,17 @@ parameter that was not given and report a value outside the ranges of its
 parameter by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
+The `analog initial` blocks run in source order on fresh instance storage
+(5.2.1). After applying the parameter overrides and setting the temperature,
+`setup_instance` stores the values needed by `eval`, including values read
+only by a system task's condition or message. Initial assignments can read
+`$mfactor` and the setup-time `$simparam` table. System tasks in an
+`analog initial` block currently produce a compilation diagnostic.
+Each instance of a shared model keeps its own values across evaluations.
+To use a changed
+parameter or temperature, set up a fresh instance (§3.3). The semantic stage
+reports contributions, access functions and analog operators in initial
+blocks at their source locations (5.2.1).
 A parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
 (§6.2.7), and `$param_given` says whether the model line or the instance
@@ -337,19 +355,34 @@ compilation leaves nothing at the output path: the library is made beside it
 and moved into place once it exists.
 
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
-the capacitor under `tests/fixtures/analog`, `tests/fixtures/osdi/diode.va`
-and the two fixtures with noise, `noisy_resistor.va` and `noisy_diode.va`,
-with the host compiler. That diode has the junction of `diode.va` behind a
-series resistance that is an instance parameter, at an internal node which is
-a row and a column of the Jacobian. The tests open each library with
-`Library` and check the names, the unknowns, the entries and the parameters
-of the descriptor; through `Device`, the defaults, the overrides on the model
-line and on the instance line, and a value outside the range of its
-parameter; the residuals and the Jacobians against closed forms the test
-computes on its own at biases on both sides of the barrier and at 273.15,
-300.15, 350 and 400 kelvin; `check_jacobian` at those biases; that the
-libraries need only the C runtime and libm; and that a source error and a
-missing or failing compiler leave no file. They need no ngspice.
+`tests/fixtures/osdi/initialized_resistor.va`, the capacitor under
+`tests/fixtures/analog`, `tests/fixtures/osdi/diode.va` and the two fixtures
+with noise, `noisy_resistor.va` and `noisy_diode.va`, with the host compiler.
+That diode has the junction of `diode.va` behind a series resistance that is
+an instance parameter, at an internal node which is a row and a column of the
+Jacobian. The tests open each library with `Library` and check the names,
+the unknowns, the entries and the parameters of the descriptor; through
+`Device`, the defaults, the overrides on the model line and on the instance
+line, and a value outside the range of its parameter; the residuals and the
+Jacobians against closed forms the test computes on its own at biases on both
+sides of the barrier and at 273.15, 300.15, 350 and 400 kelvin;
+`check_jacobian` at those biases; that the libraries need only the C runtime
+and libm; and that a source error and a missing or failing compiler leave no
+file. They need no ngspice.
+
+The resistor of `initialized_resistor.va` takes its conductance from two
+`analog initial` blocks: the first gives `x = p * $temperature` from an
+instance parameter and the second `g = x + 1`, and the analog block
+contributes `g * V(a, b)`. Its tests check the resistive residuals `(+gV,
+-gV)` and the Jacobian rows `(g, -g)` and `(-g, g)` at two biases and again
+at the first; that two instances of the one model, with different overrides
+of `p` and different temperatures, each keep the conductance they set up
+while their evaluations interleave; that a fresh instance with changed inputs
+takes the newly expected value; that the C computes the value in
+`setup_instance` and that `eval` reads it without naming the parameter or the
+temperature again; that a model with no instance parameter initializes from
+its model parameters, with the effective default and with the model line;
+and that an empty initial block lowers and compiles to no value.
 
 Two fixtures with `ddx` are compiled the same way. `ddx_diode.va`
 contributes the derivative of Shockley's equation with respect to the anode
