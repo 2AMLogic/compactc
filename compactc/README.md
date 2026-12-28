@@ -722,25 +722,29 @@ cites: pinch-off voltage, slope factor, forward and reverse currents and the
 `E0` mobility reduction. The header lists the equations used, the short-channel,
 charge, noise and extrinsic equations left out, and the temperature
 conditions. `tests/ekv.rs` compares it with a second implementation of those
-equations at stated points in weak, moderate and strong inversion, checks
-that exchanging drain and source negates the current, runs `check_jacobian`
-there in both orientations, and sweeps the gate in ngspice.
+equations at stated points in weak, moderate and strong inversion and at
+one point in accumulation. It checks that exchanging drain and source
+negates the current, runs `check_jacobian` in the three inversion regions
+in both orientations, and sweeps the gate in ngspice.
 
-Measured on 2026-12-28 on an Intel Core Ultra 7 155H under Ubuntu 24.04:
-the gate sweeps of `ngspice-47` and of the ngspice-42 build of Ubuntu 24.04
-(`42+ds-3build1`) deviate from that implementation by at most 8e-15 relative,
-and in `ngspice-47` the library of OpenVAF-Reloaded v24.0.2mob from the same
-source deviates from the one of compactc by at most 1.3e-15 relative.
-Reproduced with
+On 2026-12-28, on an Intel Xeon Platinum 8488C under Ubuntu 24.04, the gate
+sweeps in ngspice 42 (Ubuntu package `42+ds-3build1`) and ngspice 47 (build
+dated 2026-12-07) deviated from the reference by at most 8e-15 relative. In
+ngspice 47, the sweep with the same source compiled by OpenVAF-Reloaded
+v24.0.2mob differed from the compactc sweep by at most 1.3e-15 relative.
+Run these commands from the repository root.
 
 ```sh
-OPENVAF_BIN=/path/to/openvaf-r cargo test -p compactc --test ekv -- --nocapture
+NGSPICE_BIN=/usr/bin/ngspice cargo test -p compactc --test ekv -- --nocapture
+NGSPICE_BIN=/path/to/ngspice-47 OPENVAF_BIN=/path/to/openvaf-r \
+  cargo test -p compactc --test ekv -- --nocapture
 ```
 
-where `NGSPICE_BIN` chooses the simulator. The decks set `abstol=1e-18`
-beside `reltol=1e-12`, as the sweeps start below the default `abstol` of
-1e-12 A: with that default, `ngspice-47` gave 5.4e-14 A at a gate voltage of
-0.4 V, where the converged current is 8.0e-14 A.
+The decks set `reltol=1e-12` and `abstol=1e-18`. On the same host, at
+0.35 V in the forward sweep, ngspice 47 gave 1.7e-14 A with the default
+`abstol` of 1e-12 A and 2.5e-14 A with `abstol=1e-18`. To reproduce the
+first mismatch, omit `abstol=1e-18` from the deck in `sweep` and rerun the
+ngspice 47 test.
 
 ### Integer operators
 

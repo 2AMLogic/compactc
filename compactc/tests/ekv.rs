@@ -5,10 +5,12 @@
 //! bisection, where the fixture takes Newton steps.
 //!
 //! The checks are in-process: the drain current in weak, moderate and strong
-//! inversion, its antisymmetry under the exchange of drain and source, and
-//! the Jacobian against finite differences. In ngspice, run as a black box,
-//! a gate sweep is compared with the reference, and, when `OPENVAF_BIN` is
-//! set, with the same source compiled by that compiler.
+//! inversion and in accumulation, its antisymmetry under the exchange of
+//! drain and source, and the Jacobian against finite differences. The ngspice
+//! gate sweep drives all four terminals with ideal voltage sources, so it
+//! checks the OSDI evaluation at prescribed biases. The sweep is compared with
+//! the reference and, when `OPENVAF_BIN` is set, with the same source compiled
+//! by that compiler.
 //!
 //! Without ngspice the simulator tests skip unless
 //! `COMPACTC_REQUIRE_NGSPICE` is set.
@@ -16,18 +18,17 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use common::Scratch;
 use compactc::codegen;
 use compactc::osdi::{Device, Library};
-use compactc_harness::{Analysis, Deck, Error, Harness, RawData, Tolerance};
+use compactc_harness::{compile_openvaf, Analysis, Deck, Error, Harness, RawData, Tolerance};
 
 const MODEL: &str = include_str!("fixtures/osdi/ekv26.va");
 
 /// The example values of section 10 of the report for an n-channel device,
-/// on a long and wide channel. `e0` makes the vertical field take up to a
-/// quarter of the mobility over the biases here.
+/// on a long and wide channel. The bias points exercise the field dependence
+/// of the mobility with the `e0` formulation.
 const W: f64 = 10e-6;
 const L: f64 = 10e-6;
 const VTO: f64 = 0.7;
@@ -217,6 +218,25 @@ fn the_compiled_current_is_that_of_the_reference_in_every_inversion_region() {
 }
 
 #[test]
+fn the_compiled_current_matches_the_reference_in_accumulation() {
+    in_process(|device| {
+        let bias = [1.0, -0.8, 0.0, 0.0];
+        let [_, gate, _, bulk] = bias;
+        assert!(gate - bulk - VTO + PHI + GAMMA * PHI.sqrt() < 0.0);
+
+        let expected = reference(bias).current;
+        let found = drain_current(device, bias);
+        // The current is small enough that the inversion tests' absolute
+        // tolerance would mask a change to the accumulation formula.
+        let tolerance = Tolerance::new(0.0, IN_PROCESS.rel_tol);
+        assert!(
+            expected > 0.0 && tolerance.allows(found, expected),
+            "{bias:?}: {found} A, reference {expected} A"
+        );
+    });
+}
+
+#[test]
 fn exchanging_drain_and_source_negates_the_current() {
     // The exchange swaps the two normalized currents and leaves all else, so
     // only rounding is left: 1e-12 relative.
@@ -272,9 +292,9 @@ const SWEPT: [f64; 4] = [1.2, 0.0, 0.2, 0.0];
 const SWEEP: (f64, f64, f64) = (0.3, 2.5, 0.05);
 
 /// The gate voltages and drain currents of a gate sweep of the device of
-/// `library`, with its drain and source voltages as in `bias`. `reltol` at
-/// 1e-12 makes every sweep point converge, and `abstol` at 1e-18 A does so
-/// for the currents below its default of 1e-12 A (see `compactc/README.md`).
+/// `library`, with its drain and source voltages as in `bias`. The deck uses
+/// a tight `reltol` and sets `abstol` below the smallest drain currents
+/// (see `compactc/README.md`).
 fn sweep(
     harness: &Harness,
     library: &Path,
@@ -329,7 +349,9 @@ fn an_ngspice_sweep_from_weak_to_strong_inversion_gives_the_reference_currents()
             if regions.last() != Some(&region) {
                 regions.push(region);
             }
-            widest = widest.max(((found - expected.current) / expected.current).abs());
+            if expected.current != 0.0 {
+                widest = widest.max(((found - expected.current) / expected.current).abs());
+            }
             assert!(
                 SIMULATED.allows(found, expected.current),
                 "{bias:?}, vg {gate} V: {found} A, reference {} A",
@@ -353,18 +375,7 @@ fn the_reference_compiler_gives_the_same_curves() {
     let (scratch, library) = compiled();
     let source = scratch.write("reference/ekv26.va", MODEL);
     let external = scratch.path().join("reference/ekv26.osdi");
-    let output = Command::new(compiler)
-        .arg("-o")
-        .arg(&external)
-        .arg(&source)
-        .output()
-        .expect("run OPENVAF_BIN");
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    compile_openvaf(compiler, &source, &external).expect("run OPENVAF_BIN");
     for bias in [SWEPT, exchanged(SWEPT)] {
         let theirs = match sweep(&harness, &external, bias) {
             // ngspice names the OSDI version it refuses.
@@ -382,7 +393,9 @@ fn the_reference_compiler_gives_the_same_curves() {
         let ours = sweep(&harness, &library, bias).unwrap();
         let mut widest: f64 = 0.0;
         for ((gate, expected), (_, found)) in theirs.into_iter().zip(ours) {
-            widest = widest.max(((found - expected) / expected).abs());
+            if expected != 0.0 {
+                widest = widest.max(((found - expected) / expected).abs());
+            }
             assert!(
                 COMPILERS.allows(found, expected),
                 "{bias:?}, vg {gate} V: compactc {found} A, OPENVAF_BIN {expected} A"
