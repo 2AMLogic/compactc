@@ -1479,6 +1479,9 @@ const CHUNK: usize = 256;
 /// too large to optimize in reasonable time.
 const INLINE_LIMIT: usize = 1024;
 
+/// A guarded statement such as `$bound_step` takes several lines of C.
+const STATEMENTS_PER_CHUNK: usize = 32;
+
 /// Where `eval` keeps the value of a node of the DAG.
 #[derive(Clone, Copy)]
 struct Slot {
@@ -1499,6 +1502,36 @@ struct Layout {
     prefix: String,
     /// The slots, in the order of the DAG.
     slots: BTreeMap<NodeId, Slot>,
+}
+
+impl Layout {
+    /// Keep short sequences in place. For longer ones, call helpers in
+    /// source order under the same guard, accumulating their status flags.
+    fn statements<T>(
+        &self,
+        name: &str,
+        items: &[T],
+        functions: &mut String,
+        calls: &mut String,
+        mut emit: impl FnMut(&[T], &mut String) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        if items.len() <= STATEMENTS_PER_CHUNK {
+            return emit(items, calls);
+        }
+        let p = &self.prefix;
+        for (index, chunk) in items.chunks(STATEMENTS_PER_CHUNK).enumerate() {
+            let _ = writeln!(
+                functions,
+                "\nstatic COMPACTC_NOINLINE uint32_t {p}{name}_{index}({p}Eval *c) {{"
+            );
+            let _ = writeln!(functions, "    uint32_t flags = 0u;");
+            let _ = writeln!(functions, "    (void)c;");
+            emit(chunk, functions)?;
+            let _ = writeln!(functions, "    return flags;\n}}");
+            let _ = writeln!(calls, "    flags |= {p}{name}_{index}(c);");
+        }
+        Ok(())
+    }
 }
 
 /// Writes C for nodes of the DAG: for the setup routines the statements that
@@ -2612,6 +2645,15 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
 }
 
 impl Model<'_> {
+    /// Mark the roots and all their dependencies, including both arms of a selection.
+    fn mark_dependencies(&self, seen: &mut BTreeSet<NodeId>, mut pending: Vec<NodeId>) {
+        while let Some(node) = pending.pop() {
+            if seen.insert(node) {
+                pending.extend(self.lowered()[node].kind.operands());
+            }
+        }
+    }
+
     /// The slots of the values of `eval`, over everything any evaluation can
     /// read. A value is read by every evaluation when a residual, a Jacobian
     /// entry or a check of the analog block reads it through operations and
@@ -2661,11 +2703,7 @@ impl Model<'_> {
             some.extend(&step.checks);
         }
         let mut reached = BTreeSet::new();
-        while let Some(node) = some.pop() {
-            if reached.insert(node) {
-                some.extend(lowered[node].kind.operands());
-            }
-        }
+        self.mark_dependencies(&mut reached, some);
         // The operands of a node come before it.
         let mut eager: BTreeSet<NodeId> = always.into_iter().collect();
         for &node in reached.iter().rev() {
@@ -2685,11 +2723,11 @@ impl Model<'_> {
             before.extend(lowered[call.node].kind.operands());
             before.extend(call.conditions.iter().map(|&(condition, _)| condition));
         }
-        while let Some(node) = before.pop() {
-            if eager.remove(&node) {
-                before.extend(lowered[node].kind.operands());
-            }
-        }
+        // A lazy argument or guard can still read an eager operand shared
+        // with the residual. Walk through it before changing the schedule.
+        let mut early = BTreeSet::new();
+        self.mark_dependencies(&mut early, before);
+        eager.retain(|node| !early.contains(node));
         let slots = reached
             .into_iter()
             .filter(|&node| match lowered[node].kind {
@@ -3758,7 +3796,13 @@ impl Model<'_> {
             &noise_only,
             &mut limit_text,
         )?;
-        block.write_checks(&checks.analog, "    ", &mut text)?;
+        layout.statements(
+            "checks",
+            &checks.analog,
+            &mut functions,
+            &mut text,
+            |chunk, out| block.write_checks(chunk, "    ", out),
+        )?;
         let mut repeat_check = String::new();
         if self.checks_repeat() {
             let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
@@ -3773,9 +3817,18 @@ impl Model<'_> {
         // with no bound, and each call whose conditions hold lowers it.
         let steps = self.lowered().bound_steps();
         let mut bound_text = String::new();
-        for step in steps {
-            self.write_bound_step(&mut block, step, &mut bound_text)?;
-        }
+        layout.statements(
+            "bounds",
+            steps,
+            &mut functions,
+            &mut bound_text,
+            |chunk, out| {
+                for step in chunk {
+                    self.write_bound_step(&mut block, step, out)?;
+                }
+                Ok(())
+            },
+        )?;
         let scaled = self
             .opvars
             .iter()
@@ -3893,7 +3946,13 @@ impl Model<'_> {
         }
         if !noise.is_empty() {
             let _ = writeln!(text, "    if ((info->flags & OSDI_CALC_NOISE) != 0u) {{");
-            block.write_checks(&checks.noise, "        ", &mut text)?;
+            layout.statements(
+                "noise_checks",
+                &checks.noise,
+                &mut functions,
+                &mut text,
+                |chunk, out| block.write_checks(chunk, "        ", out),
+            )?;
             for (index, source) in noise.iter().enumerate() {
                 // The noise power of m devices in parallel is m times ours.
                 let argument = block.value(source.argument)?;
@@ -4158,14 +4217,6 @@ impl Model<'_> {
     /// the residuals, the Jacobian and the limiting right-hand side read.
     fn noise_only_limits(&self, roots: &[NodeId]) -> Vec<bool> {
         let lowered = self.lowered();
-        let mark = |seen: &mut BTreeSet<NodeId>, roots: Vec<NodeId>| {
-            let mut pending = roots;
-            while let Some(node) = pending.pop() {
-                if seen.insert(node) {
-                    pending.extend(lowered[node].kind.operands());
-                }
-            }
-        };
         let checks = lowered.checks();
         let mut elsewhere = roots.to_vec();
         elsewhere.extend_from_slice(&checks.analog);
@@ -4186,8 +4237,8 @@ impl Model<'_> {
             noise.extend(source.exponent);
         }
         let (mut read_elsewhere, mut read_by_noise) = (BTreeSet::new(), BTreeSet::new());
-        mark(&mut read_elsewhere, elsewhere);
-        mark(&mut read_by_noise, noise);
+        self.mark_dependencies(&mut read_elsewhere, elsewhere);
+        self.mark_dependencies(&mut read_by_noise, noise);
         // A call reads only calls of earlier slots, so one reverse pass
         // settles what each call reads in turn.
         let mut noise_only = vec![false; self.limits().len()];
@@ -4201,7 +4252,7 @@ impl Model<'_> {
             } else {
                 &mut read_elsewhere
             };
-            mark(seen, reads);
+            self.mark_dependencies(seen, reads);
         }
         noise_only
     }
@@ -4243,7 +4294,7 @@ impl Model<'_> {
         // A negative step and one that is not a number bind nothing.
         let _ = writeln!(
             out,
-            "        if (step >= 0.0 && step < in->bound_step) in->bound_step = step;"
+            "        if (step >= 0.0 && step < c->in->bound_step) c->in->bound_step = step;"
         );
         let _ = writeln!(out, "    }} while (0);");
         Ok(())
