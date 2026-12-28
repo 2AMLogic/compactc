@@ -1,0 +1,23 @@
+// A diode with its current, conductance and charge as output variables
+// (Accellera Verilog-AMS LRM, 3.2.1).
+`include "disciplines.vams"
+
+module opvar_diode(a, c);
+    inout a, c;
+    electrical a, c;
+    parameter real is = 1e-14 from (0:inf);
+    parameter real tt = 1n from [0:inf);
+    (* desc="junction current", units="A" *) real id;
+    (* desc="junction conductance", units="S" *) real gd;
+    (* desc="diffusion charge", units="C" *) real qd;
+    (* units="A", multiplicity="multiply" *) real itotal;
+    (* units="ohm", multiplicity="divide" *) real rd;
+    analog begin
+        id = is * (limexp(V(a, c) / $vt) - 1.0);
+        gd = ddx(id, V(a));
+        qd = tt * id;
+        itotal = id;
+        rd = 1.0 / gd;
+        I(a, c) <+ id + ddt(qd);
+    end
+endmodule

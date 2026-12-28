@@ -6878,6 +6878,55 @@ fn a_limit_runs_where_the_conditions_that_lead_to_it_hold() {
 }
 
 #[test]
+fn operating_point_outputs_share_the_value_of_a_single_limiting_call() {
+    let source = r#"`include "disciplines.vams"
+        module meter(p, n);
+          inout p, n; electrical p, n;
+          (* units="V" *) real sample;
+          (* units="V^2" *) real low, high;
+          analog begin
+            sample = $limit(V(p,n), "pnjlim", 0.025, 2.0 * V(p,n));
+            if (V(p,n) < 0.5) low = sample * sample;
+            if (V(p,n) > 0.25) high = sample * sample;
+          end
+        endmodule"#;
+    let scratch = Scratch::new("limit-opvar");
+    let output = scratch.path().join("meter.osdi");
+    codegen::compile_source("meter.va", source, &output, &strict_c_options()).unwrap();
+    let library = Library::open(&output).unwrap();
+    assert!(library.set_limit_function("pnjlim", pnjlim));
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    step(0.0);
+    for (bias, previous) in [(0.25, 0.0), (0.375, 0.125), (0.75, 0.25)] {
+        let mut point = device.evaluate_limited(&[bias, 0.0], false).unwrap();
+        let sample = 0.5 * (bias + previous);
+        assert_eq!(point.opvar("sample").unwrap(), sample);
+        assert_eq!(
+            point.opvar("low").unwrap(),
+            if bias < 0.5 { sample * sample } else { 0.0 }
+        );
+        assert_eq!(
+            point.opvar("high").unwrap(),
+            if bias > 0.25 { sample * sample } else { 0.0 }
+        );
+        assert_eq!(point.state(), [sample]);
+        assert_eq!(
+            calls(),
+            [Call {
+                name: "pnjlim",
+                init: false,
+                new: bias,
+                old: previous,
+                arg1: 0.025,
+                arg2: 2.0 * bias
+            }]
+        );
+    }
+    step(f64::INFINITY);
+}
+
+#[test]
 fn two_calls_on_one_branch_keep_a_state_and_a_callback_each() {
     let (_scratch, library) = compiled("twice", &twice(TWO_CALLS));
     assert!(library.set_limit_function("pnjlim", pnjlim));

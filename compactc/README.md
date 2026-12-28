@@ -476,8 +476,52 @@ A module parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
 (§6.2.7), and `$param_given` says whether the model line or the instance
 line gave it. The `desc` and `units` attributes give the description and the
-units of the table (§5.3.3-5.3.4); other attributes are kept in the HIR and
-not written.
+units of the table (§5.3.3-5.3.4); of the other attributes of a parameter,
+none is written.
+
+### Operating-point variables
+
+A `real` or `integer` variable declared at module scope with a `desc` or a
+`units` attribute, or both, is an output variable (Accellera Verilog-AMS LRM
+2.4, 3.2.1). The library lists each as a `KIND_OPVAR` entry with its name,
+type, units and description, in declaration order, and counts it in
+`num_opvars` (OSDI v0.3 §5.1.14-5.1.15, §5.3). The entries come after all the
+parameters, which is the order ngspice reads: a compatibility rule, as
+§5.1.15 of the v0.3 draft lists operating-point variables first.
+Parameter ids do not change. A variable with neither attribute, or declared in
+a named block, is not listed. A `desc` or `units` that is not a string is an
+error.
+
+```verilog
+(* desc="transconductance", units="S" *) real gm;
+```
+
+- The value is the one the variable holds at the end of the analog block. A
+  variable the block does not assign at that bias holds what its declaration
+  and the `analog initial` blocks left it, or zero.
+- `eval` computes and stores the values only under `CALC_OP` (§6.5.6). A
+  host reads them after such an evaluation: `Evaluation::opvar` in process.
+  They are read-only, and `access` refuses to set one.
+- The multiplier `m` does not scale a value by default, so a conductance
+  stays that of one device while the terminal currents are `m` times one
+  device's. The standard attribute `multiplicity` changes this (LRM 2.4,
+  clause 2): `"multiply"` reports the value times `$mfactor`, `"divide"` the
+  value over it, `"none"` as is. Any other attribute value is an error.
+  Integer outputs round the scaled result to the nearest integer, with ties
+  away from zero. For example, an integer value of 3 divided by `m=2`
+  reports 2. The attribute applies only to output variables.
+- A value that holds `ddt` is an error at the variable's name, as one
+  evaluation has no time derivative. Export the charge instead.
+- Names are compared without regard to case. A variable whose name is then
+  `m`, that of a parameter or that of an output variable before it is exported
+  as `va_<name>`, with trailing underscores added until the name is free.
+
+ngspice 47 saves a real value as `@<instance>[<name>]`, following DC and
+transient sweeps, and wraps the vector name by the units, as in
+`i(@n1[id])` for `units="A"`. It reads an integer value with `print` or `show`
+at an operating point but does not record it in a saved vector
+(`OUTpData: unsupported data type`) (measured with `ngspice-47`, 2026-12-28;
+the real values are compared by `tests/ngspice_opvars.rs`).
 
 Every descriptor declares the instance parameter `m`, the multiplier of the
 instance (Accellera Verilog-AMS LRM, 6.3.6), after the instance parameters of
@@ -502,8 +546,9 @@ default requires the simulator to supply that parameter. A missing required
 parameter causes setup to set the fatal flag of §6.6.2 in `res->flags`.
 No init error of §6.8 carries a name, so a message
 naming the parameter and the call goes through `osdi_log` at the fatal
-level. `eval` asks the table again and returns the flag where the parameter
-is missing there, with the message once per instance.
+level. During `eval`, only a read on a selected path requires the
+parameter. If that read has no default and the parameter is missing, `eval`
+logs the message once and latches the fatal flag for that instance.
 
 `$port_connected(p)` reads what the simulator told `setup_instance` (§3.3):
 the terminals are the first nodes of the descriptor, in the order of the

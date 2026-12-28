@@ -23,21 +23,27 @@
 //!
 //! The set holds what every path has in common. A node reached through the
 //! arms of selections with different conditions, as `c ? f(x) : 0` and
-//! `d ? f(x) : 0` reach `f(x)`, is computed unconditionally: its value is
-//! pure, so computing it where nothing reads it changes no output.
+//! `d ? f(x) : 0` reach `f(x)`, has no arm in common, yet must not be
+//! computed where neither is chosen: its value changes no output, but
+//! computing it can raise a floating-point exception. Such a node is not
+//! *exact*: its `if` reads a flag instead, the *demand* of the node, which
+//! holds when any of its readers is itself demanded and chooses it.
 //!
-//! The `if` reads its conditions, so they have to be written before it.
-//! The order of the DAG does not give that: the condition of a selection
-//! comes before the selection, but not necessarily before the nodes of its
-//! arms, which may have been built first, as a variable assigned before the
-//! selection that reads it is. The schedule therefore orders each node after
-//! its operands and after the conditions of its arms.
+//! An `if` reads conditions and demands, so they have to be written before
+//! it. The order of the DAG does not give that, so the schedule orders
+//! [`Item`]s by what each reads. A condition never reads a node under its
+//! own arm, but two shared values can each be demanded under a condition
+//! that reads the other. No straight-line order exists for those, and their
+//! items form a cyclic [`Group`], which the writer repeats until none of
+//! them changes.
 //!
 //! A `$limit` call is a leaf here: the block that calls the limiting
 //! function computes its access function and its arguments itself, ahead of
 //! every block that reads the value it stored ([`super::c`]).
 //!
 //! [`Lowered::evaluate`]: crate::ad::Lowered::evaluate
+
+use std::collections::BTreeMap;
 
 use crate::ad::{Lowered, NodeId, NodeKind};
 
@@ -51,28 +57,67 @@ pub(super) struct Arm {
     pub then: bool,
 }
 
+/// What one statement of a schedule computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Item {
+    /// Whether any reader selects a node that is not exact.
+    Demand(NodeId),
+    /// The value of a node.
+    Value(NodeId),
+}
+
+/// Items written together, after every item they read in another group.
+#[derive(Debug)]
+pub(super) struct Group {
+    /// The items: one, unless the group is cyclic.
+    pub items: Vec<Item>,
+    /// Whether the items read one another, depending on the arms chosen.
+    pub cyclic: bool,
+}
+
 /// The nodes a set of roots reaches, in the order they are written, each with
 /// the arms every path from a root to it passes through.
 #[derive(Debug)]
 pub(super) struct Schedule {
-    /// The reached nodes, each after every node it reads and after the
-    /// condition of every arm of its `if`; in the order of the DAG where
-    /// that allows.
-    pub nodes: Vec<NodeId>,
+    /// The values of the reached nodes and the demands they read, each group
+    /// after what it reads; in the order of the DAG where that allows.
+    pub groups: Vec<Group>,
     /// For each node of the DAG, indexed by its id, the arms of its `if`;
     /// empty for a node computed unconditionally, and for one not reached.
-    pub arms: Vec<Vec<Arm>>,
+    arms: Vec<Vec<Arm>>,
+    /// For a reached node, the users and arms that can request its value.
+    /// Empty when a path from a root reads it unconditionally.
+    readers: Vec<Vec<(NodeId, Option<Arm>)>>,
+    /// Whether the arms of a node hold exactly when a reader selects it.
+    exact: Vec<bool>,
 }
 
 impl Schedule {
+    /// Exact read dependencies, including independent users of a shared value.
+    pub fn readers(&self, node: NodeId) -> &[(NodeId, Option<Arm>)] {
+        &self.readers[node.0]
+    }
+
     /// The arms of the `if` of `node`, in the order of the conditions.
     pub fn arms(&self, node: NodeId) -> &[Arm] {
         &self.arms[node.0]
     }
+
+    /// Whether the arms of `node` state exactly when it is read. Otherwise
+    /// its demand does.
+    pub fn is_exact(&self, node: NodeId) -> bool {
+        self.exact[node.0]
+    }
 }
 
-/// The arms every path from one of `roots` to each node passes through.
-pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
+/// The arms every path from one of `roots` to each node passes through, and
+/// the order of the statements. `demanded` names the nodes whose demand the
+/// caller reads, besides those the schedule itself needs.
+pub(super) fn schedule(
+    lowered: &Lowered,
+    roots: &[NodeId],
+    demanded: impl Fn(NodeId) -> bool,
+) -> Schedule {
     let count = lowered.nodes().len();
     let mut reached = vec![false; count];
     let mut is_root = vec![false; count];
@@ -90,7 +135,7 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
         reached[node.0] = true;
         // A selection reaches all three of its operands: the condition, and
         // each arm as the `if` of the nodes under it names it.
-        stack.extend(reads(lowered, node));
+        stack.extend(operands(&lowered[node].kind));
     }
 
     // The users of a node, and the arm of a selection an edge to it enters.
@@ -100,22 +145,22 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
             continue;
         }
         let node = NodeId(index);
-        let labels = match &lowered[node].kind {
-            NodeKind::Select { condition, .. } => [
-                None,
-                Some(Arm {
-                    condition: *condition,
-                    then: true,
-                }),
-                Some(Arm {
-                    condition: *condition,
-                    then: false,
-                }),
-            ],
-            _ => [None, None, None],
-        };
-        for (operand, arm) in reads(lowered, node).into_iter().zip(labels) {
-            users[operand.0].push((node, arm));
+        match lowered[node].kind {
+            NodeKind::Select {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let arm = |then| Some(Arm { condition, then });
+                users[condition.0].push((node, None));
+                users[then.0].push((node, arm(true)));
+                users[otherwise.0].push((node, arm(false)));
+            }
+            ref kind => {
+                for operand in operands(kind) {
+                    users[operand.0].push((node, None));
+                }
+            }
         }
     }
 
@@ -123,8 +168,15 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
     // nodes are taken from the last to the first.
     let mut arms: Vec<Vec<Arm>> = vec![Vec::new(); count];
     for index in (0..count).rev() {
-        if !reached[index] || is_root[index] {
-            // The empty path from a root to itself selects nothing.
+        // A root, or an ordinary operand of an unconditional reader, has a
+        // path that needs no selection. Its other uses add no constraint.
+        if !reached[index]
+            || is_root[index]
+            || users[index]
+                .iter()
+                .any(|(user, arm)| arm.is_none() && users[user.0].is_empty())
+        {
+            users[index].clear();
             continue;
         }
         let mut context: Option<Vec<Arm>> = None;
@@ -143,87 +195,161 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
             "{index} is reached, so a reached node reads it"
         );
         arms[index] = context.unwrap_or_default();
-    }
-    // A node reads an operand where the arms of the operand hold: they are
-    // its own, apart from the arm of a selection that reads it.
-    for node in reached_nodes(&reached) {
-        let NodeKind::Select { condition, .. } = &lowered[node].kind else {
-            for operand in reads(lowered, node) {
-                debug_assert!(
-                    arms[operand.0].iter().all(|arm| arms[node.0].contains(arm)),
-                    "{node:?} reads {operand:?} outside its `if`"
-                );
-            }
-            continue;
-        };
-        let condition = *condition;
-        for (operand, then) in reads(lowered, node)
-            .into_iter()
-            .zip([None, Some(true), Some(false)])
-        {
-            let own = then.map(|then| Arm { condition, then });
+        // Every reader supplies the operand's guards, including the arm
+        // of a selection that chooses that operand.
+        for (user, own) in &users[index] {
             debug_assert!(
-                arms[operand.0]
+                arms[index]
                     .iter()
-                    .all(|arm| arms[node.0].contains(arm) || own == Some(*arm)),
-                "{node:?} reads {operand:?} outside its `if`"
+                    .all(|arm| arms[user.0].contains(arm) || Some(*arm) == *own),
+                "{user:?} reads operand {index} outside its `if`"
             );
         }
     }
-    Schedule {
-        nodes: ordered(lowered, &reached, &arms),
+    // A node is exact when one of its readers adds no arm to those common to
+    // all of them: its demand is then theirs.
+    let mut exact = vec![true; count];
+    for index in (0..count).rev() {
+        exact[index] = users[index].is_empty()
+            || users[index].iter().any(|(user, own)| {
+                let mut path = arms[user.0].clone();
+                if let Some(arm) = own {
+                    insert(&mut path, *arm);
+                }
+                exact[user.0] && path == arms[index]
+            });
+    }
+    let mut schedule = Schedule {
+        groups: Vec::new(),
         arms,
+        readers: users,
+        exact,
+    };
+    let starts = reached_nodes(&reached).flat_map(|node| {
+        let demand = (!schedule.exact[node.0] && demanded(node)).then_some(Item::Demand(node));
+        demand.into_iter().chain([Item::Value(node)])
+    });
+    schedule.groups = ordered(lowered, &schedule, roots, starts);
+    schedule
+}
+
+/// The items `item` reads.
+fn needs(lowered: &Lowered, schedule: &Schedule, roots: &[NodeId], item: Item) -> Vec<Item> {
+    let conditions = |node: NodeId| {
+        let arms = schedule.arms(node).iter();
+        arms.map(|arm| Item::Value(arm.condition))
+    };
+    match item {
+        // An inline value that is not a root waits for nothing in this block.
+        Item::Value(node) if inline(&lowered[node].kind) && !roots.contains(&node) => Vec::new(),
+        Item::Value(node) => {
+            let operands = operands(&lowered[node].kind).into_iter().map(Item::Value);
+            if schedule.is_exact(node) {
+                operands.chain(conditions(node)).collect()
+            } else {
+                operands.chain([Item::Demand(node)]).collect()
+            }
+        }
+        Item::Demand(node) => {
+            let mut needs = Vec::new();
+            for &(user, arm) in schedule.readers(node) {
+                if schedule.is_exact(user) {
+                    needs.extend(conditions(user));
+                } else {
+                    needs.push(Item::Demand(user));
+                }
+                needs.extend(arm.map(|arm| Item::Value(arm.condition)));
+            }
+            needs
+        }
     }
 }
 
-/// The reached nodes, each after its operands and after the conditions of its
-/// arms: a depth-first walk in the order of the DAG that writes what a node
-/// needs before the node.
-///
-/// The conditions add no cycle, as a condition does not read a node that is
-/// under its own arm: the path to that node through the condition of the
-/// outermost selection over it passes through no such arm.
-fn ordered(lowered: &Lowered, reached: &[bool], arms: &[Vec<Arm>]) -> Vec<NodeId> {
-    let needs = |node: NodeId| {
-        let conditions = arms[node.0].iter().map(|arm| arm.condition);
-        reads(lowered, node).into_iter().chain(conditions)
-    };
-    let mut order = Vec::new();
-    let mut visited = vec![false; reached.len()];
-    let mut written = vec![false; reached.len()];
-    for root in reached_nodes(reached) {
-        // A node is taken twice: to push what it needs, and to write it.
-        let mut stack = vec![(root, false)];
-        while let Some((node, ready)) = stack.pop() {
-            if ready {
-                debug_assert!(
-                    needs(node).all(|before| written[before.0]),
-                    "{node:?} is written before what it needs"
-                );
-                written[node.0] = true;
-                order.push(node);
-            } else if !visited[node.0] {
-                visited[node.0] = true;
-                stack.push((node, true));
-                let first = stack.len();
-                stack.extend(needs(node).map(|before| (before, false)));
-                // The first of them is taken first.
-                stack[first..].reverse();
+/// The strongly connected components of the items `starts` reach, each after
+/// those it reads (Tarjan, SIAM J. Comput. 1(2), 1972), without recursion.
+fn ordered(
+    lowered: &Lowered,
+    schedule: &Schedule,
+    roots: &[NodeId],
+    starts: impl Iterator<Item = Item>,
+) -> Vec<Group> {
+    // The visit number of an item, and the lowest one it can return to;
+    // `usize::MAX` once its group is written.
+    let mut low: BTreeMap<Item, usize> = BTreeMap::new();
+    let mut open: Vec<Item> = Vec::new();
+    let mut groups = Vec::new();
+    let mut visits = 0;
+    for start in starts {
+        if low.contains_key(&start) {
+            continue;
+        }
+        let mut stack = Vec::new();
+        let mut next = Some(start);
+        loop {
+            if let Some(item) = next.take() {
+                low.insert(item, visits);
+                stack.push((
+                    item,
+                    visits,
+                    needs(lowered, schedule, roots, item).into_iter(),
+                ));
+                open.push(item);
+                visits += 1;
+            }
+            let Some((item, number, rest)) = stack.last_mut() else {
+                break;
+            };
+            let (item, number) = (*item, *number);
+            if let Some(before) = rest.next() {
+                match low.get(&before).copied() {
+                    None => next = Some(before),
+                    Some(reached) => {
+                        low.entry(item).and_modify(|l| *l = reached.min(*l));
+                    }
+                }
+                continue;
+            }
+            stack.pop();
+            let reached = low[&item];
+            if let Some((user, ..)) = stack.last() {
+                low.entry(*user).and_modify(|l| *l = reached.min(*l));
+            }
+            if reached == number {
+                let at = open.iter().rposition(|&i| i == item).unwrap_or_default();
+                let mut items = open.split_off(at);
+                for item in &items {
+                    low.insert(*item, usize::MAX);
+                }
+                let cyclic = items.len() > 1;
+                items.sort_by_key(|item| match *item {
+                    Item::Demand(node) => (node, 0),
+                    Item::Value(node) => (node, 1),
+                });
+                groups.push(Group { items, cyclic });
             }
         }
     }
-    order
+    groups
 }
 
-/// The nodes `node` reads that the block computing it computes too. A
+/// The operands the current block must compute for a node. A
 /// `$limit` call reads none here: the block that calls the limiting function
 /// reaches its access function and its arguments itself, and every other
 /// block reads the value the call stored ([`super::c`]).
-fn reads(lowered: &Lowered, node: NodeId) -> Vec<NodeId> {
-    match &lowered[node].kind {
+pub(super) fn operands(kind: &NodeKind) -> Vec<NodeId> {
+    match kind {
         NodeKind::Limit { .. } => Vec::new(),
         kind => kind.operands(),
     }
+}
+
+/// Whether a non-root value can be read directly at its use site.
+/// The limiting callback has already stored its result in an eval local.
+pub(super) fn inline(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Const(_) | NodeKind::Input(_) | NodeKind::Limit { .. }
+    )
 }
 
 /// The reached nodes, in the order of the DAG.
