@@ -2,14 +2,15 @@
 //! static expression and a charge per branch; accumulation and the sign of a
 //! reversed access; what can and cannot pass through `ddt`; the sharing of
 //! equivalent subexpressions; the values of variables after conditional
-//! statements; the alternative an arm that does not run never evaluates; and
-//! what is reported of what the lowering does not take. The Jacobian tests
-//! differentiate the same DAGs: the stamps of linear, grounded, shared-node,
-//! internal-node and control branches with the signs of the incidence; the
-//! closed form of the derivative of every function; the arm a selection runs
-//! and never the other; the sharing of the derivative nodes; a dual-number
-//! oracle at seeded random biases and a central-difference cross-check; and
-//! what the stamp extraction does not take.
+//! statements; the alternative an arm that does not run never evaluates; the
+//! values the `analog initial` blocks give the analog block, computed once
+//! at setup; and what is reported of what the lowering does not take. The
+//! Jacobian tests differentiate the same DAGs: the stamps of linear, grounded,
+//! shared-node, internal-node and control branches with the signs of the
+//! incidence; the closed form of the derivative of every function; the arm a
+//! selection runs and never the other; the sharing of the derivative nodes; a
+//! dual-number oracle at seeded random biases and a central-difference
+//! cross-check; and what the stamp extraction does not take.
 
 use std::collections::HashSet;
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -1574,30 +1575,330 @@ fn what_the_lowering_does_not_take_is_reported_where_it_stands() {
     }
 }
 
+/// A module `m` over the ports `a` and `b` with the parameter `p` and the
+/// variables `x` and `g`, with `setup` in its `analog initial` blocks and
+/// `body` in its analog block.
+fn initialized(setup: &str, body: &str) -> String {
+    format!(
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module m(a, b);\n",
+            "  inout a, b;\n",
+            "  electrical a, b;\n",
+            "  parameter real p = 2.0;\n",
+            "  real x, g;\n",
+            "{}",
+            "  analog begin\n{}  end\nendmodule\n"
+        ),
+        setup, body
+    )
+}
+
 #[test]
-fn an_analog_initial_block_is_reported_unless_it_holds_nothing() {
-    let header = concat!(
-        "`include \"disciplines.vams\"\n",
-        "module m(a, b);\n",
-        "  inout a, b;\n",
-        "  electrical a, b;\n",
-        "  real x;\n",
+fn an_analog_initial_block_gives_the_analog_block_values_computed_once_at_setup() {
+    // Two initial blocks act as one, in the order they are written: the
+    // second reads what the first gave x.
+    let text = initialized(
+        "  analog initial x = p * $temperature;\n  analog initial g = x + 1.0;\n",
+        "    I(a, b) <+ g * V(a, b);\n",
     );
-    let footer = "  analog I(a, b) <+ 1.0;\nendmodule\n";
-
-    let text = format!("{header}  analog initial x = 0.0;\n{footer}");
-    let (out, _, lowered) = lower("initial.va", &text);
-    let lowered = &lowered;
-    let diagnostic = only_diagnostic(&out, lowered, "initial.va", &text, "analog initial");
-    assert!(diagnostic.message.contains("`analog initial`"));
-    // The analog block is lowered all the same.
-    assert_eq!(lowered.contributions().count(), 1);
-
-    let text = format!("{header}  analog initial ;\n{footer}");
-    let (out, _, lowered) = lower("empty.va", &text);
+    let (out, analyzed, lowered) = lower("initial.va", &text);
     let lowered = &lowered;
     assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let (x, g) = (module.var("x").unwrap(), module.var("g").unwrap());
+    let ab = between(module, "a", "b");
+
+    // The blocks act as one, in the order they are written: the value of g
+    // is x + 1, with x the expression the first block gave it, p * the
+    // temperature, over the inputs of the instance alone.
+    let [(var, value_of_g)] = lowered.setup_values().collect::<Vec<_>>()[..] else {
+        panic!("one value to set up")
+    };
+    assert_eq!(var, g);
+    let (op, lhs, rhs) = binary(lowered, value_of_g);
+    assert_eq!(op, BinaryOp::Add);
+    let (value_of_x, one) = split(lowered, (lhs, rhs), |kind| {
+        matches!(
+            kind,
+            NodeKind::Binary {
+                op: BinaryOp::Mul,
+                ..
+            }
+        )
+    });
+    assert_eq!(kind(lowered, one), &NodeKind::Const(1.0));
+    assert_eq!(
+        sorted([binary(lowered, value_of_x).1, binary(lowered, value_of_x).2]),
+        sorted([
+            find(lowered, |kind| *kind
+                == NodeKind::Input(parameter(module, "p"))),
+            find(lowered, |kind| *kind == NodeKind::Input(Input::Temperature))
+        ])
+    );
+    assert!(lowered[value_of_g].time_invariant);
+
+    // The analog block reads the value of g as an input, constant in time
+    // as a parameter is: the only value to set up, as the analog block
+    // never names x.
+    let contribution = lowered
+        .contribution(ab)
+        .expect("the branch is contributed to");
+    let (op, lhs, rhs) = binary(lowered, contribution.static_part.unwrap());
+    assert_eq!(op, BinaryOp::Mul);
+    let (setup_g, probe) = split(lowered, (lhs, rhs), |kind| {
+        matches!(kind, NodeKind::Input(Input::Setup(_)))
+    });
+    assert_eq!(input(lowered, setup_g), Input::Setup(g));
+    assert_eq!(input(lowered, probe), potential(ab));
+    assert!(lowered[setup_g].time_invariant);
+    assert!(lowered.inputs().contains(&Input::Setup(g)));
+    assert!(!lowered.inputs().contains(&Input::Setup(x)));
+
+    // Evaluated, the blocks run first and the analog block reads what they
+    // gave: at two temperatures.
+    let mut inputs = Inputs::new();
+    inputs.set(parameter(module, "p"), 2e-3);
+    inputs.set(potential(ab), 0.5);
+    for temperature in [300.15, 273.15] {
+        inputs.set(Input::Temperature, temperature);
+        let expected = 2e-3 * temperature + 1.0;
+        let evaluated = lowered.evaluate(&inputs);
+        close(evaluated.value(value_of_x), 2e-3 * temperature);
+        close(evaluated.value(value_of_g), expected);
+        close(
+            evaluated.contribution(lowered, ab).unwrap().0,
+            expected * 0.5,
+        );
+    }
+
+    // A variable the analog block never reads is no value to set up, and an
+    // empty initial block gives none.
+    let text = initialized("  analog initial x = 1.0;\n", "    I(a, b) <+ 1.0;\n");
+    let (out, _, lowered) = lower("unread.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.setup_values().next().is_none());
+    assert!(lowered.inputs().is_empty());
+    let text = initialized(
+        "  analog initial ;\n  analog initial begin end\n",
+        "    I(a, b) <+ 1.0;\n",
+    );
+    let (out, _, lowered) = lower("empty.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.setup_values().next().is_none());
     assert_eq!(lowered.contributions().count(), 1);
+}
+
+#[test]
+fn a_variable_keeps_its_setup_value_until_the_analog_block_assigns_it() {
+    // Before the `if`, x is the setup value; an arm that assigns it gives
+    // its value where it runs and the setup value elsewhere; an assignment
+    // after that replaces it.
+    let text = initialized(
+        "  analog initial x = 1.0;\n",
+        concat!(
+            "    I(a, b) <+ x * V(a, b);\n",
+            "    if (p > 1.0) x = 2.0;\n",
+            "    I(a, b) <+ x * V(a, b);\n",
+            "    x = 3.0;\n",
+            "    I(a, b) <+ x * V(a, b);\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("kept.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 0.25);
+    // The arm runs: 1 + 2 + 3; it does not: 1 + 1 + 3.
+    for (p, expected) in [(2.0, 6.0), (0.5, 5.0)] {
+        inputs.set(parameter(module, "p"), p);
+        close(
+            lowered
+                .evaluate(&inputs)
+                .contribution(lowered, ab)
+                .unwrap()
+                .0,
+            expected * 0.25,
+        );
+    }
+    // The selection reads the setup value on the arm that does not assign.
+    let selected = find(lowered, |kind| matches!(kind, NodeKind::Select { .. }));
+    let (condition, then, otherwise) = selection(lowered, selected);
+    assert_eq!(
+        binary(lowered, condition).0,
+        BinaryOp::Gt,
+        "the condition of the `if`"
+    );
+    assert_eq!(
+        (kind(lowered, then), kind(lowered, otherwise)),
+        (
+            &NodeKind::Const(2.0),
+            &NodeKind::Input(Input::Setup(module.var("x").unwrap()))
+        )
+    );
+}
+
+#[test]
+fn one_sided_charge_assignments_have_no_static_part() {
+    for assignment in [
+        "if (p) x = ddt(V(a, b));",
+        "if (p) ; else x = ddt(V(a, b));",
+    ] {
+        let text = initialized("", &format!("    {assignment} I(a, b) <+ x;\n"));
+        let (out, _, lowered) = lower("charge_only.va", &text);
+        assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+        let (_, contribution) = lowered.contributions().next().unwrap();
+        assert!(contribution.charge.is_some(), "{assignment}");
+        assert_eq!(contribution.static_part, None, "{assignment}");
+    }
+}
+
+#[test]
+fn an_overwritten_branch_merge_needs_no_setup_value() {
+    let text = initialized(
+        "  analog initial g = sqrt(p);\n",
+        "    if (V(a, b) > 0.0) g = 5.0; g = 2.0; I(a, b) <+ g * V(a, b);\n",
+    );
+    let (out, analyzed, lowered) = lower("overwritten.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.setup_values().next().is_none());
+
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), -3.0);
+    let evaluated = lowered.evaluate(&inputs);
+    close(evaluated.contribution(&lowered, ab).unwrap().0, -6.0);
+}
+
+#[test]
+fn setup_values_used_only_by_noise_reach_both_flicker_arguments() {
+    let text = initialized(
+        "  analog initial begin x = p * p; g = p + 1.0; end\n",
+        "    I(a, b) <+ flicker_noise(x, g);\n",
+    );
+    let (out, analyzed, lowered) = lower("setup_noise.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    assert_eq!(
+        lowered
+            .setup_values()
+            .map(|(var, _)| var)
+            .collect::<Vec<_>>(),
+        [module.var("x").unwrap(), module.var("g").unwrap()]
+    );
+    let mut inputs = Inputs::new();
+    inputs.set(parameter(module, "p"), 2.0);
+    close(
+        lowered.evaluate(&inputs).noise_density(&lowered, 0, 2.0),
+        4.0 / 8.0,
+    );
+}
+
+#[test]
+fn a_setup_value_passes_through_ddt_as_a_parameter_does() {
+    let text = initialized(
+        "  analog initial g = 2.0;\n",
+        "    I(a, b) <+ g * ddt(V(a, b));\n",
+    );
+    let (out, _, lowered) = lower("charge.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let contribution = lowered.contributions().next().unwrap().1;
+    assert_eq!(contribution.static_part, None);
+    let (op, lhs, rhs) = binary(lowered, contribution.charge.unwrap());
+    assert_eq!(op, BinaryOp::Mul);
+    let (setup_g, _) = split(lowered, (lhs, rhs), |kind| {
+        matches!(kind, NodeKind::Input(Input::Setup(_)))
+    });
+    assert!(lowered[setup_g].time_invariant);
+}
+
+#[test]
+fn an_analog_initial_block_reads_param_given_and_branches_as_the_analog_block_does() {
+    let text = initialized(
+        concat!(
+            "  analog initial begin\n",
+            "    if ($param_given(p)) x = p; else x = 0.0;\n",
+            "    g = x + 1.0;\n",
+            "  end\n",
+        ),
+        "    I(a, b) <+ g * V(a, b);\n",
+    );
+    let (out, analyzed, lowered) = lower("given.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 1.0);
+    inputs.set(parameter(module, "p"), 3.0);
+    for (given, expected) in [(1.0, 4.0), (0.0, 1.0)] {
+        inputs.set(Input::Given(module.param("p").unwrap()), given);
+        close(
+            lowered
+                .evaluate(&inputs)
+                .contribution(lowered, ab)
+                .unwrap()
+                .0,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn what_an_analog_initial_block_cannot_run_without_is_reported_where_it_stands() {
+    // The semantic stage leaves out an access function, an analog operator
+    // and a contribution there, and the lowering reports each again where it
+    // stands.
+    for (body, needle) in [
+        ("analog initial x = V(a, b);", "V(a, b)"),
+        ("analog initial x = ddt(1.0);", "ddt(1.0)"),
+        ("analog initial I(a, b) <+ 1.0;", "I(a, b) <+ 1.0;"),
+    ] {
+        let text = initialized(&format!("  {body}\n"), "    I(a, b) <+ 1.0;\n");
+        let (out, analyzed, lowered) = lower_any("left_out.va", &text, &ad::Options::default());
+        assert!(analyzed.has_errors(), "{body}");
+        let lowered = &lowered;
+        let diagnostic = only_diagnostic(&out, lowered, "left_out.va", &text, needle);
+        assert!(diagnostic.message.contains("the semantic stage left out"));
+    }
+
+    // A HIR that keeps them is reported too: each needs the solution, which
+    // does not exist when the block runs.
+    let options = ad::Options::default();
+    let with_initial = |setup: Stmt| {
+        let mut module = hand_made(vec![contributes(variable())]);
+        module.analog.insert(
+            0,
+            Analog {
+                initial: true,
+                span: at_origin(),
+                statement: setup,
+            },
+        );
+        module
+    };
+    for (setup, said) in [
+        (assigns(voltage()), "an access function reads the solution"),
+        (
+            assigns(ddt(vec![real(1.0)])),
+            "the analog operator `ddt` reads the solution",
+        ),
+        (
+            contributes(real(1.0)),
+            "a contribution stands in an `analog initial` block",
+        ),
+    ] {
+        let lowered = ad::lower(&with_initial(setup), &options);
+        let [diagnostic] = lowered.diagnostics().iter().collect::<Vec<_>>()[..] else {
+            panic!("one diagnostic:\n{}", lowered.diagnostics().len())
+        };
+        assert_eq!(diagnostic.kind, Kind::Unsupported);
+        assert!(diagnostic.message.contains(said), "{}", diagnostic.message);
+    }
 }
 
 #[test]

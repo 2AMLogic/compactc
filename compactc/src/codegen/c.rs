@@ -16,6 +16,12 @@
 //! mathematical functions are those of libm, which give the values the Rust
 //! evaluation does; `limexp` has a helper of its own.
 //!
+//! The `analog initial` blocks of a module (Accellera Verilog-AMS LRM, 5.2.1)
+//! supply initial values to the analog block. On fresh instance storage,
+//! `setup_instance` computes the values needed by the analog outputs after
+//! setting the effective parameters and temperature. Each call to `eval`
+//! reads the values stored in that instance.
+//!
 //! The residual of a node is the current that leaves it through the branches
 //! of the module, plus the charge whose time derivative leaves it, and the
 //! Jacobian entry `(k, m)` is the derivative of that residual with respect
@@ -48,8 +54,8 @@ use std::fmt::Write as _;
 use crate::ad::{self, Differentiated, Input, Lowered, NodeId, NodeKind, Residual};
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
-    BinaryOp, Exclusion, MathFunction, Module, NodeId as CircuitNode, NodeKind as CircuitNodeKind,
-    Orientation, ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
+    BinaryOp, Exclusion, Ident, MathFunction, Module, NodeId as CircuitNode,
+    NodeKind as CircuitNodeKind, Orientation, ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
 };
 use crate::syntax as ast;
 
@@ -206,17 +212,17 @@ fn attributes(
     (text("desc"), text("units"))
 }
 
-/// The base of the C name of a parameter: its name when that is a C
-/// identifier, and its position in the source otherwise.
-fn c_name(param: &crate::sema::Param) -> String {
-    let name = &param.name.name;
+/// The base of the C name of a parameter or of a variable: its name when
+/// that is a C identifier, and its position in the source otherwise.
+fn c_name(ident: &Ident) -> String {
+    let name = &ident.name;
     let plain = !name.is_empty()
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if plain {
         name.clone()
     } else {
-        param.name.span.lo.0.to_string()
+        ident.span.lo.0.to_string()
     }
 }
 
@@ -337,7 +343,7 @@ impl<'a> Model<'a> {
                 Parameter {
                     id: ParamId(index),
                     ty: param.ty,
-                    c_name: c_name(param),
+                    c_name: c_name(&param.name),
                     scope,
                     default,
                     bounds,
@@ -421,6 +427,17 @@ impl<'a> Model<'a> {
     /// The noise sources of the module, in the order they are written.
     fn noise(&self) -> &[ad::NoiseSource] {
         self.lowered().noise_sources()
+    }
+
+    /// The values the `analog initial` blocks give the analog block
+    /// (Accellera Verilog-AMS LRM, 5.2.1), in the order the variables are
+    /// declared: the node of each, and the base of the C name of its
+    /// variable, `s_<base>` in the instance holding the value.
+    fn setup(&self) -> Vec<(NodeId, String)> {
+        self.lowered()
+            .setup_values()
+            .map(|(var, node)| (node, c_name(&self.source[var].name)))
+            .collect()
     }
 
     /// The node of a noise source a terminal of its branch stands for
@@ -903,6 +920,14 @@ impl<'a> Block<'a> {
                 let name = &self.model.param(*id).c_name;
                 Ok(format!("(double)({home}->given_{name})"))
             }
+            Input::Setup(var) => match self.scope {
+                Scope::Instance => Ok(format!("in->s_{}", c_name(&self.model.source[*var].name))),
+                Scope::Model => Err(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(span),
+                    "a value the `analog initial` blocks give is read where the model is set up, which no constant expression does",
+                )),
+            },
             Input::Temperature => match self.scope {
                 Scope::Instance => Ok("in->temperature".to_owned()),
                 Scope::Model => Err(Diagnostic::error(
@@ -1363,6 +1388,14 @@ impl Model<'_> {
         for param in instances {
             let _ = writeln!(out, "    bool given_{};", param.c_name);
         }
+        for (_, name) in self.setup() {
+            let _ = writeln!(
+                out,
+                "    double s_{}; /* the value `{}` holds after the `analog initial` blocks (5.2.1) */",
+                name,
+                c_comment(&name),
+            );
+        }
         if nodes > 0 {
             let _ = writeln!(out, "    double resist_residual[{nodes}]; /* §5.4.4 */");
             let _ = writeln!(out, "    double react_residual[{nodes}]; /* §5.4.5 */");
@@ -1791,13 +1824,31 @@ impl Model<'_> {
     }
 
     /// Writes `setup_instance` (§3.3): the temperature, the instance
-    /// parameters the instance was not given, and the check of their ranges.
+    /// parameters the instance was not given, the values the `analog initial`
+    /// blocks give, and the check of the ranges of the instance parameters.
     fn write_setup_instance(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         let instances = self
             .params
             .iter()
             .filter(|param| param.scope == Scope::Instance)
             .collect::<Vec<_>>();
+        // The `analog initial` blocks, over the parameters and the
+        // temperature of this instance (5.2.1).
+        let setup = self.setup();
+        let (setup_text, setup_model) = if setup.is_empty() {
+            (String::new(), false)
+        } else {
+            let block = Block {
+                model: self,
+                scope: Scope::Instance,
+                prefix: "s",
+                indent: "    ".to_owned(),
+                used: Used::default(),
+            };
+            let roots: Vec<NodeId> = setup.iter().map(|(node, _)| *node).collect();
+            let (text, used) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+            (text, used.model)
+        };
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -1816,30 +1867,53 @@ impl Model<'_> {
                 let _ = writeln!(out, "    in->noise_exponent[{index}] = 0.0;");
             }
         }
-        if instances.is_empty() {
+        if instances.is_empty() && setup.is_empty() {
             let _ = writeln!(out, "    (void)model;");
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
             let _ = writeln!(out, "}}");
             return Ok(());
         }
-        let _ = writeln!(out, "    const {p}Model *m = model;");
-        let _ = writeln!(
-            out,
-            "    /* An instance parameter the instance was not given takes the value of the model, and was given when the model gave it (§3.1, §6.3). */"
-        );
-        for param in &instances {
-            let _ = writeln!(out, "    if (!in->given_{}) {{", param.c_name);
+        // The data of the model is read where an instance parameter or a
+        // value of the `analog initial` blocks names a model parameter.
+        if instances.is_empty() && !setup_model {
+            let _ = writeln!(out, "    (void)model;");
+        } else {
+            let _ = writeln!(out, "    const {p}Model *m = model;");
+        }
+        if !instances.is_empty() {
             let _ = writeln!(
                 out,
-                "        in->p_{} = m->p_{};",
-                param.c_name, param.c_name
+                "    /* An instance parameter the instance was not given takes the value of the model, and was given when the model gave it (§3.1, §6.3). */"
             );
-            let _ = writeln!(out, "    }}");
+            for param in &instances {
+                let _ = writeln!(out, "    if (!in->given_{}) {{", param.c_name);
+                let _ = writeln!(
+                    out,
+                    "        in->p_{} = m->p_{};",
+                    param.c_name, param.c_name
+                );
+                let _ = writeln!(out, "    }}");
+                let _ = writeln!(
+                    out,
+                    "    in->given_{} = in->given_{} || m->given_{};",
+                    param.c_name, param.c_name, param.c_name
+                );
+            }
+        }
+        if !setup.is_empty() {
             let _ = writeln!(
                 out,
-                "    in->given_{} = in->given_{} || m->given_{};",
-                param.c_name, param.c_name, param.c_name
+                "    /* The `analog initial` blocks, once per instance, after its parameters and its temperature are set (5.2.1). */"
             );
+            out.push_str(&setup_text);
+            for (node, name) in &setup {
+                let _ = writeln!(out, "    in->s_{name} = s{};", node.0);
+            }
+        }
+        if instances.is_empty() {
+            let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
+            let _ = writeln!(out, "}}");
+            return Ok(());
         }
         let _ = writeln!(out, "    OsdiInitError errors[{}];", instances.len());
         let _ = writeln!(out, "    uint32_t count = 0u;");
