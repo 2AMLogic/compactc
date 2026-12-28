@@ -144,10 +144,10 @@ pub use ast::{
     AccessBranch, AnalogBlock, AnalogFunction, Assignment, Attribute, BinaryOp, Block, BlockItem,
     Bound, BranchDecl, BranchTerminals, CaseItem, CaseKind, CaseStmt, Contribution, Declarator,
     Direction, DisciplineDecl, DisciplineItem, Domain, Exclusion, Expr, ExprKind, FunctionArgument,
-    GroundDecl, Ident, IfArm, IfStmt, Item, LoopKind, LoopStmt, ModuleDecl, ModuleItem,
-    NatureAttribute, NatureDecl, NatureParent, NodeDecl, Parameter, ParameterDecl, Port, PortDecl,
-    Range, Side, SignalAccess, Stmt, StmtKind, SystemTask, Type, UnaryOp, Unsupported, ValueRange,
-    VarDecl,
+    GroundDecl, Ident, IfArm, IfStmt, InitialStep, Item, LoopKind, LoopStmt, ModuleDecl,
+    ModuleItem, NatureAttribute, NatureDecl, NatureParent, NodeDecl, Parameter, ParameterDecl,
+    Port, PortDecl, Range, Side, SignalAccess, Stmt, StmtKind, SystemTask, Type, UnaryOp,
+    Unsupported, ValueRange, VarDecl,
 };
 pub use token::{Keyword, Number, Punct, Token, TokenKind};
 

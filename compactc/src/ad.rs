@@ -140,6 +140,10 @@
 //! reads it as [`Input::Setup`],
 //! which stays constant in time as a parameter does. A variable assigned in
 //! both blocks holds the setup value until the analog block assigns it.
+//! What stands under `@(initial_step)` (5.10.2) is computed with these
+//! values, after the `analog initial` blocks. A block that this cannot
+//! reproduce, as one that reads a variable the analog block assigns, is
+//! reported.
 //! The lowering reports contributions, access functions, analog operators
 //! and any statements or expressions left out by the semantic stage.
 //!
@@ -436,6 +440,8 @@ use crate::sema::{
     Side, Stmt, StmtKind, Task, Terminal, Type, UnaryOp, VarId,
 };
 pub use crate::sema::{Format, NoiseFunction, NoisePoint, SimParamId, TaskKind};
+
+mod event;
 
 /// How many iterations the loops of a module may run in all, counted as
 /// the lowering unrolls them: one for every time any loop runs its
@@ -1694,6 +1700,8 @@ struct Builder<'a> {
     /// Whether the statements being lowered stand in an `analog initial`
     /// block, which runs before the circuit has a solution.
     initial: bool,
+    /// Whether those statements stand under `@(initial_step)`.
+    event: bool,
     /// The branch signals the DAG reads, in the order of its inputs, and
     /// the node of each.
     probes: Vec<(Input, NodeId)>,
@@ -1730,6 +1738,7 @@ impl<'a> Builder<'a> {
             setup: vec![None; module.vars.len()],
             outputs: Vec::new(),
             initial: false,
+            event: false,
             probes: Vec::new(),
             reaches: Vec::new(),
             derivatives: HashMap::new(),
@@ -1769,6 +1778,17 @@ impl<'a> Builder<'a> {
         for block in module.analog_initial() {
             self.statement(&block.statement, &mut env);
         }
+        // What `@(initial_step)` guards runs after them (5.10.2), and is
+        // computed with them.
+        let (events, errors) = event::initial_steps(module);
+        for (span, message) in errors {
+            self.unsupported(span, message);
+        }
+        self.event = true;
+        for statement in events {
+            self.statement(statement, &mut env);
+        }
+        self.event = false;
         self.initial = false;
         for (var, value) in self.setup.iter_mut().zip(env) {
             *var = value
@@ -1886,6 +1906,7 @@ impl<'a> Builder<'a> {
             setup,
             outputs,
             initial: false,
+            event: false,
             probes: Vec::new(),
             reaches: Vec::new(),
             derivatives: HashMap::new(),
@@ -2063,6 +2084,15 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// What the statements lowered for setup stand in.
+    fn setup_block(&self) -> &'static str {
+        if self.event {
+            "an `@(initial_step)` block"
+        } else {
+            "an `analog initial` block"
+        }
+    }
+
     fn statement(&mut self, stmt: &Stmt, env: &mut Env) {
         match &stmt.kind {
             StmtKind::Null => {}
@@ -2179,12 +2209,15 @@ impl<'a> Builder<'a> {
                 self.finish_choice(depth, entry, branches, fallback, env, stmt.span);
             }
             StmtKind::Loop(loop_stmt) => self.unroll(loop_stmt, env, stmt.span),
+            // Computed before the analog block, with the setup values.
+            StmtKind::InitialStep(_) => {}
             StmtKind::Task(task) if self.initial => {
                 self.unsupported(
                     task.span,
                     format!(
-                        "the lowering does not support `{}` in an `analog initial` block yet",
-                        task.kind.as_str()
+                        "the lowering does not support `{}` in {} yet",
+                        task.kind.as_str(),
+                        self.setup_block()
                     ),
                 );
             }
@@ -2200,7 +2233,10 @@ impl<'a> Builder<'a> {
             StmtKind::BoundStep { .. } if self.initial => {
                 self.unsupported(
                     stmt.span,
-                    "the lowering does not support `$bound_step` in an `analog initial` block yet",
+                    format!(
+                        "the lowering does not support `$bound_step` in {} yet",
+                        self.setup_block()
+                    ),
                 );
             }
             StmtKind::BoundStep {

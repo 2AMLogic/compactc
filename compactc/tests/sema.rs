@@ -112,6 +112,7 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
                 statements(step, out);
             }
         }
+        StmtKind::InitialStep(statement) => statements(statement, out),
         StmtKind::Null | StmtKind::Invalid => {}
         StmtKind::Assignment { .. } | StmtKind::Contribution { .. } => {}
     }
@@ -186,7 +187,9 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
             }
             StmtKind::Loop(loop_stmt) => vec![&loop_stmt.condition],
             StmtKind::Task(task) => task.arguments().collect(),
-            StmtKind::Null | StmtKind::Invalid | StmtKind::Block(_) => Vec::new(),
+            StmtKind::Null | StmtKind::Invalid | StmtKind::Block(_) | StmtKind::InitialStep(_) => {
+                Vec::new()
+            }
             StmtKind::BoundStep { value, .. } => vec![value],
         };
         for root in roots {

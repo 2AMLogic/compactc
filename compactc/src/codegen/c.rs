@@ -3242,7 +3242,7 @@ impl Model<'_> {
         if !setup_text.is_empty() {
             let _ = writeln!(
                 out,
-                "    /* The values the variables hold after their declarations and the `analog initial` blocks, once per instance, after its parameters and its temperature are set (3.2, 5.2.1). */"
+                "    /* The values the variables hold after their declarations and the `analog initial` blocks, once per instance, after its parameters and its temperature are set (3.2, 5.2.1); `@(initial_step)` blocks among them (5.10.2). */"
             );
             out.push_str(&setup_text);
             for (node, name) in &setup {

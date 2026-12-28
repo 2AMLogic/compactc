@@ -645,12 +645,27 @@ pub enum StmtKind {
     Loop(LoopStmt),
     /// A system task enable, `$strobe("x is %g", x);` (A.6.9).
     SystemTask(SystemTask),
+    /// A statement under `@(initial_step)` (5.10.2, A.6.5).
+    InitialStep(InitialStep),
     /// A construct of the language the parser does not read yet. It is
     /// reported where it stands and kept in the tree.
     Unsupported(Unsupported),
     /// A statement the parser could not read. Its errors are reported, and
     /// it is kept in the tree.
     Invalid,
+}
+
+/// `@(initial_step) statement`, with or without a list of analyses
+/// (Accellera Verilog-AMS LRM, 5.10.2, A.6.5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitialStep {
+    /// The names of the analysis list, their escapes resolved; `None` when
+    /// none is written.
+    pub analyses: Option<Vec<String>>,
+    /// From `@` to the `)` that closes the event expression.
+    pub control: Span,
+    /// The statement the event guards.
+    pub statement: Box<Stmt>,
 }
 
 /// A sequential block, named or not (Accellera Verilog-AMS LRM, 5.3.1,
@@ -871,7 +886,8 @@ pub enum Unsupported {
     /// A `forever` loop, which the analog statements do not include
     /// (Accellera Verilog-AMS LRM, 5.9, A.6.8).
     Forever,
-    /// An analog event control, `@(...)` (5.10, A.6.5).
+    /// An analog event control other than `@(initial_step)`, `@(...)`
+    /// (5.10, A.6.5).
     EventControl,
     /// An indirect contribution, `V(out): V(in) == 0;` (5.6.7, A.6.10).
     IndirectContribution,
