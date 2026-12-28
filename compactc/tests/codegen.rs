@@ -2937,8 +2937,9 @@ fn the_c_source_alone_names_the_model_and_its_routines() {
     assert!(!sqrts.is_empty(), "the diode takes a square root:\n{c}");
     for (at, _) in sqrts {
         let function = c[..at].rfind("\nstatic ").expect("a function");
+        let header = c[function + 1..].lines().next().unwrap();
         assert!(
-            c[function..].starts_with("\nstatic COMPACTC_NOINLINE double m0_v"),
+            header.contains(" double m0_v"),
             "the sqrt stands in the function of its value:\n{c}"
         );
     }
@@ -6140,6 +6141,8 @@ fn no_function_of_the_generated_c_grows_with_the_analog_block() {
     };
     let (short, long) = (longest_function(&c(1_000)), longest_function(&c(3_000)));
     assert_eq!(short, long, "lines of the longest function");
+    // A compiler may not join the functions of so many values again.
+    assert!(c(1_000).contains("\nstatic COMPACTC_NOINLINE void m0_values_0("));
 
     let library = inline_model(&scratch, "real x, y;", &model(1_000), &strict_c_options());
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();

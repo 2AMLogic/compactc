@@ -1081,8 +1081,9 @@ static void compactc_report(OsdiInitInfo *res, const OsdiInitError *errors, uint
 #define COMPACTC_INLINE static inline
 #endif
 
-/* The functions of eval's values stay apart: a C compiler that inlined them
-   into one another would make one function of the whole model again. */
+/* The functions of eval's values in a large model stay apart: a C compiler
+   that inlined them into one another would make one function of the whole
+   model again. */
 #if defined(__GNUC__) || defined(__clang__)
 #define COMPACTC_NOINLINE __attribute__((__noinline__))
 #else
@@ -1418,10 +1419,15 @@ impl Callback {
 /// How many values one function of those every evaluation computes holds.
 const CHUNK: usize = 256;
 
+/// The most values a module has whose functions the C compiler may inline
+/// into one another. Above it, inlining could join them into one function
+/// too large to optimize in reasonable time.
+const INLINE_LIMIT: usize = 1024;
+
 /// Where `eval` keeps the value of a node of the DAG.
 #[derive(Clone, Copy)]
 struct Slot {
-    /// Its place in `value` and in `computed` of the instance data.
+    /// Its place in the arrays `value` and `computed` of `eval`.
     index: usize,
     /// Whether every evaluation reads it, so that it is computed in the
     /// order of the DAG. Otherwise the reader that selects it calls the
@@ -1731,12 +1737,12 @@ impl<'a> Block<'a> {
 
     /// The value of `node` as written where it is read: the node itself for
     /// a constant or an input, and its variable otherwise. In `eval`, the
-    /// element of the instance data that holds a value every evaluation
+    /// element of `value` that holds a value every evaluation
     /// computes, and the call that computes any other.
     fn value(&mut self, node: NodeId) -> Result<String, Diagnostic> {
         match self.layout {
             Some(layout) => match layout.slots.get(&node) {
-                Some(slot) if slot.eager => Ok(format!("c->in->value[{}]", slot.index)),
+                Some(slot) if slot.eager => Ok(format!("c->value[{}]", slot.index)),
                 Some(_) => Ok(format!("{}v{}(c)", layout.prefix, node.0)),
                 None => self.expression(node),
             },
@@ -1775,39 +1781,37 @@ impl<'a> Block<'a> {
             return Ok(String::new());
         };
         let p = &layout.prefix;
+        let linkage = if layout.slots.len() > INLINE_LIMIT {
+            "static COMPACTC_NOINLINE"
+        } else {
+            "static inline"
+        };
         // A function reads only nodes before its own, so each is defined
         // before its callers.
         for (&node, slot) in layout.slots.iter().filter(|(_, slot)| !slot.eager) {
             let index = slot.index;
             let expression = self.expression(node)?;
             let _ = writeln!(out);
-            let _ = writeln!(
-                out,
-                "static COMPACTC_NOINLINE double {p}v{}({p}Eval *c) {{",
-                node.0
-            );
-            let _ = writeln!(out, "    if (!c->in->computed[{index}]) {{");
-            let _ = writeln!(out, "        c->in->value[{index}] = {expression};");
-            let _ = writeln!(out, "        c->in->computed[{index}] = true;");
+            let _ = writeln!(out, "{linkage} double {p}v{}({p}Eval *c) {{", node.0);
+            let _ = writeln!(out, "    if (!c->computed[{index}]) {{");
+            let _ = writeln!(out, "        c->value[{index}] = {expression};");
+            let _ = writeln!(out, "        c->computed[{index}] = true;");
             if let Some(id) = self.required_sim_param(node) {
                 self.used.required_sim_params.insert(id);
                 let _ = writeln!(out, "        c->need_sim_{id} = true;");
             }
             let _ = writeln!(out, "    }}");
-            let _ = writeln!(out, "    return c->in->value[{index}];");
+            let _ = writeln!(out, "    return c->value[{index}];");
             let _ = writeln!(out, "}}");
         }
         let eager: Vec<_> = layout.slots.iter().filter(|(_, slot)| slot.eager).collect();
         let mut calls = String::new();
         for (chunk, values) in eager.chunks(CHUNK).enumerate() {
             let _ = writeln!(out);
-            let _ = writeln!(
-                out,
-                "static COMPACTC_NOINLINE void {p}values_{chunk}({p}Eval *c) {{"
-            );
+            let _ = writeln!(out, "{linkage} void {p}values_{chunk}({p}Eval *c) {{");
             for &(&node, slot) in values {
                 let expression = self.expression(node)?;
-                let _ = writeln!(out, "    c->in->value[{}] = {expression};", slot.index);
+                let _ = writeln!(out, "    c->value[{}] = {expression};", slot.index);
                 if let Some(id) = self.required_sim_param(node) {
                     self.used.required_sim_params.insert(id);
                     let _ = writeln!(out, "    c->need_sim_{id} = true;");
@@ -2677,11 +2681,6 @@ impl Model<'_> {
                 "    double noise_exponent[{}]; /* the exponent of each flicker noise source (4.6.4.2) */",
                 noise.len()
             );
-        }
-        if !layout.slots.is_empty() {
-            let slots = layout.slots.len();
-            let _ = writeln!(out, "    double value[{slots}]; /* the values of eval */");
-            let _ = writeln!(out, "    bool computed[{slots}];");
         }
         for (index, opvar) in self.opvars.iter().enumerate() {
             let _ = writeln!(
@@ -3632,6 +3631,10 @@ impl Model<'_> {
                 nodes.len()
             );
         }
+        if !layout.slots.is_empty() {
+            let _ = writeln!(out, "    double *value; /* the values of eval */");
+            let _ = writeln!(out, "    bool *computed;");
+        }
         let _ = writeln!(out, "    int first_repeat;");
         let _ = writeln!(out, "    bool before_fatal;");
         for id in &used.required_sim_params {
@@ -3689,8 +3692,14 @@ impl Model<'_> {
             let _ = writeln!(out, "    const bool before_fatal = !in->fatal_reported;");
             let _ = writeln!(out, "    c->before_fatal = before_fatal;");
         }
-        if layout.slots.values().any(|slot| !slot.eager) {
-            let _ = writeln!(out, "    memset(in->computed, 0, sizeof in->computed);");
+        // The values are scratch of this call, so that an instance holds
+        // none and concurrent evaluations share none.
+        if !layout.slots.is_empty() {
+            let slots = layout.slots.len();
+            let _ = writeln!(out, "    double value[{slots}];");
+            let _ = writeln!(out, "    bool computed[{slots}] = {{false}};");
+            let _ = writeln!(out, "    c->value = value;");
+            let _ = writeln!(out, "    c->computed = computed;");
         }
         out.push_str(&text);
         out.push_str(&task_text);
