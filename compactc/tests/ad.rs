@@ -5456,3 +5456,288 @@ fn integer_errors_in_a_task_argument_follow_its_guards() {
         assert_eq!(evaluated.failed(), failed, "at {bias} V");
     }
 }
+
+// ---- Ports, the step bound and the discontinuity ----
+
+#[test]
+fn port_connected_is_an_input_fixed_per_instance() {
+    let text = framed(
+        "",
+        concat!(
+            "    I(a, b) <+ $port_connected(b) * V(a, b);\n",
+            "    if ($port_connected(a)) I(a, b) <+ ddt(V(a, b));\n",
+            "    $display(\"%d\", $port_connected(b));\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("ports.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let (a, b) = (module.node("a").unwrap(), module.node("b").unwrap());
+    let ab = between(module, "a", "b");
+    // The inputs: the connection of each port the model asks about, and the
+    // branch potential. One node per port, however many times it is asked,
+    // and each depends on no branch signal.
+    let listed: HashSet<Input> = lowered.inputs().iter().copied().collect();
+    assert_eq!(
+        listed,
+        [Input::Connected(a), Input::Connected(b), potential(ab)]
+            .into_iter()
+            .collect()
+    );
+    for input in [Input::Connected(a), Input::Connected(b)] {
+        let node = find(lowered, |kind| *kind == NodeKind::Input(input));
+        assert!(lowered[node].time_invariant, "{input:?}");
+    }
+    assert_eq!(
+        count(lowered, |kind| matches!(
+            kind,
+            NodeKind::Input(Input::Connected(_))
+        )),
+        2
+    );
+    // The task displays the node of the connection the contribution reads.
+    let (shown, _, integer) = argument(&lowered.messages()[0].parts[0]);
+    assert_eq!(
+        (kind(lowered, shown), integer),
+        (&NodeKind::Input(Input::Connected(b)), true)
+    );
+    // With `b` connected the branch is a 1 S conductance, and with `a`
+    // connected a 1 F capacitance as well: a condition on the connection is
+    // constant through the simulation, so a charge may stand under it.
+    for (a_on, b_on) in [(1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)] {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(ab), 2.0);
+        inputs.set(Input::Connected(a), a_on);
+        inputs.set(Input::Connected(b), b_on);
+        let (static_part, charge) = lowered.evaluate(&inputs).contribution(lowered, ab).unwrap();
+        close(static_part, b_on * 2.0);
+        close(charge, a_on * 2.0);
+    }
+}
+
+#[test]
+fn a_dollar_spelled_mathematical_function_shares_the_nodes_of_its_keyword() {
+    let text = framed(
+        "  real x;\n",
+        concat!(
+            "    x = ln(2.0) + $ln(2.0);\n",
+            "    x = log(2.0) + $log10(2.0);\n",
+            "    x = $min(x, $max(x, 1.0));\n",
+            "    I(a, b) <+ x;\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("aliases.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    // Two calls of one function, one written with the keyword and one with
+    // `$`, are one node: the HIR has already made them the same call.
+    for function in [
+        MathFunction::Ln,
+        MathFunction::Log,
+        MathFunction::Min,
+        MathFunction::Max,
+    ] {
+        assert_eq!(
+            count(
+                lowered,
+                |kind| matches!(kind, NodeKind::Function { function: found, .. } if *found == function)
+            ),
+            1,
+            "{function:?}"
+        );
+    }
+    // The value is that of the keywords: `log` is the decimal logarithm,
+    // so x is 2 log10 2, below the 1.0 of the maximum.
+    let ab = between(last_module(&analyzed), "a", "b");
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 0.0);
+    close(
+        lowered
+            .evaluate(&inputs)
+            .contribution(lowered, ab)
+            .unwrap()
+            .0,
+        2.0 * 2.0_f64.log10(),
+    );
+}
+
+#[test]
+fn bound_step_gathers_the_smallest_step_of_the_calls_that_run() {
+    let text = framed(
+        "  parameter real base = 1e-6;\n  parameter integer d = 0;\n",
+        concat!(
+            "    I(a, b) <+ V(a, b);\n",
+            "    $bound_step(base);\n",
+            "    if (V(a, b) > 0.5) $bound_step(1e-7 * (1.0 + abs(V(a, b))));\n",
+            "    if (V(a, b) < -0.5) $bound_step(1e-8);\n",
+            "    if (V(a, b) > 1e3) $bound_step(7 % d);\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("steps.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.has_bound_step());
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let (base, d) = (module.param("base").unwrap(), module.param("d").unwrap());
+    // The calls in the order they are written: the first under no
+    // condition, the others under one that holds when it is true, and the
+    // checks of each with it.
+    let steps = lowered.bound_steps();
+    assert_eq!(steps.len(), 4);
+    assert!(steps[0].conditions.is_empty());
+    assert_eq!(
+        kind(lowered, steps[0].bound),
+        &NodeKind::Input(Input::Param(base))
+    );
+    assert_eq!(steps[1].conditions.len(), 1);
+    assert!(steps[1].conditions[0].1);
+    assert_eq!(steps[2].conditions.len(), 1);
+    assert!(steps[2].conditions[0].1);
+    assert_eq!(steps[3].conditions.len(), 1);
+    assert!(steps[3].conditions[0].1);
+
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Param(base), 1e-6);
+    inputs.set(Input::Param(d), 0.0);
+    // Below every threshold: the unconditional bound alone.
+    inputs.set(potential(ab), 0.25);
+    assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(1e-6));
+    // Above the first threshold, the smaller of the two that run: 2e-7 at 1 V.
+    inputs.set(potential(ab), 1.0);
+    assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(2e-7));
+    // Below the second: 1e-8.
+    inputs.set(potential(ab), -1.0);
+    assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(1e-8));
+    // A call that does not run binds nothing and checks nothing: at 1 V the
+    // remainder by zero is not reached. Where it runs, the step is not a
+    // number, which binds nothing, and the failure is reported.
+    inputs.set(potential(ab), 1.0);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        (evaluated.bound_step(), evaluated.failed()),
+        (Some(2e-7), false)
+    );
+    inputs.set(potential(ab), 2e3);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        (evaluated.bound_step(), evaluated.failed()),
+        (Some(1e-6), true)
+    );
+
+    // An evaluation that runs no call leaves no bound from an earlier one.
+    let text = framed(
+        "",
+        concat!(
+            "    I(a, b) <+ V(a, b);\n",
+            "    if (V(a, b) > 1e3) $bound_step(1e-6);\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("never.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let probe = potential(between(last_module(&analyzed), "a", "b"));
+    for (bias, expected) in [(2e3, 1e-6), (1.0, f64::INFINITY), (2e3, 1e-6)] {
+        let mut inputs = Inputs::new();
+        inputs.set(probe, bias);
+        assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(expected));
+    }
+
+    // The argument may be a value computed at setup, and is then what
+    // makes that value needed.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  real t;\n",
+        "  analog initial t = 1e-6;\n",
+        "  analog begin\n",
+        "    I(a, b) <+ V(a, b);\n",
+        "    $bound_step(t);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, lowered) = lower("setup-step.va", text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let t = last_module(&analyzed).var("t").unwrap();
+    let setup: Vec<_> = lowered.setup_values().collect();
+    assert_eq!(setup.len(), 1);
+    assert_eq!(setup[0].0, t);
+    // The setup value is the constant the block gave, and the call reads it
+    // through the input of the variable.
+    assert_eq!(kind(&lowered, setup[0].1), &NodeKind::Const(1e-6));
+    assert_eq!(
+        kind(&lowered, lowered.bound_steps()[0].bound),
+        &NodeKind::Input(Input::Setup(t))
+    );
+
+    // A module without a `$bound_step` has no step bound at all.
+    let (_, _, lowered) = lower("steps.va", &framed("", "    I(a, b) <+ V(a, b);\n"));
+    assert!(lowered.bound_steps().is_empty());
+    assert!(!lowered.has_bound_step());
+    assert_eq!(lowered.evaluate(&Inputs::new()).bound_step(), None);
+}
+
+#[test]
+fn discontinuity_lowers_to_nothing_and_bound_step_obeys_the_rules_of_a_value() {
+    // The interface carries no discontinuity: the task leaves no node, no
+    // message and no diagnostic, and the DAG is that of the model without it.
+    let with = framed(
+        "",
+        concat!(
+            "    $discontinuity;\n",
+            "    $discontinuity(3);\n",
+            "    I(a, b) <+ V(a, b);\n",
+        ),
+    );
+    let (out, _, lowered) = lower("discontinuity.va", &with);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.messages().is_empty());
+    assert!(lowered.bound_steps().is_empty());
+    let without = framed("", "    I(a, b) <+ V(a, b);\n");
+    let (_, _, plain) = lower("discontinuity.va", &without);
+    assert_eq!(lowered.nodes().len(), plain.nodes().len());
+    assert_eq!(lowered.inputs(), plain.inputs());
+
+    // An argument that holds `ddt` is no step a simulator can take.
+    let text = framed("", "    $bound_step(ddt(V(a, b)));\n");
+    let (out, _, lowered) = lower("ddt-step.va", &text);
+    let diagnostic = only_diagnostic(&out, &lowered, "ddt-step.va", &text, "ddt(");
+    assert!(
+        diagnostic
+            .message
+            .contains("is an argument of `$bound_step`"),
+        "{}",
+        diagnostic.message
+    );
+
+    // Before the simulation, there is no step to bound and no solution to
+    // be discontinuous at.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  analog initial $bound_step(1e-6);\n",
+        "  analog initial $discontinuity;\n",
+        "  analog I(a, b) <+ V(a, b);\n",
+        "endmodule\n",
+    );
+    let (out, _, lowered) = lower("initial-tasks.va", text);
+    assert_eq!(kinds(&lowered), [Kind::Unsupported, Kind::Unsupported]);
+    let diagnostics: Vec<_> = lowered.diagnostics().iter().collect();
+    for (diagnostic, needle) in diagnostics.iter().zip(["$bound_step(", "$discontinuity;"]) {
+        let (line, column) = place(text, needle);
+        assert_eq!(
+            anchored(&out, diagnostic),
+            ("initial-tasks.va", line, column)
+        );
+    }
+    assert!(diagnostics[0]
+        .message
+        .contains("does not support `$bound_step` in an `analog initial` block"));
+    assert!(diagnostics[1]
+        .message
+        .contains("does not support `$discontinuity` in an `analog initial` block"));
+}

@@ -132,8 +132,10 @@
 //!
 //! The inputs are the branch signals the model reads, its parameters, the
 //! circuit temperature (`$temperature`, 9.15), whether a parameter was given
-//! (`$param_given`, clause 9) and the values the `analog initial` blocks
-//! left the variables with; `$vt` is a node over the temperature it is
+//! (`$param_given`, clause 9), whether the simulator connected a port of
+//! the instance (`$port_connected`, clause 9) and the values the
+//! `analog initial` blocks left the variables with; `$vt` is a node over
+//! the temperature it is
 //! given, or over the circuit temperature (clause 9). A simulation
 //! parameter (`$simparam`, 9.15) is an input, `nan` where the simulator
 //! supplies none. A call with a default tests the presence of the name
@@ -364,6 +366,14 @@
 //! the DAG: the generated library sends it through `osdi_log` where its rule
 //! lets it report ([`crate::codegen`]).
 //!
+//! `$bound_step(expr)` is [`Lowered::bound_steps`], the same way: the node
+//! of the largest time step allowed, and the conditions that lead to it.
+//! [`Evaluated::bound_step`] is the smallest step the calls an evaluation
+//! reaches ask for, and infinite where it reaches none, as a call that does
+//! not run binds nothing. `$discontinuity` is lowered to nothing: what it
+//! tells the simulator is for the stage that evaluates the DAG, and OSDI
+//! v0.3 carries none of it ([`crate::codegen`]).
+//!
 //! # Diagnostics
 //!
 //! What the lowering does not take is reported where it stands: a statement
@@ -373,9 +383,10 @@
 //! holds `ddt`; a bias-dependent change of source type; a flow through a
 //! port (`I(<p>)`); and a noise source contributed to a potential, or one
 //! whose power or factor holds `ddt`. In an `analog
-//! initial` block, a contribution, an access function and an analog
-//! operator, which need the solution the block runs before, are reported
-//! where they stand as well. One pass records at most
+//! initial` block, a contribution, an access function, an analog operator
+//! or a system task, which need the solution the block runs before or the
+//! simulation it runs in, are reported where they stand as well. One pass
+//! records at most
 //! [`Options::max_diagnostics`] of them and counts the rest. Nothing in a HIR
 //! makes a pass panic or loop.
 //!
@@ -437,6 +448,11 @@ pub enum Input {
     /// Whether a parameter was given a value from outside the module,
     /// `$param_given` (Accellera Verilog-AMS LRM, clause 9): 1 or 0.
     Given(ParamId),
+    /// Whether the simulator connected the port of the instance,
+    /// `$port_connected` (Accellera Verilog-AMS LRM, clause 9): 1 or 0. The
+    /// value is fixed when the instance is set up, and depends on no branch
+    /// signal.
+    Connected(CircuitNode),
     /// The number of identical devices the instance stands for, `$mfactor`
     /// (Accellera Verilog-AMS LRM, 6.3.6, 9.18).
     Mfactor,
@@ -680,6 +696,21 @@ pub enum MessagePart {
     },
 }
 
+/// A `$bound_step` of the analog block (Accellera Verilog-AMS LRM, clause
+/// 9), over the DAG: the largest time step it allows, where it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundStep {
+    /// The largest time step allowed, in seconds.
+    pub bound: NodeId,
+    /// The conditions of the statements that lead to the call, and the way
+    /// each goes: the call runs where every one of them holds.
+    pub conditions: Vec<(NodeId, bool)>,
+    /// Fallible integer operations evaluated with the argument.
+    pub(crate) checks: Vec<NodeId>,
+    /// From the name of the task to the semicolon.
+    pub span: Span,
+}
+
 /// What becomes of a variable in the `analog initial` blocks (Accellera
 /// Verilog-AMS LRM, 5.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,6 +734,9 @@ pub struct Lowered {
     /// The system tasks of the analog block that report or end the
     /// simulation, in the order they are written.
     messages: Vec<Message>,
+    /// The `$bound_step` calls of the analog block, in the order they are
+    /// written.
+    bounds: Vec<BoundStep>,
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
     setup: Vec<Option<Setup>>,
@@ -787,6 +821,19 @@ impl Lowered {
         &self.messages
     }
 
+    /// The `$bound_step` calls of the analog block (Accellera Verilog-AMS
+    /// LRM, clause 9), in the order they are written, with the node of
+    /// the step each allows and the conditions that lead to it.
+    pub fn bound_steps(&self) -> &[BoundStep] {
+        &self.bounds
+    }
+
+    /// Whether the analog block holds a `$bound_step`: the descriptor of
+    /// the generated library then names a step bound, and none otherwise.
+    pub fn has_bound_step(&self) -> bool {
+        !self.bounds.is_empty()
+    }
+
     /// The variables the analog block reads with the value the `analog
     /// initial` blocks left them, in the order they are declared, with the
     /// node of each value (Accellera Verilog-AMS LRM, 5.2.1): what an
@@ -849,7 +896,9 @@ impl Lowered {
     /// evaluation does not reach, because a selection passes it over, has no
     /// value.
     /// Checks from executed statements run even if their assigned values have no users.
-    /// A task's arguments and their checks are evaluated when its conditions hold.
+    /// A task's arguments and their checks are evaluated when its conditions hold,
+    /// and a `$bound_step` argument when its conditions hold, which
+    /// [`Evaluated::bound_step`] then gathers.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
         self.reach(
@@ -884,7 +933,37 @@ impl Lowered {
                     .any(|node| values[node.0].is_some_and(f64::is_nan));
             }
         }
-        Evaluated { values, failed }
+        // The calls an evaluation reaches take the smallest of their steps;
+        // an evaluation that reaches none leaves no bound, as the simulator
+        // reads the slot after every evaluation.
+        let bound_step = if self.bounds.is_empty() {
+            None
+        } else {
+            Some(self.bounds.iter().fold(f64::INFINITY, |bound, step| {
+                let enabled = step.conditions.iter().all(|&(condition, when_true)| {
+                    self.reach(std::iter::once(condition), inputs, &mut values);
+                    (values[condition.0] != Some(0.0)) == when_true
+                });
+                if !enabled {
+                    return bound;
+                }
+                self.reach(
+                    std::iter::once(step.bound).chain(step.checks.iter().copied()),
+                    inputs,
+                    &mut values,
+                );
+                failed |= step
+                    .checks
+                    .iter()
+                    .any(|node| values[node.0].is_some_and(f64::is_nan));
+                bound.min(values[step.bound.0].unwrap_or(f64::NAN))
+            }))
+        };
+        Evaluated {
+            values,
+            failed,
+            bound_step,
+        }
     }
 
     fn output_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
@@ -916,15 +995,26 @@ impl Lowered {
             return;
         }
         let mut live = vec![false; self.nodes.len()];
-        // Task arguments and guards may be the only consumers of setup values.
-        let task_roots = self.messages.iter().flat_map(|message| {
-            message
-                .conditions
-                .iter()
-                .map(|&(node, _)| node)
-                .chain(message.arguments())
-                .chain(message.checks.iter().copied())
-        });
+        // Task arguments and guards may be the only consumers of setup values,
+        // and so may the argument of a `$bound_step`.
+        let task_roots = self
+            .messages
+            .iter()
+            .flat_map(|message| {
+                message
+                    .conditions
+                    .iter()
+                    .map(|&(node, _)| node)
+                    .chain(message.arguments())
+                    .chain(message.checks.iter().copied())
+            })
+            .chain(self.bounds.iter().flat_map(|step| {
+                step.conditions
+                    .iter()
+                    .map(|&(node, _)| node)
+                    .chain(std::iter::once(step.bound))
+                    .chain(step.checks.iter().copied())
+            }));
         for root in self.output_roots().chain(task_roots) {
             live[root.0] = true;
         }
@@ -1275,6 +1365,9 @@ impl Inputs {
 pub struct Evaluated {
     values: Vec<Option<f64>>,
     failed: bool,
+    /// The step bound of [`Self::bound_step`]: `None` when the module holds
+    /// no `$bound_step`.
+    bound_step: Option<f64>,
 }
 
 impl Evaluated {
@@ -1289,6 +1382,15 @@ impl Evaluated {
     /// selection passes over is not reached, and reports nothing.
     pub fn failed(&self) -> bool {
         self.failed
+    }
+
+    /// The largest time step this evaluation allows, in seconds, or `None`
+    /// when the module holds no `$bound_step` (Accellera Verilog-AMS LRM,
+    /// clause 9): the smallest step among the calls whose conditions hold,
+    /// and infinite where none does, as a call that does not run binds
+    /// nothing. A step that is not a number binds nothing either.
+    pub fn bound_step(&self) -> Option<f64> {
+        self.bound_step
     }
 
     /// The static part and the charge of what `branch` accumulates, as
@@ -1413,6 +1515,7 @@ struct Builder<'a> {
     sources: Vec<Source>,
     noise: Vec<NoiseSource>,
     messages: Vec<Message>,
+    bounds: Vec<BoundStep>,
     guards: Vec<Guard>,
     checks: Checks,
     /// For each variable, what the `analog initial` blocks made of it, when
@@ -1446,6 +1549,7 @@ impl<'a> Builder<'a> {
             sources: Vec::new(),
             noise: Vec::new(),
             messages: Vec::new(),
+            bounds: Vec::new(),
             guards: Vec::new(),
             checks: Checks::default(),
             setup: vec![None; module.vars.len()],
@@ -1504,6 +1608,7 @@ impl<'a> Builder<'a> {
             currents: self.currents,
             noise: self.noise,
             messages: self.messages,
+            bounds: self.bounds,
             setup: self.setup,
             roots,
             checks: self.checks,
@@ -1527,6 +1632,7 @@ impl<'a> Builder<'a> {
             noise,
             checks,
             messages,
+            bounds,
             setup,
             diags,
             ..
@@ -1549,6 +1655,7 @@ impl<'a> Builder<'a> {
             noise,
             checks,
             messages,
+            bounds,
             guards: Vec::new(),
             setup,
             initial: false,
@@ -1853,7 +1960,16 @@ impl<'a> Builder<'a> {
                     ),
                 );
             }
+            // OSDI v0.3 carries no discontinuity: the task lowers to nothing.
+            StmtKind::Task(task) if task.kind == TaskKind::Discontinuity => {}
             StmtKind::Task(task) => self.task(task, env),
+            StmtKind::BoundStep(value) if self.initial => {
+                self.unsupported(
+                    stmt.span,
+                    "the lowering does not support `$bound_step` in an `analog initial` block yet",
+                );
+            }
+            StmtKind::BoundStep(value) => self.bound_step(value, stmt.span, env),
             StmtKind::Invalid => {
                 self.unsupported(
                     stmt.span,
@@ -1900,6 +2016,29 @@ impl<'a> Builder<'a> {
             conditions,
             checks: self.checks.analog.split_off(start),
             span: task.span,
+        });
+    }
+
+    /// `$bound_step(expr)` (Accellera Verilog-AMS LRM, clause 9): the step
+    /// it allows is a node of the DAG, and the call runs where the
+    /// conditions that lead to it hold. What becomes of the step is for the
+    /// stage that evaluates the DAG.
+    fn bound_step(&mut self, value: &Expr, span: Span, env: &Env) {
+        let start = self.checks.analog.len();
+        let form = self.expr(value, env);
+        let Some(bound) = self.plain(form, "is an argument of `$bound_step`", value.span) else {
+            return;
+        };
+        let conditions = self
+            .guards
+            .iter()
+            .map(|guard| (guard.condition, guard.when_true))
+            .collect();
+        self.bounds.push(BoundStep {
+            bound,
+            conditions,
+            checks: self.checks.analog.split_off(start),
+            span,
         });
     }
 
@@ -2702,6 +2841,9 @@ impl<'a> Builder<'a> {
             }
             Function::ParamGiven(id) => {
                 Form::of(self.intern(NodeKind::Input(Input::Given(id)), span))
+            }
+            Function::PortConnected(id) => {
+                Form::of(self.intern(NodeKind::Input(Input::Connected(id)), span))
             }
             Function::Mfactor => Form::of(self.intern(NodeKind::Input(Input::Mfactor), span)),
             Function::SimParam(id) => {

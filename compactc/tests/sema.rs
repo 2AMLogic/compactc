@@ -96,7 +96,7 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
                 statements(statement, out)
             }
         }),
-        StmtKind::Null | StmtKind::Invalid | StmtKind::Task(_) => {}
+        StmtKind::Null | StmtKind::Invalid | StmtKind::Task(_) | StmtKind::BoundStep(_) => {}
         StmtKind::Assignment { .. } | StmtKind::Contribution { .. } => {}
     }
 }
@@ -174,6 +174,7 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
                 })
                 .collect(),
             StmtKind::Null | StmtKind::Invalid | StmtKind::Block(_) => Vec::new(),
+            StmtKind::BoundStep(value) => vec![value],
         };
         for root in roots {
             expressions(root, &mut found);
@@ -4563,4 +4564,484 @@ fn simparam_and_mfactor_are_lowered_as_the_simulator_supplies_them() {
             .collect::<Vec<_>>(),
         [Kind::InvalidContext]
     );
+}
+
+#[test]
+fn port_connected_takes_the_name_of_a_port_of_the_module() {
+    let text = framed(concat!(
+        "    i = $port_connected(a) + $port_connected(b);\n",
+        "    if ($port_connected(b)) x = ddt(V(a, b));\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let (a, b) = (module.node("a").unwrap(), module.node("b").unwrap());
+    let calls: Vec<(Function, Type)> = all_expressions(module)
+        .into_iter()
+        .filter_map(|expr| match &expr.kind {
+            ExprKind::Call {
+                function: function @ Function::PortConnected(_),
+                args,
+            } => {
+                assert!(args.is_empty());
+                Some((*function, expr.ty))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (Function::PortConnected(a), Type::Integer),
+            (Function::PortConnected(b), Type::Integer),
+            (Function::PortConnected(b), Type::Integer),
+        ]
+    );
+    assert_eq!(Function::PortConnected(a).as_str(), "$port_connected");
+
+    // A net of the body, a ground, a parameter, a variable, an expression, a
+    // string or another count of arguments is not a port of the header.
+    let full = |body: &str| {
+        format!(
+            concat!(
+                "`include \"disciplines.vams\"\n",
+                "module m(a, b);\n",
+                "  inout a, b;\n",
+                "  electrical a, b, n;\n",
+                "  ground electrical g;\n",
+                "  parameter real r = 1.0;\n",
+                "  real x;\n",
+                "  integer i;\n",
+                "  analog begin\n",
+                "{}",
+                "  end\n",
+                "endmodule\n",
+            ),
+            body
+        )
+    };
+    for (body, kind, needle, message) in [
+        (
+            "i = $port_connected();",
+            Kind::InvalidCall,
+            "$port_connected()",
+            "`$port_connected` takes 1 argument, the name of a port, found 0",
+        ),
+        (
+            "i = $port_connected(a, b);",
+            Kind::InvalidCall,
+            "$port_connected(a, b)",
+            "`$port_connected` takes 1 argument, the name of a port, found 2",
+        ),
+        (
+            "i = $port_connected(n);",
+            Kind::Undeclared,
+            "n)",
+            "`n` is not a port: `$port_connected` names a port of the module header",
+        ),
+        (
+            "i = $port_connected(g);",
+            Kind::Undeclared,
+            "g)",
+            "`g` is not a port",
+        ),
+        (
+            "i = $port_connected(r);",
+            Kind::Undeclared,
+            "r)",
+            "`r` is not a port",
+        ),
+        (
+            "i = $port_connected(x);",
+            Kind::Undeclared,
+            "x)",
+            "`x` is not a port",
+        ),
+        (
+            "i = $port_connected(zz);",
+            Kind::Undeclared,
+            "zz)",
+            "`zz` is not a declared port",
+        ),
+        (
+            "i = $port_connected(1);",
+            Kind::TypeMismatch,
+            "1)",
+            "`$port_connected` takes the name of a port, as in `$port_connected(p)`",
+        ),
+        (
+            "i = $port_connected(V(a));",
+            Kind::TypeMismatch,
+            "V(a))",
+            "`$port_connected` takes the name of a port",
+        ),
+        (
+            "i = $port_connected(\"a\");",
+            Kind::TypeMismatch,
+            "\"a\")",
+            "`$port_connected` takes the name of a port",
+        ),
+        (
+            "i = $port_connected;",
+            Kind::InvalidCall,
+            "$port_connected",
+            "`$port_connected` takes the name of a port in parentheses, as in `$port_connected(p)`",
+        ),
+    ] {
+        let text = full(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.contains(message), "{body}: {reported}");
+    }
+    // The call is left out of the HIR, and the statement it stands in.
+    let (_, _, analyzed) = lower("m.va", &full("    i = $port_connected(n);\n"));
+    let [.., statement] = all_statements(model(&analyzed))[..] else {
+        panic!("the statement")
+    };
+    let StmtKind::Assignment { value, .. } = &statement.kind else {
+        panic!("the assignment: {:?}", statement.kind)
+    };
+    assert!(value.is_invalid());
+}
+
+#[test]
+fn a_dollar_spelled_mathematical_function_is_its_keyword() {
+    use MathFunction::*;
+    // Every function the language pairs with a `$` spelling (4.3): `$log10`
+    // for `log`, and `$` before the keyword of each other one.
+    let unary = [
+        ("$ln", Ln),
+        ("$log10", Log),
+        ("$ln1p", Ln1p),
+        ("$exp", Exp),
+        ("$expm1", Expm1),
+        ("$sqrt", Sqrt),
+        ("$floor", Floor),
+        ("$ceil", Ceil),
+        ("$sin", Sin),
+        ("$cos", Cos),
+        ("$tan", Tan),
+        ("$asin", Asin),
+        ("$acos", Acos),
+        ("$atan", Atan),
+        ("$sinh", Sinh),
+        ("$cosh", Cosh),
+        ("$tanh", Tanh),
+        ("$asinh", Asinh),
+        ("$acosh", Acosh),
+        ("$atanh", Atanh),
+    ];
+    let binary = [
+        ("$pow", Pow),
+        ("$atan2", Atan2),
+        ("$hypot", Hypot),
+        ("$min", Min),
+        ("$max", Max),
+    ];
+    let mut body = String::new();
+    let mut expected: Vec<(MathFunction, usize, Type)> = Vec::new();
+    for (written, function) in unary {
+        body.push_str(&format!("    x = {written}(x);\n"));
+        expected.push((function, 1, Type::Real));
+    }
+    for (written, function) in binary {
+        body.push_str(&format!("    x = {written}(x, r);\n"));
+        expected.push((function, 2, Type::Real));
+    }
+    // The overloads of integers are those of the keyword too.
+    body.push_str("    i = $abs(i);\n");
+    expected.push((Abs, 1, Type::Integer));
+    body.push_str("    i = $min(i, $max(i, 1));\n");
+    expected.push((Min, 2, Type::Integer));
+    expected.push((Max, 2, Type::Integer));
+    let text = framed(&body);
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let found: Vec<(MathFunction, usize, Type)> = all_expressions(module)
+        .into_iter()
+        .filter_map(|expr| match &expr.kind {
+            ExprKind::Call {
+                function: Function::Math(function),
+                args,
+            } => Some((*function, args.len(), expr.ty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found, expected);
+    // Every function is written as its keyword in the HIR.
+    assert!(all_expressions(module).iter().all(|expr| match &expr.kind {
+        ExprKind::Call { function, .. } => !function.as_str().starts_with('$'),
+        _ => true,
+    }));
+
+    // In a parameter default, the call gives the value the keyword gives.
+    let text = with_parameters(concat!(
+        "  parameter real q = 1.0;\n",
+        "  parameter real d = $sqrt(2.0) + $log10(100.0) + $exp(0.0);\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let (ty, value) = param_value(module, "d");
+    assert_eq!(ty, Type::Real);
+    let Some(Number::Real(value)) = value else {
+        panic!("a real value: {value:?}")
+    };
+    near(value, 2.0_f64.sqrt() + 2.0 + 1.0, "the default");
+    let default = &module[module.param("d").unwrap()].default;
+    assert_eq!(
+        all_functions(default),
+        [
+            Function::Math(Sqrt),
+            Function::Math(Log),
+            Function::Math(Exp)
+        ]
+    );
+
+    // A `$` function without its argument list, with another count of
+    // arguments than it takes, or one the language does not pair with a
+    // keyword, is reported where it stands, by the name it is written with.
+    for (body, kind, needle, message) in [
+        (
+            "x = $ln;",
+            Kind::InvalidCall,
+            "$ln",
+            "`$ln` takes its argument in parentheses, as in `$ln(x)`",
+        ),
+        (
+            "x = $min;",
+            Kind::InvalidCall,
+            "$min",
+            "`$min` takes its arguments in parentheses, as in `$min(x, y)`",
+        ),
+        (
+            "x = $ln(x, x);",
+            Kind::InvalidCall,
+            "$ln(x, x)",
+            "`$ln` takes 1 argument, found 2",
+        ),
+        (
+            "x = $sqrt();",
+            Kind::InvalidCall,
+            "$sqrt()",
+            "`$sqrt` takes 1 argument, found 0",
+        ),
+        (
+            "x = $pow(x);",
+            Kind::InvalidCall,
+            "$pow(x)",
+            "`$pow` takes 2 arguments, found 1",
+        ),
+        (
+            "x = $sqrt(\"s\");",
+            Kind::TypeMismatch,
+            "\"s\"",
+            "a string is not an operand",
+        ),
+        (
+            "x = $clog2(x);",
+            Kind::Unsupported,
+            "$clog2",
+            "the semantic stage does not lower a call of `$clog2` yet",
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.contains(message), "{body}: {reported}");
+    }
+    // A default with a `$` function outside its domain is reported as the
+    // keyword's is.
+    let text = with_parameters(concat!(
+        "  parameter real q = 1.0;\n",
+        "  parameter real d = $ln(0.0);\n",
+    ));
+    let (found, at, _) = one_diagnostic(&text);
+    assert_eq!(found, Kind::InvalidParameter);
+    assert_eq!(at, place(&text, "$ln(0.0)"));
+
+    fn near(actual: f64, expected: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() <= 1e-15 * expected.abs(),
+            "{what}: {actual} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn discontinuity_and_bound_step_are_lowered_with_their_argument_rules() {
+    // A module with an integer parameter for a constant hint.
+    let full = |body: &str| {
+        format!(
+            concat!(
+                "`include \"disciplines.vams\"\n",
+                "module m(a, b);\n",
+                "  inout a, b;\n",
+                "  electrical a, b;\n",
+                "  parameter real r = 1.0;\n",
+                "  parameter integer k = 1;\n",
+                "  real x;\n",
+                "  integer i;\n",
+                "  analog begin\n",
+                "{}",
+                "  end\n",
+                "endmodule\n",
+            ),
+            body
+        )
+    };
+    // `$discontinuity` stands alone or with a constant integer, which is
+    // typed and not kept.
+    let text = full(concat!(
+        "    $discontinuity;\n",
+        "    $discontinuity(3);\n",
+        "    $discontinuity(k);\n",
+        "    $discontinuity(k + 1);\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let tasks: Vec<&Task> = all_statements(model(&analyzed))
+        .into_iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::Task(task) => Some(task),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tasks.len(), 4);
+    for task in tasks {
+        assert_eq!(task.kind, TaskKind::Discontinuity);
+        assert!(task.parts.is_empty());
+    }
+
+    for (body, kind, needle, message) in [
+        (
+            "$discontinuity(1, 2);",
+            Kind::InvalidCall,
+            "$discontinuity(1, 2)",
+            "`$discontinuity` takes at most 1 argument, a constant integer, found 2",
+        ),
+        (
+            "$discontinuity(2.5);",
+            Kind::TypeMismatch,
+            "2.5",
+            "the argument of `$discontinuity` is a constant integer, found a real",
+        ),
+        (
+            "$discontinuity(r);",
+            Kind::TypeMismatch,
+            "r)",
+            "is a constant integer, found a real",
+        ),
+        (
+            "$discontinuity(x);",
+            Kind::InvalidCall,
+            "x)",
+            "shall be a constant integer expression",
+        ),
+        (
+            "$discontinuity(V(a));",
+            Kind::InvalidCall,
+            "V(a))",
+            "shall be a constant integer expression",
+        ),
+        (
+            "$discontinuity(i);",
+            Kind::InvalidCall,
+            "i)",
+            "shall be a constant integer expression",
+        ),
+        (
+            "$discontinuity(\"s\");",
+            Kind::TypeMismatch,
+            "\"s\"",
+            "a string is not an operand",
+        ),
+        (
+            "x = $discontinuity;",
+            Kind::InvalidCall,
+            "$discontinuity",
+            "`$discontinuity` is a system task and stands as a statement",
+        ),
+    ] {
+        let text = full(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.contains(message), "{body}: {reported}");
+    }
+
+    // `$bound_step` takes one real expression, an integer converted.
+    let text = full(concat!(
+        "    $bound_step(1e-6);\n",
+        "    $bound_step(abs(V(a, b)) * 1e-6);\n",
+        "    $bound_step(1);\n",
+        "    $bound_step(x);\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let steps: Vec<&Expr> = all_statements(module)
+        .into_iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::BoundStep(value) => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steps.len(), 4);
+    assert!(matches!(steps[0].kind, ExprKind::Const(Number::Real(_))));
+    assert_eq!(steps[0].ty, Type::Real);
+    assert!(matches!(
+        steps[1].kind,
+        ExprKind::Binary {
+            op: sema::BinaryOp::Mul,
+            ..
+        }
+    ));
+    assert!(matches!(
+        steps[2].kind,
+        ExprKind::Convert { to: Type::Real, .. }
+    ));
+    assert!(matches!(steps[3].kind, ExprKind::Var(_)));
+    assert_eq!(steps[3].ty, Type::Real);
+
+    for (body, kind, needle, message) in [
+        (
+            "$bound_step;",
+            Kind::InvalidCall,
+            "$bound_step",
+            "`$bound_step` takes 1 argument, the largest time step, found 0",
+        ),
+        (
+            "$bound_step(1e-6, 2e-6);",
+            Kind::InvalidCall,
+            "$bound_step(1e-6, 2e-6)",
+            "`$bound_step` takes 1 argument, the largest time step, found 2",
+        ),
+        (
+            "$bound_step(\"x\");",
+            Kind::TypeMismatch,
+            "\"x\"",
+            "a string is not an operand",
+        ),
+        (
+            "x = $bound_step;",
+            Kind::InvalidCall,
+            "$bound_step",
+            "`$bound_step` is a system task and stands as a statement",
+        ),
+    ] {
+        let text = full(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.contains(message), "{body}: {reported}");
+    }
+    let (_, _, analyzed) = lower("m.va", &full("    $bound_step;\n"));
+    let [.., statement] = all_statements(model(&analyzed))[..] else {
+        panic!("the statement")
+    };
+    assert_eq!(statement.kind, StmtKind::Invalid);
 }

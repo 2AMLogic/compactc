@@ -685,7 +685,9 @@ impl Evaluation<'_, '_> {
 
 impl Evaluation<'_, '_> {
     /// Step bound in seconds at this bias (§5.1.20), absent for devices
-    /// without `$bound_step`.
+    /// without `$bound_step`. The libraries [`crate::codegen`] writes store
+    /// the smallest step of the calls that ran, and an infinite one where
+    /// none did, which binds nothing.
     pub fn bound_step(&self) -> Option<f64> {
         let offset = self.device.descriptor.raw().bound_step_offset;
         (offset != NO_OFFSET).then(|| self.device.read_double(offset))

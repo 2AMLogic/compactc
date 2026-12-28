@@ -102,7 +102,7 @@ explicit node for each conversion it inserts, and checks the assignments, the
 contributions, the case statements and the calls of the mathematical
 functions, the analog operators `ddt`, `idt`, `limexp`, `absdelay`,
 `transition`, `slew`, `ddx` and `last_crossing`, and the system functions
-`$vt`, `$param_given`, `$simparam` and `$mfactor`, and the noise functions `white_noise` and
+`$vt`, `$param_given`, `$port_connected`, `$simparam` and `$mfactor`, and the noise functions `white_noise` and
 `flicker_noise` where they may stand: as a term of the value of a
 contribution to a flow, alone or multiplied by factors (4.6.4). Each such
 term is one `sema::NoiseSource` of the contribution, with its power, its
@@ -125,29 +125,48 @@ way. The models under `tests/fixtures/analog` pass through all three stages
 with no diagnostic.
 
 **System names.** The stages accept the system functions `$vt`,
-`$temperature`, `$param_given`, `$simparam("name" [, default])` (9.15) and
-`$mfactor` (6.3.6, 9.18); the display tasks `$strobe`, `$display` and
-`$write` (9.4.1); the severity tasks `$info`, `$warning`, `$error` and
-`$fatal` (9.7.3), whose first argument, when it is not a string, is the
-finish number and is not kept; and `$finish` and `$stop` (9.7.1-9.7.2),
-whose number of diagnostics is typed and not kept. A string argument gives
+`$temperature`, `$param_given`, `$port_connected(p)` and
+`$simparam("name" [, default])` (9.15), and `$mfactor` (6.3.6, 9.18).
+`$port_connected` (clause 9) takes the name of a port of the module header
+and gives an integer, 1 where the simulator connected that port of the
+instance and 0 where it left it open; it is fixed per instance, as `$mfactor`
+is, so an analog operator may stand under a condition that reads it. The
+mathematical functions are also called with `$` before their keyword, as
+`$sqrt(x)` and `$min(x, y)`, and `log` as `$log10` (4.3): each lowers to the
+same nodes as its keyword, in a parameter default as well as the analog
+block. The display tasks `$strobe`, `$display` and `$write` (9.4.1), the
+severity tasks `$info`, `$warning`, `$error` and `$fatal` (9.7.3), whose
+first argument, when it is not a string, is the finish number and is not
+kept, and `$finish` and `$stop` (9.7.1-9.7.2), whose number of diagnostics
+is typed and not kept, are accepted; so are `$discontinuity` and
+`$bound_step(expr)` (clause 9). `$discontinuity` stands alone or with a
+constant integer, which is typed and not kept: OSDI v0.3 has no field or
+flag that carries a discontinuity, so the compiled library tells the
+simulator nothing of it, whatever the hint says, `-1` included, which is
+the hint the language ties to `$limit`; `$limit` is not compiled either.
+`$bound_step` takes one real expression, the largest step in
+seconds the simulator may take from where the statement stands; what the
+library does with it is below. A string argument gives
 its text with the escape sequences of 9.4.2, and the format specifications
 `%d`, `%h` and `%o` for an integer and `%e`, `%f` and `%g` for a real, in
 either case, with C flags, width and precision. Width and precision may each
 be at most 4096. Both `%h` and `%H` print lowercase hexadecimal digits, and
 `%%` prints a percent sign. An argument without a specification prints as a
 decimal integer or as `%g` for a real. A real under `%d`, `%h` or `%o` is
-rounded to the nearest integer, as an assignment to an integer rounds (5.7). **Still refused**, each reported
+rounded to the nearest integer, as an assignment to an integer rounds (5.7).
+`$port_connected` with a name that is not a port of the header,
+`$discontinuity` with an argument that is not a constant integer,
+`$bound_step` with other than one expression, and a `$`-spelled function
+without its argument list are reported where they stand. **Still refused**,
+each reported
 where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
 `$yposition`, `$angle`, `$hflip` and `$vflip`; `$abstime`; `$debug` and
 `$monitor`; the file tasks `$fopen`, `$fclose`, `$fgets`, `$fdisplay`,
 `$fwrite`, `$fstrobe`, `$fmonitor`, `$fscanf`, `$sscanf`, `$swrite`,
 `$sformat`, `$feof`, `$ferror`, `$fflush`, `$rewind`, `$fseek` and `$ftell`;
 `$random`, `$arandom` and the `$dist_*` and `$rdist_*` functions;
-`$realtobits` and `$bitstoreal`; the analog kernel tasks `$discontinuity`,
-`$limit` and `$bound_step`; `$simprobe`, `$port_connected`, `$table_model`
-and the node aliases; the mathematical aliases `$ln` to `$clog2` (their
-keywords `ln` to `clog2` are read); the format specifications `%b`, `%c`,
+`$realtobits` and `$bitstoreal`; `$limit`; `$simprobe`, `$table_model` and
+the node aliases; `$clog2`; the format specifications `%b`, `%c`,
 `%s`, `%l`, `%m`, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
 name, which the Accellera Verilog-AMS LRM lists in its Tables 9-1 to 9-20
 for the analog context.
@@ -330,6 +349,24 @@ naming the parameter and the call goes through `osdi_log` at the fatal
 level. `eval` asks the table again and returns the flag where the parameter
 is missing there, with the message once per instance.
 
+`$port_connected(p)` reads what the simulator told `setup_instance` (§3.3):
+the terminals are the first nodes of the descriptor, in the order of the
+source (§5.1.3-§5.1.4), and the port at position `k` is connected when `k`
+is below the number of terminals the instance has. The instance keeps a
+flag for each port the model asks about, which `setup_instance` sets from
+that count and every evaluation reads; a model that asks about nothing
+stores none.
+
+`$bound_step(expr)` is the step bound of §5.1.20. The descriptor of a
+module whose analog block holds one names the `double` of its instance data
+that `eval` stores the largest allowed step to, and
+`Evaluation::bound_step` reads it; a module without one leaves the offset
+unused. Every evaluation starts with no bound, written as an infinite step,
+and each call whose conditions hold lowers it to the smallest step asked
+for; a step that is not a number binds nothing. An evaluation that executes
+no call therefore leaves no bound from an earlier one. `$discontinuity` is
+written to nothing, as the interface carries none of it.
+
 The tasks that report a message, `$strobe`, `$display`, `$write`, `$info`,
 `$warning`, `$error` and `$fatal`, format their text in C (9.4.2-9.4.3) and
 send it through `osdi_log` with the level of §6.7: display, info, warn, err
@@ -356,7 +393,8 @@ flux. A series resistance that switches to a zero-voltage source at zero
 ohms keeps its branch equation in both modes and needs no node collapse.
 A port declared as ground is reported at its source location, as the
 interface has no terminal for the reference node. No `$limit` function
-is written, and the library uses no state.
+is written, `$discontinuity` is written to nothing, and the library uses no
+state.
 
 A noise source is one entry of the descriptor's table (§5.1.10-5.1.11,
 §5.2): the name given in Verilog-A, or a null pointer, and the two nodes of
@@ -397,7 +435,15 @@ file. They need no ngspice. The same
 file compiles a model with an internal node per integer operator, with the C
 held to `-Wall -Wextra -Werror -Wshadow`, and checks every operator at the
 defaults, under overridden operands, at the counts of a shift, and at the
-divisor that makes a remainder fail.
+divisor that makes a remainder fail. The same C options compile models
+with `$port_connected`, `$bound_step` and `$discontinuity`: a model whose
+second terminal is optional gives the current of each of its two branches as
+`setup_instance` is given two terminals or one, which the test calls as a
+simulator does; a model with three `$bound_step` under conditions stores the
+smallest step of the calls that run, an infinite one where none does, and a
+model without one names no offset and gives no bound; and `$discontinuity`
+reaches no message slot, no flag and no rule of repeat. A `$`-spelled
+mathematical function gives the default and the current of its keyword.
 
 The resistor of `initialized_resistor.va` takes its conductance from two
 `analog initial` blocks: the first gives `x = p * $temperature` from an
@@ -535,6 +581,27 @@ library:
   the interface has no unknown for, is written with `UINT32_MAX` as its
   second node; ngspice-42 and ngspice-47 make it a source between the
   terminal and the ground (`a_noise_source_to_the_reference_node_is_heard_by_ngspice`).
+- An instance line that names one node of a two-terminal model, `N1 p load`
+  for `module load(p, n)`, gives `setup_instance` one terminal, and
+  `$port_connected(n)` reads 0: a model that conducts 1 S from `p` to `n`
+  while `n` is connected and 0.5 S from `p` to the ground while it is open
+  drew 1 mA and 0.5 mA at 1 V in the operating point and at every point of a
+  transient run, where ngspice 47 connects the open terminal to a node of
+  its own (`n1#n`). This model reads nothing from that node when the port
+  is open, so it has no path to anything, and an AC analysis of it fails on
+  a singular matrix; the test checks no AC response (measured 2026-12-28;
+  `ngspice_tells_the_library_which_terminals_it_connected`).
+- ngspice 47 honours the step bound of §5.1.20: a 1 kΩ resistor with
+  `$bound_step(1e-6)` in its analog block took 1005 accepted time points
+  over a 1 ms `.tran` run, the largest step 1.0e-6 s, where the same model
+  with the call under a condition that never holds, and a model without
+  `$bound_step`, each took 59 with a largest step of 2.0e-5 s. An infinite
+  bound binds nothing. The decks are written without the `.option interp`
+  the harness adds to a transient deck, as that option places the output on
+  the print grid instead of the accepted points (measured 2026-12-28;
+  `ngspice_honours_the_step_bound_the_library_stores`). Both tests are in
+  `tests/ngspice_ports_and_steps.rs` and reproduce with
+  `cargo test -p compactc --test ngspice_ports_and_steps -- --nocapture`.
 
 These are observations of what a generated library needs to load, not the
 DC, AC and transient parity checks of #14, which also cover macOS arm64.

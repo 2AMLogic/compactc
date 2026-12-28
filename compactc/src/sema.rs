@@ -111,8 +111,14 @@
 //! `limexp`, `absdelay`, `transition` and `slew` (4.5), and `$vt` (clause 9)
 //! take real arguments, an integer argument converted, and give a real; the
 //! direction of `last_crossing` is an integer, and the second argument of
-//! `ddx` is a branch access. `$param_given` (clause 9) takes the name of a
-//! parameter and gives an integer. `$simparam("name" [, default])` (9.15)
+//! `ddx` is a branch access. A mathematical function is also called with
+//! `$` before its keyword, as `$sqrt(x)`, and `log` as `$log10`: the call
+//! lowers to the same node as the keyword, in a parameter default as well.
+//! `$param_given` (clause 9) takes the name of a parameter and gives an
+//! integer. `$port_connected` (clause 9) takes the name of a port of the
+//! module and gives an integer, 1 where the simulator connected that port
+//! of the instance and 0 where it left it open; like `$mfactor` it is
+//! fixed per instance. `$simparam("name" [, default])` (9.15)
 //! takes the name of a simulation parameter as a string and an optional
 //! default, and gives a real; a call without a default makes the parameter
 //! one the simulator shall supply, which the module records. `$mfactor`
@@ -132,7 +138,11 @@
 //!
 //! The system task enables are lowered as [`StmtKind::Task`] (9.4, 9.7): the
 //! display tasks `$strobe`, `$display` and `$write`, the severity tasks
-//! `$info`, `$warning`, `$error` and `$fatal`, and `$finish` and `$stop`.
+//! `$info`, `$warning`, `$error` and `$fatal`, `$finish` and `$stop`, and
+//! `$discontinuity`, whose optional argument is a constant integer the
+//! stage types and does not keep. `$bound_step(expr)` is
+//! [`StmtKind::BoundStep`]: the largest time step the simulator may take
+//! from where it stands, a real expression.
 //! A string argument is literal text with its escape sequences resolved
 //! (9.4.2), and a format specification in it (9.4.3) gives the argument
 //! after the string its format: `%d`, `%h` and `%o` for an integer and
@@ -659,17 +669,23 @@ pub enum StmtKind {
         items: Vec<CaseItem>,
     },
     /// A system task that reports or ends the simulation (Accellera
-    /// Verilog-AMS LRM, 9.4, 9.7): a display task, a severity task, or
-    /// `$finish` or `$stop`.
+    /// Verilog-AMS LRM, 9.4, 9.7) or tells the simulator of a discontinuity:
+    /// a display task, a severity task, `$finish`, `$stop` or
+    /// `$discontinuity`.
     Task(Task),
+    /// `$bound_step(expr)`: the largest time step the simulator may take
+    /// from where the statement stands, in seconds (Accellera Verilog-AMS
+    /// LRM, clause 9), with its value converted to a real.
+    BoundStep(Expr),
     /// A statement the stage left out: one the parser could not read, one
     /// the parser or this stage does not support yet, or one reported by
     /// this stage. Its error is reported, if there was one to report.
     Invalid,
 }
 
-/// A system task of the analog block that reports a message or ends the
-/// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7).
+/// A system task of the analog block that reports a message, ends the
+/// simulation or tells the simulator of a discontinuity (Accellera
+/// Verilog-AMS LRM, 9.4, 9.7, clause 9).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
     /// Which task it is.
@@ -684,7 +700,8 @@ pub struct Task {
 }
 
 /// The system tasks of the analog block that report or end the simulation
-/// (Accellera Verilog-AMS LRM, 9.4, 9.7).
+/// (Accellera Verilog-AMS LRM, 9.4, 9.7) or tell it of a discontinuity
+/// (clause 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TaskKind {
     /// `$strobe`: displays when the simulator has converged (9.4.1).
@@ -705,6 +722,9 @@ pub enum TaskKind {
     Finish,
     /// `$stop`: suspends the simulation (9.7.2).
     Stop,
+    /// `$discontinuity`: the model may be discontinuous where the task
+    /// stands (Accellera Verilog-AMS LRM, clause 9).
+    Discontinuity,
 }
 
 impl TaskKind {
@@ -721,6 +741,7 @@ impl TaskKind {
             "$fatal" => Self::Fatal,
             "$finish" => Self::Finish,
             "$stop" => Self::Stop,
+            "$discontinuity" => Self::Discontinuity,
             _ => return None,
         })
     }
@@ -737,6 +758,7 @@ impl TaskKind {
             Self::Fatal => "$fatal",
             Self::Finish => "$finish",
             Self::Stop => "$stop",
+            Self::Discontinuity => "$discontinuity",
         }
     }
 
@@ -808,6 +830,9 @@ pub enum Function {
     /// `$param_given(p)`: whether `p` was given a value from outside the
     /// module (Accellera Verilog-AMS LRM, clause 9).
     ParamGiven(ParamId),
+    /// `$port_connected(p)`: whether the simulator connected the port `p`
+    /// of this instance (Accellera Verilog-AMS LRM, clause 9).
+    PortConnected(NodeId),
     /// `$mfactor`: the number of identical devices the instance stands for
     /// (Accellera Verilog-AMS LRM, 6.3.6, 9.18).
     Mfactor,
@@ -825,6 +850,7 @@ impl Function {
             Self::Vt => "$vt",
             Self::Temperature => "$temperature",
             Self::ParamGiven(_) => "$param_given",
+            Self::PortConnected(_) => "$port_connected",
             Self::Mfactor => "$mfactor",
             Self::SimParam(_) => "$simparam",
         }
@@ -839,6 +865,7 @@ impl Function {
             Self::Vt => (0, Some(1)),
             Self::Temperature => (0, Some(0)),
             Self::ParamGiven(_) => (1, Some(1)),
+            Self::PortConnected(_) => (1, Some(1)),
             Self::Mfactor => (0, Some(0)),
             Self::SimParam(_) => (1, Some(2)),
         }
@@ -934,6 +961,17 @@ impl MathFunction {
             Atanh => Self::Atanh,
             _ => return None,
         })
+    }
+
+    /// The mathematical function a system name writes (Accellera Verilog-AMS
+    /// LRM, 4.3): `$log10` for `log`, which takes the decimal logarithm,
+    /// and `$` before the keyword of every other one; `None` for any other
+    /// name.
+    fn from_system_name(name: &str) -> Option<Self> {
+        match name {
+            "$log10" => Some(Self::Log),
+            _ => Keyword::lookup(name.strip_prefix('$')?).and_then(Self::from_keyword),
+        }
     }
 
     /// The keyword the function is written with.
@@ -2809,11 +2847,15 @@ impl Analyzer {
     }
 
     /// A system task of the analog block (Accellera Verilog-AMS LRM, 9.4,
-    /// 9.7): a display task, a severity task, or `$finish` or `$stop`. The
+    /// 9.7): a display task, a severity task, `$finish`, `$stop` or
+    /// `$discontinuity`, or `$bound_step`. For a task that reports, the
     /// arguments are typed; the message is its literal text and its
     /// arguments, each with the format a string before it gives it.
     fn task(&mut self, task: &ast::SystemTask, span: Span) -> StmtKind {
         let name = task.name.name.as_str();
+        if name == "$bound_step" {
+            return self.bound_step(&task.args, span);
+        }
         let Some(kind) = TaskKind::from_name(name) else {
             self.error(
                 Kind::Unsupported,
@@ -2822,6 +2864,9 @@ impl Analyzer {
             );
             return StmtKind::Invalid;
         };
+        if kind == TaskKind::Discontinuity {
+            return self.discontinuity(&task.args, span);
+        }
         // `$finish` and `$stop` take the number of the diagnostics they
         // print, which the interface has no slot for: typed, and not kept.
         if matches!(kind, TaskKind::Finish | TaskKind::Stop) {
@@ -2934,6 +2979,75 @@ impl Analyzer {
             newline: kind != TaskKind::Write,
             span,
         })
+    }
+
+    /// `$discontinuity [ ( n ) ]`: the model may be discontinuous where the
+    /// task stands, and `n`, a constant integer, is a hint to the time-step
+    /// control of the simulator (Accellera Verilog-AMS LRM, clause 9). The
+    /// hint is typed and not kept: OSDI v0.3 has no field or flag that
+    /// carries a discontinuity, so the library tells the simulator nothing.
+    fn discontinuity(&mut self, args: &[ast::Expr], span: Span) -> StmtKind {
+        if args.len() > 1 {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$discontinuity` takes at most 1 argument, a constant integer, found {}",
+                    args.len()
+                ),
+            );
+            return StmtKind::Invalid;
+        }
+        if let Some(arg) = args.first() {
+            let hint = self.expr(arg);
+            if hint.is_invalid() {
+                return StmtKind::Invalid;
+            }
+            if !is_constant(&hint) {
+                self.error(
+                    Kind::InvalidCall,
+                    arg.span,
+                    "the argument of `$discontinuity` shall be a constant integer expression, as in `$discontinuity(3)`",
+                );
+                return StmtKind::Invalid;
+            }
+            if hint.ty == Type::Real {
+                self.error(
+                    Kind::TypeMismatch,
+                    arg.span,
+                    "the argument of `$discontinuity` is a constant integer, found a real",
+                );
+                return StmtKind::Invalid;
+            }
+        }
+        StmtKind::Task(Task {
+            kind: TaskKind::Discontinuity,
+            parts: Vec::new(),
+            newline: false,
+            span,
+        })
+    }
+
+    /// `$bound_step(expr)`: the largest time step the simulator may take
+    /// from where the statement stands, in seconds (Accellera Verilog-AMS
+    /// LRM, clause 9), with its value converted to a real.
+    fn bound_step(&mut self, args: &[ast::Expr], span: Span) -> StmtKind {
+        let [arg] = args else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$bound_step` takes 1 argument, the largest time step, found {}",
+                    args.len()
+                ),
+            );
+            return StmtKind::Invalid;
+        };
+        let value = convert(Type::Real, self.expr(arg));
+        if value.is_invalid() {
+            return StmtKind::Invalid;
+        }
+        StmtKind::BoundStep(value)
     }
 
     /// The text of a string argument of a task (Accellera Verilog-AMS LRM,
@@ -3577,19 +3691,45 @@ impl Analyzer {
                 span: name.span,
             };
         }
-        let message = match name.name.as_str() {
-            "$param_given" => {
-                "`$param_given` takes the name of a parameter in parentheses, as in `$param_given(r)`"
-                    .to_owned()
+        let message = match MathFunction::from_system_name(&name.name) {
+            Some(function) => {
+                let (_, most) = function.arity();
+                let arguments = match most {
+                    Some(1) => format!("{}(x)", name.name),
+                    _ => format!("{}(x, y)", name.name),
+                };
+                format!(
+                    "`{}` takes its argument{} in parentheses, as in `{arguments}`",
+                    name.name,
+                    if most == Some(1) { "" } else { "s" }
+                )
             }
-            "$simparam" => {
-                "`$simparam` takes the name of a simulation parameter in parentheses, as in `$simparam(\"gmin\")`"
-                    .to_owned()
-            }
-            _ => format!(
-                "`{}` is not a system function the stage reads: `$vt`, `$temperature`, `$param_given`, `$simparam` and `$mfactor` are",
-                name.name
-            ),
+            None => match name.name.as_str() {
+                "$param_given" => {
+                    "`$param_given` takes the name of a parameter in parentheses, as in `$param_given(r)`"
+                        .to_owned()
+                }
+                "$simparam" => {
+                    "`$simparam` takes the name of a simulation parameter in parentheses, as in `$simparam(\"gmin\")`"
+                        .to_owned()
+                }
+                "$port_connected" => {
+                    "`$port_connected` takes the name of a port in parentheses, as in `$port_connected(p)`"
+                        .to_owned()
+                }
+                "$bound_step" => {
+                    "`$bound_step` is a system task and stands as a statement, as in `$bound_step(1e-6);`"
+                        .to_owned()
+                }
+                "$discontinuity" => {
+                    "`$discontinuity` is a system task and stands as a statement, as in `$discontinuity;`"
+                        .to_owned()
+                }
+                _ => format!(
+                    "`{}` is not a system function the stage reads: `$vt`, `$temperature`, `$param_given`, `$simparam`, `$mfactor` and `$port_connected` are",
+                    name.name
+                ),
+            },
         };
         self.error(Kind::InvalidCall, name.span, message);
         Expr::invalid(name.span)
@@ -3806,6 +3946,11 @@ impl Analyzer {
                 unread = Some(keyword.as_str());
             }
         }
+        // A mathematical function is also called with `$` before its
+        // keyword (4.3), and `log` as `$log10`.
+        if function.is_none() {
+            function = MathFunction::from_system_name(&callee.name).map(Function::Math);
+        }
         if function.is_none() && callee.name.starts_with('$') {
             match callee.name.as_str() {
                 "$vt" => function = Some(Function::Vt),
@@ -3813,6 +3958,7 @@ impl Analyzer {
                 "$param_given" => return self.param_given(args, span),
                 "$simparam" => return self.sim_param(args, span),
                 "$mfactor" => function = Some(Function::Mfactor),
+                "$port_connected" => return self.port_connected(args, span),
                 other => unread = Some(other),
             }
         }
@@ -3842,13 +3988,20 @@ impl Analyzer {
             );
             return Expr::invalid(span);
         };
-        self.intrinsic(function, args, span)
+        self.intrinsic(function, &callee.name, args, span)
     }
 
-    /// Types the arguments of an intrinsic call and the call itself.
-    fn intrinsic(&mut self, function: Function, args: &[ast::Expr], span: Span) -> Expr {
+    /// Types the arguments of an intrinsic call and the call itself, which
+    /// the source writes `written`.
+    fn intrinsic(
+        &mut self,
+        function: Function,
+        written: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Expr {
         let (least, most) = function.arity();
-        let name = function.as_str();
+        let name = written;
         let miscounted = args.len() < least || most.is_some_and(|most| args.len() > most);
         if miscounted {
             let expected = match most {
@@ -4038,6 +4191,76 @@ impl Analyzer {
         Expr {
             kind: ExprKind::Call {
                 function: Function::ParamGiven(param),
+                args: Vec::new(),
+            },
+            ty: Type::Integer,
+            span,
+        }
+    }
+
+    /// `$port_connected(p)`: whether the simulator connected the port `p`
+    /// of this instance (Accellera Verilog-AMS LRM, clause 9). The argument
+    /// names a port of the module header, and nothing else: a net of the
+    /// body, a ground, a parameter or a variable is not a port.
+    fn port_connected(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+        let [arg] = args else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$port_connected` takes 1 argument, the name of a port, found {}",
+                    args.len()
+                ),
+            );
+            return Expr::invalid(span);
+        };
+        let ast::ExprKind::Ident(name) = &arg.kind else {
+            self.error(
+                Kind::TypeMismatch,
+                arg.span,
+                "`$port_connected` takes the name of a port, as in `$port_connected(p)`",
+            );
+            return Expr::invalid(span);
+        };
+        let port = match self.lookup(&name.name) {
+            Some(Binding::Node(id)) => {
+                if matches!(self.module.nodes[id.0].kind, NodeKind::Port { .. }) {
+                    Some(id)
+                } else {
+                    self.error(
+                        Kind::Undeclared,
+                        name.span,
+                        format!(
+                            "`{}` is not a port: `$port_connected` names a port of the module header",
+                            name.name
+                        ),
+                    );
+                    None
+                }
+            }
+            Some(_) => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a port", name.name),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a declared port", name.name),
+                );
+                None
+            }
+        };
+        let Some(port) = port else {
+            return Expr::invalid(span);
+        };
+        Expr {
+            kind: ExprKind::Call {
+                function: Function::PortConnected(port),
                 args: Vec::new(),
             },
             ty: Type::Integer,
@@ -4485,11 +4708,15 @@ fn is_constant(expr: &Expr) -> bool {
     constant_with(expr, |function, _| matches!(function, Function::Math(_)))
 }
 
-/// A simulation-constant guard may also depend on parameter presence or
-/// on thermal voltage at an explicitly supplied, fixed temperature (9.15).
+/// A simulation-constant guard may also depend on parameter presence, on
+/// the connection of a port of the instance, or on thermal voltage at an
+/// explicitly supplied, fixed temperature (9.15).
 fn is_static(expr: &Expr) -> bool {
     constant_with(expr, |function, arity| match function {
-        Function::Math(_) | Function::ParamGiven(_) | Function::Mfactor => true,
+        Function::Math(_)
+        | Function::ParamGiven(_)
+        | Function::PortConnected(_)
+        | Function::Mfactor => true,
         Function::Vt => arity == 1,
         _ => false,
     })

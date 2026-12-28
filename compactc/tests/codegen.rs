@@ -4007,3 +4007,310 @@ endmodule"#;
         );
     }
 }
+
+// ---- `$port_connected`, `$bound_step`, `$discontinuity` and the `$` math functions ----
+
+#[test]
+fn port_connected_reads_the_terminals_the_simulator_connected() {
+    let scratch = Scratch::new("codegen-port-connected");
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module dut(p, n);\n",
+        "  inout p, n;\n",
+        "  electrical p, n;\n",
+        "  analog begin\n",
+        "    if ($port_connected(n)) begin\n",
+        "      I(p, n) <+ V(p, n);\n",
+        "    end else begin\n",
+        "      I(p) <+ 0.5 * V(p);\n",
+        "    end\n",
+        "    $display(\"n is connected: %d\", $port_connected(n));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let c = codegen::c_source_text("ports.va", text, &strict_c_options()).unwrap();
+    // The flag is set from the count of terminals, the second port being the
+    // second terminal, and read where the model asks.
+    for written in [
+        "bool connected_n;",
+        "in->connected_n = (1u < num_terminals);",
+        "(double)(in->connected_n)",
+    ] {
+        assert!(c.contains(written), "{written:?} is not in the C:\n{c}");
+    }
+    assert!(!c.contains("(void)num_terminals;"));
+    let path = scratch.path().join("ports.osdi");
+    codegen::compile_source("ports.va", text, &path, &strict_c_options()).unwrap();
+    let library = Library::open(&path).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    // Two flow sources, to `n` and to the ground, so no current unknown.
+    assert_eq!(node_names(descriptor), ["p", "n"]);
+    // Through `Device`, the simulator connected every terminal.
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    near(point.residuals().unwrap()[0].resistive, 1.0, "n connected");
+    device.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(
+        device.messages(),
+        [("n is connected: 1\n".to_owned(), log::LVL_DISPLAY)]
+    );
+
+    // A simulator that leaves `n` open tells `setup_instance` so, with one
+    // terminal: the flag is clear, the branch to `n` contributes nothing
+    // and the other half of the model runs. A second instance, with both
+    // terminals, is the device `Device` set up.
+    let raw = descriptor.raw();
+    let mut model = zeroed(raw.model_size);
+    let model = model.as_mut_ptr().cast();
+    let mut instances = [zeroed(raw.instance_size), zeroed(raw.instance_size)];
+    let mut end = null_mut();
+    let mut params = OsdiSimParas {
+        names: &raw mut end,
+        vals: null_mut(),
+        names_str: &raw mut end,
+        vals_str: null_mut(),
+    };
+    let mut result = OsdiInitInfo {
+        flags: 0,
+        num_errors: 0,
+        errors: null_mut(),
+    };
+    // SAFETY: the model and instance buffers are aligned, zeroed and sized
+    // by the descriptor. The empty parameter lists are null-terminated.
+    unsafe { raw.setup_model.unwrap()(null_mut(), model, &mut params, &mut result) };
+    assert_eq!((result.flags, result.num_errors), (0, 0));
+    let mapping = raw.node_mapping_offset as usize;
+    for (instance, terminals) in instances.iter_mut().zip([1u32, 2u32]) {
+        let inst = instance.as_mut_ptr().cast::<c_void>();
+        // SAFETY: the mapping holds two indices, the two unknowns of the
+        // descriptor, and addresses the bias given to eval below.
+        unsafe {
+            raw.setup_instance.unwrap()(
+                null_mut(),
+                inst,
+                model,
+                300.15,
+                terminals,
+                &mut params,
+                &mut result,
+            );
+            assert_eq!((result.flags, result.num_errors), (0, 0));
+            inst.byte_add(mapping).cast::<[u32; 2]>().write([0, 1]);
+        }
+    }
+    for (index, expected) in [(0, 0.5), (1, 1.0), (0, 0.5)] {
+        let inst = instances[index].as_mut_ptr().cast();
+        // The load adds to its destination.
+        let mut current = [0.0; 2];
+        let mut bias = [1.0, 0.0];
+        let mut info = OsdiSimInfo {
+            paras: params,
+            abstime: 0.0,
+            prev_solve: bias.as_mut_ptr(),
+            prev_state: null_mut(),
+            next_state: null_mut(),
+            flags: calc::RESIST_RESIDUAL | calc::ANALYSIS_DC | calc::ANALYSIS_STATIC,
+        };
+        // SAFETY: both instances were set up on this model; the device has
+        // no states and its two nodes map into the bias.
+        unsafe {
+            assert_eq!(raw.eval.unwrap()(null_mut(), inst, model, &mut info), 0);
+            raw.load_residual_resist.unwrap()(inst, model, current.as_mut_ptr());
+        }
+        near(current[0], expected, "the current at p");
+    }
+
+    // The flags are set before the `analog initial` blocks run, so a value
+    // computed at setup may read them.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module dut(p,n);\ninout p,n; electrical p,n;\n",
+        "  real g;\n",
+        "  analog initial g = $port_connected(n) ? 1.0 : 0.5;\n",
+        "  analog I(p,n) <+ g * V(p,n);\n",
+        "endmodule\n",
+    );
+    let c = codegen::c_source_text("initial.va", text, &Options::default()).unwrap();
+    let (flag, setup) = (
+        c.find("in->connected_n = (1u < num_terminals);").unwrap(),
+        c.find("in->s_g = ").unwrap(),
+    );
+    assert!(
+        flag < setup,
+        "the flag is set before the initial block computes:\n{c}"
+    );
+    let path = scratch.path().join("initial.osdi");
+    codegen::compile_source("initial.va", text, &path, &Options::default()).unwrap();
+    let library = Library::open(&path).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    near(
+        point.residuals().unwrap()[0].resistive,
+        1.0,
+        "the setup conductance",
+    );
+}
+
+#[test]
+fn the_step_bound_is_stored_through_the_offset_the_descriptor_names() {
+    let scratch = Scratch::new("codegen-bound-step");
+    let model = |statements: &str| {
+        format!(
+            "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
+             analog begin\n{statements}\nend\nendmodule\n"
+        )
+    };
+    let compile = |name: &str, statements: &str| {
+        let path = scratch.path().join(format!("{name}.osdi"));
+        let text = model(statements);
+        let c = codegen::c_source_text(&format!("{name}.va"), &text, &strict_c_options()).unwrap();
+        codegen::compile_source(&format!("{name}.va"), &text, &path, &strict_c_options()).unwrap();
+        (Library::open(&path).unwrap(), c)
+    };
+    // Every evaluation starts with no bound, and each call that runs lowers it.
+    let (library, c) = compile(
+        "bounded",
+        r#"
+        I(p,n) <+ V(p,n);
+        $bound_step(1e-6);
+        if (V(p,n) > 0.5) $bound_step(1e-7 * V(p,n));
+        if (V(p,n) < -0.5) $bound_step(1e-8);
+    "#,
+    );
+    for written in [
+        "double bound_step;",
+        "in->bound_step = INFINITY;",
+        "in->bound_step = fmin(in->bound_step, a",
+        "do { /* $bound_step */",
+    ] {
+        assert!(c.contains(written), "{written:?} is not in the C:\n{c}");
+    }
+    assert!(c.contains("/* §5.1.20: the step bound of $bound_step, or none */"));
+    let descriptor = library.descriptor(0).unwrap();
+    let raw = descriptor.raw();
+    assert_ne!(raw.bound_step_offset, NO_OFFSET);
+    assert!(raw
+        .bound_step_offset
+        .is_multiple_of(align_of::<f64>() as u32));
+    assert!(raw.bound_step_offset as usize + size_of::<f64>() <= raw.instance_size as usize);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (bias, expected) in [
+        (0.25, 1e-6),
+        (1.0, 1e-7),
+        (4.0, 4e-7),
+        (-1.0, 1e-8),
+        (0.0, 1e-6),
+    ] {
+        let mut point = device.evaluate(&[bias, 0.0]).unwrap();
+        near(
+            point.bound_step().expect("a step bound"),
+            expected,
+            "the step bound",
+        );
+        near(
+            point.residuals().unwrap()[0].resistive,
+            bias,
+            "the current stands",
+        );
+        assert_eq!(point.flags(), 0);
+    }
+    // A call that does not run binds nothing: the slot is infinite, and no
+    // rule of repeat applies to the step, which every evaluation sets.
+    let (library, _) = compile(
+        "never",
+        r#"
+        I(p,n) <+ V(p,n);
+        if (V(p,n) > 1e3) $bound_step(1e-6);
+    "#,
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    assert_ne!(descriptor.raw().bound_step_offset, NO_OFFSET);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    // The bound of an evaluation that runs the call does not survive the
+    // next one, which runs none.
+    for (bias, expected) in [
+        (1.0, f64::INFINITY),
+        (2e3, 1e-6),
+        (1.0, f64::INFINITY),
+        (1.0, f64::INFINITY),
+    ] {
+        let point = device.evaluate(&[bias, 0.0]).unwrap();
+        assert_eq!(point.bound_step(), Some(expected), "at {bias} V");
+    }
+    // A module without `$bound_step` names no offset, and gives no bound.
+    let (library, c) = compile("plain", "I(p,n) <+ V(p,n);");
+    assert!(!c.contains("bound_step = INFINITY"));
+    assert!(c.contains("OSDI_NO_OFFSET, /* §5.1.20: the step bound of $bound_step, or none */"));
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.raw().bound_step_offset, NO_OFFSET);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(device.evaluate(&[1.0, 0.0]).unwrap().bound_step(), None);
+}
+
+#[test]
+fn discontinuity_compiles_to_nothing_the_simulator_sees() {
+    let scratch = Scratch::new("codegen-discontinuity");
+    let library = inline_model(
+        &scratch,
+        "",
+        r#"
+        I(p,n) <+ V(p,n);
+        $discontinuity;
+        if (V(p,n) > 0) $discontinuity(3);
+    "#,
+        &strict_c_options(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for bias in [1.0, 1.0, -1.0] {
+        let mut point = device.evaluate(&[bias, 0.0]).unwrap();
+        near(point.residuals().unwrap()[0].resistive, bias, "the current");
+        assert_eq!(point.flags(), 0);
+        assert_eq!(point.bound_step(), None);
+    }
+    assert!(device.messages().is_empty());
+    // Nothing of it reaches the interface: no message, no flag, no step
+    // bound, and no rule of repeat to decide when to report.
+    let text = concat!(
+        "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n",
+        "analog begin\nI(p,n) <+ V(p,n);\n$discontinuity;\n$discontinuity(3);\nend\nendmodule\n",
+    );
+    let c = codegen::c_source_text("dut.va", text, &Options::default()).unwrap();
+    assert!(!c.contains("repeated"));
+    assert!(!c.contains("bound_step = INFINITY"));
+    // The prelude defines the message slot's helper; nothing here calls it.
+    assert_eq!(c.matches("compactc_log(handle").count(), 0);
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.raw().bound_step_offset, NO_OFFSET);
+}
+
+#[test]
+fn a_dollar_spelled_mathematical_function_compiles_as_its_keyword() {
+    let scratch = Scratch::new("codegen-dollar-math");
+    let library = inline_model(
+        &scratch,
+        "parameter real g = $sqrt(4.0);",
+        "I(p,n) <+ V(p,n) * g * $ln(2.0) + V(p,n) * $log10(100.0);",
+        &strict_c_options(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    device.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(device.model_parameter("g").unwrap(), 2.0);
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    near(
+        point.residuals().unwrap()[0].resistive,
+        2.0 * 2.0_f64.ln() + 2.0,
+        "the current",
+    );
+    let text = concat!(
+        "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n",
+        "parameter real g = $sqrt(4.0);\n",
+        "analog I(p,n) <+ V(p,n) * g * $ln(2.0);\nendmodule\n",
+    );
+    let c = codegen::c_source_text("dut.va", text, &Options::default()).unwrap();
+    // The C is that of the keyword: libm, and no `$` anywhere.
+    assert!(c.contains("sqrt(") && c.contains("log("), "{c}");
+    assert!(!c.contains("$ln") && !c.contains("$sqrt"), "{c}");
+}
