@@ -1,0 +1,12 @@
+`include "disciplines.vams"
+
+module current_probe(p, n, sense);
+  inout p, n, sense;
+  electrical p, n, sense;
+  branch (sense) meter;
+  branch (p, n) load;
+  analog begin
+    I(load) <+ 2 * I(meter) + 0.25 * I(load) + 0.5 * ddt(I(meter));
+    I(n) <+ 3 * I(load);
+  end
+endmodule

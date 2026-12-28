@@ -50,12 +50,12 @@
 //! Every module of the source becomes one descriptor of the library, in the
 //! order of the source. Its unknowns are its terminals, in the order of the
 //! module header, followed by the internal nodes the analog block branches
-//! to; a net declared as ground is no unknown (Accellera Verilog-AMS LRM,
-//! 3.6.4). The residual of an unknown is the current the contributed flows
-//! leave it with, plus the charge whose time derivative does, and each
-//! Jacobian entry is the derivative of that with respect to an unknown's
-//! voltage, as [`ad::Jacobian`] stamps them (OSDI v0.3 §2.4). The `setup`
-//! routines fill in the default of every parameter that was not given and
+//! to, then branch-current unknowns marked `is_flow` (§5.4.8). Ground is
+//! the reference (Accellera Verilog-AMS LRM, 3.6.4). Voltage rows sum the
+//! outgoing currents. Each current row enforces the branch constitutive
+//! equation. Both take their resistive and reactive derivatives from
+//! [`ad::Jacobian`] (OSDI v0.3 §2.4). The setup routines fill in the
+//! default of every parameter that was not given and
 //! report a value outside the ranges of its parameter (§3.2, §3.3, §6.8.1);
 //! the default and the bounds are constant expressions of the parameters
 //! declared before them, evaluated as the model is set up.
@@ -69,8 +69,8 @@
 //! The noise functions `white_noise` and `flicker_noise` (Accellera
 //! Verilog-AMS LRM, 4.6.4) in a contribution to a flow each make one noise
 //! source of the descriptor (OSDI v0.3 §5.1.10-5.1.11, §5.2), attached to the
-//! nodes of the branch. The density of a source is its power times the
-//! square of the factor it is multiplied by, over `freq^exp` for a flicker
+//! nodes of the branch or to its current equation if one is present. The
+//! density is its power times the squared factor, over `freq^exp` for a flicker
 //! source, and nothing where a conditional statement leaves the
 //! contribution out. `eval` calculates what the density needs of the
 //! operating point when the flags ask for the noise sources (§6.5.5), and
@@ -83,20 +83,16 @@
 //! The library exports the message slot of §4.1.1 and emits no message: the
 //! slot is optional in the interface, and ngspice 47 refuses a library
 //! without it (measured, 2026-12-27). What the generated libraries did in
-//! that simulator is recorded in `compactc/README.md`; the parity checks of
-//! ngspice are #14 and not here.
+//! that simulator is recorded in `compactc/README.md`.
 //!
 //! # What is not compiled
 //!
-//! A contribution to the potential of a branch, which is a branch equation
-//! over its flow, and a contributed flow read back, whose unknown is a branch
-//! current, are reported by the stamp extraction and fail the compilation,
-//! as does anything the front end, the lowering or the differentiation
-//! reports, with the file, line and column of the source. A port declared as
-//! ground is reported too: the interface has no terminal for the reference
-//! node. No node collapses (`rs = 0` would need a branch contributed on both
-//! of its sides, which the lowering rejects), no `$limit` function is
-//! written, and the library uses no state. A noise function anywhere but in
+//! A bias-dependent switch between source types and a port-current probe
+//! produce located diagnostics. A parameter-controlled switch, including
+//! a series resistance of zero, uses a branch equation in both modes. A
+//! port declared as ground is reported because the interface needs a terminal
+//! for each port. No node collapses, no `$limit` function is written, and
+//! the library uses no state. A noise function anywhere but in
 //! a contribution to a flow, multiplied by factors alone, is reported by the
 //! semantic stage where the call stands; `noise_table` and
 //! `noise_table_log` are not compiled.
@@ -291,7 +287,11 @@ fn generate(name: &str, text: &str, options: &Options) -> Result<(String, Vec<St
         .map(|module| {
             c::Model::lower(
                 module,
-                &ad::Options { max_diagnostics },
+                // Model::lower collects recorded diagnostics to signal failure.
+                // Keep one internally even when the final report suppresses all.
+                &ad::Options {
+                    max_diagnostics: max_diagnostics.max(1),
+                },
                 options.log_noise_density,
             )
         })

@@ -1,0 +1,8 @@
+`include "disciplines.vams"
+
+module voltage_gain(p, n, cp, cn);
+  inout p, n, cp, cn;
+  electrical p, n, cp, cn;
+  parameter real gain = 3;
+  analog V(p, n) <+ gain * V(cp, cn);
+endmodule
