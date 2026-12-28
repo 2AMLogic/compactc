@@ -17,7 +17,7 @@ use common::Scratch;
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
     access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, Descriptor, Device,
-    EvalError, Library, OsdiInitInfo, OsdiNodePair, OsdiSimInfo, OsdiSimParas, SetupError,
+    EvalError, Library, OsdiInitInfo, OsdiNodePair, OsdiSimInfo, OsdiSimParas, Part, SetupError,
     Tolerance, Values, Version, NO_OFFSET,
 };
 
@@ -32,6 +32,7 @@ const NOISY_RESISTOR: &str = include_str!("fixtures/osdi/noisy_resistor.va");
 const NOISY_DIODE: &str = include_str!("fixtures/osdi/noisy_diode.va");
 const MIXED_NOISE: &str = include_str!("fixtures/osdi/mixed_noise.va");
 const TABLE_RESISTOR: &str = include_str!("fixtures/osdi/table_resistor.va");
+const MOSFET: &str = include_str!("fixtures/osdi/mosfet.va");
 const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
 const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
 
@@ -69,6 +70,7 @@ struct Libraries {
     diode: PathBuf,
     noisy_resistor: PathBuf,
     noisy_diode: PathBuf,
+    mosfet: PathBuf,
 }
 
 fn libraries() -> &'static Libraries {
@@ -98,6 +100,7 @@ fn libraries() -> &'static Libraries {
             diode: compile("diode", DIODE),
             noisy_resistor: compile("noisy_resistor", NOISY_RESISTOR),
             noisy_diode: compile("noisy_diode", NOISY_DIODE),
+            mosfet: compile("mosfet", MOSFET),
             _scratch: scratch,
         }
     })
@@ -354,6 +357,92 @@ fn the_fixtures_compile_to_libraries_that_load_with_their_descriptor_metadata() 
     let device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
     assert_eq!(device.unknowns(), [0, 1, 2]);
     assert_eq!(device.index(2), Some(2));
+    assert!(device.collapsed().is_empty());
+
+    // The MOSFET: the drain, the gate, the source and the bulk are the four
+    // unknowns, with nothing internal. The width and the length are
+    // instance parameters, the channel and its overlaps model parameters,
+    // and the multiplier stands between the two.
+    let library = Library::open(&libraries().mosfet).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.name(), Some("mosfet"));
+    let raw = descriptor.raw();
+    assert_eq!((raw.num_nodes, raw.num_terminals), (4, 4));
+    assert_eq!(node_names(descriptor), ["d", "g", "s", "b"]);
+    assert_eq!(
+        entries(descriptor),
+        [
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (2, 3),
+            (3, 1),
+            (3, 3)
+        ]
+    );
+    for entry in descriptor.jacobian_entries() {
+        // The channel current leaves the drain or the source and depends
+        // on every terminal: those rows have a resistive part that moves
+        // with the bias. An overlap capacitance joins the gate to a
+        // terminal, and its charge gives a constant reactive part to every
+        // entry of that pair and to the terminal's own diagonal entry.
+        let [row, col] = [entry.nodes.node_1, entry.nodes.node_2];
+        let channel = row == 0 || row == 2;
+        let overlap = row == 1 || col == 1 || row == col;
+        assert_eq!(entry.flags & jacobian_entry::RESIST != 0, channel);
+        assert_eq!(entry.flags & jacobian_entry::RESIST_CONST, 0);
+        assert_eq!(entry.flags & jacobian_entry::REACT != 0, overlap);
+        assert_eq!(entry.react_ptr_off != NO_OFFSET, overlap);
+        assert_eq!(entry.flags & jacobian_entry::REACT_CONST != 0, overlap);
+    }
+    for node in descriptor.nodes() {
+        assert_eq!(node.units(), Some("V"));
+        assert_eq!(node.residual_units(), Some("A"));
+        let channel = matches!(node.name(), Some("d" | "s"));
+        assert_eq!(node.raw().resist_residual_off != NO_OFFSET, channel);
+        assert_ne!(node.raw().react_residual_off, NO_OFFSET);
+    }
+    assert_eq!(
+        param_names(descriptor),
+        ["w", "l", "m", "type", "vto", "kp", "gamma", "phi", "lambda", "cgso", "cgdo", "cgbo"]
+    );
+    let table: Vec<_> = descriptor.param_opvar().collect();
+    assert_eq!(
+        (raw.num_params, raw.num_instance_params, raw.num_opvars),
+        (12, 3, 0)
+    );
+    for (entry, (kind, units)) in table.iter().zip([
+        (param::KIND_INST, Some("m")),
+        (param::KIND_INST, Some("m")),
+        (param::KIND_INST, None),
+        (param::KIND_MODEL, None),
+        (param::KIND_MODEL, Some("V")),
+        (param::KIND_MODEL, Some("A/V^2")),
+        (param::KIND_MODEL, Some("V^0.5")),
+        (param::KIND_MODEL, Some("V")),
+        (param::KIND_MODEL, Some("1/V")),
+        (param::KIND_MODEL, Some("F/m")),
+        (param::KIND_MODEL, Some("F/m")),
+        (param::KIND_MODEL, Some("F/m")),
+    ]) {
+        assert_eq!(entry.ty(), param::TY_REAL);
+        assert_eq!(entry.kind(), kind);
+        assert_eq!(entry.units(), units);
+    }
+    assert_eq!(
+        table[3].description(),
+        Some("+1 for an n-channel, -1 for a p-channel")
+    );
+    let device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(device.unknowns(), [0, 1, 2, 3]);
     assert!(device.collapsed().is_empty());
 }
 
@@ -5658,4 +5747,236 @@ fn a_declared_initial_value_counts_a_loop_and_reads_a_block_parameter() {
          end",
         &[(-2.0, -14.0, 7.0), (2.0, 14.0, 7.0)],
     );
+}
+
+#[test]
+fn the_mosfet_and_function_and_loop_models_share_one_osdi_library() {
+    let scratch = Scratch::new("codegen-mixed-models");
+    let output = scratch.path().join("mixed_models.osdi");
+    let source = format!("{MOSFET}\n{HORNER}\n{FOR_SERIES}");
+    let compiled =
+        codegen::compile_source("mixed_models.va", &source, &output, &Options::default()).unwrap();
+    assert_eq!(compiled.modules, ["mosfet", "horner", "for_series"]);
+    let library = Library::open(&output).unwrap();
+    assert_eq!(library.len(), 3);
+
+    // Saturation for the MOSFET, a positive bias for the cubic, and the
+    // series at one volt, all with the models' default parameters.
+    for (index, (name, bias, column, current, slope)) in [
+        ("mosfet", &[3.0, 2.0, 0.0, 0.0][..], 1, 4e-4, 4e-4),
+        ("horner", &[2.0, 0.0], 0, 2.0045, 2.0035),
+        (
+            "for_series",
+            &[1.0, 0.0],
+            0,
+            FIXTURE_G * (1.0 + 0.5 + 1.0 / 3.0 + 0.25 + 0.2),
+            FIXTURE_G * (0.5 + 2.0 / 3.0 + 0.75 + 0.8),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let descriptor = library.descriptor(index).unwrap();
+        assert_eq!(descriptor.name(), Some(name));
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        let mut point = device.evaluate(bias).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            &format!("{name} current"),
+        );
+        near(
+            point.jacobian().unwrap()[&(0, column)].resistive,
+            slope,
+            &format!("{name} slope"),
+        );
+    }
+}
+
+/// The four-terminal MOSFET of `mosfet.va` as the test computes it on its
+/// own: the square law of the drain, with `kp w / l` as its `beta`, in the
+/// voltages at the terminal that acts as the source, and the three overlap
+/// capacitances as constant charges.
+struct SquareLaw {
+    beta: f64,
+    gamma: f64,
+    phi: f64,
+    lambda: f64,
+    /// The gate to source, gate to drain and gate to bulk capacitances.
+    overlaps: [f64; 3],
+}
+
+/// The residuals at the (d, g, s, b) voltages of a bias, and the resistive
+/// and the reactive part of every entry of its Jacobian, by row and column.
+#[derive(Debug)]
+struct SquareLawValues {
+    resist: [f64; 4],
+    charge: [f64; 4],
+    jacobian_resist: [[f64; 4]; 4],
+    jacobian_react: [[f64; 4]; 4],
+}
+
+impl SquareLaw {
+    /// The values at the voltages of a channel of sign `pol`, +1 for an
+    /// n-channel and -1 for a p-channel, whose threshold `vto` is the one
+    /// of its model card, negative for a p-channel.
+    fn values(&self, pol: f64, vto: f64, [vd, vg, vs, vb]: [f64; 4]) -> SquareLawValues {
+        // The terminal at the lower potential in the channel's sign acts
+        // as the source, the other one as the drain; `dir` says whether
+        // the current runs from the drain to the source or back.
+        let (dir, x, y, vx, vy) = if pol * (vd - vs) >= 0.0 {
+            (1.0, 2, 0, vs, vd)
+        } else {
+            (-1.0, 0, 2, vd, vs)
+        };
+        let (vgs, vds, vbs) = (pol * (vg - vx), pol * (vy - vx), pol * (vb - vx));
+        let root = (self.phi - vbs).sqrt();
+        let vth = pol * vto + self.gamma * (root - self.phi.sqrt());
+        let vov = vgs - vth;
+        let (id, slope_vov, slope_vds) = if vov <= 0.0 {
+            (0.0, 0.0, 0.0)
+        } else if vds < vov {
+            (
+                self.beta * (vov - vds / 2.0) * vds * (1.0 + self.lambda * vds),
+                self.beta * vds * (1.0 + self.lambda * vds),
+                self.beta
+                    * ((vov - vds) * (1.0 + self.lambda * vds)
+                        + (vov - vds / 2.0) * vds * self.lambda),
+            )
+        } else {
+            (
+                self.beta / 2.0 * vov * vov * (1.0 + self.lambda * vds),
+                self.beta * vov * (1.0 + self.lambda * vds),
+                self.beta / 2.0 * vov * vov * self.lambda,
+            )
+        };
+        // The current the branch (d, s) carries, and its slope to every
+        // terminal: the threshold moves with the body bias through the
+        // source, which is why the source column carries both slopes.
+        let branch = dir * pol * id;
+        let body = self.gamma / (2.0 * root);
+        let mut slope = [0.0; 4];
+        slope[1] = dir * slope_vov;
+        slope[3] = dir * slope_vov * body;
+        slope[y] = dir * slope_vds;
+        slope[x] = -dir * (slope_vov * (1.0 + body) + slope_vds);
+        let mut jacobian_resist = [[0.0; 4]; 4];
+        jacobian_resist[0] = slope;
+        jacobian_resist[2] = slope.map(|value| -value);
+        let [cgs, cgd, cgb] = self.overlaps;
+        let mut jacobian_react = [[0.0; 4]; 4];
+        jacobian_react[1] = [-cgd, cgs + cgd + cgb, -cgs, -cgb];
+        jacobian_react[0] = [cgd, -cgd, 0.0, 0.0];
+        jacobian_react[2] = [0.0, -cgs, cgs, 0.0];
+        jacobian_react[3] = [0.0, -cgb, 0.0, cgb];
+        SquareLawValues {
+            resist: [branch, 0.0, -branch, 0.0],
+            charge: [
+                -cgd * (vg - vd),
+                cgs * (vg - vs) + cgd * (vg - vd) + cgb * (vg - vb),
+                -cgs * (vg - vs),
+                -cgb * (vg - vb),
+            ],
+            jacobian_resist,
+            jacobian_react,
+        }
+    }
+}
+
+#[test]
+fn the_mosfet_matches_the_square_law_and_its_jacobian_the_finite_differences() {
+    let library = Library::open(&libraries().mosfet).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let law = SquareLaw {
+        beta: 100e-6 * 10e-6 / 1e-6,
+        gamma: 0.4,
+        phi: 0.6,
+        lambda: 0.02,
+        overlaps: [2e-10 * 10e-6, 3e-10 * 10e-6, 4e-10 * 1e-6],
+    };
+    for (pol, vto) in [(1.0, 0.6), (-1.0, -0.6)] {
+        let mut device = Device::setup(
+            descriptor,
+            300.15,
+            &[
+                ("type", pol),
+                ("vto", vto),
+                ("kp", 100e-6),
+                ("gamma", law.gamma),
+                ("phi", law.phi),
+                ("lambda", law.lambda),
+                ("cgso", 2e-10),
+                ("cgdo", 3e-10),
+                ("cgbo", 4e-10),
+            ],
+            &[("w", 10e-6), ("l", 1e-6)],
+        )
+        .unwrap();
+        assert_eq!(device.unknowns(), [0, 1, 2, 3]);
+        assert!(device.collapsed().is_empty());
+        // Interior points of cutoff, triode and saturation, in the sign of
+        // the channel: the drain to source voltage, the gate to source
+        // voltage and the reverse body bias, at zero body bias and at 2 V.
+        for (vds, vgs, vbs) in [
+            (3.0, 0.3, 0.0),
+            (3.0, 0.8, 2.0),
+            (0.6, 3.0, 0.0),
+            (0.5, 3.0, 2.0),
+            (3.0, 1.5, 0.0),
+            (3.0, 1.5, 2.0),
+        ] {
+            // Forward, the drain at the higher potential in the sign of the
+            // channel, and reversed.
+            for reversed in [false, true] {
+                let mut bias = [0.0, vgs, 0.0, -vbs];
+                if reversed {
+                    bias[2] = vds;
+                } else {
+                    bias[0] = vds;
+                }
+                let bias = bias.map(|value| pol * value);
+                let expected = law.values(pol, vto, bias);
+                let mut point = device.evaluate(&bias).unwrap();
+                let residual = point.residuals().unwrap();
+                for (node, what) in ["drain", "gate", "source", "bulk"].into_iter().enumerate() {
+                    near(
+                        residual[node].resistive,
+                        expected.resist[node],
+                        &format!("at {bias:?}: the current at the {what}"),
+                    );
+                    near(
+                        residual[node].reactive,
+                        expected.charge[node],
+                        &format!("at {bias:?}: the charge at the {what}"),
+                    );
+                }
+                let jacobian = point.jacobian().unwrap();
+                assert_eq!(jacobian.len(), 14);
+                for row in 0..4 {
+                    for col in 0..4 {
+                        for (part, expected) in [
+                            (Part::Resistive, expected.jacobian_resist[row][col]),
+                            (Part::Reactive, expected.jacobian_react[row][col]),
+                        ] {
+                            let found = jacobian.get(&(row, col)).map_or(0.0, |entry| match part {
+                                Part::Resistive => entry.resistive,
+                                Part::Reactive => entry.reactive,
+                            });
+                            near(
+                                found,
+                                expected,
+                                &format!("at {bias:?}: the {part:?} entry at ({row}, {col})"),
+                            );
+                        }
+                    }
+                }
+                // The finite differences of both parts agree with the stamp
+                // at every one of the sixteen pairs: the four unknowns are
+                // rows and columns, and none is collapsed.
+                let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+                assert!(report.passed(), "at {bias:?}: {report:?}");
+                assert_eq!(report.checked, 4 * 4 * 2);
+            }
+        }
+    }
 }
