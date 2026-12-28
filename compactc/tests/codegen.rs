@@ -2973,12 +2973,13 @@ fn a_finish_reports_executed_integer_errors_in_the_same_evaluation() {
         "parameter integer d = 0;",
         r#"
         I(p,n) <+ (V(p,n) > 1) && (7 % d);
-        $display("%d", (V(p,n) > 0) && (7 % d));
+        $display("%d", (V(p,n) > 0) && $simparam("gain", 7 % d));
         $finish;
         "#,
         &Options::default(),
     );
-    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
     // At 2 V the contribution fails immediately. At 1 V only the task
     // argument fails, on the first repeat when the task actually runs.
     // At 0 V both remainders short-circuit, including after a prior error.
@@ -2995,6 +2996,11 @@ fn a_finish_reports_executed_integer_errors_in_the_same_evaluation() {
             };
             assert_eq!(flags, expected, "at {bias} V");
         }
+    }
+    // An enabled task reads the supplied gain and skips its failing default.
+    let mut device = Device::setup_with(descriptor, 300.15, &[], &[], &[("gain", 0.0)]).unwrap();
+    for expected in [0, eval_ret::FINISH] {
+        assert_eq!(device.evaluate(&[1.0, 0.0]).unwrap().flags(), expected);
     }
 }
 

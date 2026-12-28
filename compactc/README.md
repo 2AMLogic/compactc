@@ -566,10 +566,10 @@ three give the same results, which `tests/sema.rs`, `tests/ad.rs` and
   exclusion either is reported where it stands (`an integer remainder is
   taken by zero`) and fails the compilation. Elsewhere the node holds `nan`,
   and the error is reported where the evaluation reaches it:
-  `Evaluated::failed` in-process; from a loaded library, `eval` returns
-  `OSDI_EVAL_FATAL` (§6.6.2), `setup_model` reports the parameter whose
-  default takes one as out of bounds, and a bound that takes one makes the
-  value out of range. If an `analog initial` block reaches either error,
+  `Evaluated::failed` in-process. A loaded library’s `eval` includes
+  `OSDI_EVAL_FATAL` (§6.6.2) alongside any task flags from that evaluation.
+  `setup_model` reports a failed default or bound as an out-of-bounds
+  error on its parameter. If an `analog initial` block reaches either error,
   `setup_instance` sets the fatal flag. An executed assignment reports its error even if a
   later statement overwrites the variable. A skipped statement, ternary
   arm or short-circuited operand produces no error.

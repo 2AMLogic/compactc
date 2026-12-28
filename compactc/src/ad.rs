@@ -140,8 +140,8 @@
 //! independently of its value, which can itself be NaN. The
 //! multiplier of the instance (`$mfactor`, 6.3.6) is an input: the DAG
 //! describes one device, and the scaling of 6.3.6 is the generated library's
-//! `eval`. Every node has a
-//! real value. An integer expression of the language is a real here that
+//! `eval`. Every node has a real value.
+//! An integer expression of the language is a real here that
 //! stands for an integer of 32 bits (3.2): its operators are
 //! [`NodeKind::IntUnary`] and [`NodeKind::IntBinary`], taken over the
 //! integers and wrapping where the result does not fit, with the quotient
@@ -849,6 +849,7 @@ impl Lowered {
     /// evaluation does not reach, because a selection passes it over, has no
     /// value.
     /// Checks from executed statements run even if their assigned values have no users.
+    /// A task's arguments and their checks are evaluated when its conditions hold.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
         self.reach(
@@ -2723,13 +2724,13 @@ impl<'a> Builder<'a> {
                 match args.first() {
                     None => Form::of(supplied),
                     Some(default) => {
-                        let form = self.expr(default, env);
+                        let present = self.intern(NodeKind::SimParamGiven(id), span);
+                        let form = self.expr_under(present, false, default, env);
                         let Some(default) =
                             self.plain(form, "is the default of `$simparam`", default.span)
                         else {
                             return Form::zero();
                         };
-                        let present = self.intern(NodeKind::SimParamGiven(id), span);
                         Form::of(self.select(present, supplied, default, span))
                     }
                 }

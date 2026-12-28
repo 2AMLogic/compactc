@@ -5398,21 +5398,25 @@ fn the_dag_reaches_a_task_argument_only_through_its_enclosing_conditions() {
 fn integer_errors_in_a_task_argument_follow_its_guards() {
     let text = framed(
         "  parameter integer d = 0;\n",
-        r#"if (V(a,b) >= 0) $display("%d", (V(a,b) > 0) && (7 % d));"#,
+        r#"if (V(a,b) >= 0) $display("%d", (V(a,b) > 0) && $simparam("gain", 7 % d));"#,
     );
     let (out, analyzed, lowered) = lower("task-check.va", &text);
     assert!(!lowered.has_errors(), "{}", lowered.render(&out));
     let module = last_module(&analyzed);
     let probe = potential(between(module, "a", "b"));
     let argument = argument(&lowered.messages()[0].parts[0]).0;
-    for (bias, expected, failed) in [
-        (-1.0, None, false),
-        (0.0, Some(0.0), false),
-        (1.0, Some(1.0), true),
+    for (bias, gain, expected, failed) in [
+        (-1.0, None, None, false),
+        (0.0, None, Some(0.0), false),
+        (1.0, None, Some(1.0), true),
+        (1.0, Some(0.0), Some(0.0), false),
     ] {
         let mut inputs = Inputs::new();
         inputs.set(probe, bias);
         inputs.set(Input::Param(module.param("d").unwrap()), 0.0);
+        if let Some(gain) = gain {
+            inputs.set(Input::SimParam(module.sim_param("gain").unwrap()), gain);
+        }
         let evaluated = lowered.evaluate(&inputs);
         assert_eq!(evaluated.value(argument), expected, "at {bias} V");
         assert_eq!(evaluated.failed(), failed, "at {bias} V");
