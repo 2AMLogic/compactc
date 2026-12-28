@@ -641,6 +641,8 @@ pub enum StmtKind {
     If(IfStmt),
     /// A case statement, `case ... endcase` (5.8.3).
     Case(CaseStmt),
+    /// A looping statement, `repeat`, `while` or `for` (5.9, A.6.8).
+    Loop(LoopStmt),
     /// A system task enable, `$strobe("x is %g", x);` (A.6.9).
     SystemTask(SystemTask),
     /// A construct of the language the parser does not read yet. It is
@@ -819,21 +821,104 @@ pub enum CaseItem {
     Default(Stmt),
 }
 
+/// A looping statement: `repeat (n) s`, `while (c) s` or `for (i = a; c; i
+/// = b) s` (Accellera Verilog-AMS LRM, 5.9, A.6.8). `forever` is no
+/// analog loop statement: it is reported as [`Unsupported::Forever`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopStmt {
+    /// The keyword that opens the loop.
+    pub kind: LoopKind,
+    /// The first assignment of the header of a `for` loop, which runs once
+    /// before the loop (5.9.2); `None` for the other loops.
+    pub initial: Option<Assignment>,
+    /// How many times a `repeat` loop runs its statement, or whether a
+    /// `while` or `for` loop runs it again.
+    pub condition: Expr,
+    /// The last assignment of the header of a `for` loop, which runs after
+    /// each iteration (5.9.2); `None` for the other loops.
+    pub step: Option<Assignment>,
+    /// The statement of each iteration.
+    pub body: Box<Stmt>,
+}
+
+/// The keyword that opens a looping statement (Accellera Verilog-AMS LRM,
+/// A.6.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoopKind {
+    /// `repeat`
+    Repeat,
+    /// `while`
+    While,
+    /// `for`
+    For,
+}
+
+impl LoopKind {
+    /// The keyword the loop opens with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repeat => "repeat",
+            Self::While => "while",
+            Self::For => "for",
+        }
+    }
+}
+
 /// A construct of the analog language the parser does not read yet. It is
 /// reported where it stands and kept in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unsupported {
-    /// A looping statement, `for`, `while`, `repeat` or `forever`
+    /// A `forever` loop, which the analog statements do not include
     /// (Accellera Verilog-AMS LRM, 5.9, A.6.8).
-    Loop,
+    Forever,
     /// An analog event control, `@(...)` (5.10, A.6.5).
     EventControl,
     /// An indirect contribution, `V(out): V(in) == 0;` (5.6.7, A.6.10).
     IndirectContribution,
     /// An element of an array, assigned or read (A.8.5).
     ArrayElement,
-    /// An `analog function` declaration (4.7.1, A.2.6).
-    AnalogFunction,
+    /// A `return` statement, which only Accellera Std VAMS-2023 adds to
+    /// the analog statements (A.6.4, 4.7.2.2).
+    Return,
+}
+
+/// An `analog function` declaration (Accellera Verilog-AMS LRM, 4.7.1,
+/// A.2.6): a user-defined function of the analog behavior.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalogFunction {
+    /// The attributes written before `analog function`.
+    pub attributes: Vec<Attribute>,
+    /// The type of the value the function returns: `real` unless the
+    /// declaration writes `integer` (4.7.1).
+    pub returns: Type,
+    /// The name of the function, which is also the name of the variable
+    /// that holds the value it returns (4.7.2.1).
+    pub name: Ident,
+    /// The arguments, in the order their direction declarations are
+    /// written: a call binds its arguments to them in this order (4.7.3).
+    pub arguments: Vec<FunctionArgument>,
+    /// The declarations of the function body, in the order they are
+    /// written: the parameters and the `integer` and `real` variables,
+    /// which give the arguments their types and declare the local
+    /// variables (A.2.6, A.2.8).
+    pub declarations: Vec<BlockItem>,
+    /// The one statement of the body.
+    pub statement: Stmt,
+    /// From `analog` to `endfunction`.
+    pub span: Span,
+}
+
+/// One argument of an [`AnalogFunction`]: a name and the direction it is
+/// declared with (Accellera Verilog-AMS LRM, 4.7.1, A.2.1.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionArgument {
+    /// Whether the call gives the argument a value, takes one from it, or
+    /// both.
+    pub direction: Direction,
+    /// The name of the argument.
+    pub name: Ident,
+    /// From the direction keyword to the name.
+    pub span: Span,
 }
 
 /// One declaration inside a module.
@@ -854,6 +939,8 @@ pub enum ModuleItem {
     Branch(BranchDecl),
     /// The analog behavior of the module (5.2).
     Analog(AnalogBlock),
+    /// An analog user-defined function (4.7).
+    Function(AnalogFunction),
     /// A construct of the analog language the parser does not read yet. It
     /// is reported where it stands and kept in the tree.
     Unsupported {

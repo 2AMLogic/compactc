@@ -19,6 +19,6 @@ pub use compare::{
 };
 pub use deck::{AcScale, Analysis, Deck, DeckError, RawFormat};
 pub use error::Error;
-pub use harness::Harness;
+pub use harness::{compile_openvaf, Harness};
 pub use ngspice::{DiscoveryError, Ngspice};
 pub use raw::{ParseError, RawData, Sample, Signal, Variable};

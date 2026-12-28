@@ -21,8 +21,8 @@ use compactc::preproc::{preprocess_source, BytePos, Options as SourceOptions, Pr
 use compactc::sema::{
     self, Analog, AnalogOperator, BinaryOp, Branch, BranchId, BranchKind, Direction, Expr,
     ExprKind, Function, Ident, IfArm, Kind, LimitFunction, MathFunction, Module, NatureId, Node,
-    NoiseFunction, NoisePoint, Number, Orientation, Param, Probe, Side, Stmt, StmtKind, Terminal,
-    Type, UnaryOp, Var,
+    NoiseFunction, NoisePoint, Number, Orientation, Param, ParamId, Probe, Side, Stmt, StmtKind,
+    Terminal, Type, UnaryOp, Var,
 };
 use compactc::syntax;
 
@@ -2200,7 +2200,7 @@ fn what_the_semantic_stage_left_out_is_reported_again() {
         "  real x;\n",
         concat!(
             "    x = no_such_variable;\n",
-            "    for (x = 0.0; x < 3.0; x = x + 1.0) begin end\n",
+            "    @(cross(V(a, b))) x = 1.0;\n",
             "    I(a, b) <+ 1.0;\n",
         ),
     );
@@ -2220,7 +2220,7 @@ fn what_the_semantic_stage_left_out_is_reported_again() {
     assert!(found[0]
         .2
         .contains("an expression the semantic stage left out"));
-    assert_eq!((found[1].0, found[1].1), place(&text, "for ("));
+    assert_eq!((found[1].0, found[1].1), place(&text, "@("));
     assert!(found[1]
         .2
         .contains("a statement the semantic stage left out"));
@@ -4100,6 +4100,48 @@ fn ddx_with_respect_to_either_terminal_of_a_branch_gives_the_opposite_sign() {
 }
 
 #[test]
+fn ddx_differentiates_the_result_of_an_unrolled_function() {
+    let text = framed(
+        concat!(
+            "  analog function real cube;\n",
+            "    input x;\n",
+            "    real x, product;\n",
+            "    begin\n",
+            "      product = 1.0;\n",
+            "      repeat (3) product = product * x;\n",
+            "      cube = product;\n",
+            "    end\n",
+            "  endfunction\n",
+        ),
+        "    I(a, b) <+ ddx(cube(V(a, b)), V(a));\n",
+    );
+    let (out, analyzed, differentiated) = differentiate("ddx_cube.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let terminals = ["a", "b"].map(|name| circuit_node(module, name));
+    let voltage = potential(between(module, "a", "b"));
+    for v in [-2.0, 0.0, 0.5] {
+        let mut inputs = Inputs::new();
+        inputs.set(voltage, v);
+        let evaluated = lowered.evaluate(&inputs);
+        let current = 3.0 * v * v;
+        let slope = 6.0 * v;
+        assert_eq!(
+            residuals(jacobian, &evaluated, &terminals),
+            [(current, 0.0), (-current, 0.0)],
+            "at {v}"
+        );
+        assert_eq!(
+            dense(jacobian, &evaluated, &terminals),
+            matrix([[(slope, 0.0), (-slope, 0.0)], [(-slope, 0.0), (slope, 0.0)]]),
+            "at {v}"
+        );
+    }
+}
+
+#[test]
 fn ddx_shares_its_derivative_nodes_with_the_stamp() {
     // The derivative of e with respect to V(a), where e reads V(a, b)
     // alone, is the node the stamp gives the (a, a) entry of e, and what
@@ -5019,6 +5061,7 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
     Module {
         name: ident("m"),
         span: at_origin(),
+        functions: Vec::new(),
         nodes: ["a", "b"]
             .map(|name| Node {
                 name: ident(name),
@@ -5685,6 +5728,531 @@ fn a_term_subtracted_after_a_noise_function_keeps_its_sign() {
     }
 }
 
+const SMOOTH_ABS: &str = include_str!("fixtures/analog/smooth_abs.va");
+const HORNER: &str = include_str!("fixtures/analog/horner.va");
+const SOFT_STEP: &str = include_str!("fixtures/analog/soft_step.va");
+const FOR_SERIES: &str = include_str!("fixtures/analog/for_series.va");
+const REPEAT_SERIES: &str = include_str!("fixtures/analog/repeat_series.va");
+const WHILE_SERIES: &str = include_str!("fixtures/analog/while_series.va");
+
+/// A fixture over `v = V(p, n)`: the current it contributes, and the slope
+/// of that current, as closed forms the test computes on its own, and the
+/// biases to check them at, on both sides of every condition the model
+/// holds.
+struct Law {
+    name: &'static str,
+    text: &'static str,
+    current: fn(f64) -> f64,
+    slope: fn(f64) -> f64,
+    biases: &'static [f64],
+}
+
+/// The conductance of every fixture, `g` at its default.
+const FIXTURE_G: f64 = 1e-3;
+
+/// `smooth_abs.va`: the parabola meets the lines at `-a` and `a`.
+fn smooth_abs_current(v: f64) -> f64 {
+    let a = 0.2;
+    FIXTURE_G
+        * if v > a {
+            2.0 * v
+        } else if v < -a {
+            -2.0 * v
+        } else {
+            (v * v + a * a) / (2.0 * a) + v * v / a
+        }
+}
+
+fn smooth_abs_slope(v: f64) -> f64 {
+    let a = 0.2;
+    FIXTURE_G
+        * if v > a {
+            2.0
+        } else if v < -a {
+            -2.0
+        } else {
+            3.0 * v / a
+        }
+}
+
+/// `horner.va`: the cubic, plus the accumulated magnitude times the voltage.
+fn horner_current(v: f64) -> f64 {
+    let (c0, c1, c2, c3, k) = (0.5, 1.0, 0.25, 0.125, 0.5);
+    FIXTURE_G * (c0 + c1 * v + c2 * v * v + c3 * v * v * v) + k * v * v.abs()
+}
+
+fn horner_slope(v: f64) -> f64 {
+    let (c1, c2, c3, k) = (1.0, 0.25, 0.125, 0.5);
+    FIXTURE_G * (c1 + 2.0 * c2 * v + 3.0 * c3 * v * v) + 2.0 * k * v.abs()
+}
+
+fn softplus(x: f64) -> f64 {
+    (1.0 + x.exp()).ln()
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// `soft_step.va`: the step, from the two softplus terms, and its slope,
+/// from the two sigmoids.
+fn soft_step_current(v: f64) -> f64 {
+    let step = |x: f64| softplus(x + 0.5) - softplus(-x + 0.5);
+    FIXTURE_G * (step(v) + 0.5 * step(2.0 * v))
+}
+
+fn soft_step_slope(v: f64) -> f64 {
+    let slope = |x: f64| sigmoid(x + 0.5) + sigmoid(-x + 0.5);
+    FIXTURE_G * (slope(v) + slope(2.0 * v))
+}
+
+/// `for_series.va`: the first five terms of `-ln(1 - v) / v`.
+fn for_series_current(v: f64) -> f64 {
+    FIXTURE_G * (0..5).map(|i| v.powi(i) / (i + 1) as f64).sum::<f64>()
+}
+
+fn for_series_slope(v: f64) -> f64 {
+    FIXTURE_G
+        * (1..5)
+            .map(|i| i as f64 * v.powi(i - 1) / (i + 1) as f64)
+            .sum::<f64>()
+}
+
+/// `repeat_series.va`: the first four terms of the geometric series in
+/// `v / 2`, less two.
+fn repeat_series_current(v: f64) -> f64 {
+    FIXTURE_G * ((0..4).map(|i| (v / 2.0).powi(i)).sum::<f64>() - 2.0)
+}
+
+fn repeat_series_slope(v: f64) -> f64 {
+    FIXTURE_G
+        * (1..4)
+            .map(|i| i as f64 * (v / 2.0).powi(i - 1) / 2.0)
+            .sum::<f64>()
+}
+
+/// `while_series.va`: the first six terms of `ln(1 + v)`.
+fn while_series_current(v: f64) -> f64 {
+    FIXTURE_G * (0..6).map(|i| (-v).powi(i) / (i + 1) as f64).sum::<f64>()
+}
+
+fn while_series_slope(v: f64) -> f64 {
+    FIXTURE_G
+        * (1..6)
+            .map(|i| -(-v).powi(i - 1) * i as f64 / (i + 1) as f64)
+            .sum::<f64>()
+}
+
+/// The fixtures with analog functions and loops, with the defaults of their
+/// parameters, and the biases to check them at: on both sides of every
+/// condition the model holds, and away from the kinks, where no finite
+/// difference of the current agrees with the slope.
+fn laws() -> Vec<Law> {
+    vec![
+        Law {
+            name: "smooth_abs.va",
+            text: SMOOTH_ABS,
+            current: smooth_abs_current,
+            slope: smooth_abs_slope,
+            biases: &[-0.6, -0.1, 0.05, 0.5],
+        },
+        Law {
+            name: "horner.va",
+            text: HORNER,
+            current: horner_current,
+            slope: horner_slope,
+            biases: &[-0.7, -0.3, 0.25, 0.8],
+        },
+        Law {
+            name: "soft_step.va",
+            text: SOFT_STEP,
+            current: soft_step_current,
+            slope: soft_step_slope,
+            biases: &[-1.5, -0.4, 0.6, 2.0],
+        },
+        Law {
+            name: "for_series.va",
+            text: FOR_SERIES,
+            current: for_series_current,
+            slope: for_series_slope,
+            biases: &[-0.7, -0.3, 0.1, 0.8],
+        },
+        Law {
+            name: "repeat_series.va",
+            text: REPEAT_SERIES,
+            current: repeat_series_current,
+            slope: repeat_series_slope,
+            biases: &[-0.7, -0.3, 0.1, 0.8],
+        },
+        Law {
+            name: "while_series.va",
+            text: WHILE_SERIES,
+            current: while_series_current,
+            slope: while_series_slope,
+            biases: &[-0.7, -0.3, 0.1, 0.8],
+        },
+    ]
+}
+
+/// The inputs of a fixture over `v = V(p, n)` at the voltage `v`, with the
+/// defaults of its parameters.
+fn fixture_inputs(module: &Module, v: f64) -> Inputs {
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Temperature, TEMPERATURE);
+    inputs.set(potential(between(module, "p", "n")), v);
+    for (index, param) in module.params.iter().enumerate() {
+        let value = param.value.unwrap_or_else(|| panic!("{}", param.name.name));
+        inputs.set(
+            Input::Param(ParamId(index)),
+            match value {
+                Number::Int(value) => value as f64,
+                Number::WideBased(value) => f64::from(value as i32),
+                Number::Real(value) => value,
+            },
+        );
+    }
+    inputs
+}
+
+#[test]
+fn the_function_and_loop_fixtures_give_the_current_and_the_slope_of_their_closed_forms() {
+    for law in laws() {
+        let (out, analyzed, differentiated) = differentiate(law.name, law.text);
+        let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+        assert!(
+            !jacobian.has_errors(),
+            "{}: {}",
+            law.name,
+            jacobian.render(&out)
+        );
+        let module = last_module(&analyzed);
+        assert_eq!(lowered.contributions().count(), 1, "{}", law.name);
+        assert!(lowered.noise_sources().is_empty(), "{}", law.name);
+        let (p, n) = (circuit_node(module, "p"), circuit_node(module, "n"));
+        // The tolerances: every value within 1e-12 of its closed form,
+        // relative to the closed form.
+        for v in law.biases {
+            let evaluated = lowered.evaluate(&fixture_inputs(module, *v));
+            let what = format!("{} at v = {v}", law.name);
+            let residual = residuals(jacobian, &evaluated, &[p, n]);
+            near(
+                Some(residual[0].0),
+                (law.current)(*v),
+                &format!("{what}: the current leaving p"),
+            );
+            near(Some(residual[0].1), 0.0, &format!("{what}: no charge"));
+            near(
+                Some(-residual[1].0),
+                (law.current)(*v),
+                &format!("{what}: the current entering n"),
+            );
+            let stamp = dense(jacobian, &evaluated, &[p, n]);
+            for (row, sign) in [(0, 1.0), (1, -1.0)] {
+                for (col, col_sign) in [(0, 1.0), (1, -1.0)] {
+                    near(
+                        Some(stamp[row][col].0),
+                        sign * col_sign * (law.slope)(*v),
+                        &format!("{what}: the slope of entry ({row}, {col})"),
+                    );
+                    near(
+                        Some(stamp[row][col].1),
+                        0.0,
+                        &format!("{what}: no capacitance"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_model_with_a_function_and_the_same_model_written_out_give_the_same_stamp() {
+    let written_out = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module soft_step(p, n);\n",
+        "  inout p, n;\n",
+        "  electrical p, n;\n",
+        "  parameter real g = 1m from (0:inf);\n",
+        "  real v;\n",
+        "  analog begin\n",
+        "    v = V(p, n);\n",
+        "    I(p, n) <+ g * ((ln(1.0 + exp(v + 0.5)) - ln(1.0 + exp(-v + 0.5)))\n",
+        "                 + 0.5 * (ln(1.0 + exp(2.0 * v + 0.5)) - ln(1.0 + exp(-2.0 * v + 0.5))));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, with_calls) = differentiate("soft_step.va", SOFT_STEP);
+    let (_, _, by_hand) = differentiate("written_out.va", written_out);
+    let module = last_module(&analyzed);
+    let (p, n) = (circuit_node(module, "p"), circuit_node(module, "n"));
+    let nodes = [p, n];
+    // The tolerance: every residual and every entry of the stamp within
+    // 1e-12 relative of the other model's, or 1e-15 absolute near zero.
+    let (relative, absolute) = (1e-12, 1e-15);
+    for v in [-1.5, -0.4, 0.6, 2.0] {
+        let inputs = fixture_inputs(module, v);
+        let (a, b) = (
+            with_calls.lowered().evaluate(&inputs),
+            by_hand.lowered().evaluate(&inputs),
+        );
+        let (residuals_a, residuals_b) = (
+            residuals(with_calls.jacobian(), &a, &nodes),
+            residuals(by_hand.jacobian(), &b, &nodes),
+        );
+        let (stamp_a, stamp_b) = (
+            dense(with_calls.jacobian(), &a, &nodes),
+            dense(by_hand.jacobian(), &b, &nodes),
+        );
+        for row in 0..2 {
+            for part in 0..2 {
+                let pick = |value: (f64, f64)| [value.0, value.1][part];
+                let (x, y) = (pick(residuals_a[row]), pick(residuals_b[row]));
+                assert!(
+                    (x - y).abs() <= relative * x.abs().max(y.abs()).max(absolute / relative),
+                    "at v = {v}: the residual {part} of node {row}: {x:e} is not {y:e}"
+                );
+            }
+            for col in 0..2 {
+                for part in 0..2 {
+                    let pick = |value: (f64, f64)| [value.0, value.1][part];
+                    let (x, y) = (pick(stamp_a[row][col]), pick(stamp_b[row][col]));
+                    assert!(
+                        (x - y).abs() <= relative * x.abs().max(y.abs()).max(absolute / relative),
+                        "at v = {v}: the stamp ({row}, {col}) part {part}: {x:e} is not {y:e}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        !with_calls.jacobian().has_errors(),
+        "{}",
+        with_calls.jacobian().render(&out)
+    );
+}
+
+#[test]
+fn a_call_that_is_read_under_a_condition_keeps_every_arm_of_the_chain() {
+    // Calls in the conditions of `else if` arms (two of them, with arms
+    // without a call between and after), and in an alternative of `? :`.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(p, n);\n",
+        "  inout p, n;\n",
+        "  electrical p, n;\n",
+        "  parameter real g = 1m from (0:inf);\n",
+        "  real v, y;\n",
+        "  analog function real f;\n",
+        "    input u;\n",
+        "    real u;\n",
+        "    begin f = u - 0.5; end\n",
+        "  endfunction\n",
+        "  analog begin\n",
+        "    v = V(p, n);\n",
+        "    if (v > 3.0) y = v;\n",
+        "    else if (f(v) > 1.0) y = 2.0 * v;\n",
+        "    else if (v > 1.0) y = 3.0 * v;\n",
+        "    else if (f(v) > 0.0) y = 4.0 * v;\n",
+        "    else if (v > 0.0) y = 5.0 * v;\n",
+        "    else y = 6.0 * v;\n",
+        "    y = y + (v > 2.0 ? v * v : f(v * v));\n",
+        "    I(p, n) <+ g * y;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, differentiated) = differentiate("chain.va", text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (p, n) = (circuit_node(module, "p"), circuit_node(module, "n"));
+    // One bias for each arm of the chain, in the order of the arms.
+    for (v, factor) in [
+        (3.5_f64, 1.0),
+        (2.5, 2.0),
+        (1.25, 3.0),
+        (0.75, 4.0),
+        (0.25, 5.0),
+        (-0.5, 6.0),
+    ] {
+        let (chosen, chosen_slope) = if v > 2.0 {
+            (v * v, 2.0 * v)
+        } else {
+            (v * v - 0.5, 2.0 * v)
+        };
+        let evaluated = lowered.evaluate(&fixture_inputs(module, v));
+        let residual = residuals(jacobian, &evaluated, &[p, n]);
+        let stamp = dense(jacobian, &evaluated, &[p, n]);
+        near(
+            Some(residual[0].0),
+            1e-3 * (factor * v + chosen),
+            &format!("at v = {v}: the current"),
+        );
+        near(
+            Some(stamp[0][0].0),
+            1e-3 * (factor + chosen_slope),
+            &format!("at v = {v}: the slope"),
+        );
+    }
+}
+
+#[test]
+fn nested_loops_over_a_call_are_unrolled_as_the_module_is_compiled() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(p, n);\n",
+        "  inout p, n;\n",
+        "  electrical p, n;\n",
+        "  parameter real g = 1m from (0:inf);\n",
+        "  integer i, j;\n",
+        "  real v, s, t;\n",
+        "  analog function real sq;\n",
+        "    input x;\n",
+        "    real x;\n",
+        "    begin sq = x * x; end\n",
+        "  endfunction\n",
+        "  analog begin\n",
+        "    v = V(p, n);\n",
+        "    s = 0.0;\n",
+        "    for (i = 0; i < 3; i = i + 1) begin\n",
+        "      t = 0.0;\n",
+        "      for (j = 0; j < 2; j = j + 1) t = t + sq(v + i + j);\n",
+        "      s = s + t;\n",
+        "    end\n",
+        "    for (i = 0; i < 20; i = i + 1) for (j = 0; j < 20; j = j + 1) s = s + 1.0;\n",
+        "    repeat (0) s = s + 100.0;\n",
+        "    I(p, n) <+ g * s;\n",
+        "  end\n",
+        "endmodule\n",
+    )
+    .to_owned();
+    let (out, analyzed, differentiated) = differentiate("nested.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (p, n) = (circuit_node(module, "p"), circuit_node(module, "n"));
+    let (g, expected) = (1e-3, 400.0);
+    for v in [-0.9, 0.2, 1.5] {
+        let current: f64 = g
+            * ((0..3)
+                .flat_map(|i| (0..2).map(move |j| (v + i as f64 + j as f64).powi(2)))
+                .sum::<f64>()
+                + expected);
+        let slope = g
+            * (0..3)
+                .flat_map(|i| (0..2).map(move |j| 2.0 * (v + i as f64 + j as f64)))
+                .sum::<f64>();
+        let evaluated = lowered.evaluate(&fixture_inputs(module, v));
+        let residual = residuals(jacobian, &evaluated, &[p, n]);
+        let stamp = dense(jacobian, &evaluated, &[p, n]);
+        near(
+            Some(residual[0].0),
+            current,
+            &format!("at v = {v}: the current"),
+        );
+        near(
+            Some(stamp[0][0].0),
+            slope,
+            &format!("at v = {v}: the slope"),
+        );
+    }
+}
+
+#[test]
+fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
+    for (body, needle, message) in [
+        (
+            "repeat (twice(V(a, b))) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "repeat (twice($simparam(\"trips\", 2))) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the simulation parameter `trips`, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "repeat ($mfactor) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the instance multiplier `$mfactor`, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "repeat ($vt() > 0) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the temperature of the circuit, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "repeat ($vt(V(a,b)) > 0) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "repeat (r) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the parameter `r`, whose value an instance gives, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "while (V(a, b) > x) x = x + 1.0;\n",
+            "while",
+            "the `while` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "repeat (r + V(a, b)) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal and the parameter `r`, whose value an instance gives, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "for (i = 0; i < 2000; i = i + 1) x = x + 1.0;\n",
+            "for",
+            "the `for` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
+        ),
+        (
+            "repeat (1024) x = 1; while (1) x = 2; repeat (2) x = 3;\n",
+            "while",
+            "the `while` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
+        ),
+        (
+            "while (1) x = x + 1.0;\n",
+            "while",
+            "the `while` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
+        ),
+        (
+            "for (i = 0; i < 40; i = i + 1) for (j = 0; j < 40; j = j + 1) x = x + 1.0;\n",
+            "for (j",
+            "the `for` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
+        ),
+        (
+            "if (r > 0.0) i = 2; else i = 3;\n    while (i > 0) begin x = x + 1.0; i = i - 1; end\n",
+            "while",
+            "the `while` loop depends on the parameter `r`, whose value an instance gives, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+    ] {
+        let text = framed(
+            "  parameter real r = 1.0;\n  real x;\n  integer i, j;\n  analog function real twice; input u; real u; begin twice = 2*u; end endfunction\n",
+            &format!("    {body}"),
+        );
+        let (out, analyzed, lowered) = lower_any("m.va", &text, &ad::Options::default());
+        assert!(!analyzed.has_errors(), "{body}: {}", analyzed.render(&out));
+        let diagnostic = only_diagnostic(&out, &lowered, "m.va", &text, needle);
+        assert_eq!(diagnostic.message, message, "{body}");
+    }
+}
+
+#[test]
+fn a_loop_reports_the_parameter_behind_a_setup_value() {
+    let text = framed(
+        "parameter integer limit = 2; integer count; real y;\n  analog initial count = limit + 1;\n",
+        "    repeat (count) y = y + V(a,b);\n",
+    );
+    let (out, analyzed, lowered) = lower_any("setup_count.va", &text, &ad::Options::default());
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let diag = only_diagnostic(&out, &lowered, "setup_count.va", &text, "repeat");
+    assert!(
+        diag.message.contains("the parameter `limit`"),
+        "{}",
+        diag.message
+    );
+}
+
 #[test]
 fn noise_preserves_real_arithmetic_and_integer_grouping() {
     for (expression, expected) in [
@@ -5952,6 +6520,35 @@ fn integer_errors_in_a_task_argument_follow_its_guards() {
         let evaluated = lowered.evaluate(&inputs);
         assert_eq!(evaluated.value(argument), expected, "at {bias} V");
         assert_eq!(evaluated.failed(), failed, "at {bias} V");
+    }
+}
+
+#[test]
+fn inlined_arguments_update_variables_in_the_enabled_task_phases() {
+    // The unused charge is local to each call. Only the update to n crosses
+    // the phase boundary and contributes to the branch.
+    let text = framed(
+        "integer n; analog function integer bump; inout x; input unused; integer x; real unused;
+           begin x = x + 1; bump = x; end endfunction",
+        r#"n = 0; $display("%d", bump(n, ddt(V(a,b)))); $bound_step(bump(n, ddt(V(a,b)))); I(a,b) <+ n;"#,
+    );
+    let (out, analyzed, lowered) = lower("task-phases.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let branch = between(last_module(&analyzed), "a", "b");
+    let current = lowered.contribution(branch).unwrap().static_part.unwrap();
+    for (repeat, transient, count, bound) in [
+        (0.0, 0.0, 0.0, f64::INFINITY),
+        (1.0, 0.0, 1.0, f64::INFINITY),
+        (0.0, 1.0, 1.0, 1.0),
+        (1.0, 1.0, 2.0, 2.0),
+    ] {
+        let mut inputs = Inputs::new();
+        inputs.set(Input::TaskPhase(ad::TaskPhase::FirstRepeat), repeat);
+        inputs.set(Input::TaskPhase(ad::TaskPhase::Transient), transient);
+        let evaluated = lowered.evaluate(&inputs);
+        assert_eq!(evaluated.value(current), Some(count));
+        assert_eq!(evaluated.bound_step(), Some(bound));
+        assert!(!evaluated.failed());
     }
 }
 

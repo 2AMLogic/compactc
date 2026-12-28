@@ -1,0 +1,42 @@
+// compactc test fixture: a smooth step through analog functions that call
+// one another, called at two places.
+//
+// The analog function softplus returns the logarithm of one plus the
+// exponential of its argument, and the analog function step calls it twice,
+// once for the argument shifted up and once for its negation, so that one
+// function calls another. The analog block calls step twice, with the
+// voltage and with its double, so that one function is inlined at two
+// places with different arguments. Written from scratch for the compactc
+// tests from the behaviour the Accellera Verilog-AMS Language Reference
+// Manual defines for calling analog functions (4.7.3).
+
+`include "disciplines.vams"
+
+module soft_step(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real g = 1m from (0:inf);
+
+  real v;
+
+  analog function real softplus;
+    input x;
+    real x;
+    begin
+      softplus = ln(1.0 + exp(x));
+    end
+  endfunction
+
+  analog function real step;
+    input x;
+    real x;
+    begin
+      step = softplus(x + 0.5) - softplus(-x + 0.5);
+    end
+  endfunction
+
+  analog begin
+    v = V(p, n);
+    I(p, n) <+ g * (step(v) + 0.5 * step(2.0 * v));
+  end
+endmodule

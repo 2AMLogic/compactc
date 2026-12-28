@@ -1,0 +1,48 @@
+// compactc test fixture: a smoothed magnitude through a function with an
+// output argument.
+//
+// The analog function smooth_abs returns the magnitude of its argument,
+// smoothed over the interval from -width to width, where it is a parabola
+// that meets the two lines, and writes the slope of the result to its
+// output argument, which the call binds to a variable of the module. The
+// function picks one of three forms with an if statement, and an else if
+// continues it. The current is the magnitude plus the slope times the
+// voltage, so that both the value the function returns and the one it
+// writes out reach the stamp. Written from scratch for the compactc tests
+// from the behaviour the Accellera Verilog-AMS Language Reference Manual
+// defines for analog functions (4.7) and their output arguments (4.7.2.2).
+
+`include "disciplines.vams"
+
+module smoothed_abs(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real a = 0.2 from (0:inf);
+  parameter real g = 1m from (0:inf);
+
+  real v, magnitude, slope;
+
+  analog function real smooth_abs;
+    input x, width;
+    output slope;
+    real x, width, slope;
+    begin
+      if (x > width) begin
+        smooth_abs = x;
+        slope = 1.0;
+      end else if (x < -width) begin
+        smooth_abs = -x;
+        slope = -1.0;
+      end else begin
+        smooth_abs = (x * x + width * width) / (2.0 * width);
+        slope = x / width;
+      end
+    end
+  endfunction
+
+  analog begin
+    v = V(p, n);
+    magnitude = smooth_abs(v, a, slope);
+    I(p, n) <+ g * (magnitude + slope * v);
+  end
+endmodule

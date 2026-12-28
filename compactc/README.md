@@ -72,6 +72,45 @@ to check the stored current and charge, their positive voltage derivatives
 The test skips with a message when the variable is unset or the compiler
 emits a different OSDI version.
 
+## Command line
+
+```console
+cargo run -p compactc -- model.va -o model.osdi
+compactc model.va -I include -D NAME=VALUE --cc clang -o model.osdi
+compactc model.va --emit-c -o model.c     # C text only; no C compiler is run
+compactc info model.osdi                  # what a library holds, as JSON
+```
+
+`compactc --help` lists every option. Without `-o` a library is written beside
+the model as `model.osdi`, and `--emit-c` writes to standard output.
+`-D NAME` without `=VALUE` defines `NAME` with an empty text, and errors in the
+text of such a macro are located in `<command-line>`, one line per `-D`.
+Diagnostics go to standard error. A failed run leaves an existing output file
+as it was.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | error in the source, including a missing or unreadable `` `include `` |
+| 2 | usage error |
+| 3 | the C compiler is missing, fails or writes no library |
+| 4 | unreadable input (model or library) or unwritable output |
+| 5 | `info` cannot load the file as an OSDI v0.3 library |
+
+`compactc info` lists each module's terminals, parameters (with kind, type,
+units, description and default) and noise sources (name and node pair; a
+`null` node is ground). The interface carries no defaults, so they are read by
+setting up a device with no overrides at **300.15 K**, or at
+`--temperature <KELVIN>`. A default that cannot be read is `null` with the
+reason in `default_error`; when the setup itself fails, `setup_error` says
+why. A non-finite default is a string such as `"inf"`. Every module of a
+`compactc` library also lists the instance parameter `m`. The interface does
+not say whether a noise source is white, flicker or tabulated, so the listing
+does not either.
+
+**`info` loads the library, which runs its code.** Give it only a file you
+trust.
+
 ## Verilog-A front end
 
 `compactc::preproc` reads the source files, expands `include` directives,
@@ -85,19 +124,23 @@ parameters with their ranges and exclusions, `integer` and `real` variables,
 and named branches. What is parsed of the analog block are `analog` and
 `analog initial`, each with one statement or a `begin ... end` block; named
 and nested blocks, with the variables a named block declares; `if`, `else if`
-and `else`; `case` with `default`; assignments to variables; and
-contributions `I(a, b) <+ expr;` and `V(a, b) <+ expr;` to a named branch, to
-a net and the ground, or from one net to another. The expressions they hold
+and `else`; `case` with `default`; the loops `repeat (n)`, `while (c)` and
+`for (i = a; c; i = b)`; assignments to variables; and contributions
+`I(a, b) <+ expr;` and `V(a, b) <+ expr;` to a named branch, to a net and the
+ground, or from one net to another. An `analog function` declaration is read
+with the `input`, `output` and `inout` declarations of its arguments, the
+`parameter`, `integer` and `real` declarations of its body, and its
+statement, as the statement of an analog block is. The expressions they hold
 take the operators, the mathematical functions, the analog operators such as
 `ddt` and `limexp`, the system functions such as `$vt` and `$param_given`,
-and the system task enables `$strobe("x is %g", x);` and `$finish;`, with
-their arguments. An assignment pattern `'{a, b, ...}` is read as an
-expression that holds its entries as a list: the inline table `noise_table`
-and `noise_table_log` read (4.6.4.3). Which name stands for a parameter, a
-variable, a branch or an access function, and where a pattern may stand, is
-not decided at this stage. Loops, event controls,
-indirect contributions, arrays and `analog function` declarations are
-reported as unsupported and kept in the tree. Both stages are written from
+and the calls of the analog functions of the module. Statements can also
+invoke system tasks such as `$strobe("x is %g", x);` and `$finish;`. An
+assignment pattern `'{a, b, ...}` is read as an expression that holds its
+entries as a list: the inline table `noise_table` and `noise_table_log` read
+(4.6.4.3). Name resolution follows parsing, as does the check of where a
+pattern may stand. `forever` loops, `return` statements, event controls,
+indirect contributions and elements of arrays are reported as unsupported and
+kept in the tree. Both stages are written from
 the published Accellera Verilog-AMS Language Reference Manual and cite its
 clauses.
 
@@ -163,6 +206,33 @@ the HIR; the other analog operators and a statement the parser could not
 read are reported the same way. The models under `tests/fixtures/analog`
 pass through all three stages with no diagnostic.
 
+An analog function (4.7) is typed as an analog block of its own: its
+arguments take their types from the declarations of its body (4.7.1), the
+variable it returns through is named after it (4.7.2.1), it reads no
+variable, net or branch of the module, and what it shall not use is reported
+where it stands: an access function (4.7.1), an analog operator (4.5.15), a
+contribution or a named block (4.7.1). A call takes one argument per
+argument of the function, in the order they are declared, and a variable
+alone where the argument is an `output` or an `inout` one (4.7.2.2,
+4.7.2.3). A function that calls itself, directly or through other analog
+functions, is reported at the call (4.7.3). Each inlined call gets its own
+variables. Arguments bind in declaration order. An `output` starts at zero
+and an `inout` starts with the value of its actual argument. At return, each
+output and each inout assigned on the executed path is written back
+(4.7.2.2–4.7.2.3). AD differentiates the inlined body. Calls in an `else if`
+condition or a short-circuited operand run when evaluation reaches them.
+Logical and conditional expressions containing an analog operator evaluate
+all their operands (4.2.3). A module may have 1024 bodies inlined in all
+and calls nested 32 deep. The inliner also budgets 128 levels along a path
+through the caller's and callee's statements and expressions, reserving room
+for the branches and blocks it generates. A call that exceeds any of these
+limits gets a diagnostic at the call site.
+The fixtures `smooth_abs.va`, `horner.va` and `soft_step.va` cover a function with an
+`output` argument, one with an `inout` argument and local variables, nested
+calls and one function called at two places; `tests/ad.rs` finds the stamp
+of `soft_step.va` the same as that of the model with its functions written
+out, within 1e-12 relative.
+
 **System names.** The stages accept the system functions `$vt`,
 `$temperature`, `$param_given`, `$port_connected(p)` and
 `$simparam("name" [, default])` (9.15), and `$mfactor` (6.3.6, 9.18).
@@ -173,11 +243,11 @@ is, so an analog operator may stand under a condition that reads it. The
 mathematical functions are also called with `$` before their keyword, as
 `$sqrt(x)` and `$min(x, y)`, and `log` as `$log10` (4.3): each lowers to the
 same nodes as its keyword, in a parameter default as well as the analog
-block. The display tasks `$strobe`, `$display` and `$write` (9.4.1), the
-severity tasks `$info`, `$warning`, `$error` and `$fatal` (9.7.3), whose
-first argument, when it is not a string, is the finish number and is not
-kept, and `$finish` and `$stop` (9.7.1-9.7.2), whose number of diagnostics
-is typed and not kept, are accepted; so are `$discontinuity` and
+block. The compiler accepts the display tasks `$strobe`, `$display` and
+`$write` (9.4.1), the severity tasks `$info`, `$warning`, `$error` and
+`$fatal` (9.7.3), and `$finish` and `$stop` (9.7.1–9.7.2). Each task
+evaluates its arguments in order when it runs, including the optional
+finish number. The compiler also accepts `$discontinuity` and
 `$bound_step(expr)` (clause 9). `$discontinuity` stands alone or with a
 constant integer, non-negative or -1, which is checked with each parameter
 at its default and not kept: OSDI v0.3 has no field or
@@ -278,6 +348,23 @@ when the model runs is zero, so that a parameter exponent of zero or one has
 a finite second derivative at a base of zero. A `ddx` with respect to the flow of a branch, and one whose first
 argument holds `ddt`, are reported where they stand.
 
+`compactc::ad` unrolls each loop by lowering its body once per iteration
+(5.9). A `repeat` count is evaluated once and
+rounded like an integer assignment (4.2.1.1, 5.9.1). A `while` or `for`
+condition is evaluated at every test, including the final false test. A
+bound may use constants, variables assigned from constants, and `$vt` at an
+explicit constant temperature. A bound that depends on a branch signal, an
+overridable module parameter, the circuit temperature, `$mfactor`, or a
+simulator parameter produces a diagnostic naming the dependency at the loop.
+The compiler counts iterations across all loops, including nested loops, and
+reports the loop that would exceed the module limit of 1024. The semantic
+stage reports analog operators (4.5.15) and contributions (5.9) in loops.
+An unrolled iteration can assign variables, branch, call functions and issue
+system tasks. The fixtures `for_series.va`, `repeat_series.va` and
+`while_series.va` sum a series with each kind of loop, and `tests/ad.rs`
+checks their current and stamp against closed forms, including nested loops
+over a call.
+
 The noise sources of a module are nodes of the same DAG, apart from its
 contributions: `Lowered::noise_sources` gives each with the branch it is
 contributed to, its argument (the power times the square of its factor) and
@@ -357,9 +444,9 @@ A for an electrical branch and W for a thermal one. Its residual units are
 those of the potential (V, K) for a potential source, a switched source or an
 unsourced probe, and those of the flow for a flow source. Each Jacobian entry
 is the derivative of one residual with respect to an independent voltage or
-current, as `ad::Jacobian` stamps it (§2.4). `setup_model` and `setup_instance` fill in the default of every
-parameter that was not given and report a value outside the ranges of its
-parameter by its index in the table (§5.8, §6.8.1). A default and a bound
+current, as `ad::Jacobian` stamps it (§2.4). `setup_model` and
+`setup_instance` fill in defaults for public parameters and report an
+out-of-range value by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
 
@@ -380,8 +467,12 @@ To use a changed
 parameter or temperature, set up a fresh instance (§3.3). The semantic stage
 reports contributions, access functions and analog operators in initial
 blocks at their source locations (5.2.1).
+Only module-scope parameters appear in the OSDI parameter table. A function or
+block parameter takes its value from its initializer, including any overrides
+of module parameters it reads (LRM 4.7.1, 5.3.2). A local range violation
+sets the fatal flag during instance setup because the local has no table index.
 
-A parameter is a model parameter unless the attribute `type` marks it an
+A module parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
 (§6.2.7), and `$param_given` says whether the model line or the instance
 line gave it. The `desc` and `units` attributes give the description and the
@@ -405,10 +496,11 @@ are added to `va_m` until the exported name is free.
 
 `$simparam` reads the simulator's table of real parameters (§5.11) from the
 pointers the setup routines and `eval` are given, each time it is evaluated.
-A call with a default takes the default where the table holds no name of
-its own; a call without one makes the parameter one the simulator shall
-supply. Where it supplies none, the setup fails: `res->flags` gets the
-fatal flag of §6.6.2, as no init error of §6.8 carries a name, and a message
+A call evaluates its default, including any function calls and writes to
+their output arguments, only when the name is absent. A call without a
+default requires the simulator to supply that parameter. A missing required
+parameter causes setup to set the fatal flag of §6.6.2 in `res->flags`.
+No init error of §6.8 carries a name, so a message
 naming the parameter and the call goes through `osdi_log` at the fatal
 level. `eval` asks the table again and returns the flag where the parameter
 is missing there, with the message once per instance.
@@ -429,9 +521,10 @@ unused. Every evaluation starts with no bound, written as an infinite step.
 The statement is ignored outside a time-domain analysis (9.17.2): `eval`
 computes the argument and its checks under `ANALYSIS_TRAN` alone, so
 `Device::evaluate`, a DC operating point, reads an infinite step and
-`Device::evaluate_transient` reads the bound. `Lowered::evaluate` has no
-analysis and gives the bound of a time-domain one. There each call whose
-conditions hold lowers the step to the smallest asked for; zero is a
+`Device::evaluate_transient` reads the bound. Stand-alone DAG evaluation
+enables all task phases by default. Setting `Input::TaskPhase(TaskPhase::Transient)`
+to zero skips the step bounds. During transient evaluation, each call whose
+conditions hold lowers the step to the smallest asked for. Zero is a
 request like any other, and a negative step or one that is not a number
 binds nothing. An evaluation that executes
 no call therefore leaves no bound from an earlier one. `$discontinuity` is
@@ -460,6 +553,9 @@ limiting, a call whose conditions do not hold carries its slot of
 `prev_state` over to `next_state`, so the state is defined when the two
 buffers differ (§5.10.5). The table is the library's, with the entries of
 each module in one block in module order; the slots are each module's own.
+A `$limit` in a loop is one call and state slot for the iterations that
+reach it with the same arguments under the same conditions; iterations that
+differ in either have their own.
 
 The two values come in the order of the worked example of §8, the value of
 the current iteration before the stored one, and not in the order the prose
@@ -546,9 +642,10 @@ and moved into place once it exists.
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
 `tests/fixtures/osdi/initialized_resistor.va`, the capacitor under
 `tests/fixtures/analog`, `tests/fixtures/osdi/diode.va`, the four-terminal MOSFET
-`tests/fixtures/osdi/mosfet.va` and the three fixtures
-with noise, `noisy_resistor.va`, `noisy_diode.va` and `table_resistor.va`,
-with the host compiler.
+`tests/fixtures/osdi/mosfet.va`, the six fixtures with analog functions and
+loops under `tests/fixtures/analog`, and the three fixtures with noise,
+`noisy_resistor.va`, `noisy_diode.va` and `table_resistor.va`, with the host
+compiler.
 That diode has the junction of `diode.va` behind a series resistance that is
 an instance parameter, at an internal node which is a row and a column of the
 Jacobian. The tests open each library with `Library` and check the names,
@@ -558,7 +655,9 @@ line, and a value outside the range of its parameter; the residuals and the
 Jacobians against closed forms the test computes on its own at biases on both
 sides of the barrier and at 273.15, 300.15, 350 and 400 kelvin;
 `check_jacobian` at those biases; that the libraries need only the C runtime
-and libm; and that a source error and a missing or failing compiler leave no
+and libm; that `check_jacobian` finds no failed entry at biases on both sides
+of every condition the fixtures with functions and loops hold, away from their
+kinks; and that a source error and a missing or failing compiler leave no
 file. They need no ngspice. The same
 file compiles a model with an internal node per integer operator, with the C
 held to `-Wall -Wextra -Werror -Wshadow`, and checks every operator at the
@@ -790,6 +889,38 @@ library:
 
 These are observations of what a generated library needs to load, not the
 DC, AC and transient parity checks of #14, which also cover macOS arm64.
+
+### EKV 2.6
+
+`tests/fixtures/osdi/ekv26.va` is the long-channel, n-channel drain current
+of EPFL-EKV 2.6, written from the equations of the EPFL report its header
+cites: pinch-off voltage, slope factor, forward and reverse currents and the
+`E0` mobility reduction. The header lists the equations used, the short-channel,
+charge, noise and extrinsic equations left out, and the temperature
+conditions. `tests/ekv.rs` compares it with a second implementation of those
+equations at stated points in weak, moderate and strong inversion and at
+one point in accumulation. It checks that exchanging drain and source
+negates the current, runs `check_jacobian` in the three inversion regions
+in both orientations, and sweeps the gate in ngspice.
+
+On 2026-12-28, on an Intel Xeon Platinum 8488C under Ubuntu 24.04, the gate
+sweeps in ngspice 42 (Ubuntu package `42+ds-3build1`) and ngspice 47 (build
+dated 2026-12-07) deviated from the reference by at most 8e-15 relative. In
+ngspice 47, the sweep with the same source compiled by OpenVAF-Reloaded
+v24.0.2mob differed from the compactc sweep by at most 1.3e-15 relative.
+Run these commands from the repository root.
+
+```sh
+NGSPICE_BIN=/usr/bin/ngspice cargo test -p compactc --test ekv -- --nocapture
+NGSPICE_BIN=/path/to/ngspice-47 OPENVAF_BIN=/path/to/openvaf-r \
+  cargo test -p compactc --test ekv -- --nocapture
+```
+
+The decks set `reltol=1e-12` and `abstol=1e-18`. On the same host, at
+0.35 V in the forward sweep, ngspice 47 gave 1.7e-14 A with the default
+`abstol` of 1e-12 A and 2.5e-14 A with `abstol=1e-18`. To reproduce the
+first mismatch, omit `abstol=1e-18` from the deck in `sweep` and rerun the
+ngspice 47 test.
 
 ### Integer operators
 

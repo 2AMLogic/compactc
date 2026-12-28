@@ -103,6 +103,29 @@
 //! negative. The logical operators (4.2) are lowered the same way, as each
 //! stops at the operand that settles it.
 //!
+//! # Loops
+//!
+//! A loop (5.9) is unrolled: its statement is lowered once for each time
+//! the loop runs it, from the first assignment and the condition of a `for`
+//! loop, from the condition of a `while` loop, or from the count of a
+//! `repeat` loop, which is read once, before the loop (5.9.1). A loop counts
+//! as it does when the circuit is biased only where its count and its
+//! condition depend on nothing but constants and on the variables the analog
+//! block assigns from them, with the operators, the mathematical functions
+//! and the selections of the DAG over constants evaluated as the DAG
+//! evaluates them. One that reads a branch signal depends on the bias, and
+//! one that reads a module parameter depends on the instance, which can
+//! override its default (3.4). Local parameters take their values from
+//! their initializers (4.7.1, 5.3.2). The lowering names any runtime
+//! dependencies at the loop, including `$mfactor` and simulation parameters. The loops
+//! of a module may run [`MAX_ITERATIONS`] iterations in all, a loop nested
+//! in another counting each of its own with those of the one around it; past
+//! that, a loop is reported and left out. The semantic stage reports a
+//! contribution in a loop (5.9) and an analog operator in one (4.5.15)
+//! before this stage. Each iteration lowers its assignments, conditionals,
+//! inlined function bodies and system tasks in execution order. The tests unroll the three
+//! fixtures with loops against closed forms, and nested loops over a call.
+//!
 //! # Setup values
 //!
 //! A variable declared with a value holds it before anything else (3.2).
@@ -434,17 +457,23 @@
 //! [`Lowered::setup_values`]: Lowered::setup_values
 //! [`Input::Setup`]: Input::Setup
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Index;
 
 pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 use crate::sema::NodeId as CircuitNode;
 use crate::sema::{
-    AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, MathFunction,
-    Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt, StmtKind, Task, Terminal, Type,
-    UnaryOp, VarId,
+    AnalogOperator, ArgumentSteps, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind,
+    Function, LoopKind, LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Part, Probe,
+    Side, Stmt, StmtKind, Task, Terminal, Type, UnaryOp, VarId,
 };
 pub use crate::sema::{Format, LimitFunction, NoiseFunction, NoisePoint, SimParamId, TaskKind};
+
+/// How many iterations the loops of a module may run in all, counted as
+/// the lowering unrolls them: one for every time any loop runs its
+/// statement, with the loops it is nested in. Past this many, a loop is
+/// reported where it stands and left out.
+pub const MAX_ITERATIONS: usize = 1024;
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
@@ -454,6 +483,10 @@ const P_K: f64 = 1.380649e-23;
 /// The elementary charge, in C: `P_Q` of `constants.vams`, exact in the SI.
 /// `$vt` divides by it (Accellera Verilog-AMS LRM, clause 9).
 const P_Q: f64 = 1.602176634e-19;
+
+fn thermal_voltage(temperature: f64) -> f64 {
+    P_K * temperature / P_Q
+}
 
 /// Settings of a lowering pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,9 +507,32 @@ impl Default for Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub usize);
 
+/// The simulator conditions under which a system task evaluates its arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskPhase {
+    /// A time-domain evaluation, in which `$bound_step` can set a bound.
+    Transient,
+    /// The first repeated time and bias, when ordinary message tasks run.
+    FirstRepeat,
+    /// No fatal message had been reported at the start of this evaluation.
+    BeforeFatal,
+}
+
+impl TaskPhase {
+    fn for_message(kind: TaskKind) -> Self {
+        if kind == TaskKind::Fatal {
+            Self::BeforeFatal
+        } else {
+            Self::FirstRepeat
+        }
+    }
+}
+
 /// An input of the DAG: a value the circuit or the instance supplies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Input {
+    /// Whether a system task can run in this evaluation.
+    TaskPhase(TaskPhase),
     /// The potential or the flow of a branch, in the orientation the branch
     /// is declared in (Accellera Verilog-AMS LRM, 5.4.1).
     Probe { branch: BranchId, side: Side },
@@ -637,7 +693,9 @@ impl NodeKind {
         }
     }
 
-    fn key(&self, span: Span) -> Key {
+    /// `path` holds the conditions that lead to the node, which tell the
+    /// calls of `$limit` apart and no other node.
+    fn key(&self, span: Span, path: &[(NodeId, bool)]) -> Key {
         use NodeKind::*;
         match self {
             Const(value) => Key::Const(value.to_bits()),
@@ -649,11 +707,11 @@ impl NodeKind {
                 function,
                 value,
                 args,
-                // The span keeps each `$limit` of the source its own node. A
-                // construct that lowers one expression twice (a loop or an
-                // analog function, #85) would merge the calls, their state slot
-                // and the conditions of the first: give it a call-site key.
-            } => Key::Limit(*function, *value, args.clone(), span),
+                // The span keeps each `$limit` of the source its own node.
+                // A loop lowers one call once per iteration: iterations
+                // under other conditions are other nodes, so that none
+                // takes the guard of another.
+            } => Key::Limit(*function, *value, args.clone(), span, path.to_vec()),
             Select {
                 condition,
                 then,
@@ -671,8 +729,8 @@ impl NodeKind {
 }
 
 /// What tells two nodes apart: a node's kind, with its constant by its bits
-/// and a `$limit` call by where it is written, so that every call of the
-/// source is a node of its own.
+/// and a `$limit` call by where it is written and the conditions that lead to
+/// it, so that every call of the source is a node of its own.
 #[derive(Hash, PartialEq, Eq)]
 enum Key {
     Const(u64),
@@ -680,7 +738,13 @@ enum Key {
     SimParamGiven(SimParamId),
     Unary(UnaryOp, NodeId),
     Binary(BinaryOp, NodeId, NodeId),
-    Limit(LimitFunction, NodeId, Vec<NodeId>, Span),
+    Limit(
+        LimitFunction,
+        NodeId,
+        Vec<NodeId>,
+        Span,
+        Vec<(NodeId, bool)>,
+    ),
     Select(NodeId, NodeId, NodeId),
     Function(MathFunction, Vec<NodeId>),
     Limexp(NodeId),
@@ -1007,9 +1071,9 @@ impl Lowered {
     /// selection passes it over, has no
     /// value.
     /// Checks from executed statements run even if their assigned values have no users.
-    /// A task's arguments and their checks are evaluated when its conditions hold,
-    /// and a `$bound_step` argument when its conditions hold, which
-    /// [`Evaluated::bound_step`] then gathers.
+    /// Tasks evaluate their arguments and checks when their conditions hold
+    /// in their [`TaskPhase`]. [`Evaluated::bound_step`] gathers the bounds
+    /// from the calls that run.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
         self.reach(
@@ -1027,12 +1091,19 @@ impl Lowered {
             .copied()
             .chain(self.checks.output_checks())
             .any(|node| values[node.0].is_some_and(f64::is_nan));
+        let mut fatal_reported = false;
         for message in &self.messages {
+            if (message.kind == TaskKind::Fatal && fatal_reported)
+                || inputs.get(Input::TaskPhase(TaskPhase::for_message(message.kind))) == 0.0
+            {
+                continue;
+            }
             let enabled = message.conditions.iter().all(|&(condition, when_true)| {
                 self.reach(std::iter::once(condition), inputs, &mut values);
                 (values[condition.0] != Some(0.0)) == when_true
             });
             if enabled {
+                fatal_reported |= message.kind == TaskKind::Fatal;
                 self.reach(
                     message.arguments().chain(message.checks.iter().copied()),
                     inputs,
@@ -1049,6 +1120,8 @@ impl Lowered {
         // reads the slot after every evaluation.
         let bound_step = if self.bounds.is_empty() {
             None
+        } else if inputs.get(Input::TaskPhase(TaskPhase::Transient)) == 0.0 {
+            Some(f64::INFINITY)
         } else {
             Some(self.bounds.iter().fold(f64::INFINITY, |bound, step| {
                 let enabled = step.conditions.iter().all(|&(condition, when_true)| {
@@ -1272,7 +1345,7 @@ impl Lowered {
                     Some(temp) => value(*temp),
                     None => inputs.get(Input::Temperature),
                 };
-                P_K * temperature / P_Q
+                thermal_voltage(temperature)
             }
             NodeKind::Round(operand) => value(*operand).round(),
             NodeKind::ToInteger(operand) => {
@@ -1343,6 +1416,11 @@ impl Differentiated {
         let mut roots = roots.clone();
         let mut builder = Builder::over(module, self.lowered);
         let env = vec![None; module.vars.len()];
+        // The lowering of the module already recorded the checks of the
+        // local initializers: binding them again adds none.
+        let recorded = builder.checks.analog.len();
+        builder.bind_local_params(&env);
+        builder.checks.analog.truncate(recorded);
         let nodes = expressions
             .iter()
             .map(|expr| {
@@ -1508,10 +1586,13 @@ impl Inputs {
         self.values.insert(input, value);
     }
 
-    /// The value of `input`: `nan` when nothing has set it, so that it shows
-    /// in every output that reads it.
+    /// Task phases default to enabled for stand-alone DAG evaluation. An
+    /// unset circuit or instance input has value `nan`.
     pub fn get(&self, input: Input) -> f64 {
-        self.values.get(&input).copied().unwrap_or(f64::NAN)
+        self.values.get(&input).copied().unwrap_or(match input {
+            Input::TaskPhase(_) => 1.0,
+            _ => f64::NAN,
+        })
     }
 }
 
@@ -1719,6 +1800,21 @@ struct Builder<'a> {
     bounds: Vec<BoundStep>,
     limits: Vec<LimitCall>,
     guards: Vec<Guard>,
+    /// Whether a preceding `$fatal` has already run on this evaluation path.
+    fatal_reached: Option<NodeId>,
+    /// Defaults of scoped parameters, indexed by their lexical binding.
+    /// Only module parameters are independent inputs to the device.
+    local_params: HashMap<ParamId, Form>,
+    /// The iterations of loops unrolled so far.
+    unrolled: usize,
+    /// Set once a loop has been reported for running past [`MAX_ITERATIONS`],
+    /// so that the loops nested in it and around it are not reported too.
+    /// Every later loop that needs another iteration is left out unreported:
+    /// the one report is an error, so no model is made of what is left.
+    exhausted: bool,
+    /// The value of a node that depends on nothing but constants, once
+    /// asked for: `None` when it reads an input or has no defined value.
+    constants: HashMap<NodeId, Option<f64>>,
     checks: Checks,
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
@@ -1754,6 +1850,11 @@ impl<'a> Builder<'a> {
             bounds: Vec::new(),
             limits: Vec::new(),
             guards: Vec::new(),
+            fatal_reached: None,
+            local_params: HashMap::new(),
+            unrolled: 0,
+            exhausted: false,
+            constants: HashMap::new(),
             checks: Checks::default(),
             setup: vec![None; module.vars.len()],
             initial: false,
@@ -1782,6 +1883,8 @@ impl<'a> Builder<'a> {
         self.initial = true;
         let module = self.module;
         let none = Vec::new();
+        // Block-scoped parameters first: an initial value can read one.
+        self.bind_local_params(&none);
         let mut env: Env = module
             .vars
             .iter()
@@ -1857,7 +1960,13 @@ impl<'a> Builder<'a> {
         let keys = nodes
             .iter()
             .enumerate()
-            .map(|(index, node)| (node.kind.key(node.span), NodeId(index)))
+            .map(|(index, node)| {
+                let path = limits
+                    .iter()
+                    .find(|call| call.node.0 == index)
+                    .map_or(&[][..], |call| &call.conditions);
+                (node.kind.key(node.span, path), NodeId(index))
+            })
             .collect();
         let mut builder = Self {
             module,
@@ -1875,6 +1984,11 @@ impl<'a> Builder<'a> {
             bounds,
             limits,
             guards: Vec::new(),
+            fatal_reached: None,
+            local_params: HashMap::new(),
+            unrolled: 0,
+            exhausted: false,
+            constants: HashMap::new(),
             setup,
             initial: false,
             probes: Vec::new(),
@@ -1901,14 +2015,25 @@ impl<'a> Builder<'a> {
             .push(Diagnostic::error(Kind::Unsupported, Some(span), message));
     }
 
+    /// The conditions that lead to what is being lowered, outermost first.
+    fn path(&self) -> Vec<(NodeId, bool)> {
+        self.guards
+            .iter()
+            .map(|guard| (guard.condition, guard.when_true))
+            .collect()
+    }
+
     fn intern(&mut self, kind: NodeKind, span: Span) -> NodeId {
-        let key = kind.key(span);
+        let key = match kind {
+            NodeKind::Limit { .. } => kind.key(span, &self.path()),
+            _ => kind.key(span, &[]),
+        };
         if let Some(&id) = self.keys.get(&key) {
             return id;
         }
         let time_invariant = match &kind {
             NodeKind::Const(_) | NodeKind::SimParamGiven(_) => true,
-            NodeKind::Input(Input::Probe { .. }) => false,
+            NodeKind::Input(Input::Probe { .. } | Input::TaskPhase(_)) => false,
             NodeKind::Input(_) => true,
             NodeKind::Unary { operand, .. }
             | NodeKind::Limexp(operand)
@@ -2173,6 +2298,7 @@ impl<'a> Builder<'a> {
                 }
                 self.finish_choice(depth, entry, branches, fallback, env, stmt.span);
             }
+            StmtKind::Loop(loop_stmt) => self.unroll(loop_stmt, env, stmt.span),
             StmtKind::Task(task) if self.initial => {
                 self.unsupported(
                     task.span,
@@ -2184,14 +2310,29 @@ impl<'a> Builder<'a> {
             }
             // OSDI v0.3 carries no discontinuity: the task lowers to nothing.
             StmtKind::Task(task) if task.kind == TaskKind::Discontinuity => {}
-            StmtKind::Task(task) => self.task(task, env),
-            StmtKind::BoundStep(value) if self.initial => {
+            StmtKind::Task(task) => self.with_task_arguments(
+                &task.argument_steps,
+                TaskPhase::for_message(task.kind),
+                stmt.span,
+                env,
+                |builder, args, start| builder.task(task, args, start),
+            ),
+            StmtKind::BoundStep { .. } if self.initial => {
                 self.unsupported(
                     stmt.span,
                     "the lowering does not support `$bound_step` in an `analog initial` block yet",
                 );
             }
-            StmtKind::BoundStep(value) => self.bound_step(value, stmt.span, env),
+            StmtKind::BoundStep {
+                argument_steps,
+                value,
+            } => self.with_task_arguments(
+                argument_steps,
+                TaskPhase::Transient,
+                stmt.span,
+                env,
+                |builder, args, start| builder.bound_step(value, stmt.span, args, start),
+            ),
             StmtKind::Invalid => {
                 self.unsupported(
                     stmt.span,
@@ -2201,12 +2342,290 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Unrolls a loop (Accellera Verilog-AMS LRM, 5.9): its statement is
+    /// lowered once for each time the loop runs it, from the first
+    /// assignment and the condition of a `for` loop, from the condition of
+    /// a `while` loop, or from the count of a `repeat` loop, which is read
+    /// once, before the loop (5.9.1). A loop counts as it does when the
+    /// circuit is biased only where its count and its condition depend on
+    /// nothing but constants: one that reads a branch signal or a
+    /// parameter is reported where it stands and not unrolled, as the
+    /// bias is unknown until the circuit is solved and an instance gives a
+    /// parameter its value (3.4). So is one that, with the loops it is
+    /// nested in, runs more than [`MAX_ITERATIONS`] iterations.
+    fn unroll(&mut self, loop_stmt: &LoopStmt, env: &mut Env, span: Span) {
+        if let Some(initial) = &loop_stmt.initial {
+            self.statement(initial, env);
+        }
+        let keyword = loop_stmt.kind.as_str();
+        let mut remaining = match loop_stmt.kind {
+            LoopKind::Repeat => {
+                let Some(count) = self.loop_test(loop_stmt, env, span, "count") else {
+                    return;
+                };
+                Some(count.max(0.0) as usize)
+            }
+            LoopKind::While | LoopKind::For => None,
+        };
+        loop {
+            match &mut remaining {
+                Some(0) => return,
+                Some(n) => *n -= 1,
+                None => match self.loop_test(loop_stmt, env, span, "condition") {
+                    None | Some(0.0) => return,
+                    Some(_) => {}
+                },
+            }
+            if self.unrolled == MAX_ITERATIONS {
+                if !self.exhausted {
+                    self.exhausted = true;
+                    self.unsupported(
+                        span,
+                        format!(
+                            "the `{keyword}` loop would exceed the module limit of {MAX_ITERATIONS} unrolled iterations. This and later iterations are skipped"
+                        ),
+                    );
+                }
+                return;
+            }
+            self.unrolled += 1;
+            self.statement(&loop_stmt.body, env);
+            if let Some(step) = &loop_stmt.step {
+                self.statement(step, env);
+            }
+        }
+    }
+
+    /// Evaluate a repeat count once or a while/for condition at each test.
+    fn loop_test(
+        &mut self,
+        loop_stmt: &LoopStmt,
+        env: &mut Env,
+        span: Span,
+        part: &str,
+    ) -> Option<f64> {
+        for step in &loop_stmt.condition_steps {
+            self.statement(step, env);
+        }
+        let form = self.expr(&loop_stmt.condition, env);
+        let node = self.plain(
+            form,
+            &format!("is the {part} of the `{}` loop", loop_stmt.kind.as_str()),
+            loop_stmt.condition.span,
+        )?;
+        let value = self.known(node);
+        if value.is_none() {
+            self.uncountable(loop_stmt, node, part, span);
+        }
+        value
+    }
+
+    /// Reports a loop whose `part` reads what the lowering cannot evaluate
+    /// when the module is compiled, naming what it reads.
+    fn uncountable(&mut self, loop_stmt: &LoopStmt, node: NodeId, part: &str, span: Span) {
+        let keyword = loop_stmt.kind.as_str();
+        let mut bias = false;
+        let mut parameters: Vec<&str> = Vec::new();
+        let mut sim_params = BTreeSet::new();
+        let mut multiplier = false;
+        let mut temperature = false;
+        let mut connection = false;
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            let node = self.loop_value(node);
+            if std::mem::replace(&mut seen[node.0], true) {
+                continue;
+            }
+            match self.nodes[node.0].kind {
+                NodeKind::Input(Input::Probe { .. }) => bias = true,
+                NodeKind::Input(Input::Mfactor) => multiplier = true,
+                NodeKind::Input(Input::Connected(_)) => connection = true,
+                NodeKind::Input(Input::SimParam(id)) | NodeKind::SimParamGiven(id) => {
+                    sim_params.insert(self.module.sim_params[id.0].param.as_str());
+                }
+                NodeKind::Input(Input::Param(id) | Input::Given(id)) => {
+                    let name = self.module[id].name.name.as_str();
+                    if !parameters.contains(&name) {
+                        parameters.push(name);
+                    }
+                }
+                NodeKind::Input(Input::Temperature) | NodeKind::Vt { temp: None } => {
+                    temperature = true
+                }
+                ref kind => stack.extend(kind.operands()),
+            }
+        }
+        let mut depends = Vec::new();
+        if bias {
+            depends.push("the bias, through a branch signal".to_owned());
+        }
+        for name in &parameters {
+            depends.push(format!(
+                "the parameter `{name}`, whose value an instance gives"
+            ));
+        }
+        if multiplier {
+            depends.push("the instance multiplier `$mfactor`".to_owned());
+        }
+        for name in sim_params {
+            depends.push(format!("the simulation parameter `{name}`"));
+        }
+        if connection {
+            depends.push("the connection of a port, through `$port_connected`".to_owned());
+        }
+        if temperature {
+            depends.push("the temperature of the circuit".to_owned());
+        }
+        let message = if depends.is_empty() {
+            format!(
+                "the `{keyword}` loop has a {part} the lowering cannot evaluate when the module is compiled, and it is not unrolled"
+            )
+        } else {
+            format!(
+                "the `{keyword}` loop depends on {}, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+                depends.join(" and ")
+            )
+        };
+        self.unsupported(span, message);
+    }
+
+    /// For compile-time loop counting, follow an instance setup value
+    /// back to its defining expression. A constant initializer is known,
+    /// and an override or temperature dependency must still be diagnosed.
+    fn loop_value(&self, node: NodeId) -> NodeId {
+        match self.nodes[node.0].kind {
+            NodeKind::Input(Input::Setup(var)) => {
+                self.setup[var.0]
+                    .expect("setup input has an initializer")
+                    .value
+            }
+            _ => node,
+        }
+    }
+
+    /// The value of `node` when everything it reads is a constant, as the
+    /// evaluation computes it: what lets the lowering count the iterations
+    /// of a loop. `None` when it reads an input of the circuit or of the
+    /// instance, or when its value is not finite. The pass follows no
+    /// recursion, however deep the DAG.
+    fn known(&mut self, root: NodeId) -> Option<f64> {
+        if let Some(known) = self.constants.get(&root) {
+            return *known;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((node, ready)) = stack.pop() {
+            if self.constants.contains_key(&node) {
+                continue;
+            }
+            let kind = self.nodes[self.loop_value(node).0].kind.clone();
+            if !ready {
+                stack.push((node, true));
+                stack.extend(kind.operands().into_iter().map(|operand| (operand, false)));
+                continue;
+            }
+            let known = |operand: NodeId| self.constants.get(&operand).copied().flatten();
+            let value = match kind {
+                NodeKind::Const(value) => Some(value),
+                // A limited value follows a branch signal.
+                NodeKind::Input(_) | NodeKind::SimParamGiven(_) | NodeKind::Limit { .. } => None,
+                NodeKind::Vt { temp } => temp.and_then(known).map(thermal_voltage),
+                NodeKind::Unary { op, operand } => known(operand).map(|x| match op {
+                    UnaryOp::Minus => -x,
+                    UnaryOp::LogicalNot => f64::from(x == 0.0),
+                    _ => f64::NAN,
+                }),
+                NodeKind::Binary { op, lhs, rhs } => {
+                    known(lhs).zip(known(rhs)).map(|(a, b)| binary(op, a, b))
+                }
+                NodeKind::Select {
+                    condition,
+                    then,
+                    otherwise,
+                } => match known(condition) {
+                    Some(0.0) => known(otherwise),
+                    Some(_) => known(then),
+                    None => None,
+                },
+                NodeKind::Function { function, args } => args
+                    .iter()
+                    .map(|arg| known(*arg))
+                    .collect::<Option<Vec<f64>>>()
+                    .map(|args| math(function, &args)),
+                NodeKind::Limexp(operand) => known(operand).map(limexp),
+                NodeKind::Round(operand) => known(operand).map(f64::round),
+                // The integer operators, as `Lowered::evaluate` computes
+                // them: a count of 32 bits wraps as it does at run time, and
+                // one with no value is not a count.
+                NodeKind::IntUnary { op, operand } => known(operand).and_then(|x| {
+                    let a = x as i32;
+                    match op {
+                        UnaryOp::Minus => Some(f64::from(a.wrapping_neg())),
+                        UnaryOp::BitNot => Some(f64::from(!a)),
+                        _ => None,
+                    }
+                }),
+                NodeKind::IntBinary { op, lhs, rhs } => {
+                    known(lhs).zip(known(rhs)).and_then(|(a, b)| {
+                        crate::sema::integer_binary(op, a as i32, b as i32).map(f64::from)
+                    })
+                }
+                NodeKind::ToInteger(operand) => {
+                    known(operand).map(|x| f64::from(crate::sema::real_to_integer(x)))
+                }
+            };
+            self.constants
+                .insert(node, value.filter(|value| value.is_finite()));
+        }
+        self.constants.get(&root).copied().flatten()
+    }
+
+    /// Lower the calls in the arguments with the task's checks. A nested task
+    /// inherits the phase guard, and a later statement sees a copy-back only
+    /// on the path where the call ran.
+    fn with_task_arguments(
+        &mut self,
+        steps: &ArgumentSteps,
+        phase: TaskPhase,
+        span: Span,
+        env: &mut Env,
+        lower_task: impl FnOnce(&mut Self, &Env, usize),
+    ) {
+        let start = self.checks.analog.len();
+        if steps.statements.is_empty() {
+            lower_task(self, env, start);
+            return;
+        }
+        let mut enabled = self.intern(NodeKind::Input(Input::TaskPhase(phase)), span);
+        if phase == TaskPhase::BeforeFatal {
+            if let Some(earlier) = self.fatal_reached {
+                enabled = self.select(earlier, self.zero, enabled, span);
+            }
+        }
+        self.guards.push(Guard {
+            condition: enabled,
+            when_true: true,
+        });
+        let mut taken = env.clone();
+        for step in &steps.statements {
+            self.statement(step, &mut taken);
+        }
+        self.guards.pop();
+        lower_task(self, &taken, start);
+        // A formal can hold a charge without the task reading it. Only
+        // copy-backs into the caller survive the task's execution phase.
+        taken.truncate(steps.caller_variables);
+        self.merge(enabled, taken, env, span);
+    }
+
     /// A system task that reports or ends the simulation (Accellera
     /// Verilog-AMS LRM, 9.4, 9.7): its arguments are nodes of the DAG, and
     /// it reports where the conditions that lead to it hold. What it does
     /// with its message is for the stage that evaluates the DAG.
-    fn task(&mut self, task: &Task, env: &Env) {
-        let start = self.checks.analog.len();
+    fn task(&mut self, task: &Task, env: &Env, start: usize) {
+        if let Some(number) = &task.finish_number {
+            self.expr(number, env);
+        }
         let mut parts = Vec::with_capacity(task.parts.len());
         for part in &task.parts {
             match part {
@@ -2231,6 +2650,13 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|guard| (guard.condition, guard.when_true))
             .collect();
+        if task.kind == TaskKind::Fatal {
+            let reached = self.guarded(self.one, task.span);
+            self.fatal_reached = Some(match self.fatal_reached {
+                None => reached,
+                Some(earlier) => self.select(earlier, self.one, reached, task.span),
+            });
+        }
         self.messages.push(Message {
             kind: task.kind,
             parts,
@@ -2245,8 +2671,7 @@ impl<'a> Builder<'a> {
     /// it allows is a node of the DAG, and the call runs where the
     /// conditions that lead to it hold. What becomes of the step is for the
     /// stage that evaluates the DAG.
-    fn bound_step(&mut self, value: &Expr, span: Span, env: &Env) {
-        let start = self.checks.analog.len();
+    fn bound_step(&mut self, value: &Expr, span: Span, env: &Env, start: usize) {
         let form = self.expr(value, env);
         let Some(bound) = self.plain(form, "is an argument of `$bound_step`", value.span) else {
             return;
@@ -2628,11 +3053,30 @@ impl<'a> Builder<'a> {
         )
     }
 
+    /// A local parameter reads its initializer, including any overridden
+    /// module parameters. Bind in declaration order so a default can refer
+    /// to earlier locals without recursively expanding their expressions.
+    fn bind_local_params(&mut self, env: &Env) {
+        for (index, param) in self.module.params.iter().enumerate() {
+            if param.depth != 0 {
+                let value = self.expr(&param.default, env);
+                self.local_params.insert(ParamId(index), value);
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &Expr, env: &Env) -> Form {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Const(number) => Form::of(self.constant(number, span)),
-            ExprKind::Param(id) => Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span)),
+            ExprKind::SimParamGiven(id) => {
+                Form::of(self.intern(NodeKind::SimParamGiven(*id), span))
+            }
+            ExprKind::Param(id) => {
+                self.local_params.get(id).copied().unwrap_or_else(|| {
+                    Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span))
+                })
+            }
             ExprKind::Var(id) => match env.get(id.0).copied().flatten() {
                 Some(form) => form,
                 None => Form::of(self.setup_input(*id).unwrap_or(self.zero)),
@@ -2712,17 +3156,12 @@ impl<'a> Builder<'a> {
                     value,
                     args,
                 };
-                let known = self.keys.contains_key(&kind.key(limit.span));
+                let new = self.nodes.len();
                 let node = self.intern(kind, limit.span);
-                if !known {
-                    let conditions = self
-                        .guards
-                        .iter()
-                        .map(|guard| (guard.condition, guard.when_true))
-                        .collect();
+                if node.0 == new {
                     self.limits.push(LimitCall {
                         node,
-                        conditions,
+                        conditions: self.path(),
                         span: limit.span,
                     });
                 }
@@ -3099,8 +3538,16 @@ impl<'a> Builder<'a> {
             Function::Temperature => {
                 Form::of(self.intern(NodeKind::Input(Input::Temperature), span))
             }
+            Function::ParamGiven(id) if self.local_params.contains_key(&id) => Form::of(self.zero),
             Function::ParamGiven(id) => {
                 Form::of(self.intern(NodeKind::Input(Input::Given(id)), span))
+            }
+            Function::User(_) => {
+                self.unsupported(
+                    span,
+                    "a call of an analog function stands in the HIR: the semantic stage inlines every call, and the lowering takes none",
+                );
+                Form::zero()
             }
             Function::PortConnected(id) => {
                 Form::of(self.intern(NodeKind::Input(Input::Connected(id)), span))

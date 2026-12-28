@@ -15,8 +15,9 @@ use compactc::preproc::{
     Options as SourceOptions,
 };
 use compactc::syntax::{
-    self, AccessBranch, AnalogBlock, BinaryOp, BytePos, CaseItem, DisciplineItem, ExprKind, Item,
-    Kind, ModuleItem, NatureDecl, Number, Side, Stmt, StmtKind, TokenKind, ValueRange,
+    self, AccessBranch, AnalogBlock, BinaryOp, BytePos, CaseItem, Direction, DisciplineItem,
+    ExprKind, Item, Kind, ModuleItem, NatureDecl, Number, Side, Stmt, StmtKind, TokenKind, Type,
+    ValueRange,
 };
 
 const MODEL: &str = concat!(
@@ -1025,6 +1026,7 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
                 statements(otherwise, out);
             }
         }
+        StmtKind::Loop(loop_stmt) => statements(&loop_stmt.body, out),
         StmtKind::Case(case) => case.items.iter().for_each(|item| match item {
             CaseItem::Labels { statement, .. } | CaseItem::Default(statement) => {
                 statements(statement, out)
@@ -1104,6 +1106,12 @@ fn outline(analog: &AnalogBlock) -> Vec<String> {
                 usize::from(conditional.otherwise.is_some())
             ),
             StmtKind::Case(case) => format!("{} {}", case.kind.as_str(), case.items.len()),
+            StmtKind::Loop(loop_stmt) => format!(
+                "{} {} {}",
+                loop_stmt.kind.as_str(),
+                usize::from(loop_stmt.initial.is_some()),
+                usize::from(loop_stmt.step.is_some())
+            ),
         })
         .collect()
 }
@@ -1606,5 +1614,249 @@ fn a_macro_writes_the_branches_of_the_stepped_source() {
             )))
         });
         assert_eq!(has_out4, !defined.is_empty());
+    }
+}
+
+const SMOOTH_ABS: &str = include_str!("fixtures/analog/smooth_abs.va");
+const HORNER: &str = include_str!("fixtures/analog/horner.va");
+const SOFT_STEP: &str = include_str!("fixtures/analog/soft_step.va");
+const FOR_SERIES: &str = include_str!("fixtures/analog/for_series.va");
+const REPEAT_SERIES: &str = include_str!("fixtures/analog/repeat_series.va");
+const WHILE_SERIES: &str = include_str!("fixtures/analog/while_series.va");
+
+#[test]
+fn the_function_and_loop_fixtures_preprocess_and_parse_with_no_diagnostic() {
+    let fixtures: [(&str, &str, &[&str]); 6] = [
+        (
+            "smooth_abs.va",
+            SMOOTH_ABS,
+            &["block -", "v =", "magnitude =", "I(Nets(p, n)) <+"],
+        ),
+        (
+            "horner.va",
+            HORNER,
+            &["block -", "v =", "travel =", "y =", "I(Nets(p, n)) <+"],
+        ),
+        (
+            "soft_step.va",
+            SOFT_STEP,
+            &["block -", "v =", "I(Nets(p, n)) <+"],
+        ),
+        (
+            "for_series.va",
+            FOR_SERIES,
+            &[
+                "block -",
+                "v =",
+                "power =",
+                "sum =",
+                "for 1 1",
+                "block -",
+                "sum =",
+                "power =",
+                "I(Nets(p, n)) <+",
+            ],
+        ),
+        (
+            "repeat_series.va",
+            REPEAT_SERIES,
+            &[
+                "block -",
+                "v =",
+                "sum =",
+                "term =",
+                "repeat 0 0",
+                "block -",
+                "sum =",
+                "term =",
+                "I(Nets(p, n)) <+",
+            ],
+        ),
+        (
+            "while_series.va",
+            WHILE_SERIES,
+            &[
+                "block -",
+                "v =",
+                "terms =",
+                "i =",
+                "sum =",
+                "term =",
+                "while 0 0",
+                "block -",
+                "sum =",
+                "term =",
+                "i =",
+                "I(Nets(p, n)) <+",
+            ],
+        ),
+    ];
+    for (file, text, expected) in fixtures {
+        let (out, parsed) = read_model(file, text);
+        assert!(!parsed.has_errors(), "{file}: {}", parsed.render(&out));
+        assert!(!out.text().contains('`'), "{file}");
+        let [analog] = analog_blocks(&parsed)[..] else {
+            panic!("{file}: one analog block")
+        };
+        assert_eq!(outline(analog), expected, "{file}");
+        let map = out.source_map();
+        let mut found = Vec::new();
+        statements(&analog.statement, &mut found);
+        for statement in &found {
+            let loc = map.lookup(statement.span.lo).expect("located");
+            assert_eq!(map.file(loc.file).name(), file, "{file}: {statement:?}");
+            assert!(map.snippet(statement.span).is_some(), "{file}");
+        }
+        let [Item::Module(module)] = &parsed.items()[10..] else {
+            panic!("{file}: the model comes after the header")
+        };
+        // Every analog function is a declaration of the module, read from
+        // `analog` to `endfunction`, with its statement and its declarations.
+        let functions: Vec<&compactc::syntax::AnalogFunction> = module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ModuleItem::Function(decl) => Some(decl),
+                _ => None,
+            })
+            .collect();
+        type Declared<'a> = (&'a str, Type, Vec<(&'a str, Direction)>, usize, usize);
+        type Expected<'a> = (&'a str, Type, &'a [(&'a str, Direction)], usize, usize);
+        let declared: Vec<Declared> = functions
+            .iter()
+            .map(|decl| {
+                let mut body = Vec::new();
+                statements(&decl.statement, &mut body);
+                (
+                    decl.name.name.as_str(),
+                    decl.returns,
+                    decl.arguments
+                        .iter()
+                        .map(|argument| (argument.name.name.as_str(), argument.direction))
+                        .collect(),
+                    decl.declarations.len(),
+                    body.len(),
+                )
+            })
+            .collect();
+        let expected_functions: &[Expected] = match file {
+            "smooth_abs.va" => &[(
+                "smooth_abs",
+                Type::Real,
+                &[
+                    ("x", Direction::Input),
+                    ("width", Direction::Input),
+                    ("slope", Direction::Output),
+                ],
+                1,
+                11,
+            )],
+            "horner.va" => &[(
+                "cubic",
+                Type::Real,
+                &[
+                    ("x", Direction::Input),
+                    ("b0", Direction::Input),
+                    ("b1", Direction::Input),
+                    ("b2", Direction::Input),
+                    ("b3", Direction::Input),
+                    ("total", Direction::Inout),
+                ],
+                2,
+                7,
+            )],
+            "soft_step.va" => &[
+                ("softplus", Type::Real, &[("x", Direction::Input)], 1, 2),
+                ("step", Type::Real, &[("x", Direction::Input)], 1, 2),
+            ],
+            _ => &[],
+        };
+        assert_eq!(declared.len(), expected_functions.len(), "{file}");
+        for (found, expected) in declared.iter().zip(expected_functions) {
+            assert_eq!(found.0, expected.0, "{file}");
+            assert_eq!(found.1, expected.1, "{file}");
+            assert_eq!(found.2, expected.2, "{file}");
+            assert_eq!((found.3, found.4), (expected.3, expected.4), "{file}");
+        }
+        for decl in functions {
+            assert!(map.snippet(decl.span).is_some(), "{file}");
+            let snippet = map.snippet(decl.span).expect("in one file");
+            assert!(snippet.starts_with("analog function "), "{file}: {snippet}");
+            assert!(snippet.ends_with("endfunction"), "{file}: {snippet}");
+            let mut body = Vec::new();
+            statements(&decl.statement, &mut body);
+            for statement in body {
+                assert!(
+                    map.snippet(statement.span).is_some(),
+                    "{file}: {statement:?}"
+                );
+            }
+        }
+        // The loops, where the fixture has one, as they are written.
+        let loops: Vec<&compactc::syntax::LoopStmt> = found
+            .iter()
+            .copied()
+            .filter_map(|statement| match &statement.kind {
+                StmtKind::Loop(loop_stmt) => Some(loop_stmt),
+                _ => None,
+            })
+            .collect();
+        match file {
+            "for_series.va" => {
+                let [loop_stmt] = &loops[..] else {
+                    panic!("one loop: {loops:?}")
+                };
+                assert_eq!(loop_stmt.kind, compactc::syntax::LoopKind::For);
+                let (initial, step) = (
+                    loop_stmt.initial.as_ref().unwrap(),
+                    loop_stmt.step.as_ref().unwrap(),
+                );
+                assert_eq!(map.snippet(loop_stmt.condition.span), Some("i < 5"));
+                assert_eq!(
+                    (initial.target.name.as_str(), step.target.name.as_str()),
+                    ("i", "i")
+                );
+                let loop_span = found
+                    .iter()
+                    .copied()
+                    .find(|statement| matches!(statement.kind, StmtKind::Loop(_)))
+                    .and_then(|statement| map.snippet(statement.span))
+                    .expect("in one file");
+                assert!(
+                    loop_span.starts_with("for (i = 0; i < 5; i = i + 1) begin")
+                        && loop_span.ends_with("end"),
+                    "{loop_span}"
+                );
+                let ExprKind::Binary { op, lhs, rhs } = &loop_stmt.condition.kind else {
+                    panic!("a comparison: {:?}", loop_stmt.condition)
+                };
+                assert_eq!(*op, BinaryOp::Lt);
+                assert!(matches!(&lhs.kind, ExprKind::Ident(name) if name.name == "i"));
+                assert_eq!(rhs.kind, ExprKind::Number(Number::Int(5)));
+            }
+            "repeat_series.va" => {
+                let [loop_stmt] = &loops[..] else {
+                    panic!("one loop: {loops:?}")
+                };
+                assert_eq!(loop_stmt.kind, compactc::syntax::LoopKind::Repeat);
+                assert!(loop_stmt.initial.is_none() && loop_stmt.step.is_none());
+                assert_eq!(
+                    (
+                        &loop_stmt.condition.kind,
+                        map.snippet(loop_stmt.condition.span)
+                    ),
+                    (&ExprKind::Number(Number::Int(4)), Some("4"))
+                );
+            }
+            "while_series.va" => {
+                let [loop_stmt] = &loops[..] else {
+                    panic!("one loop: {loops:?}")
+                };
+                assert_eq!(loop_stmt.kind, compactc::syntax::LoopKind::While);
+                assert!(loop_stmt.initial.is_none() && loop_stmt.step.is_none());
+                assert_eq!(map.snippet(loop_stmt.condition.span), Some("i < terms"));
+            }
+            _ => assert!(loops.is_empty(), "{file}: {loops:?}"),
+        }
     }
 }
