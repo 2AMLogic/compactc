@@ -973,7 +973,12 @@ impl Lowered {
                     .checks
                     .iter()
                     .any(|node| values[node.0].is_some_and(f64::is_nan));
-                bound.min(values[step.bound.0].unwrap_or(f64::NAN))
+                // A negative step and one that is not a number bind
+                // nothing.
+                match values[step.bound.0] {
+                    Some(value) if value >= 0.0 => bound.min(value),
+                    _ => bound,
+                }
             }))
         };
         Evaluated {

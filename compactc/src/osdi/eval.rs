@@ -624,6 +624,21 @@ impl<'lib> Device<'lib> {
     /// Every evaluation also asks for the arguments of the noise sources
     /// (§6.5.5), so that [`Evaluation::noise_densities`] may follow it.
     pub fn evaluate(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
+        self.evaluate_as(bias, calc::ANALYSIS_DC | calc::ANALYSIS_STATIC)
+    }
+
+    /// [`Self::evaluate`] as a transient analysis at time zero asks for it,
+    /// where [`Self::evaluate`] asks as a DC operating point does: a model
+    /// bounds the time step in a time-domain analysis alone.
+    pub fn evaluate_transient(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
+        self.evaluate_as(bias, calc::ANALYSIS_TRAN)
+    }
+
+    fn evaluate_as(
+        &mut self,
+        bias: &[f64],
+        analysis: u32,
+    ) -> Result<Evaluation<'_, 'lib>, EvalError> {
         if bias.len() != self.unknowns.len() {
             return Err(EvalError::VoltageCount {
                 expected: self.unknowns.len(),
@@ -652,8 +667,7 @@ impl<'lib> Device<'lib> {
                 | calc::REACT_LIM_RHS
                 | calc::OP
                 | calc::NOISE
-                | calc::ANALYSIS_DC
-                | calc::ANALYSIS_STATIC,
+                | analysis,
         };
         // SAFETY: §§3.4, 5.10. Setup initialized the buffers and mapping,
         // including the reference slot. No states or limiting are enabled.

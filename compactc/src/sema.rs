@@ -992,6 +992,8 @@ impl MathFunction {
     fn from_system_name(name: &str) -> Option<Self> {
         match name {
             "$log10" => Some(Self::Log),
+            // Table 4-14 pairs `log` with `$log10` alone.
+            "$log" => None,
             _ => Keyword::lookup(name.strip_prefix('$')?).and_then(Self::from_keyword),
         }
     }
@@ -3108,6 +3110,19 @@ impl Analyzer {
                 );
                 return StmtKind::Invalid;
             }
+            // The value, with each parameter at its default, is checked
+            // before the hint is dropped.
+            let invalid = match evaluate(&self.module.params, &hint) {
+                Ok(Number::Int(order)) if order < -1 => Some(format!(
+                    "the argument of `$discontinuity` is a non-negative integer or -1, found {order}"
+                )),
+                Err(Some(outside)) => Some(outside.message.to_owned()),
+                _ => None,
+            };
+            if let Some(message) = invalid {
+                self.error(Kind::InvalidCall, arg.span, message);
+                return StmtKind::Invalid;
+            }
         }
         StmtKind::Task(Task {
             kind: TaskKind::Discontinuity,
@@ -3134,6 +3149,16 @@ impl Analyzer {
         };
         let value = convert(Type::Real, self.expr(arg));
         if value.is_invalid() {
+            return StmtKind::Invalid;
+        }
+        // A step the text itself makes negative is an error; one that
+        // depends on a parameter or the bias is known only as it runs.
+        if evaluate(&[], &value).is_ok_and(|step| as_real(step) < 0.0) {
+            self.error(
+                Kind::InvalidCall,
+                arg.span,
+                "the argument of `$bound_step` shall not be negative",
+            );
             return StmtKind::Invalid;
         }
         StmtKind::BoundStep(value)

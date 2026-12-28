@@ -74,9 +74,10 @@
 //! (clause 9) is the step bound of §5.1.20: a descriptor whose module holds
 //! one names the `double` of the instance data that `eval` stores the
 //! largest allowed step to, and a module without one leaves the offset
-//! unused. `eval` starts every evaluation with no bound and takes the
-//! smallest step among the calls whose conditions hold, so an evaluation
-//! that runs none binds nothing. `$discontinuity` is typed by the semantic
+//! unused. `eval` starts every evaluation with no bound and, in a
+//! time-domain analysis (`ANALYSIS_TRAN`, 9.17.2), takes the smallest step
+//! among the calls whose conditions hold, so an evaluation that runs none
+//! binds nothing; a negative step binds nothing either. `$discontinuity` is typed by the semantic
 //! stage and written to nothing: the interface has no field or flag that
 //! carries it.
 //!
@@ -757,6 +758,7 @@ fn prelude() -> String {
 #define OSDI_CALC_RESIST_JACOBIAN 4u
 #define OSDI_CALC_REACT_JACOBIAN 8u
 #define OSDI_CALC_NOISE 16u
+#define OSDI_ANALYSIS_TRAN 8192u
 
 /* §6.6, §6.8 */
 #define OSDI_EVAL_FINISH 4u
@@ -3033,7 +3035,14 @@ impl Model<'_> {
             let _ = writeln!(out, "    }}");
         }
         out.push_str(&task_text);
-        out.push_str(&bound_text);
+        if !steps.is_empty() {
+            let _ = writeln!(
+                out,
+                "    if ((info->flags & OSDI_ANALYSIS_TRAN) != 0u) {{ /* $bound_step is ignored outside a time-domain analysis (9.17.2) */"
+            );
+            out.push_str(&bound_text);
+            let _ = writeln!(out, "    }}");
+        }
         for &index in &missing {
             let name = c_string(&self.source.sim_params[index].param);
             let _ = writeln!(
@@ -3091,7 +3100,7 @@ impl Model<'_> {
 
     /// A `$bound_step` (§5.1.20): where the conditions that lead to it hold,
     /// its argument lowers the step bound of the instance. Every evaluation
-    /// runs it; no rule of repeat applies.
+    /// of a time-domain analysis runs it; no rule of repeat applies.
     fn write_bound_step(
         &self,
         step: &ad::BoundStep,
@@ -3115,10 +3124,11 @@ impl Model<'_> {
         let (text, read) = self.eval_block(&[step.bound], &step.checks, "a", "        ")?;
         used.extend(read);
         out.push_str(&text);
+        // A negative step and one that is not a number bind nothing.
+        let bound = step.bound.0;
         let _ = writeln!(
             out,
-            "        in->bound_step = fmin(in->bound_step, a{});",
-            step.bound.0
+            "        if (a{bound} >= 0.0 && a{bound} < in->bound_step) in->bound_step = a{bound};"
         );
         let _ = writeln!(out, "    }} while (0);");
         Ok(used)

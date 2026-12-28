@@ -5229,6 +5229,14 @@ fn port_connected_takes_the_name_of_a_port_of_the_module() {
 }
 
 #[test]
+fn log_has_no_dollar_spelling_but_log10() {
+    let text = framed("    x = $log(100.0);\n");
+    let (_, at, reported) = one_diagnostic(&text);
+    assert_eq!(at, place(&text, "$log"), "{reported}");
+    assert!(reported.contains("$log"), "{reported}");
+}
+
+#[test]
 fn a_dollar_spelled_mathematical_function_is_its_keyword() {
     use MathFunction::*;
     // Every function the language pairs with a `$` spelling (4.3): `$log10`
@@ -5483,6 +5491,18 @@ fn discontinuity_and_bound_step_are_lowered_with_their_argument_rules() {
             "a string is not an operand",
         ),
         (
+            "$discontinuity(-2);",
+            Kind::InvalidCall,
+            "-2",
+            "is a non-negative integer or -1, found -2",
+        ),
+        (
+            "$discontinuity(1 % 0);",
+            Kind::InvalidCall,
+            "1 % 0",
+            "an integer remainder is taken by zero",
+        ),
+        (
             "x = $discontinuity;",
             Kind::InvalidCall,
             "$discontinuity",
@@ -5530,7 +5550,20 @@ fn discontinuity_and_bound_step_are_lowered_with_their_argument_rules() {
     assert!(matches!(steps[3].kind, ExprKind::Var(_)));
     assert_eq!(steps[3].ty, Type::Real);
 
+    // The orders the language names, and a step of zero, stand.
+    let (out, _, analyzed) = lower(
+        "m.va",
+        &full("    $discontinuity(-1);\n    $discontinuity(0);\n    $bound_step(0);\n"),
+    );
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+
     for (body, kind, needle, message) in [
+        (
+            "$bound_step(-1e-9);",
+            Kind::InvalidCall,
+            "-1e-9",
+            "the argument of `$bound_step` shall not be negative",
+        ),
         (
             "$bound_step;",
             Kind::InvalidCall,

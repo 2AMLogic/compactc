@@ -4699,7 +4699,7 @@ fn the_step_bound_is_stored_through_the_offset_the_descriptor_names() {
     for written in [
         "double bound_step;",
         "in->bound_step = INFINITY;",
-        "in->bound_step = fmin(in->bound_step, a",
+        "if ((info->flags & OSDI_ANALYSIS_TRAN) != 0u) {",
         "do { /* $bound_step */",
     ] {
         assert!(c.contains(written), "{written:?} is not in the C:\n{c}");
@@ -4720,7 +4720,7 @@ fn the_step_bound_is_stored_through_the_offset_the_descriptor_names() {
         (-1.0, 1e-8),
         (0.0, 1e-6),
     ] {
-        let mut point = device.evaluate(&[bias, 0.0]).unwrap();
+        let mut point = device.evaluate_transient(&[bias, 0.0]).unwrap();
         near(
             point.bound_step().expect("a step bound"),
             expected,
@@ -4753,7 +4753,7 @@ fn the_step_bound_is_stored_through_the_offset_the_descriptor_names() {
         (1.0, f64::INFINITY),
         (1.0, f64::INFINITY),
     ] {
-        let point = device.evaluate(&[bias, 0.0]).unwrap();
+        let point = device.evaluate_transient(&[bias, 0.0]).unwrap();
         assert_eq!(point.bound_step(), Some(expected), "at {bias} V");
     }
     // A module without `$bound_step` names no offset, and gives no bound.
@@ -4764,6 +4764,92 @@ fn the_step_bound_is_stored_through_the_offset_the_descriptor_names() {
     assert_eq!(descriptor.raw().bound_step_offset, NO_OFFSET);
     let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
     assert_eq!(device.evaluate(&[1.0, 0.0]).unwrap().bound_step(), None);
+}
+
+#[test]
+fn a_step_bound_and_its_checks_run_in_a_time_domain_analysis_alone() {
+    let scratch = Scratch::new("codegen-bound-step-analysis");
+    let library = inline_model(
+        &scratch,
+        "",
+        r#"
+        I(p,n) <+ V(p,n);
+        $bound_step(1n * (7 % (V(p,n) > 0.5) + 1));
+    "#,
+        &strict_c_options(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let point = device.evaluate_transient(&[1.0, 0.0]).unwrap();
+    assert_eq!(point.bound_step(), Some(1e-9));
+    // The same instance at DC: no bound is left over, and the remainder by
+    // zero of the hint is not fatal.
+    for bias in [-1.0, 1.0] {
+        let point = device.evaluate(&[bias, 0.0]).unwrap();
+        assert_eq!(point.bound_step(), Some(f64::INFINITY), "at {bias} V");
+        assert_eq!(point.flags(), 0, "at {bias} V");
+    }
+    // A transient analysis runs the argument, and so its check.
+    assert!(device.evaluate_transient(&[-1.0, 0.0]).is_err());
+}
+
+#[test]
+fn a_negative_step_bound_binds_nothing_and_zero_stands() {
+    let scratch = Scratch::new("codegen-bound-step-sign");
+    let library = inline_model(
+        &scratch,
+        "",
+        "I(p,n) <+ V(p,n);\n$bound_step(1n * V(p,n));",
+        &strict_c_options(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (bias, expected) in [(2.0, 2e-9), (-1.0, f64::INFINITY), (0.0, 0.0)] {
+        let point = device.evaluate_transient(&[bias, 0.0]).unwrap();
+        assert_eq!(point.bound_step(), Some(expected), "at {bias} V");
+        assert_eq!(point.flags(), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_library_loads_in_a_process_that_has_not_loaded_libm() {
+    let scratch = Scratch::new("codegen-libm");
+    inline_model(
+        &scratch,
+        "",
+        "I(p,n) <+ exp(V(p,n)) + pow(V(p,n), 1.5) + min(V(p,n), 1.0);",
+        &Options::default(),
+    );
+    // A C host that links libc and libdl alone.
+    let source = scratch.path().join("host.c");
+    std::fs::write(
+        &source,
+        "#include <dlfcn.h>\n#include <stdio.h>\n\
+         int main(int argc, char **argv) {\n\
+         if (argc > 1 && dlopen(argv[1], RTLD_NOW)) return 0;\n\
+         puts(dlerror());\n\
+         return 1;\n}\n",
+    )
+    .unwrap();
+    let host = scratch.path().join("host");
+    let built = std::process::Command::new("cc")
+        .arg("-o")
+        .arg(&host)
+        .arg(&source)
+        .arg("-ldl")
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let run = std::process::Command::new(&host)
+        .arg(scratch.path().join("dut.osdi"))
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
 }
 
 #[test]

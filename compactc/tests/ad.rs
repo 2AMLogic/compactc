@@ -6102,6 +6102,12 @@ fn bound_step_gathers_the_smallest_step_of_the_calls_that_run() {
     // Below every threshold: the unconditional bound alone.
     inputs.set(potential(ab), 0.25);
     assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(1e-6));
+    // A negative step binds nothing; zero is a request like any other.
+    for (step, expected) in [(-1e-9, f64::INFINITY), (0.0, 0.0)] {
+        inputs.set(Input::Param(base), step);
+        assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(expected));
+    }
+    inputs.set(Input::Param(base), 1e-6);
     // Above the first threshold, the smaller of the two that run: 2e-7 at 1 V.
     inputs.set(potential(ab), 1.0);
     assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(2e-7));

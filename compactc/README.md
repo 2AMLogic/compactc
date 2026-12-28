@@ -20,7 +20,8 @@ by name or alias.
 Pass one voltage or branch current per `Device::unknowns()` entry to
 `evaluate`. A collapsed group shares one voltage and the global reference is fixed at zero.
 `Evaluation::residuals` and `Evaluation::jacobian` use that same order.
-`Evaluation::bound_step` reads the step bound for that bias, when present.
+`Evaluation::bound_step` reads the step bound, when present, which a
+transient evaluation (`Device::evaluate_transient`) sets.
 `Device::setup_with` gives the setup routines and every `eval` a table of
 simulation parameters by name and value, as a simulator supplies them to
 `$simparam` (§5.11). `Device::messages` records up to 64 messages with the
@@ -160,7 +161,8 @@ first argument, when it is not a string, is the finish number and is not
 kept, and `$finish` and `$stop` (9.7.1-9.7.2), whose number of diagnostics
 is typed and not kept, are accepted; so are `$discontinuity` and
 `$bound_step(expr)` (clause 9). `$discontinuity` stands alone or with a
-constant integer, which is typed and not kept: OSDI v0.3 has no field or
+constant integer, non-negative or -1, which is checked with each parameter
+at its default and not kept: OSDI v0.3 has no field or
 flag that carries a discontinuity, so the compiled library tells the
 simulator nothing of it, whatever the hint says, `-1` included, which is
 the hint the language ties to `$limit`; `$limit` is not compiled either.
@@ -175,8 +177,9 @@ be at most 4096. Both `%h` and `%H` print lowercase hexadecimal digits, and
 decimal integer or as `%g` for a real. A real under `%d`, `%h` or `%o` is
 rounded to the nearest integer, as an assignment to an integer rounds (5.7).
 `$port_connected` with a name that is not a port of the header,
-`$discontinuity` with an argument that is not a constant integer,
-`$bound_step` with other than one expression, and a `$`-spelled function
+`$discontinuity` with an argument that is not a constant integer of at
+least -1, `$bound_step` with other than one expression or with a negative
+constant, `$log` (`log` is written `$log10`), and a `$`-spelled function
 without its argument list are reported where they stand. **Still refused**,
 each reported
 where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
@@ -393,9 +396,15 @@ stores none.
 module whose analog block holds one names the `double` of its instance data
 that `eval` stores the largest allowed step to, and
 `Evaluation::bound_step` reads it; a module without one leaves the offset
-unused. Every evaluation starts with no bound, written as an infinite step,
-and each call whose conditions hold lowers it to the smallest step asked
-for; a step that is not a number binds nothing. An evaluation that executes
+unused. Every evaluation starts with no bound, written as an infinite step.
+The statement is ignored outside a time-domain analysis (9.17.2): `eval`
+computes the argument and its checks under `ANALYSIS_TRAN` alone, so
+`Device::evaluate`, a DC operating point, reads an infinite step and
+`Device::evaluate_transient` reads the bound. `Lowered::evaluate` has no
+analysis and gives the bound of a time-domain one. There each call whose
+conditions hold lowers the step to the smallest asked for; zero is a
+request like any other, and a negative step or one that is not a number
+binds nothing. An evaluation that executes
 no call therefore leaves no bound from an earlier one. `$discontinuity` is
 written to nothing, as the interface carries none of it.
 
