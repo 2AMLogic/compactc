@@ -113,14 +113,18 @@
 //! which take arrays of coefficients, are reported as
 //! [`Kind::Unsupported`] where they stand. `casex` and `casez` compare bits,
 //! so what they compare shall be integers (5.8.3). An `analog initial` block
-//! holds no contribution, no access function and no analog operator (5.2.1).
-//! The unary reductions and the arithmetic shifts shall not stand in an
+//! holds no contribution, no access function and no analog operator (5.2.1):
+//! it runs once, before the circuit has a solution, and the assignments it
+//! holds are kept for the stages after this one, which compute them from the
+//! parameters and the temperature when an instance is set up. The unary
+//! reductions and the arithmetic shifts shall not stand in an
 //! analog block (4.2.10, 4.2.11). The second argument of `ddx` is one
 //! unknown (4.5.6), and the tolerance of `ddt` and `idt` may name a nature
 //! (4.5.3, 4.5.4). A constant function evaluated outside its domain is
 //! reported (4.3).
 //! The blocks of each kind of a module act as one, in the order they are
-//! written (5.2.1, 6.2). An analog operator other than `ddx` shall not stand
+//! written (5.2.1, 6.2), so a later `analog initial` block reads what an
+//! earlier one assigned. An analog operator other than `ddx` shall not stand
 //! under a condition that is not constant (4.5.15, 5.8). `abs`, `min` and
 //! `max` of integers give an integer (4.3.1).
 //!
