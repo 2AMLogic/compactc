@@ -1,0 +1,37 @@
+// compactc test fixture: `ddx` with respect to each terminal of a branch, to
+// an explicit ground, and to a net the expression does not read.
+//
+// Nine internal nodes, each with a branch of its own to the ground, carry
+// one derivative each where the loaded library reads it alone. Of
+// k V(p, n)^2: with respect to V(p) the conductance 2k V(p, n), and with
+// respect to V(n) its negative. Of k V(p, n) V(p, q), which reads the
+// voltage of p through two branches: with respect to V(p) the sum of what
+// each branch contributes, k (V(p, n) + V(p, q)), and with respect to V(n)
+// and V(q) the one each of them names, -k V(p, q) and -k V(p, n). With
+// respect to a net nothing reads: zero. And of k V(p)^2, with g declared as
+// the ground: V(p, g) names the voltage of p, as V(p) does, and V(g, p) its
+// negative. The tests compile this file to an OSDI library and evaluate it
+// in-process. Written from scratch for the compactc tests.
+
+`include "disciplines.vams"
+
+module ddx_probes(p, n, q);
+  inout p, n, q;
+  electrical p, n, q;
+  electrical g;
+  ground g;
+  electrical s1, s2, s3, s4, s5, s6, s7, s8, s9;
+  parameter real k = 1m from (0:inf);
+
+  analog begin
+    I(s1) <+ ddx(k * V(p, n) * V(p, n), V(p));
+    I(s2) <+ ddx(k * V(p, n) * V(p, n), V(n));
+    I(s3) <+ ddx(k * V(p, n) * V(p, q), V(p));
+    I(s4) <+ ddx(k * V(p, n) * V(p, q), V(n));
+    I(s5) <+ ddx(k * V(p, n) * V(p, q), V(q));
+    I(s6) <+ ddx(k * V(p, n) * V(p, q), V(s6));
+    I(s7) <+ ddx(k * V(p) * V(p), V(p));
+    I(s8) <+ ddx(k * V(p, g) * V(p, g), V(p, g));
+    I(s9) <+ ddx(k * V(g, p) * V(g, p), V(g, p));
+  end
+endmodule

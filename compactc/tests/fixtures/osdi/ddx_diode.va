@@ -1,0 +1,22 @@
+// compactc test fixture: a junction diode that conducts its own conductance.
+//
+// The current is `ddx` of Shockley's equation with respect to the anode
+// voltage (4.5.6): the conductance of the junction, is exp(vd / (n vt)) /
+// (n vt), which the slope of the limited exponential gives below its limit
+// (4.5.13). The residual of each terminal is that conductance at the bias,
+// and each Jacobian entry is its derivative with respect to the voltage, the
+// second derivative of the equation, with the signs of the terminals. The
+// tests compile this file to an OSDI library and evaluate it in-process.
+// Written from scratch for the compactc tests.
+
+`include "disciplines.vams"
+`include "constants.vams"
+
+module ddx_diode(a, c);
+  inout a, c;
+  electrical a, c;
+  parameter real is = 1e-14 from (0:inf);
+  parameter real n = 1.0 from (0:inf);
+
+  analog I(a, c) <+ ddx(is * (limexp(V(a, c) / (n * $vt)) - 1.0), V(a));
+endmodule
