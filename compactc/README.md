@@ -170,8 +170,8 @@ leave a variable with is a setup value, which the analog block reads before
 it assigns the variable as an input an instance computes once when it is set
 up, from its parameters and its temperature (`Lowered::setup_values`), and
 which passes through `ddt` as a parameter does. `casex` and `casez`, the
-analog operators other than `ddt`, `ddx` and `limexp`, the integer operators,
-a bias-dependent switch of source type and a port flow probe (`I(<p>)`)
+analog operators other than `ddt`, `ddx` and `limexp`, a bias-dependent
+switch of source type and a port flow probe (`I(<p>)`)
 are reported the same way, as is a contribution, an access function or an
 analog operator in an `analog initial` block, which needs the solution the
 block runs before. For a given parameter setting, the final source type
@@ -180,6 +180,12 @@ can add to an unconditional voltage write in either order. The tests under
 `tests/ad.rs` lower the models of `tests/fixtures/analog` and evaluate their
 DAGs at biases on both sides of the diode's barrier against values the test
 computes on its own.
+
+An integer expression is lowered to the operators over integers of 32 bits,
+`ad::NodeKind::IntUnary` and `IntBinary`, which [the integer
+operators](#integer-operators) below describe: each node keeps a real value
+that stands for the integer, and the derivative of every one of them is
+zero, as they are constant between their jumps.
 
 `ddx(e, V(p))` is the derivative of `e` with respect to the voltage of `p`
 (4.5.6), written by the lowering as a node of the same DAG with the rules the
@@ -279,6 +285,7 @@ parameter that was not given and report a value outside the ranges of its
 parameter by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
+
 The `analog initial` blocks run in source order on fresh instance storage
 (5.2.1). After applying the parameter overrides and setting the temperature,
 `setup_instance` stores the values needed by `eval`, including values read
@@ -290,6 +297,7 @@ To use a changed
 parameter or temperature, set up a fresh instance (§3.3). The semantic stage
 reports contributions, access functions and analog operators in initial
 blocks at their source locations (5.2.1).
+
 A parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
 (§6.2.7), and `$param_given` says whether the model line or the instance
@@ -385,7 +393,11 @@ Jacobians against closed forms the test computes on its own at biases on both
 sides of the barrier and at 273.15, 300.15, 350 and 400 kelvin;
 `check_jacobian` at those biases; that the libraries need only the C runtime
 and libm; and that a source error and a missing or failing compiler leave no
-file. They need no ngspice.
+file. They need no ngspice. The same
+file compiles a model with an internal node per integer operator, with the C
+held to `-Wall -Wextra -Werror -Wshadow`, and checks every operator at the
+defaults, under overridden operands, at the counts of a shift, and at the
+divisor that makes a remainder fail.
 
 The resistor of `initialized_resistor.va` takes its conductance from two
 `analog initial` blocks: the first gives `x = p * $temperature` from an
@@ -526,3 +538,67 @@ library:
 
 These are observations of what a generated library needs to load, not the
 DC, AC and transient parity checks of #14, which also cover macOS arm64.
+
+### Integer operators
+
+The integers of the language are signed and 32 bits wide (Accellera
+Verilog-AMS LRM, 3.2). Over them `compactc::sema` folds the constant
+expressions of parameter defaults, ranges and exclusions, `compactc::ad`
+evaluates the DAG in-process, and the generated library evaluates them with
+the `static inline` helpers `compactc_*` of its C, which reach every result
+through unsigned arithmetic alone: no signed overflow, no conversion the C
+standard leaves to the implementation and no shift of a negative value. The
+three give the same results, which `tests/sema.rs`, `tests/ad.rs` and
+`tests/codegen.rs` check against each other and against closed values:
+
+- Decimal integer literals must fit in the signed 32-bit range in both
+  defaults and analog equations. The spelling `-2147483648` is valid.
+- The unary `+`, `-` and `~`, the sum, the difference, the product and the
+  power `a ** b` with `b` not negative wrap where the result does not fit:
+  `2147483647 + 1` is `-2147483648`, `2147483647 * 2147483647` is `1`, and
+  `2 ** 31` is `-2147483648`. The product is taken over the integers, not
+  over reals rounded first, so the low bits survive.
+- `/` and `%` truncate the quotient toward zero (4.2.4): `-7 / 3` is `-2` and
+  `-7 % 3` is `-1`. The one quotient that does not fit, `-2147483648 / -1`,
+  wraps to `-2147483648`, and `-2147483648 % -1` is `0`. The language gives
+  no result for a quotient by zero: compactc gives `0`, and the same value in
+  a constant default and in a loaded library.
+- A remainder by zero is an error (4.2.4), as is a power by a negative
+  exponent, which has no integer value. In a constant default, bound or
+  exclusion either is reported where it stands (`an integer remainder is
+  taken by zero`) and fails the compilation. Elsewhere the node holds `nan`,
+  and the error is reported where the evaluation reaches it:
+  `Evaluated::failed` in-process. A loaded library’s `eval` includes
+  `OSDI_EVAL_FATAL` (§6.6.2) alongside any task flags from that evaluation.
+  `setup_model` reports a failed default or bound as an out-of-bounds
+  error on its parameter. If an `analog initial` block reaches either error,
+  `setup_instance` sets the fatal flag. An executed assignment reports its error even if a
+  later statement overwrites the variable. A skipped statement, ternary
+  arm or short-circuited operand produces no error.
+- The logical shifts `<<` and `>>` fill with zeros and take their count as
+  unsigned: `1 << 31` is `-2147483648`, `-1 >> 1` is `2147483647`, and a
+  count at or above the width after that reading gives `0`, so `1 << 32` and
+  `1 << -1` are `0`. The count is read where the shift is evaluated, so a
+  parameter may give it.
+- `&`, `|`, `^` and `~^` act on the bits; `===` and `!==` compare the
+  integers exactly, as none of them is unknown; the comparisons, `&&`, `||`
+  and `!` give `0` or `1` over the signed values.
+- Real promotion preserves the size and sign of a based literal.
+  `32'h8000_0000 * 1.0` gives `2147483648.0`, and
+  `32'sh8000_0000 * 1.0` gives `-2147483648.0`. Integer operators and
+  integer storage use the low 32 bits. For example, `32'h8000_0000 >> 31`
+  gives `1`, and `(32'h8000_0000 + 0) * 1.0` gives `-2147483648.0` after
+  the integer addition.
+- `abs`, `min` and `max` of integers are integers, and `abs` wraps as the
+  negation does: `abs(-2147483648)` is `-2147483648`.
+- Conversion from real to integer rounds ties away from zero and saturates
+  at `2147483647` or `-2147483648`. Comparisons, subsequent arithmetic
+  and promotion back to real all read that stored integer. The arithmetic
+  shifts `<<<` and `>>>` and the unary reductions stand in no analog block
+  (4.2.10, 4.2.11), which the semantic stage reports.
+
+A bias-dependent integer expression, such as `((V(p, n) > 0.5) ? 3 : 7) & 5`,
+gives different residuals on the two sides of its jump and a zero slope
+inside each interval; the stamp holds the entries of the real terms alone,
+and `Device::check_jacobian` passes at biases whose every perturbation stays
+within its interval.

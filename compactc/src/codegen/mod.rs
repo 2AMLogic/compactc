@@ -60,6 +60,13 @@
 //! the default and the bounds are constant expressions of the parameters
 //! declared before them, evaluated as the model is set up.
 //!
+//! The operators over integers of 32 bits (Accellera Verilog-AMS LRM, 3.2,
+//! 4.2) wrap where a result does not fit, and a quotient by zero is zero. A
+//! remainder by zero and a power by a negative exponent have no value: in a
+//! constant default or bound they are reported and fail the compilation,
+//! and in an analog equation they set `OSDI_EVAL_FATAL` when reached in
+//! instance setup or evaluation (§6.6.2).
+//!
 //! The `analog initial` blocks run in source order when a fresh instance is
 //! set up (Accellera Verilog-AMS LRM, 5.2.1). A later block can read a value
 //! assigned by an earlier one. After resolving the instance overrides and

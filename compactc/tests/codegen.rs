@@ -2966,6 +2966,45 @@ fn fatal_latches_across_bias_changes_and_combines_with_finish_and_stop() {
 }
 
 #[test]
+fn a_finish_reports_executed_integer_errors_in_the_same_evaluation() {
+    let scratch = Scratch::new("task-integer-errors");
+    let library = inline_model(
+        &scratch,
+        "parameter integer d = 0;",
+        r#"
+        I(p,n) <+ (V(p,n) > 1) && (7 % d);
+        $display("%d", (V(p,n) > 0) && $simparam("gain", 7 % d));
+        $finish;
+        "#,
+        &Options::default(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    // At 2 V the contribution fails immediately. At 1 V only the task
+    // argument fails, on the first repeat when the task actually runs.
+    // At 0 V both remainders short-circuit, including after a prior error.
+    for (bias, first, repeated) in [
+        (2.0, eval_ret::FATAL, eval_ret::FINISH | eval_ret::FATAL),
+        (1.0, 0, eval_ret::FINISH | eval_ret::FATAL),
+        (0.0, 0, eval_ret::FINISH),
+    ] {
+        for expected in [first, repeated] {
+            let flags = match device.evaluate(&[bias, 0.0]) {
+                Ok(point) => point.flags(),
+                Err(EvalError::Evaluation(flags)) => flags,
+                Err(error) => panic!("unexpected evaluation error: {error}"),
+            };
+            assert_eq!(flags, expected, "at {bias} V");
+        }
+    }
+    // An enabled task reads the supplied gain and skips its failing default.
+    let mut device = Device::setup_with(descriptor, 300.15, &[], &[], &[("gain", 0.0)]).unwrap();
+    for expected in [0, eval_ret::FINISH] {
+        assert_eq!(device.evaluate(&[1.0, 0.0]).unwrap().flags(), expected);
+    }
+}
+
+#[test]
 fn declared_m_and_the_instance_multiplier_have_independent_storage_and_access() {
     let scratch = Scratch::new("codegen-explicit-m");
     let library = inline_model(
@@ -3039,4 +3078,932 @@ fn inactive_task_arguments_and_nested_conditions_leave_the_floating_point_enviro
             ("nested\n".to_owned(), log::LVL_DISPLAY),
         ]
     );
+}
+
+/// The tolerance of a stamp checked under a residual of a few units whose
+/// slope is zero: the absolute bound clears the rounding of the residual
+/// in a difference over the step of the check, about 1e-10.
+fn flat() -> Tolerance {
+    Tolerance {
+        absolute: 1e-9,
+        ..Tolerance::default()
+    }
+}
+
+/// A model with an internal node per expression: `I(cN, p) <+ e;` makes the
+/// residual of `cN` the value of `e`, which the integer parameters k, operand, a,
+/// s and d feed, and the defaults of whose parameters q to i take the same
+/// operators over the same constants.
+const INTEGER_OPS: &str = concat!(
+    "`include \"disciplines.vams\"\n",
+    "module integer_ops(p, n);\n",
+    "  inout p, n;\n",
+    "  electrical p, n;\n",
+    "  electrical c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16,\n",
+    "    c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31;\n",
+    "  integer big;\n",
+    "  parameter integer k = 2147483647;\n",
+    "  parameter integer operand = 3;\n",
+    "  parameter integer a = -7;\n",
+    "  parameter integer s = 1;\n",
+    "  parameter integer d = 2;\n",
+    "  parameter integer q = a / operand;\n",
+    "  parameter integer r = a % operand;\n",
+    "  parameter integer t = q * r;\n",
+    "  parameter integer u = 2147483647 * 2147483647;\n",
+    "  parameter integer v = 2147483647 + 1;\n",
+    "  parameter integer w = -2147483648 / -1;\n",
+    "  parameter integer x = -2147483648 % -1;\n",
+    "  parameter integer y = 1 / 0;\n",
+    "  parameter integer z = 1 << 31;\n",
+    "  parameter integer h = -1 >> 1;\n",
+    "  parameter integer j = ~operand;\n",
+    "  parameter integer i = 2 ** operand;\n",
+    "  analog begin\n",
+    "    big = 1e10;\n",
+    "    I(c1, p) <+ -a;\n",
+    "    I(c2, p) <+ ~operand;\n",
+    "    I(c3, p) <+ k + 1;\n",
+    "    I(c4, p) <+ k - operand;\n",
+    "    I(c5, p) <+ k * k;\n",
+    "    I(c6, p) <+ a / operand;\n",
+    "    I(c7, p) <+ a % operand;\n",
+    "    I(c8, p) <+ 2 ** operand;\n",
+    "    I(c9, p) <+ 2 ** 31;\n",
+    "    I(c10, p) <+ (a < operand);\n",
+    "    I(c11, p) <+ (k === operand);\n",
+    "    I(c12, p) <+ (k !== operand);\n",
+    "    I(c13, p) <+ (k && operand);\n",
+    "    I(c14, p) <+ (0 || operand);\n",
+    "    I(c15, p) <+ (k & operand);\n",
+    "    I(c16, p) <+ (k | operand);\n",
+    "    I(c17, p) <+ (k ^ operand);\n",
+    "    I(c18, p) <+ (k ~^ operand);\n",
+    "    I(c19, p) <+ (1 << s);\n",
+    "    I(c20, p) <+ (-1 >> s);\n",
+    "    I(c21, p) <+ (k % d);\n",
+    "    I(c22, p) <+ (-2147483648 / d);\n",
+    "    I(c23, p) <+ -(-2147483648);\n",
+    "    I(c24, p) <+ -v;\n",
+    "    I(c25, p) <+ ((k + 1) < 0);\n",
+    "    I(c26, p) <+ ((k + 1) * 1.0 == -2147483648.0);\n",
+    "    I(c27, p) <+ ((k * k) + 0.5);\n",
+    "    I(c28, p) <+ ((k + 1) + 0.5);\n",
+    "    I(c29, p) <+ a / 2.0;\n",
+    "    I(c30, p) <+ 7 / 2 * 1.0;\n",
+    "    I(c31, p) <+ (big & 1) + (big >> 31);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// Models whose analog block holds an integer operator that may have no
+/// value at run time: a remainder by zero and a power by a negative
+/// exponent, each alone, under a logical operator that settles without it,
+/// and as the default of a parameter.
+const NO_VALUE: &str = concat!(
+    "`include \"disciplines.vams\"\n",
+    "module remainder(p, n);\n",
+    "  inout p, n;\n",
+    "  electrical p, n;\n",
+    "  parameter integer d = 2;\n",
+    "  parameter integer r = 7 % d from [0:5];\n",
+    "  analog I(p, n) <+ 7 % d;\n",
+    "endmodule\n",
+    "module short_circuit(p, n);\n",
+    "  inout p, n;\n",
+    "  electrical p, n;\n",
+    "  parameter integer d = 2;\n",
+    "  analog I(p, n) <+ (0 && (7 % d)) + 2 * (1 || (7 % d));\n",
+    "endmodule\n",
+    "module power(p, n);\n",
+    "  inout p, n;\n",
+    "  electrical p, n;\n",
+    "  parameter integer e = 3;\n",
+    "  parameter integer q = 2 ** e;\n",
+    "  analog I(p, n) <+ 2 ** e;\n",
+    "endmodule\n",
+);
+
+/// A bias-dependent integer expression, alone and added to a real term:
+/// the comparison of the voltage with 0.5 V chooses the arm, and the
+/// bit-wise operator takes the value of the arm that runs.
+const JUMPS: &str = concat!(
+    "`include \"disciplines.vams\"\n",
+    "module jump(p, n);\n",
+    "  inout p, n;\n",
+    "  electrical p, n;\n",
+    "  analog I(p, n) <+ ((V(p, n) > 0.5) ? 3 : 7) & 5;\n",
+    "endmodule\n",
+    "module slope(p, n);\n",
+    "  inout p, n;\n",
+    "  electrical p, n;\n",
+    "  analog I(p, n) <+ (((V(p, n) > 0.5) ? 3 : 7) & 5) + 2.0 * V(p, n);\n",
+    "endmodule\n",
+);
+
+/// What the semantic stage folds the integer defaults of `text` to, by
+/// name: the constant expressions of the language, evaluated at compile
+/// time.
+fn folded_defaults(text: &str) -> Vec<(String, i32)> {
+    use compactc::{preproc, sema, syntax};
+    let out = preproc::preprocess_source("m.va", text, &preproc::Options::default()).unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    let analyzed = sema::analyze(parsed.items(), &sema::Options::default());
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = &analyzed.modules()[0];
+    module
+        .params
+        .iter()
+        .filter(|param| param.ty == compactc::sema::Type::Integer)
+        .map(|param| {
+            let sema::Number::Int(value) = param.value.expect("a constant default") else {
+                panic!("{} is an integer", param.name.name)
+            };
+            (param.name.name.clone(), value as i32)
+        })
+        .collect()
+}
+
+/// The resistive residual of each unknown of `descriptor`, named, as the
+/// device gives them at the bias of zeros.
+fn residuals_by_name(device: &mut Device<'_>, descriptor: Descriptor<'_>) -> Vec<(String, f64)> {
+    let unknowns = device.unknowns().to_vec();
+    let bias = vec![0.0; unknowns.len()];
+    let mut point = device.evaluate(&bias).unwrap();
+    let residuals = point.residuals().unwrap();
+    let names = node_names(descriptor);
+    unknowns
+        .iter()
+        .zip(residuals)
+        .map(|(&unknown, values)| (names[unknown].clone(), values.resistive))
+        .collect()
+}
+
+fn strict_c_options() -> Options {
+    Options {
+        c_flags: ["-Wall", "-Wextra", "-Werror", "-Wshadow"]
+            .map(|flag| flag.into())
+            .to_vec(),
+        ..Options::default()
+    }
+}
+
+#[test]
+fn integer_operators_give_the_same_signed_results_in_defaults_and_in_a_loaded_library() {
+    let c = codegen::c_source_text("integer_ops.va", INTEGER_OPS, &Options::default()).unwrap();
+    // The integer operators are written to the helpers of the integers,
+    // never as real arithmetic: no remainder of libm, no truncation.
+    for text in [
+        "compactc_rem(",
+        "compactc_pow(",
+        "compactc_div(",
+        "compactc_shl(",
+        "compactc_xnor(",
+        "compactc_eq(",
+        "flags |= OSDI_EVAL_FATAL;",
+        "return flags;",
+    ] {
+        assert!(c.contains(text), "{text:?} is not in the C:\n{c}");
+    }
+    assert!(!c.contains("fmod("), "{c}");
+    assert!(!c.contains("trunc("), "{c}");
+
+    let scratch = Scratch::new("codegen-integers");
+    let output = scratch.path().join("integer_ops.osdi");
+    codegen::compile_source("integer_ops.va", INTEGER_OPS, &output, &strict_c_options())
+        .unwrap_or_else(|err| panic!("integer_ops compiles: {err}"));
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+
+    // With nothing given, the defaults are the constant expressions the
+    // semantic stage folds, evaluated by the setup of the loaded library.
+    let folded = folded_defaults(INTEGER_OPS);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (name, expected) in &folded {
+        assert_eq!(
+            device.model_parameter(name).unwrap(),
+            f64::from(*expected),
+            "the default of {name}"
+        );
+    }
+    let default = folded
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    // The analog block gives the same results as the defaults over the
+    // same operands, and every operator its exact integer.
+    let values = residuals_by_name(&mut device, descriptor);
+    let value = |node: &str| {
+        values
+            .iter()
+            .find(|(name, _)| name == node)
+            .map_or_else(|| panic!("{node} is an unknown"), |(_, value)| *value)
+    };
+    for (node, parameter) in [("c6", "q"), ("c7", "r"), ("c8", "i"), ("c9", "z")] {
+        assert_eq!(value(node), f64::from(default[parameter]), "{node}");
+    }
+    let int = |expected: i32| f64::from(expected);
+    for (node, expected) in [
+        ("c1", int(7)),
+        ("c2", int(-4)),
+        ("c3", int(i32::MIN)),
+        ("c4", int(i32::MAX - 3)),
+        ("c5", int(1)),
+        ("c10", int(1)),
+        ("c11", int(0)),
+        ("c12", int(1)),
+        ("c13", int(1)),
+        ("c14", int(1)),
+        ("c15", int(3)),
+        ("c16", int(i32::MAX)),
+        ("c17", int(i32::MAX - 3)),
+        ("c18", int(-2147483645)),
+        ("c19", int(2)),
+        ("c20", int(i32::MAX)),
+        ("c21", int(1)),
+        ("c22", int(-1073741824)),
+        ("c23", int(i32::MIN)),
+        ("c24", int(i32::MIN)),
+        ("c25", int(1)),
+        ("c26", int(1)),
+        ("c27", 1.5),
+        ("c28", -2147483647.5),
+        ("c29", -3.5),
+        ("c30", 3.0),
+        // A real no integer of 32 bits holds, rounded into the integer
+        // variable, saturates at assignment.
+        ("c31", int(1)),
+    ] {
+        assert_eq!(value(node), expected, "{node}");
+    }
+    for (name, expected) in [
+        ("q", -2),
+        ("r", -1),
+        ("t", 2),
+        ("u", 1),
+        ("v", i32::MIN),
+        ("w", i32::MIN),
+        ("x", 0),
+        ("y", 0),
+        ("z", i32::MIN),
+        ("h", i32::MAX),
+        ("j", -4),
+        ("i", 8),
+    ] {
+        assert_eq!(default[name], expected, "the folded default of {name}");
+    }
+
+    // A dependent default follows the operand it is given: operand = 2 makes
+    // q = -7 / 2 truncate to -3, and the analog block agree.
+    let mut device = Device::setup(descriptor, 300.15, &[("operand", 2.0)], &[]).unwrap();
+    assert_eq!(device.model_parameter("q").unwrap(), -3.0);
+    assert_eq!(device.model_parameter("r").unwrap(), -1.0);
+    assert_eq!(device.model_parameter("t").unwrap(), 3.0);
+    assert_eq!(device.model_parameter("i").unwrap(), 4.0);
+    let values = residuals_by_name(&mut device, descriptor);
+    let value = |node: &str| {
+        values
+            .iter()
+            .find(|(name, _)| name == node)
+            .map_or_else(|| panic!("{node} is an unknown"), |(_, value)| *value)
+    };
+    for (node, expected) in [("c6", -3.0), ("c7", -1.0), ("c8", 4.0), ("c10", 1.0)] {
+        assert_eq!(value(node), expected, "{node}");
+    }
+    // The folded default with operand = 2 is the same: the constant expression
+    // takes the value the parameter was given.
+    let with_two = INTEGER_OPS.replace(
+        "parameter integer operand = 3;",
+        "parameter integer operand = 2;",
+    );
+    for (name, expected) in folded_defaults(&with_two) {
+        if matches!(name.as_str(), "q" | "r" | "t" | "i") {
+            assert_eq!(
+                device.model_parameter(&name).unwrap(),
+                f64::from(expected),
+                "{name} with operand = 2"
+            );
+        }
+    }
+
+    // The counts 0, 31, 32 and -1 of a shift read at evaluation.
+    for (count, left, right) in [
+        (0, 1, -1),
+        (1, 2, i32::MAX),
+        (30, 0x4000_0000, 3),
+        (31, i32::MIN, 1),
+        (32, 0, 0),
+        (33, 0, 0),
+        (-1, 0, 0),
+        (i32::MIN, 0, 0),
+    ] {
+        let mut device =
+            Device::setup(descriptor, 300.15, &[("s", f64::from(count))], &[]).unwrap();
+        let values = residuals_by_name(&mut device, descriptor);
+        let value = |node: &str| {
+            values
+                .iter()
+                .find(|(name, _)| name == node)
+                .map_or_else(|| panic!("{node} is an unknown"), |(_, value)| *value)
+        };
+        assert_eq!(value("c19"), f64::from(left), "1 << {count}");
+        assert_eq!(value("c20"), f64::from(right), "-1 >> {count}");
+    }
+    // The divisor that is not zero, and the quotient by zero and the one
+    // that wraps.
+    for (divisor, remainder, quotient) in [
+        (2, 1, -1073741824),
+        (-1, 0, i32::MIN),
+        (3, 1, -715827882),
+        (i32::MIN, i32::MAX, 1),
+    ] {
+        let mut device =
+            Device::setup(descriptor, 300.15, &[("d", f64::from(divisor))], &[]).unwrap();
+        let values = residuals_by_name(&mut device, descriptor);
+        let value = |node: &str| {
+            values
+                .iter()
+                .find(|(name, _)| name == node)
+                .map_or_else(|| panic!("{node} is an unknown"), |(_, value)| *value)
+        };
+        assert_eq!(value("c21"), f64::from(remainder), "k % {divisor}");
+        assert_eq!(value("c22"), f64::from(quotient), "-2147483648 / {divisor}");
+    }
+    // A remainder by zero at run time fails the evaluation, which says so
+    // with the fatal flag of the interface.
+    let mut device = Device::setup(descriptor, 300.15, &[("d", 0.0)], &[]).unwrap();
+    let unknowns = device.unknowns().len();
+    assert_eq!(
+        device.evaluate(&vec![0.0; unknowns]).err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+}
+
+#[test]
+fn an_integer_operator_without_a_value_is_reported_at_setup_and_at_evaluation() {
+    let scratch = Scratch::new("codegen-no-value");
+    let output = scratch.path().join("no_value.osdi");
+    codegen::compile_source("no_value.va", NO_VALUE, &output, &Options::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    assert_eq!(library.len(), 3);
+
+    // A remainder by a divisor that is not zero has a value, and the
+    // default of the parameter that takes it too.
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(param_names(descriptor), ["m", "d", "r"]);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(device.model_parameter("r").unwrap(), 1.0);
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    assert_eq!(point.residuals().unwrap()[0].resistive, 1.0);
+    let mut device = Device::setup(descriptor, 300.15, &[("d", -1.0)], &[]).unwrap();
+    assert_eq!(device.model_parameter("r").unwrap(), 0.0);
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    assert_eq!(point.residuals().unwrap()[0].resistive, 0.0);
+
+    // A divisor of zero on the model line leaves the default without a
+    // value: the setup reports the parameter, as it reports one outside its
+    // ranges, the error the interface has for a parameter. The value the
+    // failed default leaves, the least integer, is outside the range of the
+    // parameter, which is reported too: two errors of the one parameter.
+    let bounds = || SetupError {
+        code: init_error::OUT_OF_BOUNDS,
+        parameter_id: Some(2),
+    };
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("d", 0.0)], &[]).err(),
+        Some(EvalError::Setup {
+            stage: "setup_model",
+            flags: 0,
+            errors: vec![bounds(), bounds()],
+            messages: Vec::new(),
+        })
+    );
+    // Given, the parameter takes no default; the evaluation of the
+    // remainder by zero fails.
+    let mut device = Device::setup(descriptor, 300.15, &[("d", 0.0), ("r", 5.0)], &[]).unwrap();
+    assert_eq!(device.model_parameter("r").unwrap(), 5.0);
+    assert_eq!(
+        device.evaluate(&[0.0, 0.0]).err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+
+    // Under a logical operator that settles without it, the remainder is
+    // not evaluated: no error, and the value of the expression.
+    let descriptor = library.descriptor(1).unwrap();
+    for divisor in [0.0, 2.0, 3.0] {
+        let mut device = Device::setup(descriptor, 300.15, &[("d", divisor)], &[]).unwrap();
+        let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+        assert_eq!(
+            point.residuals().unwrap()[0].resistive,
+            2.0,
+            "d = {divisor}"
+        );
+        let report = device.check_jacobian(&[0.0, 0.0], flat()).unwrap();
+        assert!(report.passed(), "{report:?}");
+    }
+
+    // A power by a negative exponent has no integer value either.
+    let descriptor = library.descriptor(2).unwrap();
+    assert_eq!(param_names(descriptor), ["m", "e", "q"]);
+    for (exponent, power) in [
+        (0.0, 1.0),
+        (3.0, 8.0),
+        (31.0, f64::from(i32::MIN)),
+        (32.0, 0.0),
+    ] {
+        let mut device = Device::setup(descriptor, 300.15, &[("e", exponent)], &[]).unwrap();
+        assert_eq!(
+            device.model_parameter("q").unwrap(),
+            power,
+            "2 ** {exponent}"
+        );
+        let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+        assert_eq!(
+            point.residuals().unwrap()[0].resistive,
+            power,
+            "2 ** {exponent}"
+        );
+    }
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[("e", -1.0)], &[]).err(),
+        Some(out_of_bounds(2))
+    );
+    let mut device = Device::setup(descriptor, 300.15, &[("e", -1.0), ("q", 4.0)], &[]).unwrap();
+    assert_eq!(
+        device.evaluate(&[0.0, 0.0]).err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+
+    // A constant default that takes a remainder by zero is a diagnostic,
+    // with where it stands, and no library is written.
+    let scratch = Scratch::new("codegen-constant-by-zero");
+    let output = scratch.path().join("by_zero.osdi");
+    let compiled = codegen::compile_source(
+        "by_zero.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module by_zero(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  parameter integer r = 7 % (3 - 3);\n",
+            "  analog I(p, n) <+ r;\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    );
+    let error = match compiled {
+        Err(error) => error,
+        Ok(compiled) => panic!("a remainder by zero is an error, yet made {compiled:?}"),
+    };
+    let Error::Source(message) = error else {
+        panic!("a source error, found {error:?}")
+    };
+    assert!(
+        message.contains("error: an integer remainder is taken by zero"),
+        "{message}"
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn a_negative_constant_contribution_has_opposite_terminal_residuals() {
+    let source = r#"`include "disciplines.vams"
+module negative(p,n);
+    inout electrical p,n;
+    analog I(p,n) <+ -1;
+endmodule"#;
+    let scratch = Scratch::new("codegen-negative");
+    let output = scratch.path().join("negative.osdi");
+    codegen::compile_source("negative.va", source, &output, &strict_c_options()).unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(
+        residuals_by_name(&mut device, descriptor),
+        [("p".to_owned(), -1.0), ("n".to_owned(), 1.0)]
+    );
+}
+
+#[test]
+fn integer_failures_follow_statement_and_expression_execution_in_both_evaluators() {
+    use compactc::{ad, preproc, sema, syntax};
+
+    // Expected failure with en=0 and en=1. The contribution consumes x
+    // only for en=1; the assignment itself may already have failed.
+    for (statement, failures) in [
+        ("x = 7 % d;", [true, true]),
+        ("x = 7 % d; x = 1;", [true, true]),
+        ("if (en) x = 7 % d;", [false, true]),
+        ("x = en && (7 % d);", [false, true]),
+        ("x = en || (7 % d);", [true, false]),
+        ("x = en ? 2 ** (d-1) : 1; x = 0;", [false, true]),
+        ("if (en) x = 1; else if (7 % d) x = 1;", [true, false]),
+        ("if (en) begin if (7 % d) x = 1; end x = 0;", [false, true]),
+        ("case (en) 0, 7 % d: x = 1; endcase", [false, true]),
+    ] {
+        let source = format!(
+            r#"`include "disciplines.vams"
+module assignments(p,n);
+    inout electrical p,n;
+    parameter integer en=0, d=0;
+    integer x;
+    analog begin
+        {statement}
+        I(p,n) <+ en && x;
+    end
+endmodule"#
+        );
+        let out =
+            preproc::preprocess_source("assignments.va", &source, &Default::default()).unwrap();
+        let parsed = syntax::parse(&out, &Default::default());
+        let analyzed = sema::analyze(parsed.items(), &Default::default());
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let module = &analyzed.modules()[0];
+        let lowered = ad::lower(module, &Default::default());
+        assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+        let (_scratch, library) = compiled("assignments", &source);
+        let descriptor = library.descriptor(0).unwrap();
+        for (enable, failed) in [(0.0, failures[0]), (1.0, failures[1])] {
+            let mut inputs = ad::Inputs::new();
+            inputs.set(ad::Input::Param(module.param("en").unwrap()), enable);
+            inputs.set(ad::Input::Param(module.param("d").unwrap()), 0.0);
+            assert_eq!(
+                lowered.evaluate(&inputs).failed(),
+                failed,
+                "{statement} en={enable}"
+            );
+            let mut device = Device::setup(descriptor, 300.15, &[("en", enable)], &[]).unwrap();
+            assert_eq!(
+                device.evaluate(&[0.0, 0.0]).err(),
+                failed.then_some(EvalError::Evaluation(eval_ret::FATAL)),
+                "{statement} en={enable}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fallible_integer_assignments_run_in_their_own_setup_or_evaluation_phase() {
+    use compactc::{ad, preproc, sema, syntax};
+
+    let source = r#"`include "disciplines.vams"
+module phases(p,n);
+    inout electrical p,n;
+    parameter integer en=0;
+    (* type="instance" *) parameter integer d=2;
+    integer unused, divisor;
+    analog initial begin
+        if (en) unused = 7 % d;
+        divisor = d + en;
+    end
+    analog begin
+        unused = 7 % divisor;
+        I(p,n) <+ 1;
+    end
+endmodule"#;
+    let out = preproc::preprocess_source("phases.va", source, &Default::default()).unwrap();
+    let parsed = syntax::parse(&out, &Default::default());
+    let analyzed = sema::analyze(parsed.items(), &Default::default());
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = &analyzed.modules()[0];
+    let lowered = ad::lower(module, &Default::default());
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+
+    let (_scratch, library) = compiled("phases", source);
+    let descriptor = library.descriptor(0).unwrap();
+    for (enable, divisor) in [(1.0, 0.0), (0.0, 0.0), (1.0, 2.0)] {
+        let mut inputs = ad::Inputs::new();
+        inputs.set(ad::Input::Param(module.param("en").unwrap()), enable);
+        inputs.set(ad::Input::Param(module.param("d").unwrap()), divisor);
+        assert_eq!(lowered.evaluate(&inputs).failed(), divisor == 0.0);
+
+        let device = Device::setup(descriptor, 300.15, &[("en", enable)], &[("d", divisor)]);
+        if enable != 0.0 && divisor == 0.0 {
+            assert_eq!(
+                device.err(),
+                Some(EvalError::Setup {
+                    stage: "setup_instance",
+                    flags: eval_ret::FATAL,
+                    errors: vec![],
+                    messages: Vec::new(),
+                })
+            );
+        } else {
+            assert_eq!(
+                device.unwrap().evaluate(&[0.0, 0.0]).err(),
+                (divisor == 0.0).then_some(EvalError::Evaluation(eval_ret::FATAL))
+            );
+        }
+    }
+}
+
+#[test]
+fn integer_checks_run_only_with_the_default_or_bound_that_contains_them() {
+    let source = r#"`include "disciplines.vams"
+module bounds(p,n);
+    inout electrical p,n;
+    parameter integer d=2, use_default=0, use_bound=0;
+    parameter integer q = use_default && (7 % d) from [0:(use_bound ? 7 % d : 4)];
+    analog I(p,n) <+ q;
+endmodule"#;
+    let (_scratch, library) = compiled("bounds", source);
+    let descriptor = library.descriptor(0).unwrap();
+    let d = ("d", 0.0);
+    let default = ("use_default", 1.0);
+    let bound = ("use_bound", 1.0);
+    let given = ("q", 2.0);
+    for (params, expected) in [(vec![d], 0.0), (vec![d, default, given], 2.0)] {
+        let mut device = Device::setup(descriptor, 300.15, &params, &[]).unwrap();
+        let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+        assert_eq!(point.residuals().unwrap()[0].resistive, expected);
+    }
+    for params in [vec![d, default], vec![d, bound, given]] {
+        assert_eq!(
+            Device::setup(descriptor, 300.15, &params, &[]).err(),
+            Some(out_of_bounds(4))
+        );
+    }
+}
+
+#[test]
+fn integer_failure_checks_stay_shared_through_repeated_selections() {
+    let mut params = String::new();
+    let mut choices = String::new();
+    for i in 0..8 {
+        params.push_str(&format!("parameter integer f{i}=0;\n"));
+        choices.push_str(&format!("x = f{i} ? x+1 : x-1;\n"));
+    }
+    let emit = |op| {
+        let source = format!(
+            r#"`include "disciplines.vams"
+module shared(p,n);
+    inout electrical p,n;
+    parameter integer d=2;
+    {params}
+    integer x;
+    analog begin
+        x = 7 {op} d;
+        {choices}
+        I(p,n) <+ x;
+    end
+endmodule"#
+        );
+        codegen::c_source_text("shared.va", &source, &Options::default())
+            .unwrap()
+            .len()
+    };
+    // The two models need the same choices and parameter setup. Checking
+    // one remainder at its assignment should add only a few lines.
+    let division = emit('/');
+    let remainder = emit('%');
+    assert!(
+        remainder <= division + 1024,
+        "division {division} bytes, remainder {remainder} bytes"
+    );
+}
+
+#[test]
+fn a_real_default_of_an_integer_parameter_rounds_and_saturates_where_no_integer_holds_it() {
+    let scratch = Scratch::new("codegen-saturate");
+    let output = scratch.path().join("saturate.osdi");
+    codegen::compile_source(
+        "saturate.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module saturate(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  parameter real r = 2.5;\n",
+            "  parameter integer x = r;\n",
+            "  integer local_value;\n",
+            "  analog begin\n",
+            "    local_value = r;\n",
+            "    I(p) <+ +local_value + 0.25;\n",
+            "    I(n) <+ (local_value == x) + 2 * (local_value === x)\n",
+            "      + 4 * (local_value > x) + 8 * (local_value < x);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    // The default: 2.5 rounds away from zero.
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(device.model_parameter("x").unwrap(), 3.0);
+    // The default is computed again from the value r is given, rounding to
+    // the nearest integer away from zero, and saturating at the ends of the
+    // integers of 32 bits: the half-integers just past either end included.
+    for (given, expected) in [
+        (-2.5, -3),
+        (2147483647.4, i32::MAX),
+        (2147483647.5, i32::MAX),
+        (-2147483648.4, i32::MIN),
+        (-2147483648.5, i32::MIN),
+        (-2147483648.6, i32::MIN),
+        (1e300, i32::MAX),
+        (-1e300, i32::MIN),
+    ] {
+        let mut device = Device::setup(descriptor, 300.15, &[("r", given)], &[]).unwrap();
+        assert_eq!(
+            device.model_parameter("x").unwrap(),
+            f64::from(expected),
+            "r = {given}"
+        );
+        let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+        let residuals = point.residuals().unwrap();
+        assert_eq!(residuals[0].resistive, f64::from(expected) + 0.25);
+        assert_eq!(residuals[1].resistive, 3.0);
+    }
+    // Given, the parameter takes no default.
+    let mut device = Device::setup(descriptor, 300.15, &[("r", 1e300), ("x", 7.0)], &[]).unwrap();
+    assert_eq!(device.model_parameter("x").unwrap(), 7.0);
+}
+
+#[test]
+fn a_bias_dependent_integer_expression_jumps_with_no_slope_inside_its_intervals() {
+    let scratch = Scratch::new("codegen-jumps");
+    let output = scratch.path().join("jumps.osdi");
+    codegen::compile_source("jumps.va", JUMPS, &output, &Options::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    // The residual on both sides of the jump, and the slope inside each
+    // interval: zero for the integer expression alone, and that of the real
+    // term added to it. Each finite difference steps by 0.1 V about a bias
+    // at 0.2 V or 0.8 V, and `check_jacobian` by at most 1024 times the
+    // cube root of the epsilon, 0.006 V: every perturbation stays within
+    // its interval, on one side of 0.5 V.
+    for (index, slope) in [(0, 0.0), (1, 2.0)] {
+        let descriptor = library.descriptor(index).unwrap();
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        let residual = |device: &mut Device<'_>, v: f64| {
+            let mut point = device.evaluate(&[v, 0.0]).unwrap();
+            point.residuals().unwrap()[0].resistive
+        };
+        for (v, chosen) in [(0.2, 5.0), (0.8, 1.0)] {
+            assert_eq!(residual(&mut device, v), chosen + slope * v, "at {v} V");
+            // The stamp: the slope of the real term alone, the same on
+            // both sides of the jump.
+            let mut point = device.evaluate(&[v, 0.0]).unwrap();
+            let jacobian = point.jacobian().unwrap();
+            assert_eq!(jacobian.len(), if slope == 0.0 { 0 } else { 4 }, "at {v} V");
+            for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let sign = if row == col { 1.0 } else { -1.0 };
+                assert_eq!(
+                    jacobian.get(&(row, col)).map(|values| values.resistive),
+                    (slope != 0.0).then_some(sign * slope),
+                    "({row}, {col}) at {v} V"
+                );
+            }
+            // The finite differences inside the interval, on both sides of
+            // the bias, and the check of the stamp against them.
+            let h = 0.1;
+            let left = (residual(&mut device, v) - residual(&mut device, v - h)) / h;
+            let right = (residual(&mut device, v + h) - residual(&mut device, v)) / h;
+            let middle = (residual(&mut device, v + h) - residual(&mut device, v - h)) / (2.0 * h);
+            for (found, what) in [(left, "backward"), (right, "forward"), (middle, "central")] {
+                close(found, slope, 1e-9, &format!("{what} difference at {v} V"));
+            }
+            let report = device.check_jacobian(&[v, 0.0], flat()).unwrap();
+            assert!(report.passed(), "at {v} V: {report:?}");
+            assert_eq!(report.checked, 8);
+        }
+        // Across the jump, the residual differs.
+        close(
+            residual(&mut device, 0.6) - residual(&mut device, 0.4),
+            -4.0 + slope * 0.2,
+            1e-9,
+            "the residual across the jump",
+        );
+    }
+}
+
+#[test]
+fn noise_preserves_real_arithmetic_and_integer_grouping() {
+    let source = r#"`include "disciplines.vams"
+module noisy_limits(a,b,c,d,g);
+    inout electrical a,b,c,d,g;
+    parameter integer lo = -2147483648, hi = 2147483647;
+    analog begin
+        I(a,g) <+ white_noise(1.0) - lo;
+        I(b,g) <+ white_noise(1.0) + hi + 1;
+        I(c,g) <+ white_noise(1.0) + (hi + 1);
+        I(d,g) <+ hi + white_noise(1.0) + 1;
+    end
+endmodule"#;
+    let (_scratch, library) = compiled("noisy_limits", source);
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.noise_sources().len(), 4);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let values = residuals_by_name(&mut device, descriptor);
+    for (node, expected) in [
+        ("a", 2147483648.0),
+        ("b", 2147483648.0),
+        ("c", -2147483648.0),
+        ("d", 2147483648.0),
+    ] {
+        assert!(
+            values.contains(&(node.to_owned(), expected)),
+            "{node}: {values:?}"
+        );
+    }
+}
+
+#[test]
+fn decimal_integer_assignments_agree_with_adding_zero() {
+    let source = r#"`include "disciplines.vams"
+module decimal_limits(a,b,c,g);
+    inout electrical a,b,c,g;
+    integer x;
+    analog begin
+        x = -2147483648;
+        I(a,g) <+ x == x + 0;
+        x = 0;
+        I(b,g) <+ x == x + 0;
+        x = 2147483647;
+        I(c,g) <+ x == x + 0;
+    end
+endmodule"#;
+    let (_scratch, library) = compiled("decimal_limits", source);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let values = residuals_by_name(&mut device, descriptor);
+    for node in ["a", "b", "c"] {
+        assert!(
+            values.contains(&(node.to_owned(), 1.0)),
+            "{node}: {values:?}"
+        );
+    }
+}
+
+#[test]
+fn literal_bits_and_abs_of_the_minimum_agree_in_defaults_and_in_a_loaded_library() {
+    let source = r#"`include "disciplines.vams"
+module bits(c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,g);
+    inout electrical c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,g;
+    parameter integer m = -2147483648;
+    parameter integer masked = 1 & 32'h8000_0000;
+    parameter integer smasked = 1 & 32'sh8000_0000;
+    parameter integer high = 32'h8000_0000 >> 31;
+    parameter integer magnitude = abs(m);
+    parameter real scale = 1.0;
+    parameter real promoted = 32'h8000_0000 * scale from [0:32'h8000_0000];
+    parameter real signed_promoted = 32'sh8000_0000 * scale exclude 32'h8000_0000;
+    integer x;
+    analog begin
+        x = abs(m);
+        I(c1,g) <+ 1 & 32'h8000_0000;
+        I(c2,g) <+ 1 & 32'sh8000_0000;
+        I(c3,g) <+ 32'h8000_0000 >> 31;
+        I(c4,g) <+ x;
+        I(c5,g) <+ x + 0;
+        I(c6,g) <+ x == x + 0;
+        I(c7,g) <+ x === 2147483647;
+        I(c8,g) <+ abs(m) < 0;
+        I(c9,g) <+ 32'h8000_0000 * scale;
+        I(c10,g) <+ 33'h0_8000_0000 * scale;
+        I(c11,g) <+ 32'sh8000_0000 * scale;
+    end
+endmodule"#;
+    let folded = folded_defaults(source);
+    let (_scratch, library) = compiled("bits", source);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (name, expected) in [
+        ("masked", 0),
+        ("smasked", 0),
+        ("high", 1),
+        ("magnitude", i32::MIN),
+    ] {
+        assert!(folded.contains(&(name.to_owned(), expected)), "{name}");
+        assert_eq!(
+            device.model_parameter(name).unwrap(),
+            f64::from(expected),
+            "{name}"
+        );
+    }
+    let min = f64::from(i32::MIN);
+    assert_eq!(device.model_parameter("promoted").unwrap(), -min);
+    assert_eq!(device.model_parameter("signed_promoted").unwrap(), min);
+    let values = residuals_by_name(&mut device, descriptor);
+    for (node, expected) in [
+        ("c1", 0.0),
+        ("c2", 0.0),
+        ("c3", 1.0),
+        ("c4", min),
+        ("c5", min),
+        ("c6", 1.0),
+        ("c7", 0.0),
+        ("c8", 1.0),
+        ("c9", -min),
+        ("c10", -min),
+        ("c11", min),
+    ] {
+        assert!(
+            values.contains(&(node.to_owned(), expected)),
+            "{node}: {values:?}"
+        );
+    }
 }

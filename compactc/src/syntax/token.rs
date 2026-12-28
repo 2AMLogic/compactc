@@ -210,6 +210,9 @@ words! {
 pub enum Number {
     /// An integer constant (Accellera Verilog-AMS LRM, 2.6.1).
     Int(i64),
+    /// A based literal outside the signed 32-bit range. Real promotion
+    /// uses this value as written. Integer operations use its low 32 bits.
+    WideBased(i64),
     /// A real constant (2.6.2).
     Real(f64),
 }

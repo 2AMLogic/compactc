@@ -16,6 +16,17 @@
 //! mathematical functions are those of libm, which give the values the Rust
 //! evaluation does; `limexp` has a helper of its own.
 //!
+//! The operators over integers of 32 bits (Accellera Verilog-AMS LRM, 3.2,
+//! 4.2) have helpers of their own too, the `compactc_*` functions of the
+//! prelude, which wrap where a result does not fit through unsigned
+//! arithmetic alone. A remainder by zero and a power by a negative exponent
+//! have no value: the node holds `nan`, and the block that writes it sets a
+//! flag when a guarded check from the operator's source site holds NaN.
+//! Instance setup and evaluation report `OSDI_EVAL_FATAL` (§6.6.2).
+//! `setup_model` reports the
+//! parameter whose default or bound holds such a node as out of bounds
+//! (§5.8, §6.8.1).
+//!
 //! The `analog initial` blocks of a module (Accellera Verilog-AMS LRM, 5.2.1)
 //! supply initial values to the analog block. On fresh instance storage,
 //! `setup_instance` computes the values needed by the analog outputs after
@@ -149,6 +160,10 @@ struct Parameter {
     scope: Scope,
     /// Its default, as a node of the DAG.
     default: NodeId,
+    /// Checks evaluated only when setup needs the default.
+    default_checks: Vec<NodeId>,
+    /// Checks for the ranges and exclusions, evaluated even for an override.
+    bound_checks: Vec<NodeId>,
     /// Its ranges and exclusions, in the order they are written.
     bounds: Vec<Bound>,
     /// The `desc` attribute, when it has one.
@@ -364,7 +379,7 @@ impl<'a> Model<'a> {
         if !reported.is_empty() {
             return Err(reported);
         }
-        let (dag, nodes) = dag.with_expressions(source, &expressions);
+        let (dag, nodes) = dag.with_checked_expressions(source, &expressions);
         collect(dag.lowered().diagnostics(), &mut reported);
         if !reported.is_empty() {
             return Err(reported);
@@ -386,10 +401,13 @@ impl<'a> Model<'a> {
             .enumerate()
             .map(|(index, (param, scope))| {
                 let (description, units) = attributes(param, &mut reported);
-                let mut next = || nodes.next().expect("the node of the expression");
-                // The default came first, then the bounds: take them back in
-                // that order.
-                let default = next();
+                let (default, default_checks) = nodes.next().expect("the default");
+                let mut bound_checks = Vec::new();
+                let mut next = || {
+                    let (node, checks) = nodes.next().expect("the bound");
+                    bound_checks.extend(checks);
+                    node
+                };
                 let bounds = param
                     .ranges
                     .iter()
@@ -423,6 +441,8 @@ impl<'a> Model<'a> {
                     name,
                     scope,
                     default,
+                    default_checks,
+                    bound_checks,
                     bounds,
                     description,
                     units,
@@ -838,24 +858,171 @@ static void compactc_report(OsdiInitInfo *res, const OsdiInitError *errors, uint
     memcpy(res->errors, errors, (size_t)count * sizeof(OsdiInitError));
 }}
 
+/* A model uses only a subset of these internal inline helpers. */
+#if defined(__GNUC__) || defined(__clang__)
+#define COMPACTC_INLINE static inline __attribute__((__unused__))
+#else
+#define COMPACTC_INLINE static inline
+#endif
+
 /* limexp: the exponential up to the logarithm of the largest finite real,
    and beyond it a line of the slope the exponential has there, so that it
    stays finite where exp overflows (Accellera Verilog-AMS LRM, 4.5.13). */
-static inline double compactc_limexp(double x) {{
+COMPACTC_INLINE double compactc_limexp(double x) {{
     const double limit = {limit};
     return (x < limit) ? exp(x) : (x - limit + 1.0) * {slope};
 }}
 
 /* A real of the language converted to an integer of 32 bits, which saturates
    where the value has no such integer (Accellera Verilog-AMS LRM, 3.2). */
-static inline int32_t compactc_to_int(double value) {{
+COMPACTC_INLINE int32_t compactc_to_int(double value) {{
+    if (!(value > -2147483648.5)) {{
+        return INT32_MIN;
+    }}
+    if (!(value < 2147483647.5)) {{
+        return INT32_MAX;
+    }}
+    return (int32_t)round(value);
+}}
+
+/* The integers of the language are 32 bits wide and two's complement
+    (Accellera Verilog-AMS LRM, 3.2): a result that does not fit wraps. The
+    helpers below reach that through unsigned arithmetic alone, which C
+    defines, and never through a signed overflow, a conversion C leaves to
+    the implementation, or a shift of a negative value. */
+
+/* The integer whose bits are `bits`. */
+COMPACTC_INLINE int32_t compactc_bits(uint32_t bits) {{
+    return bits < 0x80000000u ? (int32_t)bits : (int32_t)(bits - 0x80000000u) - 0x7fffffff - 1;
+}}
+
+/* A real that stands for an integer of the language, as 32 bits: truncated
+    toward zero, zero where it is not a number, and saturating where no
+    integer of 32 bits holds it. */
+COMPACTC_INLINE int32_t compactc_int(double value) {{
+    if (value != value) {{
+        return 0;
+    }}
     if (!(value > -2147483649.0)) {{
         return INT32_MIN;
     }}
     if (!(value < 2147483648.0)) {{
         return INT32_MAX;
     }}
-    return (int32_t)round(value);
+    return (int32_t)value;
+}}
+
+/* The integer operators, over the reals that stand for their operands: the
+    sum, the difference, the product, the negation and the bit-wise
+    complement, which wrap (4.2). */
+COMPACTC_INLINE double compactc_neg(double a) {{
+    return (double)compactc_bits(0u - (uint32_t)compactc_int(a));
+}}
+
+COMPACTC_INLINE double compactc_not(double a) {{
+    return (double)compactc_bits(~(uint32_t)compactc_int(a));
+}}
+
+COMPACTC_INLINE double compactc_add(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) + (uint32_t)compactc_int(b));
+}}
+
+COMPACTC_INLINE double compactc_sub(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) - (uint32_t)compactc_int(b));
+}}
+
+COMPACTC_INLINE double compactc_mul(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) * (uint32_t)compactc_int(b));
+}}
+
+/* The integer quotient truncates toward zero (4.2.4). The one quotient that
+    does not fit, -2147483648 / -1, wraps; a quotient by zero, which the
+    language gives no result for, is zero. */
+COMPACTC_INLINE double compactc_div(double a, double b) {{
+    int32_t x = compactc_int(a);
+    int32_t y = compactc_int(b);
+    if (y == 0) {{
+        return 0.0;
+    }}
+    if (y == -1) {{
+        return (double)compactc_bits(0u - (uint32_t)x);
+    }}
+    return (double)(x / y);
+}}
+
+/* The integer remainder, of the sign of the dividend, with the quotient
+    truncated toward zero (4.2.4); the remainder of -2147483648 by -1 is
+    zero. A remainder by zero is an error (4.2.4): the value is `nan`,
+    which the block that holds the node reports where the evaluation of the
+    DAG reaches it. */
+COMPACTC_INLINE double compactc_rem(double a, double b) {{
+    int32_t x = compactc_int(a);
+    int32_t y = compactc_int(b);
+    if (y == 0) {{
+        return NAN;
+    }}
+    if (y == -1) {{
+        return 0.0;
+    }}
+    return (double)(x % y);
+}}
+
+/* The integer power a ** b, with b not negative, by squaring: the product
+    wraps as compactc_mul does. A negative exponent has no integer value, an
+    error as a remainder by zero is: the value is `nan`. */
+COMPACTC_INLINE double compactc_pow(double a, double b) {{
+    uint32_t base = (uint32_t)compactc_int(a);
+    int32_t exponent = compactc_int(b);
+    uint32_t result = 1u;
+    if (exponent < 0) {{
+        return NAN;
+    }}
+    while (exponent != 0) {{
+        if ((exponent & 1) != 0) {{
+            result *= base;
+        }}
+        base *= base;
+        exponent >>= 1;
+    }}
+    return (double)compactc_bits(result);
+}}
+
+/* The logical shifts (4.2.11): the count is unsigned, and a count at or
+    above the width shifts every bit out. */
+COMPACTC_INLINE double compactc_shl(double a, double b) {{
+    uint32_t count = (uint32_t)compactc_int(b);
+    return count >= 32u ? 0.0 : (double)compactc_bits((uint32_t)compactc_int(a) << count);
+}}
+
+COMPACTC_INLINE double compactc_shr(double a, double b) {{
+    uint32_t count = (uint32_t)compactc_int(b);
+    return count >= 32u ? 0.0 : (double)compactc_bits((uint32_t)compactc_int(a) >> count);
+}}
+
+COMPACTC_INLINE double compactc_and(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) & (uint32_t)compactc_int(b));
+}}
+
+COMPACTC_INLINE double compactc_or(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) | (uint32_t)compactc_int(b));
+}}
+
+COMPACTC_INLINE double compactc_xor(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) ^ (uint32_t)compactc_int(b));
+}}
+
+COMPACTC_INLINE double compactc_xnor(double a, double b) {{
+    return (double)compactc_bits(~((uint32_t)compactc_int(a) ^ (uint32_t)compactc_int(b)));
+}}
+
+/* The case equality over integers, which have no unknown value to tell
+    from a known one: the exact equality (Accellera Verilog-AMS LRM, 4.2.9). */
+COMPACTC_INLINE double compactc_eq(double a, double b) {{
+    return (double)(compactc_int(a) == compactc_int(b));
+}}
+
+COMPACTC_INLINE double compactc_ne(double a, double b) {{
+    return (double)(compactc_int(a) != compactc_int(b));
 }}
 
 /* §4.1.1: the simulator installs its message handler here. */
@@ -865,7 +1032,7 @@ void (*osdi_log)(void *handle, char *msg, unsigned int lvl) = 0;
     to free; where it could not be formatted, the constant `fallback` goes
     instead with FMT_ERR set (§6.7.8), and the simulator frees nothing. A
     simulator that installed no handler leaves the freeing here. */
-static void compactc_log(void *handle, char *msg, unsigned int lvl, const char *fallback) {{
+COMPACTC_INLINE void compactc_log(void *handle, char *msg, unsigned int lvl, const char *fallback) {{
     if (osdi_log == 0) {{
         free(msg);
         return;
@@ -879,7 +1046,7 @@ static void compactc_log(void *handle, char *msg, unsigned int lvl, const char *
 
 /* The message of a task starts as a copy of its first text; null when the
     copy cannot be had (§4.1.1). */
-static char *compactc_text(const char *text) {{
+COMPACTC_INLINE char *compactc_text(const char *text) {{
     const size_t len = strlen(text);
     char *msg = malloc(len + 1u);
     if (msg != 0) {{
@@ -890,7 +1057,7 @@ static char *compactc_text(const char *text) {{
 
 /* `text` appended to `msg`, which gives way to the result: null when either
     cannot be had. */
-static char *compactc_more(char *msg, const char *text) {{
+COMPACTC_INLINE char *compactc_more(char *msg, const char *text) {{
     const size_t len = (msg == 0) ? 0u : strlen(msg);
     const size_t add = strlen(text);
     char *grown;
@@ -908,7 +1075,7 @@ static char *compactc_more(char *msg, const char *text) {{
 
 /* `value` as the format of C `spec` prints it, appended to `msg` (Accellera
     Verilog-AMS LRM, 9.4.3). A piece longer than any buffer is still whole. */
-static char *compactc_format(char *msg, const char *spec, ...) {{
+COMPACTC_INLINE char *compactc_format(char *msg, const char *spec, ...) {{
     va_list args;
     va_start(args, spec);
     const int len = vsnprintf(0, 0u, spec, args);
@@ -931,7 +1098,7 @@ static char *compactc_format(char *msg, const char *spec, ...) {{
 }}
 
 /* A table entry can hold any double, including NAN (§5.11). */
-static const double *compactc_find_param(const OsdiSimParas *params, const char *name) {{
+COMPACTC_INLINE const double *compactc_find_param(const OsdiSimParas *params, const char *name) {{
     if (params != 0 && params->names != 0 && params->vals != 0) {{
         for (size_t i = 0u; params->names[i] != 0; i++) {{
             if (strcmp(params->names[i], name) == 0) {{
@@ -942,7 +1109,7 @@ static const double *compactc_find_param(const OsdiSimParas *params, const char 
     return 0;
 }}
 
-static double compactc_sim_param(const OsdiSimParas *params, const char *name) {{
+COMPACTC_INLINE double compactc_sim_param(const OsdiSimParas *params, const char *name) {{
     const double *entry = compactc_find_param(params, name);
     return entry ? *entry : NAN;
 }}
@@ -1022,15 +1189,22 @@ struct Block<'a> {
 }
 
 impl<'a> Block<'a> {
-    /// The text of the block and what it read.
-    fn write(mut self, roots: &[NodeId]) -> Result<(String, Used), Diagnostic> {
-        if roots.is_empty() {
+    /// Schedule the outputs and the guarded checks together so shared operands
+    /// are computed once. A check holding NaN runs the caller's failure action.
+    fn write(
+        mut self,
+        roots: &[NodeId],
+        checks: &[NodeId],
+        on_failure: &str,
+    ) -> Result<(String, Used), Diagnostic> {
+        if roots.is_empty() && checks.is_empty() {
             return Ok((String::new(), self.used));
         }
         let lowered = self.model.lowered();
-        let schedule = dag::schedule(lowered, roots);
+        let roots = [roots, checks].concat();
+        let schedule = dag::schedule(lowered, &roots);
         let mut out = String::new();
-        for run in runs(lowered, &schedule, roots) {
+        for run in runs(lowered, &schedule, &roots) {
             if run.arms.is_empty() {
                 for node in run.nodes {
                     let expression = self.expression(node)?;
@@ -1062,6 +1236,14 @@ impl<'a> Block<'a> {
                 );
             }
             let _ = writeln!(out, "{}}}", self.indent);
+        }
+        for &check in checks {
+            let _ = writeln!(
+                out,
+                "{}if (isnan({})) {{ {on_failure}; }}",
+                self.indent,
+                self.name(check)
+            );
         }
         Ok((out, self.used))
     }
@@ -1224,13 +1406,55 @@ impl<'a> Block<'a> {
                 ))
             }
             NodeKind::Unary { op, operand } => match op {
-                UnaryOp::Minus => Ok(format!("(-{})", self.value(*operand)?)),
+                UnaryOp::Minus => Ok(format!("(-({}))", self.value(*operand)?)),
                 UnaryOp::LogicalNot => Ok(format!("((double)({} == 0.0))", self.value(*operand)?)),
                 _ => unsupported(format!(
                     "the unary `{}` operator is not written to C",
                     unary_word(*op)
                 )),
             },
+            NodeKind::IntUnary { op, operand } => {
+                let function = match op {
+                    UnaryOp::Minus => "compactc_neg",
+                    UnaryOp::BitNot => "compactc_not",
+                    _ => {
+                        return unsupported(format!(
+                            "the unary `{}` operator is not written to C",
+                            unary_word(*op)
+                        ))
+                    }
+                };
+                Ok(format!("{function}({})", self.value(*operand)?))
+            }
+            NodeKind::IntBinary { op, lhs, rhs } => {
+                let function = match op {
+                    BinaryOp::Add => "compactc_add",
+                    BinaryOp::Sub => "compactc_sub",
+                    BinaryOp::Mul => "compactc_mul",
+                    BinaryOp::Div => "compactc_div",
+                    // The remainder and the power may have no value, which
+                    // is `nan`: a pure value, which [`Block::write`] reports
+                    // where the evaluation reaches the node.
+                    BinaryOp::Rem => "compactc_rem",
+                    BinaryOp::Pow => "compactc_pow",
+                    BinaryOp::Shl => "compactc_shl",
+                    BinaryOp::Shr => "compactc_shr",
+                    BinaryOp::CaseEq => "compactc_eq",
+                    BinaryOp::CaseNe => "compactc_ne",
+                    BinaryOp::BitAnd => "compactc_and",
+                    BinaryOp::BitOr => "compactc_or",
+                    BinaryOp::BitXor => "compactc_xor",
+                    BinaryOp::BitXnor => "compactc_xnor",
+                    _ => {
+                        return unsupported(format!(
+                            "the binary `{}` operator is not written to C",
+                            binary_word(*op)
+                        ))
+                    }
+                };
+                let (lhs, rhs) = (self.value(*lhs)?, self.value(*rhs)?);
+                Ok(format!("{function}({lhs}, {rhs})"))
+            }
             NodeKind::Binary { op, lhs, rhs } => {
                 let (lhs, rhs) = (self.value(*lhs)?, self.value(*rhs)?);
                 let word = match op {
@@ -1290,7 +1514,10 @@ impl<'a> Block<'a> {
                 ))
             }
             NodeKind::Round(operand) => Ok(format!("round({})", self.value(*operand)?)),
-            NodeKind::Trunc(operand) => Ok(format!("trunc({})", self.value(*operand)?)),
+            NodeKind::ToInteger(operand) => Ok(format!(
+                "(double)compactc_to_int({})",
+                self.value(*operand)?
+            )),
         }
     }
 }
@@ -2052,7 +2279,18 @@ impl Model<'_> {
             indent: format!("{indent}    "),
             used: Used::default(),
         };
-        let (text, used) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        let (text, used) = block
+            .write(&roots, &param.bound_checks, "bound_failed = 1")
+            .map_err(|diagnostic| vec![diagnostic])?;
+        // A bound an integer operator of the block has no value for, a
+        // remainder by zero, tells nothing of the value: the value is then
+        // out of range. The flag is declared before the block reads it.
+        let failed = if !param.bound_checks.is_empty() {
+            let _ = writeln!(out, "{indent}    int bound_failed = 0;");
+            " || bound_failed"
+        } else {
+            ""
+        };
         out.push_str(&text);
         let value = self.value_of(param.id, scope);
         let from = param
@@ -2110,7 +2348,7 @@ impl Model<'_> {
                 }
             }
         }
-        let _ = writeln!(out, "{indent}    if (!in_range || excluded) {{");
+        let _ = writeln!(out, "{indent}    if (!in_range || excluded{failed}) {{");
         let _ = writeln!(
             out,
             "{indent}        errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
@@ -2227,7 +2465,14 @@ impl Model<'_> {
         if self.params.is_empty() {
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
         } else {
-            let _ = writeln!(out, "    OsdiInitError errors[{}];", self.params.len());
+            // A fallible default and a range violation can each report an error.
+            let capacity = self.params.len()
+                + self
+                    .params
+                    .iter()
+                    .filter(|param| !param.default_checks.is_empty())
+                    .count();
+            let _ = writeln!(out, "    OsdiInitError errors[{capacity}];");
             let _ = writeln!(out, "    uint32_t count = 0u;");
             let _ = writeln!(
                 out,
@@ -2235,6 +2480,9 @@ impl Model<'_> {
             );
             for param in &self.params {
                 let _ = writeln!(out, "    if (!m->given_{}) {{", param.c_name);
+                if !param.default_checks.is_empty() {
+                    let _ = writeln!(out, "        int failed = 0;");
+                }
                 let block = Block {
                     model: self,
                     scope: Scope::Model,
@@ -2244,7 +2492,7 @@ impl Model<'_> {
                     used: Used::default(),
                 };
                 let (text, read) = block
-                    .write(&[param.default])
+                    .write(&[param.default], &param.default_checks, "failed = 1")
                     .map_err(|diagnostic| vec![diagnostic])?;
                 used.extend(read);
                 out.push_str(&text);
@@ -2260,6 +2508,19 @@ impl Model<'_> {
                         let _ =
                             writeln!(out, "        m->p_{} = d{};", param.c_name, param.default.0);
                     }
+                }
+                if !param.default_checks.is_empty() {
+                    let _ = writeln!(out, "        if (failed) {{");
+                    let _ = writeln!(
+                        out,
+                        "            errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "            errors[count++].payload.parameter_id = {}u;",
+                        self.table_id(param.id)
+                    );
+                    let _ = writeln!(out, "        }}");
                 }
                 let _ = writeln!(out, "    }}");
             }
@@ -2293,6 +2554,7 @@ impl Model<'_> {
         let unknowns = self.unknowns().count();
         let asks = self.requires_sim_params();
         let setup = self.setup();
+        let checks = &self.lowered().checks().initial;
         let roots: Vec<_> = setup.iter().map(|(node, _)| *node).collect();
         let (setup_text, setup_used) = Block {
             model: self,
@@ -2302,7 +2564,7 @@ impl Model<'_> {
             indent: "    ".to_owned(),
             used: Used::default(),
         }
-        .write(&roots)
+        .write(&roots, checks, "failed = 1")
         .map_err(|diagnostic| vec![diagnostic])?;
         let _ = writeln!(out);
         let _ = writeln!(
@@ -2376,7 +2638,10 @@ impl Model<'_> {
                 );
             }
         }
-        if !setup.is_empty() {
+        if !checks.is_empty() {
+            let _ = writeln!(out, "    int failed = 0;");
+        }
+        if !setup_text.is_empty() {
             let _ = writeln!(
                 out,
                 "    /* The `analog initial` blocks, once per instance, after its parameters and its temperature are set (5.2.1). */"
@@ -2399,6 +2664,9 @@ impl Model<'_> {
                 self.write_range(param, Scope::Instance, "b", "    ", out)?;
             }
             let _ = writeln!(out, "    compactc_report(res, errors, count);");
+        }
+        if !checks.is_empty() {
+            let _ = writeln!(out, "    if (failed) res->flags |= OSDI_EVAL_FATAL;");
         }
         self.write_sim_params("    ", self.required_sim_params(None), out);
         let _ = writeln!(out, "}}");
@@ -2432,7 +2700,8 @@ impl Model<'_> {
                     .flat_map(|entry| [entry.static_part, entry.charge].into_iter().flatten()),
             )
             .collect::<Vec<_>>();
-        let (text, mut used) = self.eval_block(&roots, "v", "    ")?;
+        let checks = self.lowered().checks();
+        let (text, mut used) = self.eval_block(&roots, &checks.analog, "v", "    ")?;
         // The arguments of the noise sources are computed under their flag
         // alone, in a block of their own: a noise analysis alone reads them.
         let noise = self.noise();
@@ -2444,7 +2713,8 @@ impl Model<'_> {
                     .flatten()
             })
             .collect();
-        let (noise_text, noise_used) = self.eval_block(&noise_roots, "z", "        ")?;
+        let (noise_text, noise_used) =
+            self.eval_block(&noise_roots, &checks.noise, "z", "        ")?;
         used.extend(noise_used);
         let mut task_text = String::new();
         if self.checks_repeat() {
@@ -2472,9 +2742,8 @@ impl Model<'_> {
         }
         if messages.is_empty() && missing.is_empty() {
             let _ = writeln!(out, "    (void)handle;");
-        } else {
-            let _ = writeln!(out, "    uint32_t flags = 0u; /* §6.6 */");
         }
+        let _ = writeln!(out, "    uint32_t flags = 0u; /* §6.6 */");
         if scaled {
             let _ = writeln!(
                 out,
@@ -2590,14 +2859,10 @@ impl Model<'_> {
             let _ = writeln!(out, "        in->fatal_reported = true;");
             let _ = writeln!(out, "    }}");
         }
-        if messages.is_empty() && missing.is_empty() {
-            let _ = writeln!(out, "    return 0u;");
-        } else {
-            if self.logs_fatal_once() {
-                let _ = writeln!(out, "    if (in->fatal_reported) flags |= OSDI_EVAL_FATAL;");
-            }
-            let _ = writeln!(out, "    return flags;");
+        if self.logs_fatal_once() {
+            let _ = writeln!(out, "    if (in->fatal_reported) flags |= OSDI_EVAL_FATAL;");
         }
+        let _ = writeln!(out, "    return flags;");
         let _ = writeln!(out, "}}");
         Ok(())
     }
@@ -2607,6 +2872,7 @@ impl Model<'_> {
     fn eval_block(
         &self,
         roots: &[NodeId],
+        checks: &[NodeId],
         prefix: &'static str,
         indent: &str,
     ) -> Result<(String, Used), Vec<Diagnostic>> {
@@ -2618,7 +2884,7 @@ impl Model<'_> {
             indent: indent.to_owned(),
             used: Used::default(),
         }
-        .write(roots)
+        .write(roots, checks, "flags |= OSDI_EVAL_FATAL")
         .map_err(|d| vec![d])
     }
 
@@ -2650,7 +2916,7 @@ impl Model<'_> {
         // Short-circuit the path in source order. Each condition's DAG
         // temporaries are local to its block, even for a long else-if chain.
         for &(condition, when_true) in &message.conditions {
-            let (text, read) = self.eval_block(&[condition], "t", "            ")?;
+            let (text, read) = self.eval_block(&[condition], &[], "t", "            ")?;
             used.extend(read);
             let _ = writeln!(out, "        {{");
             out.push_str(&text);
@@ -2672,7 +2938,7 @@ impl Model<'_> {
         };
         if let Some(level) = level {
             let roots: Vec<_> = message.arguments().collect();
-            let (text, read) = self.eval_block(&roots, "a", "        ")?;
+            let (text, read) = self.eval_block(&roots, &message.checks, "a", "        ")?;
             used.extend(read);
             out.push_str(&text);
             write_task_text(message, level, "        ", out);
@@ -2787,6 +3053,10 @@ impl Model<'_> {
                 let _ = writeln!(out, "    (void)model;");
                 if transient && reactive.is_empty() {
                     let _ = writeln!(out, "    (void)alpha;");
+                }
+                if entries.is_empty() {
+                    // No entry reads the solution: the residual alone.
+                    let _ = writeln!(out, "    (void)prev_solve;");
                 }
                 let _ = writeln!(
                     out,

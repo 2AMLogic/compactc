@@ -140,8 +140,17 @@
 //! independently of its value, which can itself be NaN. The
 //! multiplier of the instance (`$mfactor`, 6.3.6) is an input: the DAG
 //! describes one device, and the scaling of 6.3.6 is the generated library's
-//! `eval`. Every node has a real value. Integer division truncates, and
-//! conversion to an integer rounds to the nearest integer (4.2).
+//! `eval`. Every node has a real value.
+//! An integer expression of the language is a real here that
+//! stands for an integer of 32 bits (3.2): its operators are
+//! [`NodeKind::IntUnary`] and [`NodeKind::IntBinary`], taken over the
+//! integers and wrapping where the result does not fit, with the quotient
+//! and the remainder truncating toward zero (4.2.4); its division by zero is
+//! zero, its remainder by zero and its power by a negative exponent have no
+//! value, which [`Lowered::evaluate`] reports and a generated library
+//! reports during setup or evaluation. A real converted to an integer rounds to the
+//! nearest integer (4.2), saturating where no integer of 32 bits holds it
+//! after rounding.
 //!
 //! # The Jacobian
 //!
@@ -160,9 +169,9 @@
 //! same condition, so it gives the derivative of the arm that runs and never
 //! evaluates the other, whatever its domain. A remainder `u % v` is
 //! `u - n v` between its jumps, with `n` the whole quotient, so its
-//! derivative is `u' - n v'`. The comparisons, the logical operators,
-//! `floor`, `ceil` and the integer conversions are constant between their
-//! jumps, and their derivative is zero.
+//! derivative is `u' - n v'`. The comparisons, the logical operators, the
+//! integer operators, `floor`, `ceil` and the integer conversions are
+//! constant between their jumps, and their derivative is zero.
 //!
 //! ```
 //! use compactc::ad::{self, Inputs};
@@ -361,9 +370,9 @@
 //! or an expression the semantic stage left out; `casex` and `casez`, which
 //! compare bits; the analog operators other than `ddt`, `ddx` and `limexp`;
 //! a `ddx` with respect to the flow of a branch or of an expression that
-//! holds `ddt`; the integer operators; a bias-dependent change of source
-//! type; a flow through a port (`I(<p>)`); and a noise source contributed
-//! to a potential, or one whose power or factor holds `ddt`. In an `analog
+//! holds `ddt`; a bias-dependent change of source type; a flow through a
+//! port (`I(<p>)`); and a noise source contributed to a potential, or one
+//! whose power or factor holds `ddt`. In an `analog
 //! initial` block, a contribution, an access function and an analog
 //! operator, which need the solution the block runs before, are reported
 //! where they stand as well. One pass records at most
@@ -499,12 +508,35 @@ pub enum NodeKind {
         /// The temperature, in kelvin, when the model gives one.
         temp: Option<NodeId>,
     },
-    /// Its operand rounded to the nearest integer: a real converted to an
-    /// integer (Accellera Verilog-AMS LRM, 4.2).
+    /// Its operand rounded to a whole real, as used in the derivative of a real remainder.
     Round(NodeId),
-    /// The integer part of its operand, toward zero: the quotient of an
-    /// integer division (Accellera Verilog-AMS LRM, 4.2).
-    Trunc(NodeId),
+    /// Conversion to a signed 32-bit integer, rounding ties away from zero
+    /// and saturating at either end (Accellera Verilog-AMS LRM, 4.2).
+    ToInteger(NodeId),
+    /// `-x` or `~x` over an integer of 32 bits (Accellera Verilog-AMS LRM,
+    /// 4.2): its operand taken as an integer, and the result one, which
+    /// wraps where it does not fit.
+    IntUnary {
+        /// The operator.
+        op: UnaryOp,
+        /// What it is applied to.
+        operand: NodeId,
+    },
+    /// An operator over two integers of 32 bits (Accellera Verilog-AMS LRM,
+    /// 4.2): the sum, the difference, the product, the quotient, the
+    /// remainder and the power; the logical shifts; the case equality; and
+    /// the bit-wise operators. Each operand is taken as an integer, and the
+    /// result is one, which wraps where it does not fit. A remainder by
+    /// zero and a power by a negative exponent have no value, which the
+    /// evaluation reports ([`Lowered::evaluate`]).
+    IntBinary {
+        /// The operator.
+        op: BinaryOp,
+        /// The operand on the left.
+        lhs: NodeId,
+        /// The operand on the right.
+        rhs: NodeId,
+    },
 }
 
 impl NodeKind {
@@ -513,10 +545,14 @@ impl NodeKind {
         use NodeKind::*;
         match self {
             Const(_) | Input(_) | SimParamGiven(_) => Vec::new(),
-            Unary { operand, .. } | Limexp(operand) | Round(operand) | Trunc(operand) => {
+            Unary { operand, .. }
+            | Limexp(operand)
+            | Round(operand)
+            | ToInteger(operand)
+            | IntUnary { operand, .. } => {
                 vec![*operand]
             }
-            Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
+            Binary { lhs, rhs, .. } | IntBinary { lhs, rhs, .. } => vec![*lhs, *rhs],
             Select {
                 condition,
                 then,
@@ -544,7 +580,9 @@ impl NodeKind {
             Limexp(operand) => Key::Limexp(*operand),
             Vt { temp } => Key::Vt(*temp),
             Round(operand) => Key::Round(*operand),
-            Trunc(operand) => Key::Trunc(*operand),
+            ToInteger(operand) => Key::ToInteger(*operand),
+            IntUnary { op, operand } => Key::IntUnary(*op, *operand),
+            IntBinary { op, lhs, rhs } => Key::IntBinary(*op, *lhs, *rhs),
         }
     }
 }
@@ -562,7 +600,9 @@ enum Key {
     Limexp(NodeId),
     Vt(Option<NodeId>),
     Round(NodeId),
-    Trunc(NodeId),
+    ToInteger(NodeId),
+    IntUnary(UnaryOp, NodeId),
+    IntBinary(BinaryOp, NodeId, NodeId),
 }
 
 /// One node of the DAG.
@@ -607,6 +647,8 @@ pub struct Message {
     /// The conditions of the statements that lead to the task, and the way
     /// each goes: the task reports where every one of them holds.
     pub conditions: Vec<(NodeId, bool)>,
+    /// Fallible integer operations evaluated with the task arguments.
+    pub(crate) checks: Vec<NodeId>,
     /// From the name of the task to the semicolon.
     pub span: Span,
 }
@@ -668,7 +710,28 @@ pub struct Lowered {
     /// with the contributions: the nodes of its entries and of its residuals.
     /// A lowering pass alone leaves none.
     roots: Vec<NodeId>,
+    checks: Checks,
     diags: Diagnostics,
+}
+
+/// Values of fallible operators at their source execution sites. A skipped
+/// site contributes zero, an executed site with no integer result contributes NaN.
+#[derive(Debug, Default)]
+pub(crate) struct Checks {
+    pub(crate) initial: Vec<NodeId>,
+    pub(crate) analog: Vec<NodeId>,
+    pub(crate) noise: Vec<NodeId>,
+    parameters: Vec<NodeId>,
+}
+
+impl Checks {
+    fn output_checks(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.analog
+            .iter()
+            .chain(&self.noise)
+            .chain(&self.parameters)
+            .copied()
+    }
 }
 
 /// A noise source of a module (Accellera Verilog-AMS LRM, 4.6.4): one call
@@ -698,6 +761,10 @@ pub struct NoiseSource {
 }
 
 impl Lowered {
+    pub(crate) fn checks(&self) -> &Checks {
+        &self.checks
+    }
+
     /// The nodes of the DAG, each after every node it reads.
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
@@ -726,7 +793,7 @@ impl Lowered {
     /// instance computes once, when it is set up, over its parameters, its
     /// temperature and simulator inputs, and what the analog block then reads
     /// as [`Input::Setup`]. Only values that reach an output, including a
-    /// noise source, task condition or task argument, need instance storage.
+    /// noise source, task condition, task argument or integer error check, need instance storage.
     pub fn setup_values(&self) -> impl Iterator<Item = (VarId, NodeId)> + '_ {
         self.setup.iter().enumerate().filter_map(|(index, setup)| {
             let setup = setup.as_ref()?;
@@ -781,24 +848,43 @@ impl Lowered {
     /// reads what they gave, as an instance set up once does. A node the
     /// evaluation does not reach, because a selection passes it over, has no
     /// value.
+    /// Checks from executed statements run even if their assigned values have no users.
+    /// A task's arguments and their checks are evaluated when its conditions hold.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
         self.reach(
-            self.setup_values().map(|(_, node)| node),
+            self.setup_values()
+                .map(|(_, node)| node)
+                .chain(self.checks.initial.iter().copied()),
             inputs,
             &mut values,
         );
         self.reach(self.output_roots(), inputs, &mut values);
+        let mut failed = self
+            .checks
+            .initial
+            .iter()
+            .copied()
+            .chain(self.checks.output_checks())
+            .any(|node| values[node.0].is_some_and(f64::is_nan));
         for message in &self.messages {
             let enabled = message.conditions.iter().all(|&(condition, when_true)| {
                 self.reach(std::iter::once(condition), inputs, &mut values);
                 (values[condition.0] != Some(0.0)) == when_true
             });
             if enabled {
-                self.reach(message.arguments(), inputs, &mut values);
+                self.reach(
+                    message.arguments().chain(message.checks.iter().copied()),
+                    inputs,
+                    &mut values,
+                );
+                failed |= message
+                    .checks
+                    .iter()
+                    .any(|node| values[node.0].is_some_and(f64::is_nan));
             }
         }
-        Evaluated { values }
+        Evaluated { values, failed }
     }
 
     fn output_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
@@ -820,6 +906,7 @@ impl Lowered {
                     .flatten()
             }))
             .chain(self.roots.iter().copied())
+            .chain(self.checks.output_checks())
     }
 
     /// Both arms of a selection can run at different biases. Follow every
@@ -836,6 +923,7 @@ impl Lowered {
                 .iter()
                 .map(|&(node, _)| node)
                 .chain(message.arguments())
+                .chain(message.checks.iter().copied())
         });
         for root in self.output_roots().chain(task_roots) {
             live[root.0] = true;
@@ -896,15 +984,21 @@ impl Lowered {
                     }
                 }
                 Visit::Compute(_) => {
-                    values[index] = Some(self.compute(index, values, inputs));
+                    values[index] = Some(self.compute(index, values, inputs).unwrap_or(f64::NAN));
                 }
             }
         }
     }
 
-    fn compute(&self, index: usize, values: &[Option<f64>], inputs: &Inputs) -> f64 {
+    /// The value of the node over the values of the nodes it reads, or
+    /// `None` when an integer operator it stands for has no value.
+    fn compute(&self, index: usize, values: &[Option<f64>], inputs: &Inputs) -> Option<f64> {
         let value = |id: NodeId| values[id.0].unwrap_or(f64::NAN);
-        match &self.nodes[index].kind {
+        // The operand of an integer operator, as an integer of 32 bits: a
+        // value with none saturates, as the conversion of a real to an
+        // integer does (Accellera Verilog-AMS LRM, 3.2).
+        let integer = |id: NodeId| value(id) as i32;
+        Some(match &self.nodes[index].kind {
             NodeKind::Const(value) => *value,
             // The value the `analog initial` blocks gave, evaluated first.
             NodeKind::Input(Input::Setup(var)) => self.setup[var.0]
@@ -923,6 +1017,17 @@ impl Lowered {
                 }
             }
             NodeKind::Binary { op, lhs, rhs } => binary(*op, value(*lhs), value(*rhs)),
+            NodeKind::IntUnary { op, operand } => {
+                let a = integer(*operand);
+                f64::from(match op {
+                    UnaryOp::Minus => a.wrapping_neg(),
+                    UnaryOp::BitNot => !a,
+                    _ => return None,
+                })
+            }
+            NodeKind::IntBinary { op, lhs, rhs } => {
+                crate::sema::integer_binary(*op, integer(*lhs), integer(*rhs))?.into()
+            }
             NodeKind::Select {
                 condition,
                 then,
@@ -947,8 +1052,10 @@ impl Lowered {
                 P_K * temperature / P_Q
             }
             NodeKind::Round(operand) => value(*operand).round(),
-            NodeKind::Trunc(operand) => value(*operand).trunc(),
-        }
+            NodeKind::ToInteger(operand) => {
+                f64::from(crate::sema::real_to_integer(value(*operand)))
+            }
+        })
     }
 }
 
@@ -997,11 +1104,18 @@ impl Differentiated {
     /// the evaluation reaches them as it reaches the contributions and the
     /// entries of the Jacobian. What the lowering does not take is reported
     /// where it stands, in the diagnostics of the DAG.
-    pub fn with_expressions(
+    pub fn with_expressions(self, module: &Module, expressions: &[&Expr]) -> (Self, Vec<NodeId>) {
+        let (dag, expressions) = self.with_checked_expressions(module, expressions);
+        (dag, expressions.into_iter().map(|(node, _)| node).collect())
+    }
+
+    /// Also returns each expression's checks so setup can execute only the
+    /// defaults and bounds it actually reads.
+    pub(crate) fn with_checked_expressions(
         mut self,
         module: &Module,
         expressions: &[&Expr],
-    ) -> (Self, Vec<NodeId>) {
+    ) -> (Self, Vec<(NodeId, Vec<NodeId>)>) {
         let Lowered { roots, .. } = &self.lowered;
         let mut roots = roots.clone();
         let mut builder = Builder::over(module, self.lowered);
@@ -1009,12 +1123,15 @@ impl Differentiated {
         let nodes = expressions
             .iter()
             .map(|expr| {
+                let start = builder.checks.analog.len();
                 let form = builder.expr(expr, &env);
                 let node = builder
                     .plain(form, "stands in a parameter expression", expr.span)
                     .unwrap_or(builder.zero);
                 roots.push(node);
-                node
+                let checks = builder.checks.analog.split_off(start);
+                builder.checks.parameters.extend_from_slice(&checks);
+                (node, checks)
             })
             .collect();
         self.lowered = builder.finish_with(roots);
@@ -1157,12 +1274,21 @@ impl Inputs {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evaluated {
     values: Vec<Option<f64>>,
+    failed: bool,
 }
 
 impl Evaluated {
     /// The value of the node, or `None` when the evaluation did not reach it.
     pub fn value(&self, node: NodeId) -> Option<f64> {
         self.values.get(node.0).copied().flatten()
+    }
+
+    /// Whether an integer operator the evaluation reached has no value: a
+    /// remainder by zero, or a power by a negative exponent (Accellera
+    /// Verilog-AMS LRM, 4.2), whose node then holds `nan`. An operator a
+    /// selection passes over is not reached, and reports nothing.
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     /// The static part and the charge of what `branch` accumulates, as
@@ -1235,7 +1361,7 @@ impl Form {
     }
 }
 
-/// What a conditional statement that is not taken adds to a contribution.
+/// One arm of the statement or expression currently being lowered.
 #[derive(Clone, Copy)]
 struct Guard {
     condition: NodeId,
@@ -1288,6 +1414,7 @@ struct Builder<'a> {
     noise: Vec<NoiseSource>,
     messages: Vec<Message>,
     guards: Vec<Guard>,
+    checks: Checks,
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
     setup: Vec<Option<Setup>>,
@@ -1320,6 +1447,7 @@ impl<'a> Builder<'a> {
             noise: Vec::new(),
             messages: Vec::new(),
             guards: Vec::new(),
+            checks: Checks::default(),
             setup: vec![None; module.vars.len()],
             initial: false,
             probes: Vec::new(),
@@ -1378,6 +1506,7 @@ impl<'a> Builder<'a> {
             messages: self.messages,
             setup: self.setup,
             roots,
+            checks: self.checks,
             diags: self.diags,
         };
         lowered.mark_needed_setup();
@@ -1396,6 +1525,7 @@ impl<'a> Builder<'a> {
             contributions,
             currents,
             noise,
+            checks,
             messages,
             setup,
             diags,
@@ -1417,6 +1547,7 @@ impl<'a> Builder<'a> {
             currents,
             sources: Vec::new(),
             noise,
+            checks,
             messages,
             guards: Vec::new(),
             setup,
@@ -1457,8 +1588,9 @@ impl<'a> Builder<'a> {
             NodeKind::Unary { operand, .. }
             | NodeKind::Limexp(operand)
             | NodeKind::Round(operand)
-            | NodeKind::Trunc(operand) => self.nodes[operand.0].time_invariant,
-            NodeKind::Binary { lhs, rhs, .. } => {
+            | NodeKind::ToInteger(operand)
+            | NodeKind::IntUnary { operand, .. } => self.nodes[operand.0].time_invariant,
+            NodeKind::Binary { lhs, rhs, .. } | NodeKind::IntBinary { lhs, rhs, .. } => {
                 self.nodes[lhs.0].time_invariant && self.nodes[rhs.0].time_invariant
             }
             NodeKind::Select {
@@ -1512,6 +1644,7 @@ impl<'a> Builder<'a> {
     fn constant(&mut self, number: &Number, span: Span) -> NodeId {
         let value = match number {
             Number::Int(value) => *value as f64,
+            Number::WideBased(value) => f64::from(*value as i32),
             Number::Real(value) => *value,
         };
         self.intern(NodeKind::Const(value), span)
@@ -1528,6 +1661,33 @@ impl<'a> Builder<'a> {
             (lhs, rhs)
         };
         self.intern(NodeKind::Binary { op, lhs, rhs }, span)
+    }
+
+    fn int_binary(&mut self, op: BinaryOp, lhs: NodeId, rhs: NodeId, span: Span) -> NodeId {
+        let commutative = matches!(
+            op,
+            BinaryOp::Add
+                | BinaryOp::Mul
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::CaseEq
+        );
+        let (lhs, rhs) = if commutative && lhs > rhs {
+            (rhs, lhs)
+        } else {
+            (lhs, rhs)
+        };
+        let node = self.intern(NodeKind::IntBinary { op, lhs, rhs }, span);
+        if matches!(op, BinaryOp::Rem | BinaryOp::Pow) {
+            let check = self.guarded(node, span);
+            if self.initial {
+                self.checks.initial.push(check);
+            } else {
+                self.checks.analog.push(check);
+            }
+        }
+        node
     }
 
     fn select(&mut self, condition: NodeId, then: NodeId, otherwise: NodeId, span: Span) -> NodeId {
@@ -1600,13 +1760,16 @@ impl<'a> Builder<'a> {
                     // A noise-only flow write can still replace a potential source.
                     self.contribute(target, Form::zero(), stmt.span);
                 }
+                let start = self.checks.analog.len();
                 for source in noise {
                     self.noise_source(target, source, env);
                 }
+                self.checks.noise.extend(self.checks.analog.drain(start..));
             }
             StmtKind::If { arms, otherwise } => {
-                let mut conditions = Vec::with_capacity(arms.len());
                 let mut branches = Vec::with_capacity(arms.len());
+                let depth = self.guards.len();
+                let entry = self.sources.clone();
                 for arm in arms {
                     let condition = self.expr(&arm.condition, env);
                     if let Some(condition) = self.plain(
@@ -1614,11 +1777,11 @@ impl<'a> Builder<'a> {
                         "is the condition of an `if` statement",
                         arm.condition.span,
                     ) {
-                        conditions.push(condition);
-                        branches.push(&arm.statement);
+                        branches.push(self.branch(condition, &arm.statement, env, &entry));
                     }
                 }
-                self.choose(&conditions, &branches, otherwise.as_deref(), env, stmt.span);
+                let otherwise = otherwise.as_deref();
+                self.finish_choice(depth, entry, branches, otherwise, env, stmt.span);
             }
             StmtKind::Case {
                 kind,
@@ -1641,14 +1804,16 @@ impl<'a> Builder<'a> {
                 else {
                     return;
                 };
-                let mut conditions = Vec::with_capacity(items.len());
                 let mut branches = Vec::with_capacity(items.len());
                 let mut fallback = None;
+                let depth = self.guards.len();
+                let entry = self.sources.clone();
                 for item in items {
                     match item {
                         CaseItem::Default(statement) => fallback = Some(statement),
                         CaseItem::Labels { labels, statement } => {
                             let mut condition = None;
+                            let label_depth = self.guards.len();
                             for label in labels {
                                 let form = self.expr(label, env);
                                 let Some(value) = self.plain(
@@ -1659,6 +1824,10 @@ impl<'a> Builder<'a> {
                                     continue;
                                 };
                                 let equal = self.binary(BinaryOp::Eq, selected, value, label.span);
+                                self.guards.push(Guard {
+                                    condition: equal,
+                                    when_true: false,
+                                });
                                 condition = Some(match condition {
                                     None => equal,
                                     Some(condition) => {
@@ -1666,14 +1835,14 @@ impl<'a> Builder<'a> {
                                     }
                                 });
                             }
+                            self.guards.truncate(label_depth);
                             if let Some(condition) = condition {
-                                conditions.push(condition);
-                                branches.push(statement);
+                                branches.push(self.branch(condition, statement, env, &entry));
                             }
                         }
                     }
                 }
-                self.choose(&conditions, &branches, fallback, env, stmt.span);
+                self.finish_choice(depth, entry, branches, fallback, env, stmt.span);
             }
             StmtKind::Task(task) if self.initial => {
                 self.unsupported(
@@ -1699,6 +1868,7 @@ impl<'a> Builder<'a> {
     /// it reports where the conditions that lead to it hold. What it does
     /// with its message is for the stage that evaluates the DAG.
     fn task(&mut self, task: &Task, env: &Env) {
+        let start = self.checks.analog.len();
         let mut parts = Vec::with_capacity(task.parts.len());
         for part in &task.parts {
             match part {
@@ -1728,40 +1898,46 @@ impl<'a> Builder<'a> {
             parts,
             newline: task.newline,
             conditions,
+            checks: self.checks.analog.split_off(start),
             span: task.span,
         });
     }
 
-    /// The arms of a conditional statement, taken in order: the first whose
-    /// condition holds runs, and `otherwise` runs when none does. The arms
-    /// are taken one after the other, so a chain of any length is followed.
-    fn choose(
+    /// Lower the taken branch, then leave its false guard in place for the
+    /// next condition and for the fallback.
+    fn branch(
         &mut self,
-        conditions: &[NodeId],
-        branches: &[&Stmt],
+        condition: NodeId,
+        statement: &Stmt,
+        env: &Env,
+        entry: &[Source],
+    ) -> (NodeId, Env, Vec<Source>) {
+        let mut taken = env.clone();
+        // Each arm starts from the source types that entered the selection.
+        self.sources.clear();
+        self.sources.extend_from_slice(entry);
+        self.guards.push(Guard {
+            condition,
+            when_true: true,
+        });
+        self.statement(statement, &mut taken);
+        self.guards.pop();
+        self.guards.push(Guard {
+            condition,
+            when_true: false,
+        });
+        (condition, taken, self.sources.clone())
+    }
+
+    fn finish_choice(
+        &mut self,
+        depth: usize,
+        entry: Vec<Source>,
+        path: Vec<(NodeId, Env, Vec<Source>)>,
         otherwise: Option<&Stmt>,
         env: &mut Env,
         span: Span,
     ) {
-        let depth = self.guards.len();
-        let mut path: Vec<(NodeId, Env, Vec<Source>)> = Vec::with_capacity(conditions.len());
-        let entry = self.sources.clone();
-        for (condition, first) in conditions.iter().zip(branches) {
-            let condition = *condition;
-            let mut taken = env.clone();
-            self.sources.clone_from(&entry);
-            self.guards.push(Guard {
-                condition,
-                when_true: true,
-            });
-            self.statement(first, &mut taken);
-            self.guards.pop();
-            path.push((condition, taken, self.sources.clone()));
-            self.guards.push(Guard {
-                condition,
-                when_true: false,
-            });
-        }
         let mut skipped = env.clone();
         self.sources.clone_from(&entry);
         if let Some(stmt) = otherwise {
@@ -1999,11 +2175,11 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// What a contribution adds under the conditions that lead to it: its
-    /// value where each holds, and nothing elsewhere.
+    /// A contribution or integer check has its value only when execution
+    /// reaches it. The outermost guard must be tested first.
     fn guarded(&mut self, node: NodeId, span: Span) -> NodeId {
         let mut node = node;
-        for index in 0..self.guards.len() {
+        for index in (0..self.guards.len()).rev() {
             let guard = self.guards[index];
             node = if guard.when_true {
                 self.select(guard.condition, node, self.zero, span)
@@ -2104,7 +2280,30 @@ impl<'a> Builder<'a> {
             }
             ExprKind::Unary { op, operand } => {
                 let operand = self.expr(operand, env);
-                self.unary(*op, operand, span)
+                self.unary(*op, operand, expr.ty, span)
+            }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
+                lhs,
+                rhs,
+            } => {
+                let phrase = format!("is the operand of `{}`", binary_word(*op));
+                let lhs = self.expr(lhs, env);
+                let Some(lhs) = self.plain(lhs, &phrase, span) else {
+                    return Form::zero();
+                };
+                let condition = self.nonzero(lhs, span);
+                let and = *op == BinaryOp::LogAnd;
+                let rhs = self.expr_under(condition, and, rhs, env);
+                let Some(rhs) = self.plain(rhs, &phrase, span) else {
+                    return Form::zero();
+                };
+                let rhs = self.nonzero(rhs, span);
+                Form::of(if and {
+                    self.select(condition, rhs, self.zero, span)
+                } else {
+                    self.select(condition, self.one, rhs, span)
+                })
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let lhs = self.expr(lhs, env);
@@ -2117,10 +2316,18 @@ impl<'a> Builder<'a> {
                 otherwise,
             } => {
                 let condition = self.expr(condition, env);
-                let then = self.expr(then, env);
-                let otherwise = self.expr(otherwise, env);
-                self.conditional(condition, then, otherwise, span)
+                let Some(condition) = self.plain(condition, "is the condition of `? :`", span)
+                else {
+                    return Form::zero();
+                };
+                let then = self.expr_under(condition, true, then, env);
+                let otherwise = self.expr_under(condition, false, otherwise, env);
+                self.selected(condition, then, otherwise, span)
             }
+            ExprKind::Call {
+                function: Function::Math(MathFunction::Abs),
+                args,
+            } if expr.ty == Type::Integer => self.integer_abs(args, span, env),
             ExprKind::Call { function, args } => self.call(*function, args, span, env),
             ExprKind::Nature(_) => {
                 self.unsupported(
@@ -2166,25 +2373,31 @@ impl<'a> Builder<'a> {
         Some((lhs, rhs))
     }
 
-    fn unary(&mut self, op: UnaryOp, operand: Form, span: Span) -> Form {
+    fn unary(&mut self, op: UnaryOp, operand: Form, ty: Type, span: Span) -> Form {
+        // The negation of an integer wraps, where that of a real does not;
+        // `~` takes integers alone. Each is an integer operator.
         match op {
-            UnaryOp::Plus => operand,
-            UnaryOp::Minus => Form {
-                static_part: operand.static_part.map(|node| self.negated(node, span)),
-                charge: operand.charge.map(|node| self.negated(node, span)),
-            },
+            UnaryOp::Plus => return operand,
+            UnaryOp::Minus if ty == Type::Integer => {}
+            UnaryOp::Minus => {
+                return Form {
+                    static_part: operand.static_part.map(|node| self.negated(node, span)),
+                    charge: operand.charge.map(|node| self.negated(node, span)),
+                }
+            }
             UnaryOp::LogicalNot => {
                 let Some(operand) = self.plain(operand, "is the operand of `!`", span) else {
                     return Form::zero();
                 };
-                Form::of(self.intern(
+                return Form::of(self.intern(
                     NodeKind::Unary {
                         op: UnaryOp::LogicalNot,
                         operand,
                     },
                     span,
-                ))
+                ));
             }
+            UnaryOp::BitNot => {}
             _ => {
                 self.unsupported(
                     span,
@@ -2193,12 +2406,51 @@ impl<'a> Builder<'a> {
                         unary_word(op)
                     ),
                 );
-                Form::zero()
+                return Form::zero();
             }
         }
+        let phrase = format!("is the operand of the unary `{}`", unary_word(op));
+        let Some(operand) = self.plain(operand, &phrase, span) else {
+            return Form::zero();
+        };
+        Form::of(self.intern(NodeKind::IntUnary { op, operand }, span))
     }
 
     fn binary_form(&mut self, op: BinaryOp, lhs: Form, rhs: Form, ty: Type, span: Span) -> Form {
+        // An integer operator takes its operands as integers of 32 bits and
+        // gives one: the arithmetic operators where both operands are
+        // integers, and the shifts, the case equality and the bit-wise
+        // operators, which take integers alone.
+        let integer = match op {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::Pow => ty == Type::Integer,
+            BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::CaseEq
+            | BinaryOp::CaseNe
+            | BinaryOp::BitAnd
+            | BinaryOp::BitXor
+            | BinaryOp::BitXnor
+            | BinaryOp::BitOr => true,
+            BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::LogAnd
+            | BinaryOp::LogOr
+            | BinaryOp::Ashl
+            | BinaryOp::Ashr => false,
+        };
+        if integer {
+            let operands = self.pair(lhs, rhs, binary_word(op), span);
+            return Form::maybe(operands.map(|(a, b)| self.int_binary(op, a, b, span)));
+        }
         match op {
             BinaryOp::Add => self.added(lhs, rhs, span),
             BinaryOp::Sub => Form {
@@ -2206,7 +2458,7 @@ impl<'a> Builder<'a> {
                 charge: self.difference(lhs.charge, rhs.charge, span),
             },
             BinaryOp::Mul => self.product(lhs, rhs, span),
-            BinaryOp::Div => self.quotient(lhs, rhs, ty, span),
+            BinaryOp::Div => self.quotient(lhs, rhs, span),
             BinaryOp::Rem => {
                 let operands = self.pair(lhs, rhs, "%", span);
                 Form::maybe(operands.map(|(a, b)| self.binary(op, a, b, span)))
@@ -2214,17 +2466,13 @@ impl<'a> Builder<'a> {
             BinaryOp::Pow => {
                 let operands = self.pair(lhs, rhs, "**", span);
                 Form::maybe(operands.map(|(a, b)| {
-                    let power = self.intern(
+                    self.intern(
                         NodeKind::Function {
                             function: MathFunction::Pow,
                             args: vec![a, b],
                         },
                         span,
-                    );
-                    match ty {
-                        Type::Integer => self.rounded(power, span),
-                        Type::Real => power,
-                    }
+                    )
                 }))
             }
             BinaryOp::Lt
@@ -2237,26 +2485,29 @@ impl<'a> Builder<'a> {
                 Form::maybe(operands.map(|(a, b)| self.binary(op, a, b, span)))
             }
             BinaryOp::LogAnd | BinaryOp::LogOr => {
-                let operands = self.pair(lhs, rhs, binary_word(op), span);
-                Form::maybe(operands.map(|(a, b)| {
-                    let a = self.nonzero(a, span);
-                    let b = self.nonzero(b, span);
-                    match op {
-                        BinaryOp::LogAnd => self.select(a, b, self.zero, span),
-                        _ => self.select(a, self.one, b, span),
-                    }
-                }))
+                unreachable!("short-circuit operands are lowered conditionally")
             }
-            _ => {
+            // The arithmetic shifts shall not stand in an analog block
+            // (4.2.11), which the semantic stage reports.
+            BinaryOp::Ashl | BinaryOp::Ashr => {
                 self.unsupported(
                     span,
                     format!(
-                        "the lowering does not support the binary `{}` operator yet",
+                        "the lowering does not support the binary `{}` operator in an analog block",
                         binary_word(op)
                     ),
                 );
                 Form::zero()
             }
+            // Written above, as the integer operators they are.
+            BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::CaseEq
+            | BinaryOp::CaseNe
+            | BinaryOp::BitAnd
+            | BinaryOp::BitXor
+            | BinaryOp::BitXnor
+            | BinaryOp::BitOr => unreachable!("an integer operator"),
         }
     }
 
@@ -2321,7 +2572,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn quotient(&mut self, lhs: Form, rhs: Form, ty: Type, span: Span) -> Form {
+    fn quotient(&mut self, lhs: Form, rhs: Form, span: Span) -> Form {
         if rhs.charge.is_some() {
             self.unsupported(
                 span,
@@ -2334,10 +2585,10 @@ impl<'a> Builder<'a> {
         };
         let static_part = lhs
             .static_part
-            .map(|numerator| self.divided(numerator, denominator, ty, span));
+            .map(|numerator| self.binary(BinaryOp::Div, numerator, denominator, span));
         let charge = lhs.charge.and_then(|charge| {
             if self.nodes[denominator.0].time_invariant {
-                Some(self.divided(charge, denominator, Type::Real, span))
+                Some(self.binary(BinaryOp::Div, charge, denominator, span))
             } else {
                 self.unsupported(
                     span,
@@ -2352,15 +2603,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The quotient, of the whole numbers when the language divides integers.
-    fn divided(&mut self, numerator: NodeId, denominator: NodeId, ty: Type, span: Span) -> NodeId {
-        let quotient = self.binary(BinaryOp::Div, numerator, denominator, span);
-        match ty {
-            Type::Integer => self.intern(NodeKind::Trunc(quotient), span),
-            Type::Real => quotient,
-        }
-    }
-
     fn rounded(&mut self, node: NodeId, span: Span) -> NodeId {
         self.intern(NodeKind::Round(node), span)
     }
@@ -2371,11 +2613,14 @@ impl<'a> Builder<'a> {
         self.binary(BinaryOp::Ne, node, self.zero, span)
     }
 
-    fn conditional(&mut self, condition: Form, then: Form, otherwise: Form, span: Span) -> Form {
-        let Some(condition) = self.plain(condition, "is the condition of `? :`", span) else {
-            return Form::zero();
-        };
-        self.selected(condition, then, otherwise, span)
+    fn expr_under(&mut self, condition: NodeId, when_true: bool, expr: &Expr, env: &Env) -> Form {
+        self.guards.push(Guard {
+            condition,
+            when_true,
+        });
+        let form = self.expr(expr, env);
+        self.guards.pop();
+        form
     }
 
     fn call(&mut self, function: Function, args: &[Expr], span: Span, env: &Env) -> Form {
@@ -2464,18 +2709,35 @@ impl<'a> Builder<'a> {
                 match args.first() {
                     None => Form::of(supplied),
                     Some(default) => {
-                        let form = self.expr(default, env);
+                        let present = self.intern(NodeKind::SimParamGiven(id), span);
+                        let form = self.expr_under(present, false, default, env);
                         let Some(default) =
                             self.plain(form, "is the default of `$simparam`", default.span)
                         else {
                             return Form::zero();
                         };
-                        let present = self.intern(NodeKind::SimParamGiven(id), span);
                         Form::of(self.select(present, supplied, default, span))
                     }
                 }
             }
         }
+    }
+
+    /// `abs` of an integer: a choice between the operand and its integer
+    /// negation, which wraps, so the result is an integer of 32 bits.
+    fn integer_abs(&mut self, args: &[Expr], span: Span, env: &Env) -> Form {
+        let Some(operand) = self.argument(args, "abs", env) else {
+            return Form::zero();
+        };
+        let negative = self.binary(BinaryOp::Lt, operand, self.zero, span);
+        let negated = self.intern(
+            NodeKind::IntUnary {
+                op: UnaryOp::Minus,
+                operand,
+            },
+            span,
+        );
+        Form::of(self.select(negative, negated, operand, span))
     }
 
     /// The first argument of a call, when it holds no `ddt`: `None` when it
@@ -2589,7 +2851,7 @@ impl<'a> Builder<'a> {
                 let Some(operand) = self.plain(operand, "is rounded to an integer", span) else {
                     return Form::zero();
                 };
-                Form::of(self.rounded(operand, span))
+                Form::of(self.intern(NodeKind::ToInteger(operand), span))
             }
         }
     }
@@ -2782,7 +3044,10 @@ impl Builder<'_> {
                     self.times(boltzmann, d[0], span)
                 }
             },
-            NodeKind::Round(_) | NodeKind::Trunc(_) => None,
+            NodeKind::Round(_)
+            | NodeKind::ToInteger(_)
+            | NodeKind::IntUnary { .. }
+            | NodeKind::IntBinary { .. } => None,
         }
     }
 
