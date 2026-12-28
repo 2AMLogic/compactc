@@ -2284,16 +2284,6 @@ impl<'a> Builder<'a> {
                 }
             }
             ExprKind::Unary { op, operand } => {
-                // `-2147483648` is the one negative integer whose magnitude
-                // is not an integer: the negation of the literal is taken
-                // over the integers, as the constant expressions take it.
-                if let (UnaryOp::Minus, ExprKind::Const(Number::Int(value))) = (*op, &operand.kind)
-                {
-                    if expr.ty == Type::Integer {
-                        let value = (*value as i32).wrapping_neg();
-                        return Form::of(self.constant(&Number::Int(value.into()), span));
-                    }
-                }
                 let operand = self.expr(operand, env);
                 self.unary(*op, operand, expr.ty, span)
             }

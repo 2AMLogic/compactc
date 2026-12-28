@@ -3420,6 +3420,21 @@ fn what_is_no_constant_or_no_range_is_reported() {
 }
 
 #[test]
+fn decimal_literals_must_fit_in_defaults_and_analog_equations() {
+    for literal in ["2147483648", "+2147483648", "-2147483649", "4294967296"] {
+        for text in [
+            with_parameters(&format!("  parameter integer q = {literal};\n")),
+            framed(&format!("    i = {literal};\n")),
+        ] {
+            let (kind, at, message) = one_diagnostic(&text);
+            assert_eq!(kind, Kind::MalformedNumber, "{literal}: {message}");
+            assert_eq!(at, place(&text, literal.trim_start_matches(['+', '-'])));
+            assert!(message.contains("signed 32-bit"), "{message}");
+        }
+    }
+}
+
+#[test]
 fn a_remainder_by_zero_is_an_error_where_it_stands() {
     // Accellera Verilog-AMS LRM, 4.2.4: a remainder by zero is an error,
     // reported where the remainder stands, in a default, in a bound and in

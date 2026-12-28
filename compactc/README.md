@@ -551,6 +551,8 @@ standard leaves to the implementation and no shift of a negative value. The
 three give the same results, which `tests/sema.rs`, `tests/ad.rs` and
 `tests/codegen.rs` check against each other and against closed values:
 
+- Decimal integer literals must fit in the signed 32-bit range in both
+  defaults and analog equations. The spelling `-2147483648` is valid.
 - The unary `+`, `-` and `~`, the sum, the difference, the product and the
   power `a ** b` with `b` not negative wrap where the result does not fit:
   `2147483647 + 1` is `-2147483648`, `2147483647 * 2147483647` is `1`, and

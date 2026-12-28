@@ -5188,6 +5188,40 @@ fn a_term_subtracted_after_a_noise_function_keeps_its_sign() {
 }
 
 #[test]
+fn noise_preserves_real_arithmetic_and_integer_grouping() {
+    for (expression, expected) in [
+        ("white_noise(1.0) - n", 2147483648.0),
+        ("white_noise(1.0) + k + 1", 2147483648.0),
+        ("white_noise(1.0) + (k + 1)", -2147483648.0),
+        ("k + white_noise(1.0) + 1", 2147483648.0),
+    ] {
+        let inputs = [("n", i32::MIN), ("k", i32::MAX)];
+        assert_eq!(
+            integer_value(&integer_model(expression), &inputs),
+            (false, Some(expected)),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn decimal_integer_assignments_agree_with_adding_zero() {
+    for literal in ["-2147483648", "0", "2147483647"] {
+        let text = framed(
+            "  integer x;\n",
+            &format!("    x = {literal}; I(a, b) <+ x == x + 0;\n"),
+        );
+        let (analyzed, lowered) = integer_lowered(&text);
+        let evaluated = lowered.evaluate(&Inputs::new());
+        let branch = between(last_module(&analyzed), "a", "b");
+        assert_eq!(
+            evaluated.contribution(&lowered, branch),
+            Some((Some(1.0), None))
+        );
+    }
+}
+
+#[test]
 fn a_32_bit_literal_keeps_its_bits_in_the_integer_domain() {
     for (expression, expected) in [
         ("1 & 32'h8000_0000", 0.0),

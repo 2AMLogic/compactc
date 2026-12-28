@@ -3881,6 +3881,64 @@ fn a_bias_dependent_integer_expression_jumps_with_no_slope_inside_its_intervals(
 }
 
 #[test]
+fn noise_preserves_real_arithmetic_and_integer_grouping() {
+    let source = r#"`include "disciplines.vams"
+module noisy_limits(a,b,c,d,g);
+    inout electrical a,b,c,d,g;
+    parameter integer lo = -2147483648, hi = 2147483647;
+    analog begin
+        I(a,g) <+ white_noise(1.0) - lo;
+        I(b,g) <+ white_noise(1.0) + hi + 1;
+        I(c,g) <+ white_noise(1.0) + (hi + 1);
+        I(d,g) <+ hi + white_noise(1.0) + 1;
+    end
+endmodule"#;
+    let (_scratch, library) = compiled("noisy_limits", source);
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.noise_sources().len(), 4);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let values = residuals_by_name(&mut device, descriptor);
+    for (node, expected) in [
+        ("a", 2147483648.0),
+        ("b", 2147483648.0),
+        ("c", -2147483648.0),
+        ("d", 2147483648.0),
+    ] {
+        assert!(
+            values.contains(&(node.to_owned(), expected)),
+            "{node}: {values:?}"
+        );
+    }
+}
+
+#[test]
+fn decimal_integer_assignments_agree_with_adding_zero() {
+    let source = r#"`include "disciplines.vams"
+module decimal_limits(a,b,c,g);
+    inout electrical a,b,c,g;
+    integer x;
+    analog begin
+        x = -2147483648;
+        I(a,g) <+ x == x + 0;
+        x = 0;
+        I(b,g) <+ x == x + 0;
+        x = 2147483647;
+        I(c,g) <+ x == x + 0;
+    end
+endmodule"#;
+    let (_scratch, library) = compiled("decimal_limits", source);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let values = residuals_by_name(&mut device, descriptor);
+    for node in ["a", "b", "c"] {
+        assert!(
+            values.contains(&(node.to_owned(), 1.0)),
+            "{node}: {values:?}"
+        );
+    }
+}
+
+#[test]
 fn literal_bits_and_abs_of_the_minimum_agree_in_defaults_and_in_a_loaded_library() {
     let source = r#"`include "disciplines.vams"
 module bits(c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,g);
