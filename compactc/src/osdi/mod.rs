@@ -12,6 +12,11 @@
 //! or [`Device::check_jacobian`]. [`Descriptor::noise_sources`] lists the
 //! noise sources of a device (§5.2), and at a bias [`Evaluation::noise_densities`]
 //! reads the density of each at a frequency through `load_noise` (§3.5).
+//! [`Library::lim_functions`] lists the built-in `$limit` functions a library
+//! uses (§4.2.2), [`Library::set_limit_function`] installs the callback of
+//! one as a simulator does at load time, and [`Device::evaluate_limited`]
+//! evaluates with them applied, keeping the state of §5.1.18 from one
+//! evaluation to the next.
 //!
 //! This example uses a trusted two-terminal device with two independent voltages.
 //!
@@ -42,11 +47,11 @@ pub use eval::{Device, EvalError, Evaluation, SetupError, SimParams, Values};
 
 pub use abi::{access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, symbol};
 pub use abi::{
-    AccessFn, EvalFn, LimFn, LoadJacobianAlphaFn, LoadJacobianResistFn, LoadNoiseFn,
-    LoadResidualFn, LoadSpiceRhsDcFn, LoadSpiceRhsTranFn, OsdiDescriptor, OsdiInitError,
-    OsdiInitErrorPayload, OsdiInitInfo, OsdiJacobianEntry, OsdiLimFunction, OsdiLogFn, OsdiNode,
-    OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, OsdiSimInfo, OsdiSimParas, SetupInstanceFn,
-    SetupModelFn, Version, NO_OFFSET, VERSION_MAJOR_CURR, VERSION_MINOR_CURR,
+    AccessFn, EvalFn, LimFn, LimFn1, LimitCallback, LoadJacobianAlphaFn, LoadJacobianResistFn,
+    LoadNoiseFn, LoadResidualFn, LoadSpiceRhsDcFn, LoadSpiceRhsTranFn, OsdiDescriptor,
+    OsdiInitError, OsdiInitErrorPayload, OsdiInitInfo, OsdiJacobianEntry, OsdiLimFunction,
+    OsdiLogFn, OsdiNode, OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, OsdiSimInfo, OsdiSimParas,
+    SetupInstanceFn, SetupModelFn, Version, NO_OFFSET, VERSION_MAJOR_CURR, VERSION_MINOR_CURR,
 };
 pub use loader::{
     Descriptor, DescriptorProblem, Library, LoadError, Node, NoiseSource, ParamOpvar,

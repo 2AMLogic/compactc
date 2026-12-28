@@ -27,6 +27,22 @@ simulation parameters by name and value, as a simulator supplies them to
 `$simparam` (§5.11). `Device::messages` records up to 64 messages with the
 level `osdi_log` was given (§6.7), and `Evaluation::flags` tells of a
 `$finish` or `$stop` the library let report.
+`Device::evaluate` runs with limiting off (§6.5.9): a `$limit` call gives
+the value of its access function. Every evaluation supplies the model's
+state buffers and carries unwritten slots forward on success.
+`Library::set_limit_function` matches the name and argument count of a
+built-in `$limit` function (§5.12.2). Install `LimitCallback::One` for
+`fetlim` and `LimitCallback::Two` for `pnjlim`. `Library::lim_functions`
+returns a snapshot of the table. `Device::evaluate_limited` applies the
+installed functions. Each call supplies the access value, the previous
+state and the function arguments. The model evaluates at the returned
+value. The slot keeps the value of this iteration for the
+next one (`Device::state`, `Device::set_state`, `Evaluation::state`),
+`Evaluation::limited` tells that a callback reduced a change (§6.6.1), and
+`Evaluation::stored_limit_rhs`, `Evaluation::load_limit_rhs` and
+`Evaluation::load_spice_rhs` read the terms of the limiting right-hand side
+of §2.4. The callback is given the value of the current iteration before
+the stored one, the order the code generation section measures.
 `Descriptor::noise_sources` lists the noise sources of a device (§5.2), by
 name and pair of nodes, and `Evaluation::noise_densities` gives the power
 spectral density of each at a frequency, through `load_noise` (§3.5), in
@@ -35,7 +51,8 @@ that order; every evaluation asks `eval` for what the noise needs (§6.5.5).
 against finite differences at two step sizes. It retries at a larger scale
 when residual rounding obscures the tolerance. An inconclusive result,
 including unresolved rounding or disagreement between one-sided slopes,
-fails the check.
+fails the check. Every evaluation of the check reads the internal state the
+device holds on entry, which the device holds again on return.
 
 The tests compile a synthetic device, `tests/fixtures/synthetic.rs`, from these
 same declarations with `rustc` and a C linker, evaluate it in-process
@@ -240,7 +257,18 @@ constant integer, non-negative or -1, which is checked with each parameter
 at its default and not kept: OSDI v0.3 has no field or
 flag that carries a discontinuity, so the compiled library tells the
 simulator nothing of it, whatever the hint says, `-1` included, which is
-the hint the language ties to `$limit`; `$limit` is not compiled either.
+the hint the language ties to `$limit`.
+`$limit(access, "name", args)` (9.17.3) takes an access function applied to
+a branch, the name of a built-in limiting function of the simulator as a
+string, and the arguments that function takes: two for `"pnjlim"`, the step
+size `vte` and the critical voltage `vcrit`, and one for `"fetlim"`, the
+threshold voltage, each converted to a real; it gives a real, and what the
+library does with it is below. A first argument that is not an access
+function, a user-defined analog function as the limiting function, a name
+other than those two, another count of arguments, and the form with no name
+are reported where they stand: the language leaves the choice to the
+simulator where no name is given or the simulator does not know it, and
+OSDI v0.3 identifies a built-in function by name and argument count (§5.12).
 `$bound_step` takes one real expression, the largest step in
 seconds the simulator may take from where the statement stands; what the
 library does with it is below. A string argument gives
@@ -263,7 +291,7 @@ where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
 `$fwrite`, `$fstrobe`, `$fmonitor`, `$fscanf`, `$sscanf`, `$swrite`,
 `$sformat`, `$feof`, `$ferror`, `$fflush`, `$rewind`, `$fseek` and `$ftell`;
 `$random`, `$arandom` and the `$dist_*` and `$rdist_*` functions;
-`$realtobits` and `$bitstoreal`; `$limit`; `$simprobe`, `$table_model` and
+`$realtobits` and `$bitstoreal`; `$simprobe`, `$table_model` and
 the node aliases; `$clog2`; the format specifications `%b`, `%c`,
 `%s`, `%l`, `%m`, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
 name, which the Accellera Verilog-AMS LRM lists in its Tables 9-1 to 9-20
@@ -561,6 +589,67 @@ binds nothing. An evaluation that executes
 no call therefore leaves no bound from an earlier one. `$discontinuity` is
 written to nothing, as the interface carries none of it.
 
+`$limit(access, "name", args)` (9.17.3) is one entry of the library's
+`OSDI_LIM_TABLE` (§4.2, §5.12), with the name and the number of its
+arguments, and one state slot of the instance (§5.1.18-§5.1.19): the
+simulator writes the callback into the entry when it loads the library and
+keeps the value of the access function from the iteration before in the
+slot. Every call of the source is one entry and one slot, however alike two
+are written. A library without a `$limit` exports no table and names no
+slot, and its C is what it was before `$limit` was compiled. `eval` computes
+each call once, in a block of its own ahead of the expressions that read it
+and where the conditions that lead to it hold. With `ENABLE_LIM` (§6.5.9)
+and a callback, the call gives the callback the value of the access
+function, the value of the slot and the number of trailing arguments the
+entry specifies (§5.12.2), with `INIT_LIM` (§6.5.10) as its `init`. The
+callback's result is written to the slot of `next_state` and is what the model is
+evaluated at, and `OSDI_EVAL_LIM` is added to the flags when the callback
+says it limited (§6.6.1). Without the flag or without a callback the call
+gives the value of the access function and touches no state: the simulator
+leaves the pointer null for a function it does not know (§4.2.2). Under
+limiting, a call whose conditions do not hold carries its slot of
+`prev_state` over to `next_state`, so the state is defined when the two
+buffers differ (§5.10.5). The table is the library's, with the entries of
+each module in one block in module order; the slots are each module's own.
+Each call in a macro expansion gets its own slot. A call in a task
+argument runs in the task's execution phase, including the transient
+phase for `$bound_step` and the first repeated bias for `$strobe`. A call
+that the noise arguments alone read runs under `CALC_NOISE` alone, its
+arguments included; one that anything else reads too runs as that reader
+needs it, and noise reuses its value.
+A `$limit` in a loop is one call and state slot for the iterations that
+reach it with the same arguments under the same conditions; iterations that
+differ in either have their own.
+
+The two values come in the order of the worked example of §8, the value of
+the current iteration before the stored one, and not in the order the prose
+of §4.2 names them. ngspice 47 reads them that way (measured, 2026-12-28):
+in the order of the prose, the junction of `tests/fixtures/osdi/limited_diode.va`
+in series with 1 kOhm across 5 V settles at 0.7105 V, where its equations
+are not satisfied, against 0.6929 V without `$limit`; in the order of the
+example it comes to 0.6929 V in 5 iterations where the same model without
+`$limit` needs 198. `tests/ngspice_limit.rs` runs both circuits with
+`.option acct` and reads `Total iterations`.
+
+The model is evaluated at the limited value, and the SPICE right-hand side
+of §2.4 is taken from there. Besides `J x` minus the residual,
+`load_spice_rhs_dc` and `load_spice_rhs_tran` add, for every call, the
+derivative of the residual of the row with respect to the call times the
+change the limiting function made, the reactive part times `alpha`
+(§3.10-§3.11); `load_limit_rhs_resist` and `load_limit_rhs_react` add those
+terms alone through the node mapping (§3.8-§3.9), from what `eval` stored
+under `CALC_RESIST_LIM_RHS` and `CALC_REACT_LIM_RHS` at the offsets of
+§5.4.6-§5.4.7. The Jacobian entries are the ones the model has at the
+limited value. A call that did not run has a change of zero and adds
+nothing. At a converged point the callback returns the value it is given,
+the terms are zero, and the currents, the charges and the Jacobian are those
+of the model without `$limit`. `Lowered::evaluate` calls no limiting
+function: there a `$limit` call gives the value of its access function, and
+its derivative with respect to it is one, so the Jacobian is the one of the
+model without `$limit` and `ad::Jacobian::limit_gradient` gives the
+derivative of each residual with respect to each call, by state slot, for
+the loads.
+
 The tasks that report a message, `$strobe`, `$display`, `$write`, `$info`,
 `$warning`, `$error` and `$fatal`, format their text in C (9.4.2-9.4.3) and
 send it through `osdi_log` with the level of §6.7: display, info, warn, err
@@ -586,9 +675,8 @@ branch equation as an inductor, whose reactive residual is the negative
 flux. A series resistance that switches to a zero-voltage source at zero
 ohms keeps its branch equation in both modes and needs no node collapse.
 A port declared as ground is reported at its source location, as the
-interface has no terminal for the reference node. No `$limit` function
-is written, `$discontinuity` is written to nothing, and the library uses no
-state.
+interface has no terminal for the reference node. `$discontinuity` is
+written to nothing, as the interface carries none of it.
 
 A noise source is one entry of the descriptor's table (§5.1.10-5.1.11,
 §5.2): the name given in Verilog-A, or a null pointer, and the two nodes of

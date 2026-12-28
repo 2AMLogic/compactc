@@ -453,14 +453,34 @@ pub mod log {
 /// built-in `$limit` callback. Other arities take `num_args` trailing `f64`
 /// arguments. The result is the value of `$limit`; `limit` is set to `true`
 /// when `new_val` is not returned, and `init` asks for an initial value.
+///
+/// The two values come in the order of the worked example of §8, the value
+/// of the branch in the current iteration first and the stored one of the
+/// iteration before next: that is what ngspice 47 reads (measured,
+/// 2026-12-28). The prose of §4.2 names them the other way round, `old_val`
+/// before `new_val`, and in that order the simulator limits from the wrong
+/// value and a diode limited with `pnjlim` settles where its equations are
+/// not satisfied.
 pub type LimFn = unsafe extern "C" fn(
     init: bool,
     limit: *mut bool,
-    old_val: f64,
     new_val: f64,
+    old_val: f64,
     arg1: f64,
     arg2: f64,
 ) -> f64;
+
+/// A callback with one trailing argument, such as `fetlim` (§5.12.2).
+pub type LimFn1 = unsafe extern "C" fn(bool, *mut bool, f64, f64, f64) -> f64;
+
+/// A limiting callback paired with its number of trailing arguments.
+#[derive(Clone, Copy, Debug)]
+pub enum LimitCallback {
+    /// One trailing argument.
+    One(LimFn1),
+    /// Two trailing arguments.
+    Two(LimFn),
+}
 
 /// One built-in `$limit` function the library uses (§5.12).
 #[repr(C)]
@@ -471,8 +491,8 @@ pub struct OsdiLimFunction {
     /// The number of trailing `f64` arguments the callback takes (§5.12.2).
     pub num_args: u32,
     /// The callback: written by the simulator at load time, null when it has
-    /// no implementation (§5.12.3).
-    pub func_ptr: Option<LimFn>,
+    /// no implementation (§5.12.3). The signature depends on `num_args`.
+    pub func_ptr: *mut c_void,
 }
 
 /// Everything the simulator needs to use one compiled Verilog-A module (§5.1).

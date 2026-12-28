@@ -20,9 +20,9 @@ use compactc::ad::{self, Input, Inputs, NodeId, NodeKind};
 use compactc::preproc::{preprocess_source, BytePos, Options as SourceOptions, Preprocessed, Span};
 use compactc::sema::{
     self, Analog, AnalogOperator, BinaryOp, Branch, BranchId, BranchKind, Direction, Expr,
-    ExprKind, Function, Ident, IfArm, Kind, MathFunction, Module, NatureId, Node, NoiseFunction,
-    NoisePoint, Number, Orientation, Param, ParamId, Probe, Side, Stmt, StmtKind, Terminal, Type,
-    UnaryOp, Var,
+    ExprKind, Function, Ident, IfArm, Kind, LimitFunction, MathFunction, Module, NatureId, Node,
+    NoiseFunction, NoisePoint, Number, Orientation, Param, ParamId, Probe, Side, Stmt, StmtKind,
+    Terminal, Type, UnaryOp, Var,
 };
 use compactc::syntax;
 
@@ -6844,4 +6844,193 @@ fn discontinuity_lowers_to_nothing_and_bound_step_obeys_the_rules_of_a_value() {
     assert!(diagnostics[1]
         .message
         .contains("does not support `$discontinuity` in an `analog initial` block"));
+}
+
+#[test]
+fn limit_is_a_node_over_its_access_function_that_passes_its_derivative_through() {
+    // The call is one node over the node of its access function and of its
+    // arguments, and no limiting function is called here: the evaluation
+    // gives the value of the access function, as the generated library does
+    // where the simulator disables limiting (OSDI v0.3 §6.5.9).
+    let text = framed(
+        "  parameter real vth = 0.5;\n  real vd;\n",
+        concat!(
+            "    vd = $limit(V(a, b), \"fetlim\", vth);\n",
+            "    I(a, b) <+ 2.0 * vd + ddt(0.5 * vd);\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("limit.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.has_limits());
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let vth = module.param("vth").unwrap();
+    let limits = lowered.limits();
+    assert_eq!(limits.len(), 1);
+    assert!(limits[0].conditions.is_empty());
+    match kind(&lowered, limits[0].node) {
+        NodeKind::Limit {
+            function,
+            value,
+            args,
+            ..
+        } => {
+            assert_eq!(*function, LimitFunction::Fetlim);
+            assert_eq!(kind(&lowered, *value), &NodeKind::Input(potential(ab)));
+            assert_eq!(args.len(), 1);
+            assert_eq!(kind(&lowered, args[0]), &NodeKind::Input(Input::Param(vth)));
+        }
+        other => panic!("a $limit: {other:?}"),
+    }
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 0.75);
+    inputs.set(Input::Param(vth), 0.5);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(evaluated.value(limits[0].node), Some(0.75));
+    assert_eq!(
+        evaluated.contribution(&lowered, ab),
+        Some((Some(1.5), Some(0.375)))
+    );
+
+    // The model is evaluated at the limited value and its Jacobian is the
+    // one it has there: the derivative with respect to the access function
+    // passes through the call, so every entry is the one of the model
+    // without `$limit`. The right-hand side of §2.4 reads the derivative of
+    // each residual with respect to the call, which the Jacobian gives for
+    // each slot, the two parts apart as it gives the residuals.
+    let differentiated = ad::lower(last_module(&analyzed), &ad::Options::default())
+        .differentiate(last_module(&analyzed), &ad::Options::default());
+    assert!(!differentiated.jacobian().has_errors());
+    let jacobian = differentiated.jacobian();
+    assert_eq!(jacobian.limits(), 1);
+    let (a, b) = (module.node("a").unwrap(), module.node("b").unwrap());
+    let evaluated = differentiated.lowered().evaluate(&inputs);
+    let derivative = |row, col, charge: bool| {
+        let entry = jacobian.entry(row, col).expect("the entry");
+        evaluated
+            .value(
+                if charge {
+                    entry.charge
+                } else {
+                    entry.static_part
+                }
+                .unwrap(),
+            )
+            .unwrap()
+    };
+    for (row, sign) in [(a, 1.0), (b, -1.0)] {
+        assert_eq!(derivative(row, a, false), 2.0 * sign);
+        assert_eq!(derivative(row, b, false), -2.0 * sign);
+        assert_eq!(derivative(row, a, true), 0.5 * sign);
+        let gradient = jacobian
+            .limit_gradient(0, ad::Unknown::Voltage(row))
+            .expect("the residual reads the call");
+        assert_eq!(
+            evaluated.value(gradient.static_part.unwrap()),
+            Some(2.0 * sign)
+        );
+        assert_eq!(evaluated.value(gradient.charge.unwrap()), Some(0.5 * sign));
+    }
+    // No slot beyond the calls, and a residual of no row is none.
+    assert!(jacobian
+        .limit_gradient(1, ad::Unknown::Voltage(a))
+        .is_none());
+
+    // Every call of the source is a node of its own with a slot of its own,
+    // however alike two are written, and each carries the conditions of the
+    // statements that lead to it. An access written the other way round is
+    // negated before the call, as any access is.
+    let text = framed(
+        "  parameter integer mode = 1;\n  real vd, ve, vf;\n",
+        concat!(
+            "    if (V(a, b) > 0.5) vd = $limit(V(a, b), \"fetlim\", 0.5); else vd = V(a, b);\n",
+            "    if (mode == 1) ve = $limit(V(a, b), \"fetlim\", 0.5); else ve = 0.0;\n",
+            "    vf = $limit(V(b, a), \"pnjlim\", $vt, 0.7);\n",
+            "    I(a, b) <+ vd + ve + vf;\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("calls.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let limits = lowered.limits();
+    assert_eq!(limits.len(), 3);
+    assert_ne!(limits[0].node, limits[1].node);
+    for call in &limits[..2] {
+        match kind(&lowered, call.node) {
+            NodeKind::Limit {
+                function, value, ..
+            } => {
+                assert_eq!(*function, LimitFunction::Fetlim);
+                assert_eq!(kind(&lowered, *value), &NodeKind::Input(potential(ab)));
+            }
+            other => panic!("a $limit: {other:?}"),
+        }
+    }
+    // The first runs above half a volt, the second where the parameter says
+    // so, and the third wherever the statement is reached.
+    assert_eq!(limits[0].conditions.len(), 1);
+    assert!(limits[0].conditions[0].1);
+    assert!(matches!(
+        kind(&lowered, limits[0].conditions[0].0),
+        NodeKind::Binary {
+            op: BinaryOp::Gt,
+            ..
+        }
+    ));
+    assert_eq!(limits[1].conditions.len(), 1);
+    assert!(limits[1].conditions[0].1);
+    assert!(limits[2].conditions.is_empty());
+    let NodeKind::Limit { function, args, .. } = kind(&lowered, limits[2].node) else {
+        panic!("a $limit")
+    };
+    assert_eq!(*function, LimitFunction::Pnjlim);
+    assert_eq!(args.len(), 2);
+    // An access written in reverse is the negation of the branch signal.
+    assert!(matches!(
+        kind(&lowered, differentiated_value(&lowered, limits[2].node)),
+        NodeKind::Unary {
+            op: UnaryOp::Minus,
+            ..
+        }
+    ));
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), -0.3);
+    assert_eq!(lowered.evaluate(&inputs).value(limits[2].node), Some(0.3));
+
+    // Without a `$limit` there is no call and no slot.
+    let (_, _, lowered) = lower("plain.va", &framed("", "    I(a, b) <+ V(a, b);\n"));
+    assert!(lowered.limits().is_empty());
+    assert!(!lowered.has_limits());
+
+    // An argument that holds `ddt`, and a call that multiplies one: neither
+    // is a static expression nor the derivative of a charge.
+    for (body, needle) in [
+        (
+            "    I(a, b) <+ $limit(V(a, b), \"fetlim\", ddt(V(a, b)));\n",
+            "an expression that holds `ddt` is an argument of `$limit`",
+        ),
+        (
+            "    I(a, b) <+ $limit(V(a, b), \"fetlim\", 0.5) * ddt(V(a, b));\n",
+            "a `ddt` is multiplied by an expression that depends on the bias",
+        ),
+        (
+            "    I(a, b) <+ $limit(I(<a>), \"fetlim\", 0.5);\n",
+            "the lowering does not support a flow probe through a port",
+        ),
+    ] {
+        let (out, _, lowered) =
+            lower_any("reported.va", &framed("", body), &ad::Options::default());
+        assert!(lowered.has_errors(), "{body}");
+        let rendered = lowered.render(&out);
+        assert!(rendered.contains(needle), "{body}: {rendered}");
+    }
+}
+
+/// The node a `Limit` reads as its access function.
+fn differentiated_value(lowered: &ad::Lowered, call: NodeId) -> NodeId {
+    match kind(lowered, call) {
+        NodeKind::Limit { value, .. } => *value,
+        other => panic!("a $limit: {other:?}"),
+    }
 }

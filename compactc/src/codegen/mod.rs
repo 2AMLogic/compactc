@@ -122,6 +122,19 @@
 //! the calls whose conditions hold. `$discontinuity` is typed by the
 //! semantic stage and written to nothing.
 //!
+//! `$limit(access, "name", args)` (Accellera Verilog-AMS LRM, 9.17.3) is
+//! one entry of the library's `OSDI_LIM_TABLE` (OSDI v0.3 §4.2, §5.12) and
+//! one state slot of the instance (§5.1.18-§5.1.19): the simulator writes
+//! the callback into the entry and keeps the value of the access function
+//! from the iteration before in the slot. `eval` computes each call once,
+//! where the conditions that lead to it hold; with `ENABLE_LIM` (§6.5.9)
+//! and a callback, what the callback returns is what the model is evaluated
+//! at and goes back into the slot, and the flag of §6.6.1 is added when the
+//! callback says it limited. Without the flag or without a callback the
+//! call gives the value of the access function. The model is evaluated at
+//! the limited value, and the SPICE right-hand side of §2.4 adds the terms
+//! that move the linearization there (`c` says how).
+//!
 //! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
 //! format their text in C and send it through the message slot of §4.1.1
 //! with the level of their task (§6.7). The interface has no flag that says
@@ -142,9 +155,9 @@
 //! produce located diagnostics. A parameter-controlled switch, including
 //! a series resistance of zero, uses a branch equation in both modes. A
 //! port declared as ground is reported because the interface needs a terminal
-//! for each port. No node collapses, no `$limit` function is written,
-//! `$discontinuity` is written to nothing, as the interface carries none of
-//! it, and the library uses no state. A noise function anywhere but in
+//! for each port. No node collapses, and `$discontinuity` is written to
+//! nothing, as the interface carries none of it. A noise function anywhere
+//! but in
 //! a contribution to a flow, multiplied by factors alone, is reported by the
 //! semantic stage where the call stands, as is a table of `noise_table` or
 //! `noise_table_log` that is not written inline.
