@@ -5196,8 +5196,11 @@ fn a_32_bit_literal_keeps_its_bits_in_the_integer_domain() {
         ("32'hFFFF_FFFF + 0", -1.0),
         ("32'h8000_0000 == -2147483648", 1.0),
         ("-32'h8000_0000", -2147483648.0),
-        // The value promoted to real is the signed one.
-        ("32'h8000_0000 * 1.0", -2147483648.0),
+        ("32'h8000_0000 * 1.0", 2147483648.0),
+        ("33'h0_8000_0000 * 1.0", 2147483648.0),
+        ("32'sh8000_0000 * 1.0", -2147483648.0),
+        ("(32'h8000_0000 + 0) * 1.0", -2147483648.0),
+        ("60'h800_0000_0000_0001 & 1", 1.0),
     ] {
         let (failed, value) = integer_value(&integer_model(expression), &[]);
         assert!(!failed, "{expression}");

@@ -700,19 +700,12 @@ impl<'a, 'd> Lexer<'a, 'd> {
                 value |= !mask;
             }
         }
-        // The integers of the language are signed and 32 bits wide (3.2): a
-        // literal of at most 32 bits whose top bit is set is the negative
-        // integer of those bits, so `32'h8000_0000` is -2147483648.
-        if bits <= 32 {
-            if let Ok(word) = u32::try_from(value) {
-                value = i128::from(word as i32) as u128;
-            }
-        }
-        let number = match if signed || bits <= 32 {
+        let number = match if signed {
             i64::try_from(value as i128)
         } else {
             i64::try_from(value)
         } {
+            Ok(value) if i32::try_from(value).is_err() => Number::WideBased(value),
             Ok(value) => Number::Int(value),
             Err(_) => {
                 problem = problem.or(Some("it is too large for an integer"));

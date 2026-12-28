@@ -581,9 +581,12 @@ three give the same results, which `tests/sema.rs`, `tests/ad.rs` and
 - `&`, `|`, `^` and `~^` act on the bits; `===` and `!==` compare the
   integers exactly, as none of them is unknown; the comparisons, `&&`, `||`
   and `!` give `0` or `1` over the signed values.
-- A based literal of at most 32 bits is those bits read as a signed
-  integer: `32'h8000_0000` is `-2147483648` and `32'hFFFF_FFFF` is `-1`,
-  also where it is then promoted to real.
+- Real promotion preserves the size and sign of a based literal.
+  `32'h8000_0000 * 1.0` gives `2147483648.0`, and
+  `32'sh8000_0000 * 1.0` gives `-2147483648.0`. Integer operators and
+  integer storage use the low 32 bits. For example, `32'h8000_0000 >> 31`
+  gives `1`, and `(32'h8000_0000 + 0) * 1.0` gives `-2147483648.0` after
+  the integer addition.
 - `abs`, `min` and `max` of integers are integers, and `abs` wraps as the
   negation does: `abs(-2147483648)` is `-2147483648`.
 - Conversion from real to integer rounds ties away from zero and saturates

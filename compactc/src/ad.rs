@@ -1643,6 +1643,7 @@ impl<'a> Builder<'a> {
     fn constant(&mut self, number: &Number, span: Span) -> NodeId {
         let value = match number {
             Number::Int(value) => *value as f64,
+            Number::WideBased(value) => f64::from(*value as i32),
             Number::Real(value) => *value,
         };
         self.intern(NodeKind::Const(value), span)

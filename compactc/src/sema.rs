@@ -1951,7 +1951,7 @@ impl Analyzer {
     }
 
     fn nature_tolerance(&mut self, name: &str, value: &ast::Expr) -> Option<f64> {
-        let expr = self.expr(value);
+        let expr = convert(Type::Real, self.expr(value));
         if expr.is_invalid() {
             return None;
         }
@@ -2445,7 +2445,7 @@ impl Analyzer {
             let ranges = param
                 .ranges
                 .iter()
-                .map(|range| self.value_range(range))
+                .map(|range| self.value_range(range, decl.ty))
                 .collect();
             self.module.params.push(Param {
                 name: param.name.clone(),
@@ -2465,15 +2465,15 @@ impl Analyzer {
         }
     }
 
-    fn value_range(&mut self, range: &ast::ValueRange) -> ValueRange {
+    fn value_range(&mut self, range: &ast::ValueRange, param_ty: Type) -> ValueRange {
         let branches = self.module.branches.len();
         let mut lowered = match range {
-            ast::ValueRange::From(range) => ValueRange::From(self.range(range)),
-            ast::ValueRange::Exclude(ast::Exclusion::Value(value)) => {
-                ValueRange::Exclude(Exclusion::Value(self.expr(value)))
-            }
+            ast::ValueRange::From(range) => ValueRange::From(self.range(range, param_ty)),
+            ast::ValueRange::Exclude(ast::Exclusion::Value(value)) => ValueRange::Exclude(
+                Exclusion::Value(promote_based_literal(param_ty, self.expr(value))),
+            ),
             ast::ValueRange::Exclude(ast::Exclusion::Range(range)) => {
-                ValueRange::Exclude(Exclusion::Range(self.range(range)))
+                ValueRange::Exclude(Exclusion::Range(self.range(range, param_ty)))
             }
         };
         // A bound that accesses a branch is no constant: report it here, and
@@ -2501,16 +2501,16 @@ impl Analyzer {
         lowered
     }
 
-    fn range(&mut self, range: &ast::Range) -> Range {
+    fn range(&mut self, range: &ast::Range, param_ty: Type) -> Range {
         Range {
-            lo: self.range_bound(&range.lo),
-            hi: self.range_bound(&range.hi),
+            lo: self.range_bound(&range.lo, param_ty),
+            hi: self.range_bound(&range.hi, param_ty),
             span: range.span,
         }
     }
 
     // Syntax 3-2 admits inf and -inf as complete endpoints only.
-    fn range_bound(&mut self, bound: &ast::Bound) -> Bound {
+    fn range_bound(&mut self, bound: &ast::Bound, param_ty: Type) -> Bound {
         let expr = &bound.value;
         let infinity = |span| Expr {
             kind: ExprKind::Const(Number::Real(f64::INFINITY)),
@@ -2525,7 +2525,7 @@ impl Analyzer {
             } if matches!(operand.kind, ast::ExprKind::Inf) => {
                 self.unary(UnaryOp::Minus, infinity(operand.span), expr.span)
             }
-            _ => self.expr(expr),
+            _ => promote_based_literal(param_ty, self.expr(expr)),
         };
         Bound {
             value,
@@ -3839,6 +3839,11 @@ impl Analyzer {
                 format!("`{name}` takes {expected}, found {}", args.len()),
             );
         }
+        // Select the integer or real overload before promoting the arguments.
+        let overloaded = matches!(
+            function,
+            Function::Math(MathFunction::Abs | MathFunction::Min | MathFunction::Max)
+        );
         let mut checked = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
             let tolerance = matches!(
@@ -3865,6 +3870,7 @@ impl Analyzer {
                 arg
             } else {
                 match function.argument(index) {
+                    Argument::Real if overloaded => arg,
                     Argument::Real => convert(Type::Real, arg),
                     Argument::Integer if arg.ty == Type::Real => {
                         self.error(
@@ -3927,15 +3933,11 @@ impl Analyzer {
         }
         // `abs`, `min` and `max` of integers are integers (4.3.1).
         let mut ty = Type::Real;
-        if matches!(
-            function,
-            Function::Math(MathFunction::Abs | MathFunction::Min | MathFunction::Max)
-        ) && checked
-            .iter()
-            .all(|arg| unconverted_type(arg) == Type::Integer)
-        {
-            ty = Type::Integer;
-            checked = checked.into_iter().map(strip_conversion).collect();
+        if overloaded {
+            ty = checked
+                .iter()
+                .fold(Type::Integer, |ty, arg| unify(ty, arg.ty));
+            checked = checked.into_iter().map(|arg| convert(ty, arg)).collect();
         }
         Expr {
             kind: ExprKind::Call {
@@ -4386,10 +4388,21 @@ fn collect_block_names(stmt: &ast::Stmt, names: &mut HashMap<String, ModuleName>
     }
 }
 
+/// Preserve the literal's numeric value when a real context consumes it,
+/// including comparisons against a real parameter's bounds.
+fn promote_based_literal(to: Type, mut expr: Expr) -> Expr {
+    if let (Type::Real, ExprKind::Const(Number::WideBased(value))) = (to, &expr.kind) {
+        expr.kind = ExprKind::Const(Number::Real(*value as f64));
+        expr.ty = Type::Real;
+    }
+    expr
+}
+
 /// Converts `expr` to `to` when its type differs: an integer becomes a
 /// real, a real is rounded to the nearest integer (Accellera Verilog-AMS
 /// LRM, 4.2, 5.7). An invalid expression is returned as it is.
 fn convert(to: Type, expr: Expr) -> Expr {
+    let expr = promote_based_literal(to, expr);
     if expr.ty == to || expr.is_invalid() {
         return expr;
     }
@@ -4415,35 +4428,20 @@ fn unify(lhs: Type, rhs: Type) -> Type {
 
 fn number_type(number: Number) -> Type {
     match number {
-        Number::Int(_) => Type::Integer,
+        Number::Int(_) | Number::WideBased(_) => Type::Integer,
         Number::Real(_) => Type::Real,
     }
 }
 
 fn as_real(number: Number) -> f64 {
     match number {
-        Number::Int(value) => value as f64,
+        Number::Int(value) | Number::WideBased(value) => value as f64,
         Number::Real(value) => value,
     }
 }
 
 fn within(value: f64, lo: f64, lo_inclusive: bool, hi: f64, hi_inclusive: bool) -> bool {
     (value > lo || (lo_inclusive && value == lo)) && (value < hi || (hi_inclusive && value == hi))
-}
-
-/// The type of `expr` before the stage converted it.
-fn unconverted_type(expr: &Expr) -> Type {
-    match &expr.kind {
-        ExprKind::Convert { operand, .. } => operand.ty,
-        _ => expr.ty,
-    }
-}
-
-fn strip_conversion(expr: Expr) -> Expr {
-    match expr.kind {
-        ExprKind::Convert { operand, .. } => *operand,
-        _ => expr,
-    }
 }
 
 /// Split the decimal width or precision from the rest of a format specification.
@@ -4545,6 +4543,7 @@ pub(crate) fn real_to_integer(value: f64) -> i32 {
 fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Outside>) -> Option<Number> {
     match &expr.kind {
         ExprKind::Const(Number::Int(value)) => integer(*value),
+        ExprKind::Const(Number::WideBased(value)) => Some(Number::Int(i64::from(*value as i32))),
         ExprKind::Const(number) => Some(*number),
         ExprKind::Param(id) => params.get(id.0).and_then(|param| param.value),
         ExprKind::Convert { to, operand } => match (fold(params, operand, outside)?, to) {
@@ -4900,7 +4899,7 @@ fn bound(
 
 fn show_number(number: Number) -> String {
     match number {
-        Number::Int(value) => value.to_string(),
+        Number::Int(value) | Number::WideBased(value) => value.to_string(),
         Number::Real(value) => value.to_string(),
     }
 }

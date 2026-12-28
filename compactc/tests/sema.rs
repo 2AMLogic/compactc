@@ -3302,6 +3302,34 @@ fn folded_values_have_the_type_and_the_arithmetic_of_the_language() {
         ("parameter integer q = (1.5 && 2.5) / 2;", Number::Int(0)),
         ("parameter integer q = abs(-5) / 2;", Number::Int(2)),
         (
+            "parameter real q = 32'h8000_0000 * 1.0;",
+            Number::Real(2147483648.0),
+        ),
+        (
+            "parameter real q = 33'h0_8000_0000;",
+            Number::Real(2147483648.0),
+        ),
+        (
+            "parameter real q = 32'sh8000_0000 * 1.0;",
+            Number::Real(-2147483648.0),
+        ),
+        (
+            "parameter integer q = 32'h8000_0000;",
+            Number::Int(-2147483648),
+        ),
+        (
+            "parameter integer q = 60'h800_0000_0000_0001 & 1;",
+            Number::Int(1),
+        ),
+        (
+            "parameter integer q = max(32'h8000_0000, 0);",
+            Number::Int(0),
+        ),
+        (
+            "parameter real q = max(32'h8000_0000, 0.0);",
+            Number::Real(2147483648.0),
+        ),
+        (
             "parameter integer q = max(3, min(9, 5)) / 2;",
             Number::Int(2),
         ),

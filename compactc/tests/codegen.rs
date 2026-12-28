@@ -3877,13 +3877,16 @@ fn a_bias_dependent_integer_expression_jumps_with_no_slope_inside_its_intervals(
 #[test]
 fn literal_bits_and_abs_of_the_minimum_agree_in_defaults_and_in_a_loaded_library() {
     let source = r#"`include "disciplines.vams"
-module bits(c1,c2,c3,c4,c5,c6,c7,c8,g);
-    inout electrical c1,c2,c3,c4,c5,c6,c7,c8,g;
+module bits(c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,g);
+    inout electrical c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,g;
     parameter integer m = -2147483648;
     parameter integer masked = 1 & 32'h8000_0000;
     parameter integer smasked = 1 & 32'sh8000_0000;
     parameter integer high = 32'h8000_0000 >> 31;
     parameter integer magnitude = abs(m);
+    parameter real scale = 1.0;
+    parameter real promoted = 32'h8000_0000 * scale from [0:32'h8000_0000];
+    parameter real signed_promoted = 32'sh8000_0000 * scale exclude 32'h8000_0000;
     integer x;
     analog begin
         x = abs(m);
@@ -3895,6 +3898,9 @@ module bits(c1,c2,c3,c4,c5,c6,c7,c8,g);
         I(c6,g) <+ x == x + 0;
         I(c7,g) <+ x === 2147483647;
         I(c8,g) <+ abs(m) < 0;
+        I(c9,g) <+ 32'h8000_0000 * scale;
+        I(c10,g) <+ 33'h0_8000_0000 * scale;
+        I(c11,g) <+ 32'sh8000_0000 * scale;
     end
 endmodule"#;
     let folded = folded_defaults(source);
@@ -3914,8 +3920,10 @@ endmodule"#;
             "{name}"
         );
     }
-    let values = residuals_by_name(&mut device, descriptor);
     let min = f64::from(i32::MIN);
+    assert_eq!(device.model_parameter("promoted").unwrap(), -min);
+    assert_eq!(device.model_parameter("signed_promoted").unwrap(), min);
+    let values = residuals_by_name(&mut device, descriptor);
     for (node, expected) in [
         ("c1", 0.0),
         ("c2", 0.0),
@@ -3925,6 +3933,9 @@ endmodule"#;
         ("c6", 1.0),
         ("c7", 0.0),
         ("c8", 1.0),
+        ("c9", -min),
+        ("c10", -min),
+        ("c11", min),
     ] {
         assert!(
             values.contains(&(node.to_owned(), expected)),
