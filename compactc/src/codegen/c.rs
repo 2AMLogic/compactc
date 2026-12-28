@@ -34,6 +34,11 @@
 //! setting the effective parameters and temperature. Each call to `eval`
 //! reads the values stored in that instance.
 //!
+//! An output variable of the module (Accellera Verilog-AMS LRM, 3.2.1) is an
+//! entry of the table after every parameter (§5.1.14-5.1.15), with a field
+//! of the instance data that `access` gives the address of and `eval` writes
+//! under `CALC_OP` (§6.5.6).
+//!
 //! Voltage rows sum the currents leaving each node. A current row enforces
 //! the equation of its branch. Each Jacobian entry is the derivative of a
 //! row with respect to an independent voltage or current (OSDI v0.3 §2.4).
@@ -113,7 +118,7 @@ use crate::sema::{
 use crate::sema::{Format, TaskKind};
 use crate::syntax as ast;
 
-use super::dag::{self, Arm, Schedule};
+use super::dag::{self, Arm, Item, Schedule};
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
@@ -208,6 +213,41 @@ enum TableEntry {
     /// simulator sets it from the `m=` of the instance line through
     /// `access`, and ngspice 47 reads nothing else into a library.
     Multiplier,
+    /// An output variable of the module, by its position in
+    /// [`Model::opvars`]: these entries follow every parameter (OSDI v0.3
+    /// §5.1.14-5.1.15).
+    Opvar(usize),
+}
+
+/// How the value of an output variable is scaled for reporting, which its
+/// `multiplicity` attribute says (Accellera Verilog-AMS LRM, clause 2,
+/// standard attributes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Multiplicity {
+    /// `"none"`, and a variable without the attribute.
+    None,
+    /// `"multiply"`: by `$mfactor`.
+    Multiply,
+    /// `"divide"`: by `$mfactor`.
+    Divide,
+}
+
+/// An output variable of a module (Accellera Verilog-AMS LRM, 3.2.1), as
+/// the library needs it.
+#[derive(Debug)]
+struct Opvar {
+    /// The type it is declared with.
+    ty: Type,
+    /// The name exposed by the OSDI descriptor.
+    name: String,
+    /// The value at the end of the analog block, as a node of the DAG.
+    value: NodeId,
+    /// How the value is scaled by the multiplier.
+    multiplicity: Multiplicity,
+    /// The `desc` attribute, when it has one.
+    description: Option<String>,
+    /// The `units` attribute, when it has one.
+    units: Option<String>,
 }
 
 /// One module, lowered, differentiated and stamped, ready to be written.
@@ -222,9 +262,11 @@ pub(super) struct Model<'a> {
     /// Local parameters with bounds to check after instance overrides.
     local_bounds: Vec<ParameterDefault>,
     /// Its parameters in the order of the descriptor's table: the instance
-    /// parameters, then the multiplier `m`, then the model parameters (OSDI
-    /// v0.3 §5.1.15).
+    /// parameters, then the multiplier `m`, then the model parameters, then
+    /// the output variables (OSDI v0.3 §5.1.15).
     table: Vec<TableEntry>,
+    /// Its output variables, in the order they are declared.
+    opvars: Vec<Opvar>,
     /// Descriptor index of each solver unknown, in the same order as the stamp.
     nodes: BTreeMap<Unknown, usize>,
     /// The units of the flow and of the potential of each branch.
@@ -263,35 +305,111 @@ fn scope(param: &crate::sema::Param) -> Result<Scope, Diagnostic> {
     }
 }
 
-/// The `desc` and `units` attributes of `param`, the first of each. A value
-/// that is not a string is reported where the attribute is written.
-fn attributes(
-    param: &crate::sema::Param,
+/// The string value of the attribute `name` of the `kind` (a parameter or a
+/// variable) called `of`, when it has that attribute: that of the last
+/// definition, when there is more than one (Accellera Verilog-AMS LRM, 2.9).
+/// Each value that is not a string is reported where it is written.
+fn text_attribute(
+    attributes: &[ast::Attribute],
+    name: &str,
+    kind: &str,
+    of: &str,
     reported: &mut Vec<Diagnostic>,
-) -> (Option<String>, Option<String>) {
-    let mut text = |name: &str| {
-        param
-            .attributes
-            .iter()
-            .find(|attribute| attribute.name.name == name)
-            .map(
-                |attribute| match attribute.value.as_ref().map(|value| &value.kind) {
-                    Some(ast::ExprKind::Str(found)) => found.clone(),
-                    _ => {
-                        reported.push(Diagnostic::error(
-                            Kind::Unsupported,
-                            Some(attribute.span),
-                            format!(
-                                "the attribute `{name}` of the parameter `{}` is not a string",
-                                param.name.name
-                            ),
-                        ));
-                        String::new()
-                    }
-                },
-            )
-    };
-    (text("desc"), text("units"))
+) -> Option<String> {
+    let mut found = None;
+    for attribute in attributes.iter().filter(|a| a.name.name == name) {
+        found = Some(match attribute.value.as_ref().map(|value| &value.kind) {
+            Some(ast::ExprKind::Str(text)) => text.clone(),
+            _ => {
+                reported.push(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(attribute.span),
+                    format!("the attribute `{name}` of the {kind} `{of}` is not a string"),
+                ));
+                String::new()
+            }
+        });
+    }
+    found
+}
+
+/// The `multiplicity` attribute of the output variable `var`, read as
+/// [`text_attribute`] reads one. Each value that is none of the three is
+/// reported where it is written.
+fn multiplicity(var: &crate::sema::Var, reported: &mut Vec<Diagnostic>) -> Multiplicity {
+    let mut found = Multiplicity::None;
+    for attribute in var
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.name.name == "multiplicity")
+    {
+        found = match attribute.value.as_ref().map(|value| &value.kind) {
+            Some(ast::ExprKind::Str(text)) if text == "none" => Multiplicity::None,
+            Some(ast::ExprKind::Str(text)) if text == "multiply" => Multiplicity::Multiply,
+            Some(ast::ExprKind::Str(text)) if text == "divide" => Multiplicity::Divide,
+            _ => {
+                reported.push(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(attribute.span),
+                    format!(
+                        "the attribute `multiplicity` of the variable `{}` is not `multiply`, `divide` or `none`",
+                        var.name.name
+                    ),
+                ));
+                Multiplicity::None
+            }
+        };
+    }
+    found
+}
+
+/// The output variables of `module`, with the names they are exported under.
+/// `names` holds the lower-case names the table already has. A simulator may
+/// compare names without regard to case (ngspice does), so a variable whose
+/// name is then `m`, that of a parameter or that of a variable before it is
+/// exported as `va_<name>`, with `_` appended until that is free.
+fn opvars(
+    module: &Module,
+    lowered: &Lowered,
+    mut names: BTreeSet<String>,
+    reported: &mut Vec<Diagnostic>,
+) -> Vec<Opvar> {
+    names.insert("m".to_owned());
+    // The variables that can keep their names take them first, so that a
+    // renamed one cannot take the name another is declared with.
+    let outputs: Vec<_> = lowered
+        .output_variables()
+        .map(|(var, value)| {
+            let var = &module[var];
+            let kept = names.insert(var.name.name.to_ascii_lowercase());
+            (var, value, kept)
+        })
+        .collect();
+    outputs
+        .into_iter()
+        .map(|(var, value, kept)| {
+            let declared = &var.name.name;
+            let mut name = declared.clone();
+            if !kept {
+                name = format!("va_{declared}");
+                while !names.insert(name.to_ascii_lowercase()) {
+                    name.push('_');
+                }
+            }
+            let mut text = |attribute| {
+                text_attribute(&var.attributes, attribute, "variable", declared, reported)
+            };
+            let (description, units) = (text("desc"), text("units"));
+            Opvar {
+                ty: var.ty,
+                name,
+                value,
+                multiplicity: multiplicity(var, reported),
+                description,
+                units,
+            }
+        })
+        .collect()
 }
 
 /// The base of the C name of a parameter or of a variable: its name when
@@ -460,7 +578,16 @@ impl<'a> Model<'a> {
                 local_bounds.push(default);
                 continue;
             }
-            let (description, units) = attributes(param, &mut reported);
+            let mut text = |attribute| {
+                text_attribute(
+                    &param.attributes,
+                    attribute,
+                    "parameter",
+                    &param.name.name,
+                    &mut reported,
+                )
+            };
+            let (description, units) = (text("desc"), text("units"));
             let mut name = param.name.name.clone();
             if name.eq_ignore_ascii_case("m") {
                 name = "va_m".to_owned();
@@ -482,6 +609,7 @@ impl<'a> Model<'a> {
                 Err(diagnostic) => reported.push(diagnostic),
             }
         }
+        let opvars = opvars(source, dag.lowered(), names, &mut reported);
         if !reported.is_empty() {
             return Err(reported);
         }
@@ -496,6 +624,7 @@ impl<'a> Model<'a> {
                     .filter(|param| param.scope == Scope::Model)
                     .map(|param| TableEntry::Param(param.id)),
             )
+            .chain((0..opvars.len()).map(TableEntry::Opvar))
             .collect();
         // The unknowns of the descriptor: the terminals first, in the order
         // of the source, then the internal nodes (§5.1.4); a ground is none.
@@ -527,6 +656,7 @@ impl<'a> Model<'a> {
             params,
             local_bounds,
             table,
+            opvars,
             nodes,
             log_noise_density,
         })
@@ -562,6 +692,7 @@ impl<'a> Model<'a> {
             .filter(|entry| match entry {
                 TableEntry::Multiplier => true,
                 TableEntry::Param(id) => self.param(*id).scope == Scope::Instance,
+                TableEntry::Opvar(_) => false,
             })
             .count()
     }
@@ -571,6 +702,7 @@ impl<'a> Model<'a> {
         match entry {
             TableEntry::Param(id) => &self.param(*id).name,
             TableEntry::Multiplier => "m",
+            TableEntry::Opvar(index) => &self.opvars[*index].name,
         }
     }
 
@@ -619,9 +751,19 @@ impl<'a> Model<'a> {
         self.lowered().has_bound_step()
     }
 
+    /// The base of the C name of the setup value of `var`: its name when it
+    /// is a module variable whose name is a C identifier. A variable of a
+    /// named block may shadow another, and one macro use gives its escaped
+    /// identifiers one span, so any other is named by its id, which starts
+    /// with a digit as no identifier does.
     fn setup_name(&self, var: crate::sema::VarId) -> String {
-        let ident = &self.source[var].name;
-        c_name(&ident.name, ident.span)
+        let declared = &self.source[var];
+        let name = &declared.name.name;
+        if declared.depth == 0 && c_name(name, declared.name.span) == *name {
+            name.clone()
+        } else {
+            format!("{}_", var.0)
+        }
     }
 
     /// The values the declarations and the `analog initial` blocks give the
@@ -759,6 +901,7 @@ fn prelude() -> String {
 #define OSDI_PARAM_TY_INT 1u
 #define OSDI_PARAM_KIND_MODEL 0u
 #define OSDI_PARAM_KIND_INSTANCE 0x40000000u
+#define OSDI_PARAM_KIND_OPVAR 0x80000000u
 
 /* §6.3 */
 #define OSDI_ACCESS_SET 1u
@@ -776,6 +919,7 @@ fn prelude() -> String {
 #define OSDI_CALC_RESIST_JACOBIAN 4u
 #define OSDI_CALC_REACT_JACOBIAN 8u
 #define OSDI_CALC_NOISE 16u
+#define OSDI_CALC_OP 32u
 #define OSDI_ANALYSIS_TRAN 8192u
 
 /* §6.6, §6.8 */
@@ -1234,8 +1378,8 @@ struct Used {
     before_fatal: bool,
     /// The local voltages and branch currents the block reads.
     nodes: BTreeSet<usize>,
-    /// The simulation parameters the block reads through `$simparam`, by id.
-    sim_params: BTreeSet<usize>,
+    /// Simulation parameters whose runtime read conditions this block records.
+    required_sim_params: BTreeSet<usize>,
     /// Whether the block reads the data of the model.
     model: bool,
 }
@@ -1244,52 +1388,41 @@ impl Used {
     /// What `other` read, added to what this one read.
     fn extend(&mut self, other: Used) {
         self.nodes.extend(other.nodes);
-        self.sim_params.extend(other.sim_params);
+        self.required_sim_params.extend(other.required_sim_params);
         self.model |= other.model;
         self.before_fatal |= other.before_fatal;
     }
 }
 
-/// A run of consecutive nodes of a schedule computed under the same arms.
-struct Run {
-    /// The arms, empty for a run computed unconditionally.
-    arms: Vec<Arm>,
-    /// The nodes, in the order of the schedule.
-    nodes: Vec<NodeId>,
+/// The OSDI callback containing a block of the DAG.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Callback {
+    Setup(Scope),
+    Eval,
 }
 
-/// The nodes of `roots` that need code, grouped into runs of consecutive
-/// nodes under the same arms.
-fn runs(lowered: &Lowered, schedule: &Schedule, roots: &[NodeId]) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
-    for &node in &schedule.nodes {
-        // A constant or an input is written where it is read, unless a root.
-        let inline = matches!(lowered[node].kind, NodeKind::Const(_) | NodeKind::Input(_))
-            && !roots.contains(&node);
-        if inline {
-            continue;
-        }
-        let arms = schedule.arms(node).to_vec();
-        match runs.last_mut() {
-            Some(run) if run.arms == arms => run.nodes.push(node),
-            _ => runs.push(Run {
-                arms,
-                nodes: vec![node],
-            }),
+impl Callback {
+    fn scope(self) -> Scope {
+        match self {
+            Self::Setup(scope) => scope,
+            Self::Eval => Scope::Instance,
         }
     }
-    runs
+
+    fn sim_params(self) -> &'static str {
+        match self {
+            Self::Setup(_) => "sim_params",
+            Self::Eval => "&info->paras",
+        }
+    }
 }
 
 /// Writes one block of the DAG: the nodes a set of roots reaches, as C.
 struct Block<'a> {
     /// The module.
     model: &'a Model<'a>,
-    /// Whether the block reads the parameters of the model or of the instance.
-    scope: Scope,
-    /// The C expression of the table of simulation parameters the block
-    /// reads: the argument of a setup routine, or the field of `eval`.
-    params: &'static str,
+    /// The callback supplies the parameter table and determines the scope.
+    callback: Callback,
     /// The prefix of the C names of the nodes.
     prefix: &'static str,
     /// The indentation of every line.
@@ -1312,40 +1445,85 @@ impl<'a> Block<'a> {
         }
         let lowered = self.model.lowered();
         let roots = [roots, checks].concat();
-        let schedule = dag::schedule(lowered, &roots);
+        // Instance setup validates the table for the entire module. Eval
+        // validates only the reads demanded by this call's flags and bias.
+        let (callback, model) = (self.callback, self.model);
+        let required = move |node: NodeId| match lowered[node].kind {
+            NodeKind::Input(Input::SimParam(id))
+                if callback == Callback::Eval && model.source.sim_params[id.0].required =>
+            {
+                Some(id.0)
+            }
+            _ => None,
+        };
+        let schedule = dag::schedule(lowered, &roots, |node| required(node).is_some());
         let mut out = String::new();
-        for run in runs(lowered, &schedule, &roots) {
-            if run.arms.is_empty() {
-                for node in run.nodes {
-                    let expression = self.expression(node)?;
-                    let _ = writeln!(
-                        out,
-                        "{}double {}{} = {};",
-                        self.indent, self.prefix, node.0, expression
-                    );
+        // The arms of the `if` still open, which consecutive values share.
+        let mut open: Vec<Arm> = Vec::new();
+        let mut run: Vec<NodeId> = Vec::new();
+        let mut reads = Vec::new();
+        for group in &schedule.groups {
+            if !group.cyclic {
+                if let Item::Value(node) = group.items[0] {
+                    if let Some(id) = required(node) {
+                        reads.push((id, node));
+                    }
+                    // A constant or an input is written where it is read,
+                    // unless a root.
+                    if self.inline(node) && !roots.contains(&node) {
+                        continue;
+                    }
+                    if schedule.is_exact(node) {
+                        if schedule.arms(node) != open {
+                            self.write_run(&open, &run, &mut out)?;
+                            open = schedule.arms(node).to_vec();
+                            run.clear();
+                        }
+                        run.push(node);
+                        continue;
+                    }
                 }
+            }
+            self.write_run(&open, &run, &mut out)?;
+            open.clear();
+            run.clear();
+            if group.cyclic {
+                for item in &group.items {
+                    if let Item::Value(node) = *item {
+                        if let Some(id) = required(node) {
+                            reads.push((id, node));
+                        }
+                    }
+                }
+                self.write_cycle(&schedule, &group.items, &mut out)?;
                 continue;
             }
-            // The arm may not be chosen, so the variable starts at zero: it
-            // is read only under the arm that computes it.
-            for node in &run.nodes {
-                let _ = writeln!(
-                    out,
-                    "{}double {}{} = 0.0;",
-                    self.indent, self.prefix, node.0
-                );
+            match group.items[0] {
+                Item::Demand(node) => {
+                    let demand = self.readers_demand(&schedule, node, &BTreeSet::new())?;
+                    let _ = writeln!(
+                        out,
+                        "{}const bool read_{} = {demand};",
+                        self.indent,
+                        self.name(node)
+                    );
+                }
+                Item::Value(node) => {
+                    let name = self.name(node);
+                    let expression = self.expression(node)?;
+                    let indent = &self.indent;
+                    let _ = writeln!(out, "{indent}double {name} = 0.0;");
+                    let _ = writeln!(out, "{indent}if (read_{name}) {{");
+                    let _ = writeln!(out, "{indent}    {name} = {expression};");
+                    let _ = writeln!(out, "{indent}}}");
+                }
             }
-            let condition = self.condition(&run.arms)?;
-            let _ = writeln!(out, "{}if ({condition}) {{", self.indent);
-            for node in run.nodes {
-                let expression = self.expression(node)?;
-                let _ = writeln!(
-                    out,
-                    "    {}{}{} = {};",
-                    self.indent, self.prefix, node.0, expression
-                );
-            }
-            let _ = writeln!(out, "{}}}", self.indent);
+        }
+        self.write_run(&open, &run, &mut out)?;
+        for (id, node) in reads {
+            self.used.required_sim_params.insert(id);
+            let active = self.demand(&schedule, node, &BTreeSet::new())?;
+            let _ = writeln!(out, "{}need_sim_{id} |= {active};", self.indent);
         }
         for &check in checks {
             let _ = writeln!(
@@ -1356,6 +1534,186 @@ impl<'a> Block<'a> {
             );
         }
         Ok((out, self.used))
+    }
+
+    /// Write values computed under the same arms.
+    fn write_run(
+        &mut self,
+        arms: &[Arm],
+        nodes: &[NodeId],
+        out: &mut String,
+    ) -> Result<(), Diagnostic> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        if arms.is_empty() {
+            for &node in nodes {
+                let expression = self.expression(node)?;
+                let _ = writeln!(
+                    out,
+                    "{}double {} = {expression};",
+                    self.indent,
+                    self.name(node)
+                );
+            }
+            return Ok(());
+        }
+        // The arm may not be chosen, so the variable starts at zero: it is
+        // read only under the arm that computes it.
+        for &node in nodes {
+            let _ = writeln!(out, "{}double {} = 0.0;", self.indent, self.name(node));
+        }
+        let condition = self.condition(arms)?;
+        let _ = writeln!(out, "{}if ({condition}) {{", self.indent);
+        for &node in nodes {
+            let expression = self.expression(node)?;
+            let _ = writeln!(
+                out,
+                "    {}{} = {expression};",
+                self.indent,
+                self.name(node)
+            );
+        }
+        let _ = writeln!(out, "{}}}", self.indent);
+        Ok(())
+    }
+
+    /// Write items that read one another: repeat them, each once what it
+    /// reads under the arms chosen is there, until none is left to do.
+    fn write_cycle(
+        &mut self,
+        schedule: &Schedule,
+        items: &[Item],
+        out: &mut String,
+    ) -> Result<(), Diagnostic> {
+        let indent = self.indent.clone();
+        let pending: BTreeSet<NodeId> = items
+            .iter()
+            .filter_map(|item| match *item {
+                Item::Value(node) => Some(node),
+                Item::Demand(_) => None,
+            })
+            .collect();
+        for item in items {
+            let _ = match *item {
+                Item::Demand(node) => {
+                    writeln!(out, "{indent}bool read_{} = false;", self.name(node))
+                }
+                Item::Value(node) => {
+                    let name = self.name(node);
+                    writeln!(
+                        out,
+                        "{indent}double {name} = 0.0;\n{indent}bool have_{name} = false;"
+                    )
+                }
+            };
+        }
+        let _ = writeln!(out, "{indent}for (bool progress = true; progress;) {{");
+        let _ = writeln!(out, "{indent}    progress = false;");
+        for item in items {
+            let (done, ready, assign) = match *item {
+                Item::Demand(node) => {
+                    let done = format!("read_{}", self.name(node));
+                    let ready = self.readers_demand(schedule, node, &pending)?;
+                    (done, format!("({ready})"), None)
+                }
+                Item::Value(node) => {
+                    let name = self.name(node);
+                    let mut ready = vec![self.demand(schedule, node, &pending)?];
+                    ready.extend(self.operands_ready(node, &pending)?);
+                    let assign = format!("{name} = {};", self.expression(node)?);
+                    (format!("have_{name}"), ready.join(" && "), Some(assign))
+                }
+            };
+            let _ = writeln!(out, "{indent}    if (!{done} && {ready}) {{");
+            if let Some(assign) = assign {
+                let _ = writeln!(out, "{indent}        {assign}");
+            }
+            let _ = writeln!(out, "{indent}        {done} = true;");
+            let _ = writeln!(out, "{indent}        progress = true;");
+            let _ = writeln!(out, "{indent}    }}");
+        }
+        let _ = writeln!(out, "{indent}}}");
+        Ok(())
+    }
+
+    /// The conditions under which the operands `node` reads are computed,
+    /// for those in `pending`. A selection waits only for the one it chooses.
+    fn operands_ready(
+        &mut self,
+        node: NodeId,
+        pending: &BTreeSet<NodeId>,
+    ) -> Result<Vec<String>, Diagnostic> {
+        let have = |operand: NodeId| {
+            if pending.contains(&operand) {
+                format!("have_{}{}", self.prefix, operand.0)
+            } else {
+                "true".to_owned()
+            }
+        };
+        Ok(match self.model.lowered()[node].kind {
+            NodeKind::Select {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let (computed, then, otherwise) = (have(condition), have(then), have(otherwise));
+                let value = self.value(condition)?;
+                vec![
+                    computed,
+                    format!("(({value} != 0.0) ? {then} : {otherwise})"),
+                ]
+            }
+            ref kind => kind.operands().into_iter().map(have).collect(),
+        })
+    }
+
+    /// Whether any reader selects `node`.
+    fn demand(
+        &mut self,
+        schedule: &Schedule,
+        node: NodeId,
+        pending: &BTreeSet<NodeId>,
+    ) -> Result<String, Diagnostic> {
+        if !schedule.is_exact(node) {
+            return Ok(format!("read_{}", self.name(node)));
+        }
+        let arms = schedule.arms(node);
+        if arms.is_empty() {
+            return Ok("true".to_owned());
+        }
+        let mut parts = Vec::new();
+        for &arm in arms {
+            if pending.contains(&arm.condition) {
+                parts.push(format!("have_{}", self.name(arm.condition)));
+            }
+            parts.push(self.condition(&[arm])?);
+        }
+        Ok(format!("({})", parts.join(" && ")))
+    }
+
+    /// The demand of a node that is not exact, from those of its readers.
+    fn readers_demand(
+        &mut self,
+        schedule: &Schedule,
+        node: NodeId,
+        pending: &BTreeSet<NodeId>,
+    ) -> Result<String, Diagnostic> {
+        let mut guards = Vec::new();
+        for &(user, arm) in schedule.readers(node) {
+            let mut guard = vec![self.demand(schedule, user, pending)?];
+            if let Some(arm) = arm {
+                if pending.contains(&arm.condition) {
+                    guard.push(format!("have_{}", self.name(arm.condition)));
+                }
+                guard.push(self.condition(&[arm])?);
+            }
+            guards.push(match guard.as_slice() {
+                [only] => only.clone(),
+                _ => format!("({})", guard.join(" && ")),
+            });
+        }
+        Ok(guards.join(" || "))
     }
 
     /// The C name of the value of `node`.
@@ -1400,7 +1758,7 @@ impl<'a> Block<'a> {
     /// The home of parameter `id` in this block: the data that holds it, and
     /// whether that is the model's.
     fn home(&mut self, id: ParamId) -> &'static str {
-        match (self.scope, self.model.param(id).scope) {
+        match (self.callback.scope(), self.model.param(id).scope) {
             (Scope::Model, _) | (Scope::Instance, Scope::Model) => {
                 self.used.model = true;
                 "m"
@@ -1421,7 +1779,7 @@ impl<'a> Block<'a> {
                 }
             }.to_owned()),
             Input::Probe { branch, side } => {
-                if self.scope == Scope::Model {
+                if self.callback.scope() == Scope::Model {
                     return Err(Diagnostic::error(
                         Kind::Unsupported,
                         Some(span),
@@ -1470,7 +1828,7 @@ impl<'a> Block<'a> {
                 let name = &self.model.param(*id).c_name;
                 Ok(format!("(double)({home}->given_{name})"))
             }
-            Input::Connected(port) => match self.scope {
+            Input::Connected(port) => match self.callback.scope() {
                 Scope::Instance => {
                     let node = &self.model.source.nodes[port.0];
                     Ok(format!(
@@ -1484,7 +1842,7 @@ impl<'a> Block<'a> {
                     "$port_connected is read where the parameters of a model are set up: it tells of the terminals of an instance, which no constant expression of a model names",
                 )),
             },
-            Input::Setup(var) => match self.scope {
+            Input::Setup(var) => match self.callback.scope() {
                 Scope::Instance => Ok(format!("in->s_{}", self.model.setup_name(*var))),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
@@ -1492,7 +1850,7 @@ impl<'a> Block<'a> {
                     "a value the `analog initial` blocks give is read where the model is set up, which no constant expression does",
                 )),
             },
-            Input::Temperature => match self.scope {
+            Input::Temperature => match self.callback.scope() {
                 Scope::Instance => Ok("in->temperature".to_owned()),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
@@ -1500,7 +1858,7 @@ impl<'a> Block<'a> {
                     "the temperature is read where the parameters are set up, which no constant expression does",
                 )),
             },
-            Input::Mfactor => match self.scope {
+            Input::Mfactor => match self.callback.scope() {
                 Scope::Instance => Ok("in->p_m".to_owned()),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
@@ -1509,10 +1867,9 @@ impl<'a> Block<'a> {
                 )),
             },
             Input::SimParam(id) => {
-                self.used.sim_params.insert(id.0);
                 Ok(format!(
                     "compactc_sim_param({}, {})",
-                    self.params,
+                    self.callback.sim_params(),
                     c_string(&self.model.source.sim_params[id.0].param)
                 ))
             }
@@ -1529,14 +1886,11 @@ impl<'a> Block<'a> {
         match kind {
             NodeKind::Const(value) => Ok(literal(*value)),
             NodeKind::Input(input) => self.input(input, span),
-            NodeKind::SimParamGiven(id) => {
-                self.used.sim_params.insert(id.0);
-                Ok(format!(
-                    "(compactc_find_param({}, {}) != 0)",
-                    self.params,
-                    c_string(&self.model.source.sim_params[id.0].param)
-                ))
-            }
+            NodeKind::SimParamGiven(id) => Ok(format!(
+                "(compactc_find_param({}, {}) != 0)",
+                self.callback.sim_params(),
+                c_string(&self.model.source.sim_params[id.0].param)
+            )),
             NodeKind::Unary { op, operand } => match op {
                 UnaryOp::Minus => Ok(format!("(-({}))", self.value(*operand)?)),
                 UnaryOp::LogicalNot => Ok(format!("((double)({} == 0.0))", self.value(*operand)?)),
@@ -1941,9 +2295,10 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         );
         let _ = writeln!(
             out,
-            "        {}u, {}u, 0u, /* §5.1.12-5.1.14: the table counts the multiplier `m` among the instance parameters */",
-            model.table.len(),
-            model.instance_params()
+            "        {}u, {}u, {}u, /* §5.1.12-5.1.14: the table counts the multiplier `m` among the instance parameters */",
+            model.table.len() - model.opvars.len(),
+            model.instance_params(),
+            model.opvars.len()
         );
         let _ = writeln!(
             out,
@@ -2139,6 +2494,14 @@ impl Model<'_> {
                 out,
                 "    double noise_exponent[{}]; /* the exponent of each flicker noise source (4.6.4.2) */",
                 noise.len()
+            );
+        }
+        for (index, opvar) in self.opvars.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "    {} op_{index}; /* {}: an output variable (3.2.1), stored under CALC_OP */",
+                c_type(opvar.ty),
+                c_comment(&opvar.name),
             );
         }
         let _ = writeln!(out, "}} {p}Instance;");
@@ -2348,6 +2711,18 @@ impl Model<'_> {
                     "INSTANCE",
                     "REAL",
                 ),
+                TableEntry::Opvar(index) => {
+                    let opvar = &self.opvars[*index];
+                    (
+                        text(&opvar.description),
+                        text(&opvar.units),
+                        "OPVAR",
+                        match opvar.ty {
+                            Type::Real => "REAL",
+                            Type::Integer => "INT",
+                        },
+                    )
+                }
             };
             let _ = writeln!(
                 out,
@@ -2372,12 +2747,27 @@ impl Model<'_> {
         let _ = writeln!(out, "    {p}Instance *in = inst;");
         let _ = writeln!(out, "    switch (id) {{");
         for (index, entry) in self.table.iter().enumerate() {
+            if let TableEntry::Opvar(position) = entry {
+                // An operating point variable is read, never set, and only
+                // an instance holds it, whatever the flags say.
+                let opvar = &self.opvars[*position];
+                let _ = writeln!(out, "    case {index}u: /* {} */", c_comment(&opvar.name));
+                let _ = writeln!(
+                    out,
+                    "        if (in == 0 || (flags & OSDI_ACCESS_SET) != 0u) {{"
+                );
+                let _ = writeln!(out, "            return 0;");
+                let _ = writeln!(out, "        }}");
+                let _ = writeln!(out, "        return &in->op_{position};");
+                continue;
+            }
             let (c_name, instance) = match entry {
                 TableEntry::Param(id) => {
                     let param = self.param(*id);
                     (param.c_name.as_str(), param.scope == Scope::Instance)
                 }
                 TableEntry::Multiplier => ("m", true),
+                TableEntry::Opvar(_) => unreachable!("written above"),
             };
             let _ = writeln!(
                 out,
@@ -2469,8 +2859,7 @@ impl Model<'_> {
         let _ = writeln!(out, "{indent}{{");
         let block = Block {
             model: self,
-            scope,
-            params: "sim_params",
+            callback: Callback::Setup(scope),
             prefix,
             indent: format!("{indent}    "),
             used: Used::default(),
@@ -2566,18 +2955,6 @@ impl Model<'_> {
         Ok(used)
     }
 
-    /// The simulation parameters of the module that a `$simparam` without a
-    /// default reads, among those `used` lists when the block that reads
-    /// them is known, and every one otherwise.
-    fn required_sim_params<'b>(
-        &'b self,
-        used: Option<&'b BTreeSet<usize>>,
-    ) -> impl Iterator<Item = usize> + 'b {
-        (0..self.source.sim_params.len()).filter(move |index| {
-            self.source.sim_params[*index].required && used.is_none_or(|used| used.contains(index))
-        })
-    }
-
     /// Whether any `$simparam` of the module reads a parameter without a
     /// default, so that a setup routine has to look at the table it is given.
     fn requires_sim_params(&self) -> bool {
@@ -2616,34 +2993,39 @@ impl Model<'_> {
         );
     }
 
-    /// Writes the check that the simulator supplies every simulation
-    /// parameter `required` of the module, which a `$simparam` without a
-    /// default reads: one the simulator supplies none fails the setup by the
-    /// fatal flag (§6.6.2) together with a message that names it, as no init
-    /// error of §6.8 carries a name (§5.9). A table the simulator passes
-    /// nowhere is not asked; `eval` asks again.
-    fn write_sim_params(
+    /// Validate each required name once per callback. Instance setup checks
+    /// the module's required inputs before simulation begins. During eval
+    /// each executed block contributes the parameters its selected paths read.
+    fn write_sim_param_checks(
         &self,
-        indent: &str,
+        callback: Callback,
         required: impl IntoIterator<Item = usize>,
         out: &mut String,
     ) {
         for index in required {
+            let guard = match callback {
+                Callback::Setup(_) => "sim_params != 0".to_owned(),
+                Callback::Eval => format!("need_sim_{index} && !in->fatal_reported"),
+            };
+            let table = callback.sim_params();
             let name = c_string(&self.source.sim_params[index].param);
             let _ = writeln!(
                 out,
-                "{indent}if (sim_params != 0 && compactc_find_param(sim_params, {name}) == 0) {{"
+                "    if ({guard} && compactc_find_param({table}, {name}) == 0) {{"
             );
-            self.write_missing_param_log(index, &format!("{indent}    "), out);
-            let _ = writeln!(out, "{indent}    res->flags |= OSDI_EVAL_FATAL;");
-            let _ = writeln!(out, "{indent}}}");
+            self.write_missing_param_log(index, "        ", out);
+            let action = match callback {
+                Callback::Setup(_) => "res->flags |= OSDI_EVAL_FATAL;",
+                Callback::Eval => "in->fatal_reported = true;",
+            };
+            let _ = writeln!(out, "        {action}");
+            let _ = writeln!(out, "    }}");
         }
     }
 
     /// Writes `setup_model` (§3.2): the defaults of the parameters the model
-    /// was not given, then the check of their ranges, then the check that
-    /// the simulator supplies every simulation parameter a default or a
-    /// bound reads without a default.
+    /// was not given, then the check of their ranges. Instance setup checks
+    /// that the simulator supplies all required simulation parameters.
     fn write_setup_model(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         let _ = writeln!(out);
         let _ = writeln!(
@@ -2651,11 +3033,8 @@ impl Model<'_> {
             "static void {p}setup_model(void *handle, void *model, OsdiSimParas *sim_params, OsdiInitInfo *res) {{"
         );
         let _ = writeln!(out, "    {p}Model *m = model;");
-        let asks = self.requires_sim_params();
-        if !asks {
-            let _ = writeln!(out, "    (void)handle;");
-            let _ = writeln!(out, "    (void)sim_params;");
-        }
+        let _ = writeln!(out, "    (void)handle;");
+        let _ = writeln!(out, "    (void)sim_params;");
         let _ = writeln!(
             out,
             "    /* The multiplier of the model, which an instance not given one takes: one device (6.3.6). */"
@@ -2663,7 +3042,6 @@ impl Model<'_> {
         let _ = writeln!(out, "    if (!m->given_m) {{");
         let _ = writeln!(out, "        m->p_m = 1.0;");
         let _ = writeln!(out, "    }}");
-        let mut used = Used::default();
         if self.params.is_empty() {
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
         } else {
@@ -2687,16 +3065,14 @@ impl Model<'_> {
                 }
                 let block = Block {
                     model: self,
-                    scope: Scope::Model,
-                    params: "sim_params",
+                    callback: Callback::Setup(Scope::Model),
                     prefix: "d",
                     indent: "        ".to_owned(),
                     used: Used::default(),
                 };
-                let (text, read) = block
+                let (text, _) = block
                     .write(&[param.default.node], &param.default.checks, "failed = 1")
                     .map_err(|diagnostic| vec![diagnostic])?;
-                used.extend(read);
                 out.push_str(&text);
                 match param.ty {
                     Type::Integer => {
@@ -2734,16 +3110,10 @@ impl Model<'_> {
                 "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
             );
             for param in &self.params {
-                let read = self.write_range(&param.default, Some(param.id), Scope::Model, out)?;
-                used.extend(read);
+                self.write_range(&param.default, Some(param.id), Scope::Model, out)?;
             }
             let _ = writeln!(out, "    compactc_report(res, errors, count);");
         }
-        self.write_sim_params(
-            "    ",
-            self.required_sim_params(Some(&used.sim_params)),
-            out,
-        );
         let _ = writeln!(out, "}}");
         Ok(())
     }
@@ -2763,8 +3133,7 @@ impl Model<'_> {
         let roots: Vec<_> = setup.iter().map(|(node, _)| *node).collect();
         let (setup_text, setup_used) = Block {
             model: self,
-            scope: Scope::Instance,
-            params: "sim_params",
+            callback: Callback::Setup(Scope::Instance),
             prefix: "s",
             indent: "    ".to_owned(),
             used: Used::default(),
@@ -2898,7 +3267,13 @@ impl Model<'_> {
         if !checks.is_empty() {
             let _ = writeln!(out, "    if (failed) res->flags |= OSDI_EVAL_FATAL;");
         }
-        self.write_sim_params("    ", self.required_sim_params(None), out);
+        let required = self
+            .source
+            .sim_params
+            .iter()
+            .enumerate()
+            .filter_map(|(index, param)| param.required.then_some(index));
+        self.write_sim_param_checks(Callback::Setup(Scope::Instance), required, out);
         let _ = writeln!(out, "}}");
         Ok(())
     }
@@ -2946,6 +3321,10 @@ impl Model<'_> {
         let (noise_text, noise_used) =
             self.eval_block(&noise_roots, &checks.noise, "z", "        ")?;
         used.extend(noise_used);
+        // Compute operating-point values only when CALC_OP is requested (§6.5.6).
+        let opvar_roots: Vec<NodeId> = self.opvars.iter().map(|opvar| opvar.value).collect();
+        let (opvar_text, opvar_used) = self.eval_block(&opvar_roots, &[], "o", "        ")?;
+        used.extend(opvar_used);
         let mut repeat_check = String::new();
         if self.checks_repeat() {
             let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
@@ -2963,8 +3342,11 @@ impl Model<'_> {
         for step in steps {
             used.extend(self.write_bound_step(step, &mut bound_text)?);
         }
-        let missing: Vec<usize> = self.required_sim_params(Some(&used.sim_params)).collect();
-        let scaled = !noise.is_empty()
+        let scaled = self
+            .opvars
+            .iter()
+            .any(|opvar| opvar.multiplicity != Multiplicity::None)
+            || !noise.is_empty()
             || !jacobian.entries().is_empty()
             || nodes.iter().any(|(_, residual)| residual.is_some());
         let _ = writeln!(out);
@@ -2978,8 +3360,11 @@ impl Model<'_> {
         } else {
             let _ = writeln!(out, "    (void)model;");
         }
-        if messages.is_empty() && missing.is_empty() {
+        if messages.is_empty() && used.required_sim_params.is_empty() {
             let _ = writeln!(out, "    (void)handle;");
+        }
+        for id in &used.required_sim_params {
+            let _ = writeln!(out, "    bool need_sim_{id} = false;");
         }
         let _ = writeln!(out, "    uint32_t flags = 0u; /* §6.6 */");
         if !steps.is_empty() {
@@ -3096,6 +3481,24 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "    }}");
         }
+        if !self.opvars.is_empty() {
+            let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_OP) != 0u) {{");
+            out.push_str(&opvar_text);
+            for (position, opvar) in self.opvars.iter().enumerate() {
+                let node = opvar.value.0;
+                let value = match opvar.multiplicity {
+                    Multiplicity::None => format!("o{node}"),
+                    Multiplicity::Multiply => format!("mfactor * o{node}"),
+                    Multiplicity::Divide => format!("o{node} / mfactor"),
+                };
+                let value = match opvar.ty {
+                    Type::Integer => format!("compactc_to_int({value})"),
+                    Type::Real => value,
+                };
+                let _ = writeln!(out, "        in->op_{position} = {value};");
+            }
+            let _ = writeln!(out, "    }}");
+        }
         out.push_str(&task_text);
         if !steps.is_empty() {
             let _ = writeln!(
@@ -3105,16 +3508,7 @@ impl Model<'_> {
             out.push_str(&bound_text);
             let _ = writeln!(out, "    }}");
         }
-        for &index in &missing {
-            let name = c_string(&self.source.sim_params[index].param);
-            let _ = writeln!(
-                out,
-                "    if (!in->fatal_reported && compactc_find_param(&info->paras, {name}) == 0) {{"
-            );
-            self.write_missing_param_log(index, "        ", out);
-            let _ = writeln!(out, "        in->fatal_reported = true;");
-            let _ = writeln!(out, "    }}");
-        }
+        self.write_sim_param_checks(Callback::Eval, used.required_sim_params, out);
         if self.logs_fatal_once() {
             let _ = writeln!(out, "    if (in->fatal_reported) flags |= OSDI_EVAL_FATAL;");
         }
@@ -3134,8 +3528,7 @@ impl Model<'_> {
     ) -> Result<(String, Used), Vec<Diagnostic>> {
         Block {
             model: self,
-            scope: Scope::Instance,
-            params: "&info->paras",
+            callback: Callback::Eval,
             prefix,
             indent: indent.to_owned(),
             used: Used::default(),

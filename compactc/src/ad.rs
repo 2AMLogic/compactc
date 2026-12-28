@@ -805,6 +805,9 @@ pub struct Lowered {
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
     setup: Vec<Option<Setup>>,
+    /// Each output variable of the module, with the node of the value the
+    /// analog block leaves it with.
+    outputs: Vec<(VarId, NodeId)>,
     /// The roots the Jacobian extraction added, which the evaluation reaches
     /// with the contributions: the nodes of its entries and of its residuals.
     /// A lowering pass alone leaves none.
@@ -918,6 +921,14 @@ impl Lowered {
             let setup = setup.as_ref()?;
             setup.needed.then_some((VarId(index), setup.value))
         })
+    }
+
+    /// The output variables of the module
+    /// ([`Var::is_output`](crate::sema::Var::is_output)), in the order they
+    /// are declared, with the node of the value each holds at the end of the
+    /// analog block (Accellera Verilog-AMS LRM, 3.2.1).
+    pub fn output_variables(&self) -> impl Iterator<Item = (VarId, NodeId)> + '_ {
+        self.outputs.iter().copied()
     }
 
     /// The contributions to the branches of the module, in the order of the
@@ -1071,6 +1082,7 @@ impl Lowered {
                     .into_iter()
                     .flatten()
             }))
+            .chain(self.outputs.iter().map(|&(_, node)| node))
             .chain(self.roots.iter().copied())
             .chain(self.checks.output_checks())
     }
@@ -1677,6 +1689,8 @@ struct Builder<'a> {
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
     setup: Vec<Option<Setup>>,
+    /// Each output variable, with the node of its final value.
+    outputs: Vec<(VarId, NodeId)>,
     /// Whether the statements being lowered stand in an `analog initial`
     /// block, which runs before the circuit has a solution.
     initial: bool,
@@ -1714,6 +1728,7 @@ impl<'a> Builder<'a> {
             constants: HashMap::new(),
             checks: Checks::default(),
             setup: vec![None; module.vars.len()],
+            outputs: Vec::new(),
             initial: false,
             probes: Vec::new(),
             reaches: Vec::new(),
@@ -1767,6 +1782,35 @@ impl<'a> Builder<'a> {
         for block in module.analog() {
             self.statement(&block.statement, &mut env);
         }
+        self.output_values(&env);
+    }
+
+    /// Keeps the value each output variable holds at the end of the analog
+    /// block. One the block assigns nothing holds what its declaration and
+    /// the `analog initial` blocks left it, or zero. A value that holds
+    /// `ddt` is reported: no evaluation of one bias point has a time
+    /// derivative to give it.
+    fn output_values(&mut self, env: &Env) {
+        let module = self.module;
+        for (index, var) in module.vars.iter().enumerate() {
+            if !var.is_output() {
+                continue;
+            }
+            let id = VarId(index);
+            let form = env[index].unwrap_or_else(|| Form::maybe(self.setup_input(id)));
+            if form.charge.is_some() {
+                self.unsupported(
+                    var.name.span,
+                    format!(
+                        "the output variable `{}` holds `ddt`, and the code generation has no time derivative to report as its value",
+                        var.name.name
+                    ),
+                );
+                continue;
+            }
+            let value = form.static_part.unwrap_or(self.zero);
+            self.outputs.push((id, value));
+        }
     }
 
     fn finish(self) -> Lowered {
@@ -1785,6 +1829,7 @@ impl<'a> Builder<'a> {
             messages: self.messages,
             bounds: self.bounds,
             setup: self.setup,
+            outputs: self.outputs,
             roots,
             checks: self.checks,
             diags: self.diags,
@@ -1809,6 +1854,7 @@ impl<'a> Builder<'a> {
             messages,
             bounds,
             setup,
+            outputs,
             diags,
             ..
         } = lowered;
@@ -1838,6 +1884,7 @@ impl<'a> Builder<'a> {
             exhausted: false,
             constants: HashMap::new(),
             setup,
+            outputs,
             initial: false,
             probes: Vec::new(),
             reaches: Vec::new(),

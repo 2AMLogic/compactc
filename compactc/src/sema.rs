@@ -575,6 +575,22 @@ pub struct Var {
     /// (3.2): in place before any `analog initial` block runs, which reads
     /// it and replaces it as it assigns the variable.
     pub initial: Option<Expr>,
+    /// The attributes written before the declaration the variable is in,
+    /// as they are written (Accellera Verilog-AMS LRM, 2.9).
+    pub attributes: Vec<ast::Attribute>,
+}
+
+impl Var {
+    /// Whether the variable is an output variable (Accellera Verilog-AMS
+    /// LRM, 3.2.1): declared at module scope with a `desc` or a `units`
+    /// attribute, or both, so that a simulator gives access to its value.
+    pub fn is_output(&self) -> bool {
+        self.depth == 0
+            && self
+                .attributes
+                .iter()
+                .any(|attribute| matches!(attribute.name.name.as_str(), "desc" | "units"))
+    }
 }
 
 /// An analog block of a module (Accellera Verilog-AMS LRM, 5.2).
@@ -2837,6 +2853,7 @@ impl Analyzer {
                 ty: decl.ty,
                 depth,
                 initial,
+                attributes: decl.attributes.clone(),
             });
             self.bindings
                 .last_mut()
@@ -3238,6 +3255,7 @@ impl Analyzer {
             ty: returns,
             depth: 1,
             initial: None,
+            attributes: Vec::new(),
         });
         if !name.name.is_empty() {
             self.bindings
@@ -6037,6 +6055,7 @@ impl<'a> Inliner<'a> {
             ty,
             depth,
             initial: None,
+            attributes: Vec::new(),
         });
         id
     }
@@ -6053,6 +6072,7 @@ impl<'a> Inliner<'a> {
             ty,
             depth,
             initial: None,
+            attributes: Vec::new(),
         });
         id
     }

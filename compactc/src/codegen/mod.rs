@@ -80,8 +80,13 @@
 //! A parameter is a model parameter unless the attribute `type` says
 //! `instance` (§6.2.6-6.2.7): `(* type = "instance" *) parameter real w =
 //! 1;`. The `desc` and `units` attributes give the description and the units
-//! of the table of parameters (§5.3.3-5.3.4). Other attributes are kept in
-//! the HIR and not written.
+//! of the table of parameters (§5.3.3-5.3.4).
+//!
+//! A module-level variable with a `desc` or `units` attribute is an output
+//! variable (Accellera Verilog-AMS LRM, 3.2.1): an operating-point variable of
+//! the table, after the parameters (§5.1.14-5.1.15), whose value at the end of
+//! the analog block `eval` stores under `CALC_OP` (§6.5.6). Its
+//! `multiplicity` attribute says whether `$mfactor` scales the value.
 //!
 //! The noise functions `white_noise`, `flicker_noise`, `noise_table` and
 //! `noise_table_log` (Accellera Verilog-AMS LRM, 4.6.4) in a contribution
