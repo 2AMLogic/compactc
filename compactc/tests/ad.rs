@@ -5086,6 +5086,8 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
             span: at_origin(),
             ty: Type::Real,
             depth: 0,
+            local: false,
+            aliases: Vec::new(),
             default: real(1.0),
             value: Some(Number::Real(1.0)),
             ranges: Vec::new(),

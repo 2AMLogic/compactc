@@ -535,17 +535,35 @@ pub struct Parameter {
     pub span: Span,
 }
 
-/// A `parameter` declaration (Accellera Verilog-AMS LRM, 3.4).
+/// A `parameter` or `localparam` declaration (Accellera Verilog-AMS LRM,
+/// 3.4, 3.4.5).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParameterDecl {
     /// The attributes written before the declaration.
     pub attributes: Vec<Attribute>,
+    /// Whether the declaration is a `localparam`, whose parameters cannot be
+    /// set from outside the module (3.4.5).
+    pub local: bool,
     /// The type of every parameter of the declaration.
     pub ty: Type,
     /// The parameters, in the order they are written.
     pub params: Vec<Parameter>,
-    /// From `parameter` to the semicolon, or to the end of the list the
-    /// declaration stands in.
+    /// From `parameter` or `localparam` to the semicolon, or to the end of
+    /// the list the declaration stands in.
+    pub span: Span,
+}
+
+/// An `aliasparam` declaration, `aliasparam name = target;` (Accellera
+/// Verilog-AMS LRM, 3.4.7): another name a parameter is set by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AliasDecl {
+    /// The attributes written before the declaration.
+    pub attributes: Vec<Attribute>,
+    /// The other name.
+    pub name: Ident,
+    /// The parameter it names.
+    pub target: Ident,
+    /// From `aliasparam` to the semicolon.
     pub span: Span,
 }
 
@@ -931,8 +949,10 @@ pub enum ModuleItem {
     Node(NodeDecl),
     /// A declaration of the ground nets (3.6.4).
     Ground(GroundDecl),
-    /// A `parameter` declaration (3.4).
+    /// A `parameter` or `localparam` declaration (3.4).
     Parameter(ParameterDecl),
+    /// An `aliasparam` declaration (3.4.7).
+    Alias(AliasDecl),
     /// A declaration of `integer` or `real` variables (3.2).
     Variable(VarDecl),
     /// A declaration of named branches (3.12).

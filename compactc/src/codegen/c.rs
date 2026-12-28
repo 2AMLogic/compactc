@@ -190,6 +190,8 @@ struct Parameter {
     ty: Type,
     /// The name exposed by the OSDI descriptor.
     name: String,
+    /// The other names it is exposed by, one per `aliasparam`.
+    aliases: Vec<String>,
     /// The base of its C name: `p_<base>` holds the value, `given_<base>`
     /// whether it was set from outside the module.
     c_name: String,
@@ -501,7 +503,7 @@ impl<'a> Model<'a> {
             .params
             .iter()
             .enumerate()
-            .filter(|(_, param)| param.depth == 0 || !param.ranges.is_empty());
+            .filter(|(_, param)| param.is_public() || !param.ranges.is_empty());
         for (_, param) in setup_params.clone() {
             expressions.push(&param.default);
             for range in &param.ranges {
@@ -534,8 +536,9 @@ impl<'a> Model<'a> {
         let mut names: BTreeSet<_> = source
             .params
             .iter()
-            .filter(|param| param.depth == 0)
-            .map(|param| param.name.name.to_ascii_lowercase())
+            .filter(|param| param.is_public())
+            .flat_map(|param| std::iter::once(&param.name).chain(&param.aliases))
+            .map(|name| name.name.to_ascii_lowercase())
             .collect();
         let mut params = Vec::new();
         let mut local_bounds = Vec::new();
@@ -574,7 +577,7 @@ impl<'a> Model<'a> {
                 bound_checks,
                 bounds,
             };
-            if param.depth != 0 {
+            if !param.is_public() {
                 local_bounds.push(default);
                 continue;
             }
@@ -588,19 +591,29 @@ impl<'a> Model<'a> {
                 )
             };
             let (description, units) = (text("desc"), text("units"));
-            let mut name = param.name.name.clone();
-            if name.eq_ignore_ascii_case("m") {
-                name = "va_m".to_owned();
-                while !names.insert(name.clone()) {
-                    name.push('_');
+            let mut exported = |declared: &str| {
+                let mut name = declared.to_owned();
+                if name.eq_ignore_ascii_case("m") {
+                    name = "va_m".to_owned();
+                    while !names.insert(name.clone()) {
+                        name.push('_');
+                    }
                 }
-            }
+                name
+            };
+            let name = exported(&param.name.name);
+            let aliases = param
+                .aliases
+                .iter()
+                .map(|alias| exported(&alias.name))
+                .collect();
             match scope(param) {
                 Ok(scope) => params.push(Parameter {
                     id: ParamId(index),
                     ty: param.ty,
                     c_name: c_name(&name, param.name.span),
                     name,
+                    aliases,
                     scope,
                     default,
                     description,
@@ -703,6 +716,14 @@ impl<'a> Model<'a> {
             TableEntry::Param(id) => &self.param(*id).name,
             TableEntry::Multiplier => "m",
             TableEntry::Opvar(index) => &self.opvars[*index].name,
+        }
+    }
+
+    /// The other names of an entry of the table.
+    fn entry_aliases(&self, entry: &TableEntry) -> &[String] {
+        match entry {
+            TableEntry::Param(id) => &self.param(*id).aliases,
+            TableEntry::Multiplier | TableEntry::Opvar(_) => &[],
         }
     }
 
@@ -2671,10 +2692,14 @@ impl Model<'_> {
         }
         let _ = writeln!(out);
         for (index, entry) in self.table.iter().enumerate() {
+            let names: Vec<_> = std::iter::once(self.entry_name(entry))
+                .chain(self.entry_aliases(entry).iter().map(String::as_str))
+                .map(c_string)
+                .collect();
             let _ = writeln!(
                 out,
                 "static const char *const {p}names_{index}[] = {{ {} }};",
-                c_string(self.entry_name(entry))
+                names.join(", ")
             );
         }
         let _ = writeln!(
@@ -2726,7 +2751,8 @@ impl Model<'_> {
             };
             let _ = writeln!(
                 out,
-                "    {{ {p}names_{index}, 0u, {description}, {units}, OSDI_PARAM_KIND_{kind} | OSDI_PARAM_TY_{ty}, 0u }},"
+                "    {{ {p}names_{index}, {}u, {description}, {units}, OSDI_PARAM_KIND_{kind} | OSDI_PARAM_TY_{ty}, 0u }},",
+                self.entry_aliases(entry).len()
             );
         }
         let _ = writeln!(out, "}};");
