@@ -106,6 +106,23 @@ fn the_diode_exports_its_current_conductance_and_charge_after_its_parameters() {
 }
 
 #[test]
+fn scaled_integer_outputs_round_ties_away_from_zero() {
+    let text = module(
+        r#"(* units="V", multiplicity="divide" *) integer count;
+           (* units="V", multiplicity="divide" *) real voltage;"#,
+        "count = V(p,n); voltage = V(p,n); I(p,n) <+ V(p,n);",
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[("m", 2.0)]).unwrap();
+    for (bias, count) in [(3.0, 2.0), (-3.0, -2.0)] {
+        let mut point = device.evaluate(&[bias, 0.0]).unwrap();
+        assert_eq!(point.opvar("count").unwrap(), count);
+        assert_eq!(point.opvar("voltage").unwrap(), bias / 2.0);
+    }
+}
+
+#[test]
 fn each_value_is_the_one_held_at_the_end_of_the_analog_block() {
     let text = module(
         r#"
@@ -423,10 +440,13 @@ fn escaped_names_of_one_macro_use_have_their_own_values() {
     assert_eq!(point.opvar("sense.right").unwrap(), -1.5);
 }
 
-/// Sets up one instance with `meter_scale` supplied, then calls `eval` with
-/// an empty table once for each of `calls`, with those flags: what each call
-/// returns, and what the first operating-point variable then holds.
-fn evals_without_meter_scale(descriptor: Descriptor<'_>, calls: &[u32]) -> Vec<(u32, f64)> {
+/// Sets up one instance with `meter_scale` supplied. Each evaluation takes
+/// its own flags and optional scale, and returns the flags and first opvar.
+fn eval_meter_scale(
+    descriptor: Descriptor<'_>,
+    bias: f64,
+    calls: &[(u32, Option<f64>)],
+) -> Vec<(u32, f64)> {
     let raw = descriptor.raw();
     let storage = |bytes: u32| vec![0u128; (bytes as usize).div_ceil(16).max(1)];
     let mut model = storage(raw.model_size);
@@ -453,7 +473,7 @@ fn evals_without_meter_scale(descriptor: Descriptor<'_>, calls: &[u32]) -> Vec<(
         num_errors: 0,
         errors: null_mut(),
     };
-    let mut solve = [1.0, 0.0];
+    let mut solve = [bias, 0.0];
     let mut info = OsdiSimInfo {
         paras: empty,
         abstime: 0.0,
@@ -487,8 +507,14 @@ fn evals_without_meter_scale(descriptor: Descriptor<'_>, calls: &[u32]) -> Vec<(
         mapping.add(1).write(1);
         calls
             .iter()
-            .map(|&flags| {
+            .map(|&(flags, scale)| {
                 info.flags = flags;
+                info.paras = if let Some(scale) = scale {
+                    supplied.vals.write(scale);
+                    supplied
+                } else {
+                    empty
+                };
                 let returned = raw.eval.unwrap()(null_mut(), inst, model, &mut info);
                 let value = raw.access.unwrap()(inst, model, raw.num_params, access_flag::INSTANCE);
                 (returned, value.cast::<f64>().read())
@@ -515,12 +541,12 @@ fn a_simulation_parameter_of_an_output_alone_is_checked_under_calc_op() {
         let fatal = eval_ret::FATAL;
         let expected = if shared { fatal } else { 0 };
         assert_eq!(
-            evals_without_meter_scale(descriptor, &[others]),
+            eval_meter_scale(descriptor, 1.0, &[(others, None)]),
             [(expected, 0.0)],
             "{statements}"
         );
         assert_eq!(
-            evals_without_meter_scale(descriptor, &[others | calc::OP])[0].0,
+            eval_meter_scale(descriptor, 1.0, &[(others | calc::OP, None)])[0].0,
             fatal,
             "{statements}"
         );
@@ -540,8 +566,85 @@ fn a_defaulted_read_does_not_require_a_parameter_that_setup_requires() {
     let descriptor = library.descriptor(0).unwrap();
     let residual = calc::RESIST_RESIDUAL;
     assert_eq!(
-        evals_without_meter_scale(descriptor, &[residual, residual | calc::OP, residual]),
+        eval_meter_scale(
+            descriptor,
+            1.0,
+            &[
+                (residual, None),
+                (residual | calc::OP, None),
+                (residual, None)
+            ]
+        ),
         [(0, 0.0), (0, 7.0), (0, 7.0)]
+    );
+}
+
+#[test]
+fn only_the_selected_output_arm_requires_its_simulation_parameter() {
+    let text = module(
+        r#"(* desc="reported scale" *) real report;"#,
+        r#"if (V(p,n) < 0.0) report = $simparam("meter_scale");
+           else report = $simparam("meter_scale", 7.0);
+           I(p,n) <+ V(p,n);"#,
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    let residual = calc::RESIST_RESIDUAL;
+    let op = residual | calc::OP;
+    let calls = [(residual, None), (op, None), (op, Some(2.0))];
+    assert_eq!(
+        eval_meter_scale(descriptor, 1.0, &calls),
+        [(0, 0.0), (0, 7.0), (0, 2.0)]
+    );
+    let negative = eval_meter_scale(descriptor, -1.0, &calls);
+    assert_eq!(negative[0], (0, 0.0));
+    assert_eq!(negative[1].0, eval_ret::FATAL);
+    assert!(negative[1].1.is_nan());
+    assert_eq!(negative[2], (eval_ret::FATAL, 2.0));
+}
+
+#[test]
+fn a_shared_expression_requires_its_parameter_when_either_user_selects_it() {
+    let text = module(
+        r#"(* desc="reported scale" *) real report;"#,
+        r#"report = (V(p,n) < -1.0 ? 2.0 * $simparam("meter_scale") : 3.0)
+                  + (V(p,n) >  1.0 ? 2.0 * $simparam("meter_scale") : 4.0);
+           I(p,n) <+ V(p,n);"#,
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    let calls = [(calc::OP, None)];
+    assert_eq!(eval_meter_scale(descriptor, 0.0, &calls), [(0, 7.0)]);
+    for bias in [-2.0, 2.0] {
+        assert_eq!(
+            eval_meter_scale(descriptor, bias, &calls)[0].0,
+            eval_ret::FATAL
+        );
+    }
+}
+
+#[test]
+fn a_defaulted_output_can_share_a_parameter_with_a_guarded_step_bound() {
+    let text = module(
+        r#"(* desc="reported scale" *) real report;"#,
+        r#"report = $simparam("meter_scale", 7.0);
+           if (V(p,n) < 0.0) $bound_step($simparam("meter_scale"));
+           I(p,n) <+ V(p,n);"#,
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    let tran = calc::OP | calc::ANALYSIS_TRAN;
+    assert_eq!(
+        eval_meter_scale(descriptor, 1.0, &[(tran, None)]),
+        [(0, 7.0)]
+    );
+    assert_eq!(
+        eval_meter_scale(
+            descriptor,
+            -1.0,
+            &[(calc::OP, None), (tran, Some(2.0)), (tran, None)]
+        ),
+        [(0, 7.0), (0, 2.0), (eval_ret::FATAL, 7.0)]
     );
 }
 

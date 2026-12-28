@@ -390,8 +390,10 @@ error.
   stays that of one device while the terminal currents are `m` times one
   device's. The standard attribute `multiplicity` changes this (LRM 2.4,
   clause 2): `"multiply"` reports the value times `$mfactor`, `"divide"` the
-  value over it, `"none"` as is. Any other value is an error. The attribute is
-  applied to output variables only, not to parameters.
+  value over it, `"none"` as is. Any other attribute value is an error.
+  Integer outputs round the scaled result to the nearest integer, with ties
+  away from zero. For example, an integer value of 3 divided by `m=2`
+  reports 2. The attribute applies only to output variables.
 - A value that holds `ddt` is an error at the variable's name, as one
   evaluation has no time derivative. Export the charge instead.
 - Names are compared without regard to case. A variable whose name is then
@@ -427,8 +429,9 @@ its own; a call without one makes the parameter one the simulator shall
 supply. Where it supplies none, the setup fails: `res->flags` gets the
 fatal flag of §6.6.2, as no init error of §6.8 carries a name, and a message
 naming the parameter and the call goes through `osdi_log` at the fatal
-level. `eval` asks the table again and returns the flag where the parameter
-is missing there, with the message once per instance.
+level. During `eval`, only a read on a selected path requires the
+parameter. If that read has no default and the parameter is missing, `eval`
+logs the message once and latches the fatal flag for that instance.
 
 `$port_connected(p)` reads what the simulator told `setup_instance` (§3.3):
 the terminals are the first nodes of the descriptor, in the order of the

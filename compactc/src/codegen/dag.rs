@@ -58,9 +58,17 @@ pub(super) struct Schedule {
     /// For each node of the DAG, indexed by its id, the arms of its `if`;
     /// empty for a node computed unconditionally, and for one not reached.
     pub arms: Vec<Vec<Arm>>,
+    /// For a reached node, the users and arms that can request its value.
+    /// Empty when a path from a root reads it unconditionally.
+    readers: Vec<Vec<(NodeId, Option<Arm>)>>,
 }
 
 impl Schedule {
+    /// Exact read dependencies, including independent users of a shared value.
+    pub fn readers(&self, node: NodeId) -> &[(NodeId, Option<Arm>)] {
+        &self.readers[node.0]
+    }
+
     /// The arms of the `if` of `node`, in the order of the conditions.
     pub fn arms(&self, node: NodeId) -> &[Arm] {
         &self.arms[node.0]
@@ -96,22 +104,22 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
             continue;
         }
         let node = NodeId(index);
-        let labels = match &lowered[node].kind {
-            NodeKind::Select { condition, .. } => [
-                None,
-                Some(Arm {
-                    condition: *condition,
-                    then: true,
-                }),
-                Some(Arm {
-                    condition: *condition,
-                    then: false,
-                }),
-            ],
-            _ => [None, None, None],
-        };
-        for (operand, arm) in lowered[node].kind.operands().into_iter().zip(labels) {
-            users[operand.0].push((node, arm));
+        match lowered[node].kind {
+            NodeKind::Select {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let arm = |then| Some(Arm { condition, then });
+                users[condition.0].push((node, None));
+                users[then.0].push((node, arm(true)));
+                users[otherwise.0].push((node, arm(false)));
+            }
+            ref kind => {
+                for operand in kind.operands() {
+                    users[operand.0].push((node, None));
+                }
+            }
         }
     }
 
@@ -119,8 +127,15 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
     // nodes are taken from the last to the first.
     let mut arms: Vec<Vec<Arm>> = vec![Vec::new(); count];
     for index in (0..count).rev() {
-        if !reached[index] || is_root[index] {
-            // The empty path from a root to itself selects nothing.
+        // A root, or an ordinary operand of an unconditional reader, has a
+        // path that needs no selection. Its other uses add no constraint.
+        if !reached[index]
+            || is_root[index]
+            || users[index]
+                .iter()
+                .any(|(user, arm)| arm.is_none() && users[user.0].is_empty())
+        {
+            users[index].clear();
             continue;
         }
         let mut context: Option<Vec<Arm>> = None;
@@ -139,39 +154,21 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
             "{index} is reached, so a reached node reads it"
         );
         arms[index] = context.unwrap_or_default();
-    }
-    // A node reads an operand where the arms of the operand hold: they are
-    // its own, apart from the arm of a selection that reads it.
-    for node in reached_nodes(&reached) {
-        let NodeKind::Select { condition, .. } = &lowered[node].kind else {
-            for operand in lowered[node].kind.operands() {
-                debug_assert!(
-                    arms[operand.0].iter().all(|arm| arms[node.0].contains(arm)),
-                    "{node:?} reads {operand:?} outside its `if`"
-                );
-            }
-            continue;
-        };
-        let condition = *condition;
-        for (operand, then) in
-            lowered[node]
-                .kind
-                .operands()
-                .into_iter()
-                .zip([None, Some(true), Some(false)])
-        {
-            let own = then.map(|then| Arm { condition, then });
+        // Every reader supplies the operand's guards, including the arm
+        // of a selection that chooses that operand.
+        for (user, own) in &users[index] {
             debug_assert!(
-                arms[operand.0]
+                arms[index]
                     .iter()
-                    .all(|arm| arms[node.0].contains(arm) || own == Some(*arm)),
-                "{node:?} reads {operand:?} outside its `if`"
+                    .all(|arm| arms[user.0].contains(arm) || Some(*arm) == *own),
+                "{user:?} reads operand {index} outside its `if`"
             );
         }
     }
     Schedule {
         nodes: ordered(lowered, &reached, &arms),
         arms,
+        readers: users,
     }
 }
 

@@ -1358,8 +1358,7 @@ COMPACTC_INLINE double compactc_sim_param(const OsdiSimParas *params, const char
 struct Used {
     /// The local voltages and branch currents the block reads.
     nodes: BTreeSet<usize>,
-    /// The simulation parameters the block reads without a default, by id:
-    /// those the simulator has to supply for it.
+    /// Simulation parameters whose runtime read conditions this block records.
     required_sim_params: BTreeSet<usize>,
     /// Whether the block reads the data of the model.
     model: bool,
@@ -1405,49 +1404,35 @@ fn runs(lowered: &Lowered, schedule: &Schedule, roots: &[NodeId]) -> Vec<Run> {
     runs
 }
 
-/// The simulation parameters that `nodes` and `roots` read without a default.
-/// A read with one is the choice of the supplied value where the simulator
-/// gives it, and shares the node of that value with a read without one: only a
-/// use of the node outside such a choice requires the parameter.
-fn required_reads(lowered: &Lowered, nodes: &[NodeId], roots: &[NodeId]) -> BTreeSet<usize> {
-    let supplied = |node: NodeId| match lowered[node].kind {
-        NodeKind::Input(Input::SimParam(id)) => Some(id),
-        _ => None,
-    };
-    let mut required: BTreeSet<usize> = roots
-        .iter()
-        .filter_map(|&root| supplied(root))
-        .map(|id| id.0)
-        .collect();
-    for &node in nodes {
-        let kind = &lowered[node].kind;
-        let mut operands = kind.operands();
-        if let NodeKind::Select {
-            condition,
-            then,
-            otherwise,
-        } = *kind
-        {
-            if let NodeKind::SimParamGiven(id) = lowered[condition].kind {
-                if supplied(then) == Some(id) {
-                    operands = vec![condition, otherwise];
-                }
-            }
+/// The OSDI callback containing a block of the DAG.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Callback {
+    Setup(Scope),
+    Eval,
+}
+
+impl Callback {
+    fn scope(self) -> Scope {
+        match self {
+            Self::Setup(scope) => scope,
+            Self::Eval => Scope::Instance,
         }
-        required.extend(operands.into_iter().filter_map(supplied).map(|id| id.0));
     }
-    required
+
+    fn sim_params(self) -> &'static str {
+        match self {
+            Self::Setup(_) => "sim_params",
+            Self::Eval => "&info->paras",
+        }
+    }
 }
 
 /// Writes one block of the DAG: the nodes a set of roots reaches, as C.
 struct Block<'a> {
     /// The module.
     model: &'a Model<'a>,
-    /// Whether the block reads the parameters of the model or of the instance.
-    scope: Scope,
-    /// The C expression of the table of simulation parameters the block
-    /// reads: the argument of a setup routine, or the field of `eval`.
-    params: &'static str,
+    /// The callback supplies the parameter table and determines the scope.
+    callback: Callback,
     /// The prefix of the C names of the nodes.
     prefix: &'static str,
     /// The indentation of every line.
@@ -1471,9 +1456,6 @@ impl<'a> Block<'a> {
         let lowered = self.model.lowered();
         let roots = [roots, checks].concat();
         let schedule = dag::schedule(lowered, &roots);
-        self.used
-            .required_sim_params
-            .extend(required_reads(lowered, &schedule.nodes, &roots));
         let mut out = String::new();
         for run in runs(lowered, &schedule, &roots) {
             if run.arms.is_empty() {
@@ -1508,6 +1490,7 @@ impl<'a> Block<'a> {
             }
             let _ = writeln!(out, "{}}}", self.indent);
         }
+        self.write_required_reads(&schedule, &mut out)?;
         for &check in checks {
             let _ = writeln!(
                 out,
@@ -1517,6 +1500,68 @@ impl<'a> Block<'a> {
             );
         }
         Ok((out, self.used))
+    }
+
+    /// Mark parameters reached from the requested roots. A pure value shared
+    /// by different arms may have been computed speculatively. Its parameter
+    /// is required if *any* selected path uses it. Walk from users to operands
+    /// after the values are available, so each selection can use its condition.
+    fn write_required_reads(
+        &mut self,
+        schedule: &Schedule,
+        out: &mut String,
+    ) -> Result<(), Diagnostic> {
+        // Instance setup validates the table for the entire module. Eval
+        // validates only the reads demanded by this call's flags and bias.
+        if self.callback != Callback::Eval || !self.model.requires_sim_params() {
+            return Ok(());
+        }
+        let lowered = self.model.lowered();
+        // Trace just the users that decide whether a parameter is read.
+        let mut paths = BTreeSet::new();
+        for &node in &schedule.nodes {
+            if let NodeKind::Input(Input::SimParam(id)) = lowered[node].kind {
+                if self.model.source.sim_params[id.0].required {
+                    paths.insert(node);
+                }
+            }
+            if paths.contains(&node) {
+                paths.extend(schedule.readers(node).iter().map(|&(user, _)| user));
+            }
+        }
+        let prefix = self.prefix;
+        let demand = |node: NodeId| {
+            if schedule.readers(node).is_empty() {
+                "true".to_owned()
+            } else {
+                format!("read_{prefix}{}", node.0)
+            }
+        };
+        // Every user has a higher DAG index than its operands.
+        for node in paths.into_iter().rev() {
+            let active = demand(node);
+            let mut guards = Vec::new();
+            for &(user, arm) in schedule.readers(node) {
+                let reader = demand(user);
+                guards.push(match arm {
+                    None => reader,
+                    Some(arm) => format!("({reader} && {})", self.condition(&[arm])?),
+                });
+            }
+            if !guards.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{}const bool {active} = {};",
+                    self.indent,
+                    guards.join(" || ")
+                );
+            }
+            if let NodeKind::Input(Input::SimParam(id)) = lowered[node].kind {
+                self.used.required_sim_params.insert(id.0);
+                let _ = writeln!(out, "{}need_sim_{} |= {active};", self.indent, id.0);
+            }
+        }
+        Ok(())
     }
 
     /// The C name of the value of `node`.
@@ -1561,7 +1606,7 @@ impl<'a> Block<'a> {
     /// The home of parameter `id` in this block: the data that holds it, and
     /// whether that is the model's.
     fn home(&mut self, id: ParamId) -> &'static str {
-        match (self.scope, self.model.param(id).scope) {
+        match (self.callback.scope(), self.model.param(id).scope) {
             (Scope::Model, _) | (Scope::Instance, Scope::Model) => {
                 self.used.model = true;
                 "m"
@@ -1574,7 +1619,7 @@ impl<'a> Block<'a> {
     fn input(&mut self, input: &Input, span: Span) -> Result<String, Diagnostic> {
         match input {
             Input::Probe { branch, side } => {
-                if self.scope == Scope::Model {
+                if self.callback.scope() == Scope::Model {
                     return Err(Diagnostic::error(
                         Kind::Unsupported,
                         Some(span),
@@ -1623,7 +1668,7 @@ impl<'a> Block<'a> {
                 let name = &self.model.param(*id).c_name;
                 Ok(format!("(double)({home}->given_{name})"))
             }
-            Input::Connected(port) => match self.scope {
+            Input::Connected(port) => match self.callback.scope() {
                 Scope::Instance => {
                     let node = &self.model.source.nodes[port.0];
                     Ok(format!(
@@ -1637,7 +1682,7 @@ impl<'a> Block<'a> {
                     "$port_connected is read where the parameters of a model are set up: it tells of the terminals of an instance, which no constant expression of a model names",
                 )),
             },
-            Input::Setup(var) => match self.scope {
+            Input::Setup(var) => match self.callback.scope() {
                 Scope::Instance => Ok(format!("in->s_{}", self.model.setup_name(*var))),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
@@ -1645,7 +1690,7 @@ impl<'a> Block<'a> {
                     "a value the `analog initial` blocks give is read where the model is set up, which no constant expression does",
                 )),
             },
-            Input::Temperature => match self.scope {
+            Input::Temperature => match self.callback.scope() {
                 Scope::Instance => Ok("in->temperature".to_owned()),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
@@ -1653,7 +1698,7 @@ impl<'a> Block<'a> {
                     "the temperature is read where the parameters are set up, which no constant expression does",
                 )),
             },
-            Input::Mfactor => match self.scope {
+            Input::Mfactor => match self.callback.scope() {
                 Scope::Instance => Ok("in->p_m".to_owned()),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
@@ -1664,7 +1709,7 @@ impl<'a> Block<'a> {
             Input::SimParam(id) => {
                 Ok(format!(
                     "compactc_sim_param({}, {})",
-                    self.params,
+                    self.callback.sim_params(),
                     c_string(&self.model.source.sim_params[id.0].param)
                 ))
             }
@@ -1683,7 +1728,7 @@ impl<'a> Block<'a> {
             NodeKind::Input(input) => self.input(input, span),
             NodeKind::SimParamGiven(id) => Ok(format!(
                 "(compactc_find_param({}, {}) != 0)",
-                self.params,
+                self.callback.sim_params(),
                 c_string(&self.model.source.sim_params[id.0].param)
             )),
             NodeKind::Unary { op, operand } => match op {
@@ -2618,8 +2663,7 @@ impl Model<'_> {
     }
 
     /// Writes the check of the ranges of `param` against `value`, adding an
-    /// out-of-bounds error for the parameter when it is outside (§5.8, §6.8.1),
-    /// and gives what the bounds read.
+    /// out-of-bounds error for the parameter when it is outside (§5.8, §6.8.1).
     fn write_range(
         &self,
         param: &Parameter,
@@ -2627,9 +2671,9 @@ impl Model<'_> {
         prefix: &'static str,
         indent: &str,
         out: &mut String,
-    ) -> Result<Used, Vec<Diagnostic>> {
+    ) -> Result<(), Vec<Diagnostic>> {
         if param.bounds.is_empty() {
-            return Ok(Used::default());
+            return Ok(());
         }
         let roots = param
             .bounds
@@ -2642,13 +2686,12 @@ impl Model<'_> {
         let _ = writeln!(out, "{indent}{{");
         let block = Block {
             model: self,
-            scope,
-            params: "sim_params",
+            callback: Callback::Setup(scope),
             prefix,
             indent: format!("{indent}    "),
             used: Used::default(),
         };
-        let (text, used) = block
+        let (text, _) = block
             .write(&roots, &param.bound_checks, "bound_failed = 1")
             .map_err(|diagnostic| vec![diagnostic])?;
         // A bound an integer operator of the block has no value for, a
@@ -2730,19 +2773,7 @@ impl Model<'_> {
         let _ = writeln!(out, "{indent}        count++;");
         let _ = writeln!(out, "{indent}    }}");
         let _ = writeln!(out, "{indent}}}");
-        Ok(used)
-    }
-
-    /// The simulation parameters of the module that a `$simparam` without a
-    /// default reads: those `used` lists when the block that reads them is
-    /// known, and every one otherwise.
-    fn required_sim_params<'b>(
-        &'b self,
-        used: Option<&'b BTreeSet<usize>>,
-    ) -> impl Iterator<Item = usize> + 'b {
-        (0..self.source.sim_params.len()).filter(move |index| {
-            self.source.sim_params[*index].required && used.is_none_or(|used| used.contains(index))
-        })
+        Ok(())
     }
 
     /// Whether any `$simparam` of the module reads a parameter without a
@@ -2783,47 +2814,39 @@ impl Model<'_> {
         );
     }
 
-    /// Writes the check of `eval` that the simulator supplies the required
-    /// simulation parameter `index`, logged once per instance.
-    fn write_eval_sim_param(&self, index: usize, indent: &str, out: &mut String) {
-        let name = c_string(&self.source.sim_params[index].param);
-        let _ = writeln!(
-            out,
-            "{indent}if (!in->fatal_reported && compactc_find_param(&info->paras, {name}) == 0) {{"
-        );
-        self.write_missing_param_log(index, &format!("{indent}    "), out);
-        let _ = writeln!(out, "{indent}    in->fatal_reported = true;");
-        let _ = writeln!(out, "{indent}}}");
-    }
-
-    /// Writes the check that the simulator supplies every simulation
-    /// parameter `required` of the module, which a `$simparam` without a
-    /// default reads: one the simulator supplies none fails the setup by the
-    /// fatal flag (§6.6.2) together with a message that names it, as no init
-    /// error of §6.8 carries a name (§5.9). A table the simulator passes
-    /// nowhere is not asked; `eval` asks again.
-    fn write_sim_params(
+    /// Validate each required name once per callback. Instance setup checks
+    /// the module's required inputs before simulation begins. During eval
+    /// each executed block contributes the parameters its selected paths read.
+    fn write_sim_param_checks(
         &self,
-        indent: &str,
+        callback: Callback,
         required: impl IntoIterator<Item = usize>,
         out: &mut String,
     ) {
         for index in required {
+            let guard = match callback {
+                Callback::Setup(_) => "sim_params != 0".to_owned(),
+                Callback::Eval => format!("need_sim_{index} && !in->fatal_reported"),
+            };
+            let table = callback.sim_params();
             let name = c_string(&self.source.sim_params[index].param);
             let _ = writeln!(
                 out,
-                "{indent}if (sim_params != 0 && compactc_find_param(sim_params, {name}) == 0) {{"
+                "    if ({guard} && compactc_find_param({table}, {name}) == 0) {{"
             );
-            self.write_missing_param_log(index, &format!("{indent}    "), out);
-            let _ = writeln!(out, "{indent}    res->flags |= OSDI_EVAL_FATAL;");
-            let _ = writeln!(out, "{indent}}}");
+            self.write_missing_param_log(index, "        ", out);
+            let action = match callback {
+                Callback::Setup(_) => "res->flags |= OSDI_EVAL_FATAL;",
+                Callback::Eval => "in->fatal_reported = true;",
+            };
+            let _ = writeln!(out, "        {action}");
+            let _ = writeln!(out, "    }}");
         }
     }
 
     /// Writes `setup_model` (§3.2): the defaults of the parameters the model
-    /// was not given, then the check of their ranges, then the check that
-    /// the simulator supplies every simulation parameter a default or a
-    /// bound reads without a default.
+    /// was not given, then the check of their ranges. Both are constant
+    /// expressions (LRM 3.4), so neither reads the simulation parameter table.
     fn write_setup_model(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         let _ = writeln!(out);
         let _ = writeln!(
@@ -2831,11 +2854,8 @@ impl Model<'_> {
             "static void {p}setup_model(void *handle, void *model, OsdiSimParas *sim_params, OsdiInitInfo *res) {{"
         );
         let _ = writeln!(out, "    {p}Model *m = model;");
-        let asks = self.requires_sim_params();
-        if !asks {
-            let _ = writeln!(out, "    (void)handle;");
-            let _ = writeln!(out, "    (void)sim_params;");
-        }
+        let _ = writeln!(out, "    (void)handle;");
+        let _ = writeln!(out, "    (void)sim_params;");
         let _ = writeln!(
             out,
             "    /* The multiplier of the model, which an instance not given one takes: one device (6.3.6). */"
@@ -2843,7 +2863,6 @@ impl Model<'_> {
         let _ = writeln!(out, "    if (!m->given_m) {{");
         let _ = writeln!(out, "        m->p_m = 1.0;");
         let _ = writeln!(out, "    }}");
-        let mut used = Used::default();
         if self.params.is_empty() {
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
         } else {
@@ -2867,16 +2886,14 @@ impl Model<'_> {
                 }
                 let block = Block {
                     model: self,
-                    scope: Scope::Model,
-                    params: "sim_params",
+                    callback: Callback::Setup(Scope::Model),
                     prefix: "d",
                     indent: "        ".to_owned(),
                     used: Used::default(),
                 };
-                let (text, read) = block
+                let (text, _) = block
                     .write(&[param.default], &param.default_checks, "failed = 1")
                     .map_err(|diagnostic| vec![diagnostic])?;
-                used.extend(read);
                 out.push_str(&text);
                 match param.ty {
                     Type::Integer => {
@@ -2911,16 +2928,10 @@ impl Model<'_> {
                 "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
             );
             for param in &self.params {
-                let read = self.write_range(param, Scope::Model, "b", "    ", out)?;
-                used.extend(read);
+                self.write_range(param, Scope::Model, "b", "    ", out)?;
             }
             let _ = writeln!(out, "    compactc_report(res, errors, count);");
         }
-        self.write_sim_params(
-            "    ",
-            self.required_sim_params(Some(&used.required_sim_params)),
-            out,
-        );
         let _ = writeln!(out, "}}");
         Ok(())
     }
@@ -2940,8 +2951,7 @@ impl Model<'_> {
         let roots: Vec<_> = setup.iter().map(|(node, _)| *node).collect();
         let (setup_text, setup_used) = Block {
             model: self,
-            scope: Scope::Instance,
-            params: "sim_params",
+            callback: Callback::Setup(Scope::Instance),
             prefix: "s",
             indent: "    ".to_owned(),
             used: Used::default(),
@@ -3068,7 +3078,13 @@ impl Model<'_> {
         if !checks.is_empty() {
             let _ = writeln!(out, "    if (failed) res->flags |= OSDI_EVAL_FATAL;");
         }
-        self.write_sim_params("    ", self.required_sim_params(None), out);
+        let required = self
+            .source
+            .sim_params
+            .iter()
+            .enumerate()
+            .filter_map(|(index, param)| param.required.then_some(index));
+        self.write_sim_param_checks(Callback::Setup(Scope::Instance), required, out);
         let _ = writeln!(out, "}}");
         Ok(())
     }
@@ -3120,6 +3136,7 @@ impl Model<'_> {
         // operating point computes them (§6.5.6).
         let opvar_roots: Vec<NodeId> = self.opvars.iter().map(|opvar| opvar.value).collect();
         let (opvar_text, opvar_used) = self.eval_block(&opvar_roots, &[], "o", "        ")?;
+        used.extend(opvar_used);
         let mut task_text = String::new();
         if self.checks_repeat() {
             let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
@@ -3136,16 +3153,6 @@ impl Model<'_> {
         for step in steps {
             used.extend(self.write_bound_step(step, &mut bound_text)?);
         }
-        // A parameter the output variables alone read is missed only by an
-        // evaluation that computes them.
-        let missing: Vec<usize> = self
-            .required_sim_params(Some(&used.required_sim_params))
-            .collect();
-        let op_missing: Vec<usize> = self
-            .required_sim_params(Some(&opvar_used.required_sim_params))
-            .filter(|index| !used.required_sim_params.contains(index))
-            .collect();
-        used.extend(opvar_used);
         let scaled = self
             .opvars
             .iter()
@@ -3164,8 +3171,11 @@ impl Model<'_> {
         } else {
             let _ = writeln!(out, "    (void)model;");
         }
-        if messages.is_empty() && missing.is_empty() && op_missing.is_empty() {
+        if messages.is_empty() && used.required_sim_params.is_empty() {
             let _ = writeln!(out, "    (void)handle;");
+        }
+        for id in &used.required_sim_params {
+            let _ = writeln!(out, "    bool need_sim_{id} = false;");
         }
         let _ = writeln!(out, "    uint32_t flags = 0u; /* §6.6 */");
         if !steps.is_empty() {
@@ -3305,16 +3315,7 @@ impl Model<'_> {
             out.push_str(&bound_text);
             let _ = writeln!(out, "    }}");
         }
-        for &index in &missing {
-            self.write_eval_sim_param(index, "    ", out);
-        }
-        if !op_missing.is_empty() {
-            let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_OP) != 0u) {{");
-            for &index in &op_missing {
-                self.write_eval_sim_param(index, "        ", out);
-            }
-            let _ = writeln!(out, "    }}");
-        }
+        self.write_sim_param_checks(Callback::Eval, used.required_sim_params, out);
         if self.logs_fatal_once() {
             let _ = writeln!(out, "    if (in->fatal_reported) flags |= OSDI_EVAL_FATAL;");
         }
@@ -3334,8 +3335,7 @@ impl Model<'_> {
     ) -> Result<(String, Used), Vec<Diagnostic>> {
         Block {
             model: self,
-            scope: Scope::Instance,
-            params: "&info->paras",
+            callback: Callback::Eval,
             prefix,
             indent: indent.to_owned(),
             used: Used::default(),
