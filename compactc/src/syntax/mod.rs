@@ -95,10 +95,14 @@
 //!   functions of the module, read as any call is. Which name stands for a
 //!   parameter, a variable, an access function, a branch or an analog
 //!   function is not decided here.
+//! - **System task enables**, `$strobe("x is %g", x);` and `$finish;`
+//!   (A.6.9), with their arguments read as expressions and kept with the
+//!   task. Which of them the stages after this one lower is for them to
+//!   say.
 //! - **Not read, but reported and kept in the tree**: `forever` loops,
 //!   which no analog statement is (A.6.8), `return` statements, which only
 //!   Accellera Std VAMS-2023 adds (A.6.4), event controls (5.10), indirect
-//!   contributions (5.6.7), system tasks and elements of arrays.
+//!   contributions (5.6.7), and elements of arrays.
 //!
 //! # Source
 //!
@@ -142,7 +146,8 @@ pub use ast::{
     Direction, DisciplineDecl, DisciplineItem, Domain, Exclusion, Expr, ExprKind, FunctionArgument,
     GroundDecl, Ident, IfArm, IfStmt, Item, LoopKind, LoopStmt, ModuleDecl, ModuleItem,
     NatureAttribute, NatureDecl, NatureParent, NodeDecl, Parameter, ParameterDecl, Port, PortDecl,
-    Range, Side, SignalAccess, Stmt, StmtKind, Type, UnaryOp, Unsupported, ValueRange, VarDecl,
+    Range, Side, SignalAccess, Stmt, StmtKind, SystemTask, Type, UnaryOp, Unsupported, ValueRange,
+    VarDecl,
 };
 pub use token::{Keyword, Number, Punct, Token, TokenKind};
 

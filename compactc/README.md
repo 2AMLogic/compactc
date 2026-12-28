@@ -17,10 +17,15 @@ out.
 For a trusted, stateless v0.3 device, `Device::setup` takes a descriptor,
 temperature in kelvin, and scalar numeric model and instance parameters
 by name or alias.
-Pass one voltage per `Device::unknowns()` entry to `evaluate`. A collapsed
-group shares one voltage and the global reference is fixed at zero.
+Pass one voltage or branch current per `Device::unknowns()` entry to
+`evaluate`. A collapsed group shares one voltage and the global reference is fixed at zero.
 `Evaluation::residuals` and `Evaluation::jacobian` use that same order.
 `Evaluation::bound_step` reads the step bound for that bias, when present.
+`Device::setup_with` gives the setup routines and every `eval` a table of
+simulation parameters by name and value, as a simulator supplies them to
+`$simparam` (§5.11). `Device::messages` records up to 64 messages with the
+level `osdi_log` was given (§6.7), and `Evaluation::flags` tells of a
+`$finish` or `$stop` the library let report.
 `Descriptor::noise_sources` lists the noise sources of a device (§5.2), by
 name and pair of nodes, and `Evaluation::noise_densities` gives the power
 spectral density of each at a frequency, through `load_noise` (§3.5), in
@@ -68,11 +73,11 @@ with the `input`, `output` and `inout` declarations of its arguments, the
 statement, as the statement of an analog block is. The expressions they hold
 take the operators, the mathematical functions, the analog operators such as
 `ddt` and `limexp`, the system functions such as `$vt` and `$param_given`,
-and the calls of the analog functions of the module. Which name stands for a
-parameter, a variable, a branch, an access function or an analog function is
-not decided at this stage. `forever` loops, `return` statements, event
-controls, indirect contributions, system tasks and elements of arrays are
-reported as unsupported and kept in the tree. Both stages are written from
+and the calls of the analog functions of the module. Statements can also
+invoke system tasks such as `$strobe("x is %g", x);` and `$finish;`. Name
+resolution follows parsing. `forever` loops, `return` statements, event
+controls, indirect contributions and elements of arrays are reported as
+unsupported and kept in the tree. Both stages are written from
 the published Accellera Verilog-AMS Language Reference Manual and cite its
 clauses.
 
@@ -101,7 +106,7 @@ explicit node for each conversion it inserts, and checks the assignments, the
 contributions, the case statements and the calls of the mathematical
 functions, the analog operators `ddt`, `idt`, `limexp`, `absdelay`,
 `transition`, `slew`, `ddx` and `last_crossing`, and the system functions
-`$vt` and `$param_given`, and the noise functions `white_noise` and
+`$vt`, `$param_given`, `$simparam` and `$mfactor`, and the noise functions `white_noise` and
 `flicker_noise` where they may stand: as a term of the value of a
 contribution to a flow, alone or multiplied by factors (4.6.4). Each such
 term is one `sema::NoiseSource` of the contribution, with its power, its
@@ -146,6 +151,34 @@ The fixtures `smooth_abs.va`, `horner.va` and `soft_step.va` cover a function wi
 calls and one function called at two places; `tests/ad.rs` finds the stamp
 of `soft_step.va` the same as that of the model with its functions written
 out, within 1e-12 relative.
+
+**System names.** The stages accept the system functions `$vt`,
+`$temperature`, `$param_given`, `$simparam("name" [, default])` (9.15) and
+`$mfactor` (6.3.6, 9.18); the display tasks `$strobe`, `$display` and
+`$write` (9.4.1); the severity tasks `$info`, `$warning`, `$error` and
+`$fatal` (9.7.3); and `$finish` and `$stop` (9.7.1-9.7.2). Calls in task
+arguments run in argument order, including in the optional finish number
+that OSDI omits. A string argument gives
+its text with the escape sequences of 9.4.2, and the format specifications
+`%d`, `%h` and `%o` for an integer and `%e`, `%f` and `%g` for a real, in
+either case, with C flags, width and precision. Width and precision may each
+be at most 4096. Both `%h` and `%H` print lowercase hexadecimal digits, and
+`%%` prints a percent sign. An argument without a specification prints as a
+decimal integer or as `%g` for a real. A real under `%d`, `%h` or `%o` is
+rounded to the nearest integer, as an assignment to an integer rounds (5.7). **Still refused**, each reported
+where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
+`$yposition`, `$angle`, `$hflip` and `$vflip`; `$abstime`; `$debug` and
+`$monitor`; the file tasks `$fopen`, `$fclose`, `$fgets`, `$fdisplay`,
+`$fwrite`, `$fstrobe`, `$fmonitor`, `$fscanf`, `$sscanf`, `$swrite`,
+`$sformat`, `$feof`, `$ferror`, `$fflush`, `$rewind`, `$fseek` and `$ftell`;
+`$random`, `$arandom` and the `$dist_*` and `$rdist_*` functions;
+`$realtobits` and `$bitstoreal`; the analog kernel tasks `$discontinuity`,
+`$limit` and `$bound_step`; `$simprobe`, `$port_connected`, `$table_model`
+and the node aliases; the mathematical aliases `$ln` to `$clog2` (their
+keywords `ln` to `clog2` are read); the format specifications `%b`, `%c`,
+`%s`, `%l`, `%m`, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
+name, which the Accellera Verilog-AMS LRM lists in its Tables 9-1 to 9-20
+for the analog context.
 
 `compactc::ad` takes a module of that HIR and writes every contribution of its
 analog block as a static expression plus the time derivative of a charge, over
@@ -202,16 +235,16 @@ rounded like an integer assignment (4.2.1.1, 5.9.1). A `while` or `for`
 condition is evaluated at every test, including the final false test. A
 bound may use constants, variables assigned from constants, and `$vt` at an
 explicit constant temperature. A bound that depends on a branch signal, an
-overridable module parameter, or the circuit temperature produces a
-diagnostic naming the dependency at the loop. The compiler counts iterations
-across all loops, including nested loops, and reports the loop that would
-exceed the module limit of 1024. An analog
-operator stands in no loop (4.5.15) and a contribution in none (5.9), which
-the semantic stage reports; what a loop is left with is assignments, `if`,
-`case` and the functions it calls, which need no derivative rule of their
-own. The fixtures `for_series.va`, `repeat_series.va` and `while_series.va`
-sum a series with each kind of loop, and `tests/ad.rs` checks their current
-and their stamp against closed forms, with nested loops over a call.
+overridable module parameter, the circuit temperature, `$mfactor`, or a
+simulator parameter produces a diagnostic naming the dependency at the loop.
+The compiler counts iterations across all loops, including nested loops, and
+reports the loop that would exceed the module limit of 1024. The semantic
+stage reports analog operators (4.5.15) and contributions (5.9) in loops.
+An unrolled iteration can assign variables, branch, call functions and issue
+system tasks. The fixtures `for_series.va`, `repeat_series.va` and
+`while_series.va` sum a series with each kind of loop, and `tests/ad.rs`
+checks their current and stamp against closed forms, including nested loops
+over a call.
 
 The noise sources of a module are nodes of the same DAG, apart from its
 contributions: `Lowered::noise_sources` gives each with the branch it is
@@ -220,6 +253,14 @@ the exponent of a flicker source, and `Evaluated::noise_density` evaluates
 the density at a frequency. A contribution under a condition that depends on
 the bias adds its noise where the arm runs and nothing elsewhere. Nothing of
 the noise reaches the residuals or the Jacobian.
+
+The tasks that report a message or end the simulation are `Lowered::messages`:
+each with the node of every argument it displays, over the same DAG, and the
+conditions that lead to it. `$simparam` is an input of the simulator's table
+of §5.11. A call with a default tests whether the name is in the table.
+A supplied NaN passes through as the value. `$mfactor` is another input.
+The DAG describes one device. The generated library's `eval` applies the
+multiplier to currents, charges and noise as specified in 6.3.6.
 
 `Lowered::differentiate` takes that DAG and adds the derivative of every
 contribution with respect to every branch signal it reads, by the chain
@@ -285,8 +326,12 @@ are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
 The `analog initial` blocks run in source order on fresh instance storage
 (5.2.1). After applying the parameter overrides and setting the temperature,
-`setup_instance` stores the values needed by `eval`. Each instance of a
-shared model keeps its own values across evaluations. To use a changed
+`setup_instance` stores the values needed by `eval`, including values read
+only by a system task's condition or message. Initial assignments can read
+`$mfactor` and the setup-time `$simparam` table. System tasks in an
+`analog initial` block currently produce a compilation diagnostic.
+Each instance of a shared model keeps its own values across evaluations.
+To use a changed
 parameter or temperature, set up a fresh instance (§3.3). The semantic stage
 reports contributions, access functions and analog operators in initial
 blocks at their source locations (5.2.1).
@@ -300,6 +345,51 @@ instance parameter, `(* type = "instance" *) parameter real rs = 1;`
 line gave it. The `desc` and `units` attributes give the description and the
 units of the table (§5.3.3-5.3.4); other attributes are kept in the HIR and
 not written.
+
+Every descriptor declares the instance parameter `m`, the multiplier of the
+instance (Accellera Verilog-AMS LRM, 6.3.6), after the instance parameters of
+the module: the simulator sets it through `access` from the `m=` of the
+instance line before any setup, an instance the line gave none has the
+multiplier one, and `$mfactor` reads it. `eval` multiplies by it the
+currents, the charges, the entries of the Jacobian and the noise powers it
+stores, so that the instance behaves as `m` devices in parallel, which 6.3.6
+asks and the simulator does not do itself (measured, 2026-12-28, below).
+
+A Verilog-A parameter named `m` is independent of `$mfactor`. In source
+expressions it keeps its declared name and default. The descriptor exposes
+it as `va_m` so a netlist can set it independently of the multiplier. Names
+are compared case-insensitively for this mapping, and trailing underscores
+are added to `va_m` until the exported name is free.
+
+`$simparam` reads the simulator's table of real parameters (§5.11) from the
+pointers the setup routines and `eval` are given, each time it is evaluated.
+A call with a default takes the default where the table holds no name of
+its own; a call without one makes the parameter one the simulator shall
+supply. Where it supplies none, the setup fails: `res->flags` gets the
+fatal flag of §6.6.2, as no init error of §6.8 carries a name, and a message
+naming the parameter and the call goes through `osdi_log` at the fatal
+level. `eval` asks the table again and returns the flag where the parameter
+is missing there, with the message once per instance.
+
+The tasks that report a message, `$strobe`, `$display`, `$write`, `$info`,
+`$warning`, `$error` and `$fatal`, format their text in C (9.4.2-9.4.3) and
+send it through `osdi_log` with the level of §6.7: display, info, warn, err
+or fatal, each message ending in a newline but `$write`.
+
+**When tasks report.** OSDI v0.3 exposes the current time and local solution
+(node voltages and branch currents). On the first consecutive repeat of
+that time and every local unknown, `eval` runs the ordinary tasks whose
+conditions hold. Further identical evaluations are silent until time or a
+local unknown changes. The interface provides no convergence notification. An intermediate
+iteration can repeat the local values, and distinct accepted points can
+share them. For example, an ngspice 47 DC sweep of a separate source from
+0 to 3 V in 1 V steps gives four rows while a device held at 1 V displays
+its value once.
+
+`$fatal` reports immediately on the first evaluation that reaches it and
+the instance returns the fatal flag on that and every subsequent evaluation.
+`$finish` and `$stop` follow the repeat rule and contribute their flags
+(§6.6.3, §6.6.4) to the same evaluation.
 
 Both forms of the resistor compile. The potential form uses the same
 branch equation as an inductor, whose reactive residual is the negative
@@ -400,7 +490,32 @@ library:
 
 - ngspice instantiates a device of a library only when the library exports
   the message slot of §4.1.1, `osdi_log`, although the interface leaves it
-  optional; the generated library exports it and never calls it.
+  optional; the generated library exports it and sends the messages of its
+  tasks through it, each reaching the console as `OSDI(debug) <instance>:
+  <text>` whatever its level.
+- The multiplier of an instance line reaches the library only through
+  `access`, as the instance parameter named `m` with the instance flag,
+  before any setup: ngspice 47 scales nothing itself, and an instance line
+  with `m=3` on a library whose table declares no `m` makes it crash with a
+  segmentation fault, so every descriptor declares it (measured 2026-12-28).
+  `tests/ngspice_messages.rs` gives an instance with `m=3` the operating
+  point, the AC response and the noise of three of it in parallel, to within
+  1e-9 relative.
+- `setup_model`, `setup_instance` and `eval` all receive the table of §5.11:
+  in a default deck it holds `iniLim`, `gmin`, `gdev`, `tnom`,
+  `simulatorVersion`, `sourceScaleFactor`, `epsmin`, `reltol`, `vntol` and
+  `abstol`, and the table `eval` is given holds the values the simulator uses
+  at that iteration, which its homotopy methods change (`iniLim`).
+- In the tested operating-point, DC and transient runs, ngspice 47
+  evaluated the device twice in a row at the accepted solution (a third
+  time with `CALC_OP` in the operating point). An AC analysis and a noise
+  analysis evaluated the operating point alone. A DC sweep that leaves the
+  device at a fixed voltage illustrates the local reporting rule above.
+- `eval` returning the fatal flag does not stop ngspice 47 at once: it goes
+  on iterating, and abandons the run with exit code 1 and `run
+  simulation(s) aborted`; the fatal message is printed as many times as the
+  library logs it, once per instance (`a_fatal_on_a_bad_parameter_stops_the_ngspice_run_with_its_message`).
+  The finish and stop flags change nothing in ngspice 47.
 - A value of an instance parameter given on a model line is set through
   `access` with the instance flag and no model pointer, so the generated
   `access` asks for the model only where it reads it.

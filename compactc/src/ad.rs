@@ -115,15 +115,14 @@
 //! evaluates them. One that reads a branch signal depends on the bias, and
 //! one that reads a module parameter depends on the instance, which can
 //! override its default (3.4). Local parameters take their values from
-//! their initializers (4.7.1, 5.3.2). The lowering reports a bias- or
-//! instance-dependent loop at its source and names what it reads. The loops
+//! their initializers (4.7.1, 5.3.2). The lowering names any runtime
+//! dependencies at the loop, including `$mfactor` and simulation parameters. The loops
 //! of a module may run [`MAX_ITERATIONS`] iterations in all, a loop nested
 //! in another counting each of its own with those of the one around it; past
 //! that, a loop is reported and left out. The semantic stage reports a
 //! contribution in a loop (5.9) and an analog operator in one (4.5.15)
-//! before this stage, so what a loop lowers is assignments, `if`, `case`
-//! and the functions it calls, which the semantic stage inlined: nothing in
-//! a loop needs a derivative rule of its own. The tests unroll the three
+//! before this stage. Each iteration lowers its assignments, conditionals,
+//! inlined function bodies and system tasks in execution order. The tests unroll the three
 //! fixtures with loops against closed forms, and nested loops over a call.
 //!
 //! # Setup values
@@ -131,10 +130,11 @@
 //! The `analog initial` blocks of a module run once, before the simulation,
 //! and act as one block in the order they are written (5.2.1). Their
 //! assignments are lowered first, each variable holding the value of its
-//! last assignment, over the parameters, the temperature and `$param_given`
-//! alone. [`Lowered::setup_values`] lists the initial values needed by the
-//! outputs of the analog block, including noise sources. A simulator computes
-//! each once at instance setup. The analog block reads it as [`Input::Setup`],
+//! last assignment. These expressions can read the instance multiplier and
+//! simulator parameters supplied at setup. [`Lowered::setup_values`] lists
+//! the initial values needed by contributions, noise sources and tasks.
+//! A simulator computes each once at instance setup. The analog block
+//! reads it as [`Input::Setup`],
 //! which stays constant in time as a parameter does. A variable assigned in
 //! both blocks holds the setup value until the analog block assigns it.
 //! The lowering reports contributions, access functions, analog operators
@@ -157,10 +157,14 @@
 //! circuit temperature (`$temperature`, 9.15), whether a parameter was given
 //! (`$param_given`, clause 9) and the values the `analog initial` blocks
 //! left the variables with; `$vt` is a node over the temperature it is
-//! given, or over the circuit temperature (clause 9). Every node has a real
-//! value. An integer expression of the language is a real here whose integer
-//! division truncates and whose conversion to an integer rounds to the
-//! nearest integer (4.2).
+//! given, or over the circuit temperature (clause 9). A simulation
+//! parameter (`$simparam`, 9.15) is an input, `nan` where the simulator
+//! supplies none. A call with a default tests the presence of the name
+//! independently of its value, which can itself be NaN. The
+//! multiplier of the instance (`$mfactor`, 6.3.6) is an input: the DAG
+//! describes one device, and the scaling of 6.3.6 is the generated library's
+//! `eval`. Every node has a real value. Integer division truncates, and
+//! conversion to an integer rounds to the nearest integer (4.2).
 //!
 //! # The Jacobian
 //!
@@ -363,6 +367,17 @@
 //! over zero. A noise source contributed to a potential, and a power or a
 //! factor that holds `ddt`, are reported where they stand.
 //!
+//! # The system tasks
+//!
+//! The tasks that report a message or end the simulation (9.4, 9.7) are
+//! [`Lowered::messages`], in the order they are written: each with the node
+//! of every argument it displays, the format it displays it with, and the
+//! conditions of the statements that lead to it with the way each goes. An
+//! argument is a value, so one that holds `ddt` is reported where it
+//! stands. What a task does with its message is for the stage that evaluates
+//! the DAG: the generated library sends it through `osdi_log` where its rule
+//! lets it report ([`crate::codegen`]).
+//!
 //! # Diagnostics
 //!
 //! What the lowering does not take is reported where it stands: a statement
@@ -382,17 +397,17 @@
 //! [`Lowered::setup_values`]: Lowered::setup_values
 //! [`Input::Setup`]: Input::Setup
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Index;
 
 pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 use crate::sema::NodeId as CircuitNode;
-pub use crate::sema::NoiseFunction;
 use crate::sema::{
     AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, LoopKind,
-    LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Probe, Side, Stmt, StmtKind,
-    Terminal, Type, UnaryOp, VarId,
+    LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt,
+    StmtKind, Task, Terminal, Type, UnaryOp, VarId,
 };
+pub use crate::sema::{Format, NoiseFunction, SimParamId, TaskKind};
 
 /// How many iterations the loops of a module may run in all, counted as
 /// the lowering unrolls them: one for every time any loop runs its
@@ -446,6 +461,13 @@ pub enum Input {
     /// Whether a parameter was given a value from outside the module,
     /// `$param_given` (Accellera Verilog-AMS LRM, clause 9): 1 or 0.
     Given(ParamId),
+    /// The number of identical devices the instance stands for, `$mfactor`
+    /// (Accellera Verilog-AMS LRM, 6.3.6, 9.18).
+    Mfactor,
+    /// The value of a real simulation parameter the simulator supplies,
+    /// `$simparam` (Accellera Verilog-AMS LRM, 9.15): `nan` where it
+    /// supplies none. A call with a default separately tests presence.
+    SimParam(SimParamId),
     /// The value a variable holds after the `analog initial` blocks (Accellera
     /// Verilog-AMS LRM, 5.2.1), which an instance computes once, when it is
     /// set up, from [`Lowered::setup_values`], and which stays constant in
@@ -460,6 +482,8 @@ pub enum NodeKind {
     Const(f64),
     /// An input of the circuit or of the instance.
     Input(Input),
+    /// Whether the simulator supplied a value for this name (LRM 9.15).
+    SimParamGiven(SimParamId),
     /// The unary `-`, or the logical `!` of a real, over its operand
     /// (Accellera Verilog-AMS LRM, 4.2).
     Unary {
@@ -521,7 +545,7 @@ impl NodeKind {
     pub fn operands(&self) -> Vec<NodeId> {
         use NodeKind::*;
         match self {
-            Const(_) | Input(_) => Vec::new(),
+            Const(_) | Input(_) | SimParamGiven(_) => Vec::new(),
             Unary { operand, .. } | Limexp(operand) | Round(operand) | Trunc(operand) => {
                 vec![*operand]
             }
@@ -541,6 +565,7 @@ impl NodeKind {
         match self {
             Const(value) => Key::Const(value.to_bits()),
             Input(input) => Key::Input(*input),
+            SimParamGiven(id) => Key::SimParamGiven(*id),
             Unary { op, operand } => Key::Unary(*op, *operand),
             Binary { op, lhs, rhs } => Key::Binary(*op, *lhs, *rhs),
             Select {
@@ -562,6 +587,7 @@ impl NodeKind {
 enum Key {
     Const(u64),
     Input(Input),
+    SimParamGiven(SimParamId),
     Unary(UnaryOp, NodeId),
     Binary(BinaryOp, NodeId, NodeId),
     Select(NodeId, NodeId, NodeId),
@@ -601,6 +627,50 @@ pub struct Contribution {
     pub charge: Option<NodeId>,
 }
 
+/// A system task of the analog block that reports a message or ends the
+/// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7), over the DAG.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    /// Which task it is.
+    pub kind: TaskKind,
+    /// What it reports, in order.
+    pub parts: Vec<MessagePart>,
+    /// Whether a newline ends the message.
+    pub newline: bool,
+    /// The conditions of the statements that lead to the task, and the way
+    /// each goes: the task reports where every one of them holds.
+    pub conditions: Vec<(NodeId, bool)>,
+    /// From the name of the task to the semicolon.
+    pub span: Span,
+}
+
+impl Message {
+    /// The roots to evaluate when this task runs.
+    pub(crate) fn arguments(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.parts.iter().filter_map(|part| match part {
+            MessagePart::Argument { node, .. } => Some(*node),
+            MessagePart::Text(_) => None,
+        })
+    }
+}
+
+/// One piece of what a task reports.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MessagePart {
+    /// Literal text.
+    Text(String),
+    /// An argument of the task, with the format it is displayed with and
+    /// whether the language gives it the type integer.
+    Argument {
+        /// The value.
+        node: NodeId,
+        /// How it is displayed (Accellera Verilog-AMS LRM, 9.4.3).
+        format: Format,
+        /// Whether the argument has the type integer.
+        integer: bool,
+    },
+}
+
 /// What becomes of a variable in the `analog initial` blocks (Accellera
 /// Verilog-AMS LRM, 5.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -621,6 +691,9 @@ pub struct Lowered {
     currents: HashSet<BranchId>,
     /// The noise sources of the module, in the order they are written.
     noise: Vec<NoiseSource>,
+    /// The system tasks of the analog block that report or end the
+    /// simulation, in the order they are written.
+    messages: Vec<Message>,
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
     setup: Vec<Option<Setup>>,
@@ -673,13 +746,20 @@ impl Lowered {
         &self.noise
     }
 
+    /// The system tasks of the analog block that report or end the
+    /// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7), in the order they
+    /// are written, with the node of each argument they display.
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
     /// The variables the analog block reads with the value the `analog
     /// initial` blocks left them, in the order they are declared, with the
     /// node of each value (Accellera Verilog-AMS LRM, 5.2.1): what an
     /// instance computes once, when it is set up, over its parameters, its
-    /// temperature and `$param_given`, and what the analog block then reads
+    /// temperature and simulator inputs, and what the analog block then reads
     /// as [`Input::Setup`]. Only values that reach an output, including a
-    /// noise source, need instance storage.
+    /// noise source, task condition or task argument, need instance storage.
     pub fn setup_values(&self) -> impl Iterator<Item = (VarId, NodeId)> + '_ {
         self.setup.iter().enumerate().filter_map(|(index, setup)| {
             let setup = setup.as_ref()?;
@@ -742,6 +822,15 @@ impl Lowered {
             &mut values,
         );
         self.reach(self.output_roots(), inputs, &mut values);
+        for message in &self.messages {
+            let enabled = message.conditions.iter().all(|&(condition, when_true)| {
+                self.reach(std::iter::once(condition), inputs, &mut values);
+                (values[condition.0] != Some(0.0)) == when_true
+            });
+            if enabled {
+                self.reach(message.arguments(), inputs, &mut values);
+            }
+        }
         Evaluated { values }
     }
 
@@ -773,7 +862,15 @@ impl Lowered {
             return;
         }
         let mut live = vec![false; self.nodes.len()];
-        for root in self.output_roots() {
+        // Task arguments and guards may be the only consumers of setup values.
+        let task_roots = self.messages.iter().flat_map(|message| {
+            message
+                .conditions
+                .iter()
+                .map(|&(node, _)| node)
+                .chain(message.arguments())
+        });
+        for root in self.output_roots().chain(task_roots) {
             live[root.0] = true;
         }
         // Each node comes after its operands, so one reverse pass suffices.
@@ -847,6 +944,9 @@ impl Lowered {
                 .map(|setup| value(setup.value))
                 .unwrap_or(f64::NAN),
             NodeKind::Input(input) => inputs.get(*input),
+            NodeKind::SimParamGiven(id) => {
+                f64::from(inputs.values.contains_key(&Input::SimParam(*id)))
+            }
             NodeKind::Unary { op, operand } => {
                 let x = value(*operand);
                 match op {
@@ -1220,6 +1320,7 @@ struct Builder<'a> {
     /// The source of each branch on the path being lowered.
     sources: Vec<Source>,
     noise: Vec<NoiseSource>,
+    messages: Vec<Message>,
     guards: Vec<Guard>,
     /// Defaults of scoped parameters, indexed by their lexical binding.
     /// Only module parameters are independent inputs to the device.
@@ -1264,6 +1365,7 @@ impl<'a> Builder<'a> {
             currents: HashSet::new(),
             sources: Vec::new(),
             noise: Vec::new(),
+            messages: Vec::new(),
             guards: Vec::new(),
             local_params: HashMap::new(),
             unrolled: 0,
@@ -1325,6 +1427,7 @@ impl<'a> Builder<'a> {
             contributions: self.contributions,
             currents: self.currents,
             noise: self.noise,
+            messages: self.messages,
             setup: self.setup,
             roots,
             diags: self.diags,
@@ -1345,6 +1448,7 @@ impl<'a> Builder<'a> {
             contributions,
             currents,
             noise,
+            messages,
             setup,
             diags,
             ..
@@ -1365,6 +1469,7 @@ impl<'a> Builder<'a> {
             currents,
             sources: Vec::new(),
             noise,
+            messages,
             guards: Vec::new(),
             local_params: HashMap::new(),
             unrolled: 0,
@@ -1402,7 +1507,7 @@ impl<'a> Builder<'a> {
             return id;
         }
         let time_invariant = match &kind {
-            NodeKind::Const(_) => true,
+            NodeKind::Const(_) | NodeKind::SimParamGiven(_) => true,
             NodeKind::Input(Input::Probe { .. }) => false,
             NodeKind::Input(_) => true,
             NodeKind::Unary { operand, .. }
@@ -1627,6 +1732,16 @@ impl<'a> Builder<'a> {
                 self.choose(&conditions, &branches, fallback, env, stmt.span);
             }
             StmtKind::Loop(loop_stmt) => self.unroll(loop_stmt, env, stmt.span),
+            StmtKind::Task(task) if self.initial => {
+                self.unsupported(
+                    task.span,
+                    format!(
+                        "the lowering does not support `{}` in an `analog initial` block yet",
+                        task.kind.as_str()
+                    ),
+                );
+            }
+            StmtKind::Task(task) => self.task(task, env),
             StmtKind::Invalid => {
                 self.unsupported(
                     stmt.span,
@@ -1720,6 +1835,8 @@ impl<'a> Builder<'a> {
         let keyword = loop_stmt.kind.as_str();
         let mut bias = false;
         let mut parameters: Vec<&str> = Vec::new();
+        let mut sim_params = BTreeSet::new();
+        let mut multiplier = false;
         let mut temperature = false;
         let mut seen = vec![false; self.nodes.len()];
         let mut stack = vec![node];
@@ -1730,6 +1847,10 @@ impl<'a> Builder<'a> {
             }
             match self.nodes[node.0].kind {
                 NodeKind::Input(Input::Probe { .. }) => bias = true,
+                NodeKind::Input(Input::Mfactor) => multiplier = true,
+                NodeKind::Input(Input::SimParam(id)) | NodeKind::SimParamGiven(id) => {
+                    sim_params.insert(self.module.sim_params[id.0].param.as_str());
+                }
                 NodeKind::Input(Input::Param(id) | Input::Given(id)) => {
                     let name = self.module[id].name.name.as_str();
                     if !parameters.contains(&name) {
@@ -1750,6 +1871,12 @@ impl<'a> Builder<'a> {
             depends.push(format!(
                 "the parameter `{name}`, whose value an instance gives"
             ));
+        }
+        if multiplier {
+            depends.push("the instance multiplier `$mfactor`".to_owned());
+        }
+        for name in sim_params {
+            depends.push(format!("the simulation parameter `{name}`"));
         }
         if temperature {
             depends.push("the temperature of the circuit".to_owned());
@@ -1804,7 +1931,7 @@ impl<'a> Builder<'a> {
             let known = |operand: NodeId| self.constants.get(&operand).copied().flatten();
             let value = match kind {
                 NodeKind::Const(value) => Some(value),
-                NodeKind::Input(_) => None,
+                NodeKind::Input(_) | NodeKind::SimParamGiven(_) => None,
                 NodeKind::Vt { temp } => temp.and_then(known).map(thermal_voltage),
                 NodeKind::Unary { op, operand } => known(operand).map(|x| match op {
                     UnaryOp::Minus => -x,
@@ -1836,6 +1963,44 @@ impl<'a> Builder<'a> {
                 .insert(node, value.filter(|value| value.is_finite()));
         }
         self.constants.get(&root).copied().flatten()
+    }
+
+    /// A system task that reports or ends the simulation (Accellera
+    /// Verilog-AMS LRM, 9.4, 9.7): its arguments are nodes of the DAG, and
+    /// it reports where the conditions that lead to it hold. What it does
+    /// with its message is for the stage that evaluates the DAG.
+    fn task(&mut self, task: &Task, env: &Env) {
+        let mut parts = Vec::with_capacity(task.parts.len());
+        for part in &task.parts {
+            match part {
+                Part::Text(text) => parts.push(MessagePart::Text(text.clone())),
+                Part::Argument { value, format } => {
+                    let form = self.expr(value, env);
+                    let Some(node) =
+                        self.plain(form, "is an argument of a system task", value.span)
+                    else {
+                        return;
+                    };
+                    parts.push(MessagePart::Argument {
+                        node,
+                        format: format.clone(),
+                        integer: value.ty == Type::Integer,
+                    });
+                }
+            }
+        }
+        let conditions = self
+            .guards
+            .iter()
+            .map(|guard| (guard.condition, guard.when_true))
+            .collect();
+        self.messages.push(Message {
+            kind: task.kind,
+            parts,
+            newline: task.newline,
+            conditions,
+            span: task.span,
+        });
     }
 
     /// The arms of a conditional statement, taken in order: the first whose
@@ -2593,6 +2758,23 @@ impl<'a> Builder<'a> {
                 );
                 Form::zero()
             }
+            Function::Mfactor => Form::of(self.intern(NodeKind::Input(Input::Mfactor), span)),
+            Function::SimParam(id) => {
+                let supplied = self.intern(NodeKind::Input(Input::SimParam(id)), span);
+                match args.first() {
+                    None => Form::of(supplied),
+                    Some(default) => {
+                        let form = self.expr(default, env);
+                        let Some(default) =
+                            self.plain(form, "is the default of `$simparam`", default.span)
+                        else {
+                            return Form::zero();
+                        };
+                        let present = self.intern(NodeKind::SimParamGiven(id), span);
+                        Form::of(self.select(present, supplied, default, span))
+                    }
+                }
+            }
         }
     }
 
@@ -2855,7 +3037,7 @@ impl Builder<'_> {
             .collect();
         let one = self.one;
         match kind {
-            NodeKind::Const(_) => None,
+            NodeKind::Const(_) | NodeKind::SimParamGiven(_) => None,
             NodeKind::Input(input) => (input == self.probes[probe].0).then_some(one),
             NodeKind::Unary {
                 op: UnaryOp::Minus, ..

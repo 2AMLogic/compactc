@@ -1102,7 +1102,7 @@ impl<'t> Parser<'t> {
             TokenKind::Punct(Punct::At) => {
                 self.unsupported(Unsupported::EventControl, "an analog event control")
             }
-            TokenKind::SystemName => self.unsupported(Unsupported::SystemTask, "a system task"),
+            TokenKind::SystemName => self.system_task(),
             _ => {
                 self.expected("an analog statement");
                 self.skip_statement();
@@ -1289,6 +1289,40 @@ impl<'t> Parser<'t> {
             }
             self.bump();
         }
+    }
+
+    /// `system_task_enable ::= system_identifier [ ( expression { ,
+    /// expression } ) ] ;` (Accellera Verilog-AMS LRM, A.6.9). The task is
+    /// kept with its arguments, read as expressions; which tasks the stages
+    /// after this one lower is for them to say. A missing `)` or `;` is
+    /// reported, and what stands in its place is skipped up to the `;`.
+    fn system_task(&mut self) -> StmtKind {
+        let token = self.bump();
+        let name = Ident {
+            name: token.text.to_owned(),
+            span: token.span,
+        };
+        let mut args = Vec::new();
+        let mut closed = true;
+        if self.eat_punct(Punct::LParen) {
+            while !self.at_punct(Punct::RParen) && !self.at_eof() {
+                args.push(self.sub_expr(0));
+                if self.overflow || !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+            closed = self.expect_punct(Punct::RParen, "`,` or `)` after the arguments of the task");
+        }
+        if closed {
+            // The task ended at its `)` or at its name: what follows is the
+            // next statement, with or without the `;`.
+            self.expect_punct(Punct::Semi, "`;` after the system task");
+        } else {
+            // An unclosed list leaves its `;` for the statement to consume.
+            self.synchronize(&[]);
+            self.eat_punct(Punct::Semi);
+        }
+        StmtKind::SystemTask(SystemTask { name, args })
     }
 
     /// Reads none of a construct the parser does not support: it is reported
@@ -2599,6 +2633,10 @@ mod tests {
         let kind = match &statement.kind {
             StmtKind::Null | StmtKind::Invalid => statement.kind.clone(),
             StmtKind::Unsupported(what) => StmtKind::Unsupported(*what),
+            StmtKind::SystemTask(task) => StmtKind::SystemTask(SystemTask {
+                name: ident(&task.name.name),
+                args: task.args.iter().map(shape).collect(),
+            }),
             StmtKind::Block(block) => StmtKind::Block(Block {
                 name: block.name.as_ref().map(|name| ident(&name.name)),
                 declarations: block
@@ -5196,9 +5234,9 @@ mod tests {
     fn an_unclosed_delimiter_preserves_the_next_statement_and_module() {
         for (broken, kind) in [
             ("x = arr[0;", Kind::Unsupported),
-            ("$display(x;", Kind::Unsupported),
+            ("$display(x;", Kind::UnexpectedToken),
             ("x = arr[g(2);", Kind::Unsupported),
-            ("$display({1, 2;", Kind::Unsupported),
+            ("$display({1, 2;", Kind::UnexpectedToken),
             ("begin x = arr[0 end", Kind::Unsupported),
             ("while (b) (* +;", Kind::UnterminatedAttribute),
             ("for (i=0; i<n; i=i+1;", Kind::UnexpectedToken),
@@ -5708,7 +5746,6 @@ mod tests {
             "    forever x = 1;\n",
             "    @(cross(V(clk) - vth, +1)) begin x = 0; end\n",
             "    V(out): V(in) == 0;\n",
-            "    $strobe(\"x is %g\", x);\n",
             "    x[0] = 1;\n",
             "    y = x[0] + 1;\n",
             "    V(p) <+ 1;\n",
@@ -5716,26 +5753,19 @@ mod tests {
             "endmodule\n",
         );
         let parsed = parse(source);
-        assert_eq!(parsed.kinds(), [Kind::Unsupported; 6]);
+        assert_eq!(parsed.kinds(), [Kind::Unsupported; 5]);
         assert_eq!(
             parsed.messages(),
             [
                 "the parser does not read a `forever` loop yet, and skips it",
                 "the parser does not read an analog event control yet, and skips it",
                 "the parser does not read an indirect contribution yet, and skips it",
-                "the parser does not read a system task yet, and skips it",
                 "the parser does not read the assignment to an element of an array yet, and skips it",
                 "the parser does not read an element of an array yet, and skips it",
             ]
         );
-        assert_eq!(
-            parsed.anchors(),
-            ["forever", "@", "V(out)", "$strobe", "[", "["]
-        );
-        assert_eq!(
-            parsed.places(),
-            [(3, 5), (4, 5), (5, 5), (6, 5), (7, 6), (8, 10)]
-        );
+        assert_eq!(parsed.anchors(), ["forever", "@", "V(out)", "[", "["]);
+        assert_eq!(parsed.places(), [(3, 5), (4, 5), (5, 5), (6, 6), (7, 10)]);
         let shapes = statement_shapes(&parsed);
         assert_eq!(
             shapes,
@@ -5743,7 +5773,6 @@ mod tests {
                 stmt(StmtKind::Unsupported(Unsupported::Forever)),
                 stmt(StmtKind::Unsupported(Unsupported::EventControl)),
                 stmt(StmtKind::Unsupported(Unsupported::IndirectContribution)),
-                stmt(StmtKind::Unsupported(Unsupported::SystemTask)),
                 stmt(StmtKind::Unsupported(Unsupported::ArrayElement)),
                 stmt(assign(
                     "y",
@@ -5766,11 +5795,108 @@ mod tests {
                 "forever x = 1;",
                 "@(cross(V(clk) - vth, +1)) begin x = 0; end",
                 "V(out): V(in) == 0;",
-                "$strobe(\"x is %g\", x);",
                 "x[0] = 1;",
                 "y = x[0] + 1;",
                 "V(p) <+ 1;",
             ]
         );
+    }
+
+    #[test]
+    fn system_tasks_are_read_with_their_arguments() {
+        let parsed = behavior(concat!(
+            "begin\n",
+            "    $strobe(\"x is %g\", x);\n",
+            "    $display;\n",
+            "    $fatal(1, \"bad\", 2.5);\n",
+            "    $finish;\n",
+            "    $stop(2);\n",
+            "    $unknown_task(a, b + 1, \"s\");\n",
+            "    I(p) <+ 3;\n",
+            "  end\n"
+        ));
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        let task = |name: &str, args: Vec<Expr>| {
+            stmt(StmtKind::SystemTask(SystemTask {
+                name: ident(name),
+                args,
+            }))
+        };
+        assert_eq!(
+            statement_shapes(&parsed),
+            [
+                task(
+                    "$strobe",
+                    vec![expr(ExprKind::Str("x is %g".to_owned())), id("x")]
+                ),
+                task("$display", Vec::new()),
+                task(
+                    "$fatal",
+                    vec![int(1), expr(ExprKind::Str("bad".to_owned())), real(2.5)]
+                ),
+                task("$finish", Vec::new()),
+                task("$stop", vec![int(2)]),
+                task(
+                    "$unknown_task",
+                    vec![
+                        id("a"),
+                        bin(BinaryOp::Add, id("b"), int(1)),
+                        expr(ExprKind::Str("s".to_owned()))
+                    ]
+                ),
+                stmt(contribute("I", one("p"), int(3))),
+            ]
+        );
+        let block = &one_analog(&parsed).statement;
+        let StmtKind::Block(block) = &block.kind else {
+            panic!("a block")
+        };
+        assert_eq!(
+            block
+                .statements
+                .iter()
+                .map(|statement| parsed.snippet(statement.span))
+                .collect::<Vec<_>>(),
+            [
+                "$strobe(\"x is %g\", x);",
+                "$display;",
+                "$fatal(1, \"bad\", 2.5);",
+                "$finish;",
+                "$stop(2);",
+                "$unknown_task(a, b + 1, \"s\");",
+                "I(p) <+ 3;",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_system_task_with_its_end_missing_keeps_what_follows() {
+        // A missing `;` is reported where the next token stands, and the
+        // task keeps what follows the missing one.
+        let parsed = behavior("begin $display(1) $display(2); I(p) <+ 3; end");
+        assert_eq!(parsed.kinds(), [Kind::UnexpectedToken]);
+        assert_eq!(parsed.anchors(), ["$display"]);
+        assert_eq!(
+            statement_shapes(&parsed),
+            [
+                task_shape("$display", vec![int(1)]),
+                task_shape("$display", vec![int(2)]),
+                stmt(contribute("I", one("p"), int(3)))
+            ]
+        );
+        // An unclosed argument list ends at the `;`, reported once.
+        let parsed = behavior("begin $display(1, ; I(p) <+ 3; end");
+        assert_eq!(parsed.kinds(), [Kind::UnexpectedToken; 2]);
+        assert_eq!(
+            statement_shapes(&parsed)[1..],
+            [stmt(contribute("I", one("p"), int(3)))]
+        );
+    }
+
+    fn task_shape(name: &str, args: Vec<Expr>) -> Stmt {
+        stmt(StmtKind::SystemTask(SystemTask {
+            name: ident(name),
+            args,
+        }))
     }
 }

@@ -1033,7 +1033,7 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
             }
         }),
         StmtKind::Null | StmtKind::Invalid | StmtKind::Unsupported(_) => {}
-        StmtKind::Assignment(_) | StmtKind::Contribution(_) => {}
+        StmtKind::Assignment(_) | StmtKind::Contribution(_) | StmtKind::SystemTask(_) => {}
     }
 }
 
@@ -1086,6 +1086,9 @@ fn outline(analog: &AnalogBlock) -> Vec<String> {
             StmtKind::Null => ";".to_owned(),
             StmtKind::Invalid => "invalid".to_owned(),
             StmtKind::Unsupported(what) => format!("unsupported {what:?}"),
+            StmtKind::SystemTask(task) => {
+                format!("{}({})", task.name.name, task.args.len())
+            }
             StmtKind::Block(block) => format!(
                 "block {}",
                 block.name.as_ref().map_or("-", |name| name.name.as_str())

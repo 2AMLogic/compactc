@@ -281,6 +281,24 @@ fn anchored<'a>(out: &'a Preprocessed, diagnostic: &ad::Diagnostic) -> (&'a str,
 
 /// The one diagnostic of a pass: an unsupported construct, anchored where
 /// `needle` is in the model `name`.
+fn message_text(part: &compactc::ad::MessagePart) -> &str {
+    match part {
+        compactc::ad::MessagePart::Text(text) => text.as_str(),
+        compactc::ad::MessagePart::Argument { .. } => panic!("text"),
+    }
+}
+
+fn argument(part: &compactc::ad::MessagePart) -> (NodeId, &compactc::sema::Format, bool) {
+    match part {
+        compactc::ad::MessagePart::Argument {
+            node,
+            format,
+            integer,
+        } => (*node, format, *integer),
+        compactc::ad::MessagePart::Text(_) => panic!("an argument"),
+    }
+}
+
 fn only_diagnostic<'a>(
     out: &'a Preprocessed,
     lowered: &'a ad::Lowered,
@@ -4460,6 +4478,7 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
                 span: at_origin(),
             },
         }],
+        sim_params: Vec::new(),
     }
 }
 
@@ -5303,6 +5322,16 @@ fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
             "the `repeat` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
         ),
         (
+            "repeat (twice($simparam(\"trips\", 2))) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the simulation parameter `trips`, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
+            "repeat ($mfactor) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the instance multiplier `$mfactor`, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
             "repeat ($vt() > 0) x = x + 1.0;\n",
             "repeat",
             "the `repeat` loop depends on the temperature of the circuit, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
@@ -5373,4 +5402,162 @@ fn a_loop_reports_the_parameter_behind_a_setup_value() {
         "{}",
         diag.message
     );
+}
+
+#[test]
+fn simparam_mfactor_and_the_message_tasks_are_nodes_of_the_dag() {
+    use compactc::sema::{Format, TaskKind};
+
+    let text = framed(
+        "  parameter real r = 1.0;\n  real x;\n",
+        concat!(
+            "    x = $simparam(\"gmin\", 1e-12) + $simparam(\"scale\") + $mfactor * V(a, b);\n",
+            "    I(a, b) <+ x;\n",
+            "    if (V(a, b) > 0.5) $display(\"v=%g x=%g m=%d\", V(a, b), x, $mfactor);\n",
+            "    $fatal(1, \"bad\");\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("simparam.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let lowered = &lowered;
+    let module = last_module(&analyzed);
+    let (gmin, scale) = (
+        Input::SimParam(module.sim_param("gmin").unwrap()),
+        Input::SimParam(module.sim_param("scale").unwrap()),
+    );
+    let ab = between(module, "a", "b");
+    // The inputs: the two simulation parameters, the multiplier and the
+    // branch potential. A simulation parameter and the multiplier depend on
+    // no branch signal, so they stay constant in time.
+    let listed: HashSet<Input> = lowered.inputs().iter().copied().collect();
+    assert_eq!(
+        listed,
+        [gmin, scale, Input::Mfactor, potential(ab)]
+            .into_iter()
+            .collect()
+    );
+    for input in [gmin, scale, Input::Mfactor] {
+        let node = find(lowered, |kind| *kind == NodeKind::Input(input));
+        assert!(lowered[node].time_invariant, "{input:?}");
+    }
+
+    // A call with a default selects between what the simulator supplies
+    // and the default by presence of the name. A call without a default
+    // reads the value alone.
+    let supplied = find(lowered, |kind| *kind == NodeKind::Input(gmin));
+    let NodeKind::Select { condition, .. } = kind(
+        lowered,
+        find(
+            lowered,
+            |kind| matches!(kind, NodeKind::Select { then, .. } if *then == supplied),
+        ),
+    ) else {
+        panic!("the selection of the default")
+    };
+    assert_eq!(
+        kind(lowered, *condition),
+        &NodeKind::SimParamGiven(module.sim_param("gmin").unwrap())
+    );
+    assert_eq!(
+        count(lowered, |kind| matches!(
+            kind,
+            NodeKind::Input(Input::SimParam(_))
+        )),
+        2
+    );
+    assert_eq!(count(lowered, |kind| *kind == NodeKind::Input(scale)), 1);
+    assert_eq!(
+        count(lowered, |kind| *kind == NodeKind::Input(Input::Mfactor)),
+        1
+    );
+
+    // The value: the default where the simulator supplies none, its value
+    // where it does, and the multiplier read as any input.
+    let contribution = |gmin: Option<f64>, scale: f64, mfactor: f64| {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(ab), 1.0);
+        inputs.set(Input::Mfactor, mfactor);
+        inputs.set(Input::SimParam(module.sim_param("scale").unwrap()), scale);
+        if let Some(gmin) = gmin {
+            inputs.set(Input::SimParam(module.sim_param("gmin").unwrap()), gmin);
+        }
+        lowered
+            .evaluate(&inputs)
+            .contribution(lowered, ab)
+            .unwrap()
+            .0
+            .unwrap()
+    };
+    close(Some(contribution(None, 2.0, 3.0)), 1e-12 + 2.0 + 3.0);
+    close(Some(contribution(Some(1e-9), 0.5, 1.0)), 1e-9 + 0.5 + 1.0);
+
+    assert!(contribution(Some(f64::NAN), 0.5, 1.0).is_nan());
+    assert!(contribution(Some(1e-9), f64::NAN, 1.0).is_nan());
+
+    // The two tasks, in order: their text and their arguments as nodes, the
+    // conditions that lead to each, and the newline.
+    let messages = lowered.messages();
+    assert_eq!(messages.len(), 2);
+    let (display, fatal) = (&messages[0], &messages[1]);
+    assert_eq!((display.kind, display.newline), (TaskKind::Display, true));
+    assert_eq!(display.conditions.len(), 1);
+    let (condition, when) = display.conditions[0];
+    assert!(when);
+    assert_eq!(binary(lowered, condition).0, BinaryOp::Gt);
+    assert_eq!(message_text(&display.parts[0]), "v=");
+    assert_eq!(message_text(&display.parts[2]), " x=");
+    assert_eq!(message_text(&display.parts[4]), " m=");
+    let (voltage, format, integer) = argument(&display.parts[1]);
+    assert_eq!(kind(lowered, voltage), &NodeKind::Input(potential(ab)));
+    assert_eq!((format, integer), (&Format::Real("%g".to_owned()), false));
+    let (x, _, _) = argument(&display.parts[3]);
+    // The contribution also reads x, even when its value is NaN.
+    assert!(lowered.evaluate(&Inputs::new()).value(x).unwrap().is_nan());
+    let (mfactor, format, _) = argument(&display.parts[5]);
+    assert_eq!(kind(lowered, mfactor), &NodeKind::Input(Input::Mfactor));
+    assert_eq!(format, &Format::Integer("%lld".to_owned()));
+    assert_eq!(
+        (fatal.kind, fatal.newline, fatal.conditions.len()),
+        (TaskKind::Fatal, true, 0)
+    );
+    assert_eq!(message_text(&fatal.parts[0]), "bad");
+
+    // An argument that holds `ddt` is no value a task can display.
+    let text = framed("", "    $display(\"v=%g\", ddt(V(a, b)));\n");
+    let (out, _, lowered) = lower("ddt.va", &text);
+    let diagnostic = only_diagnostic(&out, &lowered, "ddt.va", &text, "ddt(");
+    assert!(
+        diagnostic
+            .message
+            .contains("is an argument of a system task"),
+        "{}",
+        diagnostic.message
+    );
+}
+
+#[test]
+fn the_dag_reaches_a_task_argument_only_through_its_enclosing_conditions() {
+    let text = framed(
+        "",
+        r#"
+        if (V(a,b) > 0)
+            if (sqrt(V(a,b)) > 1) $display("%g", ln(V(a,b)));
+    "#,
+    );
+    let (out, analyzed, lowered) = lower("guarded-task.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let message = &lowered.messages()[0];
+    let argument = argument(&message.parts[0]).0;
+    let inner_condition = message.conditions[1].0;
+    let branch = between(last_module(&analyzed), "a", "b");
+    let evaluate = |v| {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(branch), v);
+        lowered.evaluate(&inputs)
+    };
+    let inactive = evaluate(-1.0);
+    assert_eq!(inactive.value(inner_condition), None);
+    assert_eq!(inactive.value(argument), None);
+    assert_eq!(evaluate(1.0).value(argument), None);
+    close(evaluate(4.0).value(argument), 4.0_f64.ln());
 }
