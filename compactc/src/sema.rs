@@ -112,7 +112,15 @@
 //! take real arguments, an integer argument converted, and give a real; the
 //! direction of `last_crossing` is an integer, and the second argument of
 //! `ddx` is a branch access. `$param_given` (clause 9) takes the name of a
-//! parameter and gives an integer. A call of another number of arguments, or
+//! parameter and gives an integer. `$simparam("name" [, default])` (9.15)
+//! takes the name of a simulation parameter as a string and an optional
+//! default, and gives a real; a call without a default makes the parameter
+//! one the simulator shall supply, which the module records. `$mfactor`
+//! (6.3.6, 9.18) takes no argument and gives a real, and is constant through
+//! the simulation, so that an analog operator may stand under a condition
+//! that reads it; a condition that reads `$simparam` is not constant, as the
+//! simulator may change its parameters as it iterates. A call of another
+//! number of arguments, or
 //! of no function of the language, is reported. The other analog operators,
 //! which take arrays of coefficients, are reported as
 //! [`Kind::Unsupported`] where they stand. `casex` and `casez` compare bits,
@@ -120,8 +128,25 @@
 //! holds no contribution, no access function and no analog operator (5.2.1):
 //! it runs once, before the circuit has a solution, and the assignments it
 //! holds are kept for the stages after this one, which compute them from the
-//! parameters and the temperature when an instance is set up. The unary
-//! reductions and the arithmetic shifts shall not stand in an
+//! parameters and the temperature when an instance is set up.
+//!
+//! The system task enables are lowered as [`StmtKind::Task`] (9.4, 9.7): the
+//! display tasks `$strobe`, `$display` and `$write`, the severity tasks
+//! `$info`, `$warning`, `$error` and `$fatal`, and `$finish` and `$stop`.
+//! A string argument is literal text with its escape sequences resolved
+//! (9.4.2), and a format specification in it (9.4.3) gives the argument
+//! after the string its format: `%d`, `%h` and `%o` for an integer and
+//! `%e`, `%f` and `%g` for a real, in either case, with the flags, width and
+//! precision of C. Width and precision are each limited to 4096. An
+//! argument no specification precedes keeps the default format. A real
+//! format converts an integer argument to a real; an integer format keeps a
+//! real, which the library rounds when it displays it. `$fatal` drops its
+//! finish number when its first argument is not a string; `$finish` and
+//! `$stop` type their number of diagnostics and drop it. A specification
+//! the stage does not write, a `%` with none after it, a specification with
+//! no argument, and a task the stage does not lower are reported where they
+//! stand, and the statement is left out of the HIR.
+//! The unary reductions and the arithmetic shifts shall not stand in an
 //! analog block (4.2.10, 4.2.11). The second argument of `ddx` is one
 //! unknown (4.5.6): the potential of a net, written to the ground or to a
 //! net declared as ground whichever way round, or the flow of a branch. A
@@ -212,6 +237,8 @@ identifiers! {
     ParamId,
     /// A variable of a module.
     VarId,
+    /// A simulation parameter a module reads through `$simparam`.
+    SimParamId,
 }
 
 /// A nature as the stage resolved it (Accellera Verilog-AMS LRM, 3.6.1).
@@ -288,6 +315,22 @@ pub struct Module {
     pub vars: Vec<Var>,
     /// The analog blocks, in the order they are written.
     pub analog: Vec<Analog>,
+    /// The simulation parameters the module reads with `$simparam`, in the
+    /// order of the first call, whether or not a call gives a default.
+    pub sim_params: Vec<SimParam>,
+}
+
+/// A simulation parameter a module reads through `$simparam` (Accellera
+/// Verilog-AMS LRM, 9.15).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimParam {
+    /// The name asked of the simulator, as written in the string.
+    pub param: String,
+    /// Whether a call gives no default, so that the simulator shall supply
+    /// the parameter.
+    pub required: bool,
+    /// Where the name is written, at the first call.
+    pub span: Span,
 }
 
 /// A terminal of a module.
@@ -615,10 +658,115 @@ pub enum StmtKind {
         /// The items, in the order they are written.
         items: Vec<CaseItem>,
     },
+    /// A system task that reports or ends the simulation (Accellera
+    /// Verilog-AMS LRM, 9.4, 9.7): a display task, a severity task, or
+    /// `$finish` or `$stop`.
+    Task(Task),
     /// A statement the stage left out: one the parser could not read, one
     /// the parser or this stage does not support yet, or one reported by
     /// this stage. Its error is reported, if there was one to report.
     Invalid,
+}
+
+/// A system task of the analog block that reports a message or ends the
+/// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    /// Which task it is.
+    pub kind: TaskKind,
+    /// What it reports, in order: literal text, and the arguments it
+    /// displays with the format each is given.
+    pub parts: Vec<Part>,
+    /// Whether a newline ends the message: `$write` alone adds none (9.4.1).
+    pub newline: bool,
+    /// From the name of the task to the semicolon.
+    pub span: Span,
+}
+
+/// The system tasks of the analog block that report or end the simulation
+/// (Accellera Verilog-AMS LRM, 9.4, 9.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskKind {
+    /// `$strobe`: displays when the simulator has converged (9.4.1).
+    Strobe,
+    /// `$display`: what `$strobe` displays (9.4.1).
+    Display,
+    /// `$write`: what `$strobe` displays, with no newline (9.4.1).
+    Write,
+    /// `$info`: a message that carries no severity (9.7.3).
+    Info,
+    /// `$warning`: a run-time warning (9.7.3).
+    Warning,
+    /// `$error`: a run-time error (9.7.3).
+    Error,
+    /// `$fatal`: terminates the simulation (9.7.3).
+    Fatal,
+    /// `$finish`: exits the simulation (9.7.1).
+    Finish,
+    /// `$stop`: suspends the simulation (9.7.2).
+    Stop,
+}
+
+impl TaskKind {
+    /// The task a system name writes, `None` for one this stage does not
+    /// lower.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "$strobe" => Self::Strobe,
+            "$display" => Self::Display,
+            "$write" => Self::Write,
+            "$info" => Self::Info,
+            "$warning" => Self::Warning,
+            "$error" => Self::Error,
+            "$fatal" => Self::Fatal,
+            "$finish" => Self::Finish,
+            "$stop" => Self::Stop,
+            _ => return None,
+        })
+    }
+
+    /// The system name the task is written with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strobe => "$strobe",
+            Self::Display => "$display",
+            Self::Write => "$write",
+            Self::Info => "$info",
+            Self::Warning => "$warning",
+            Self::Error => "$error",
+            Self::Fatal => "$fatal",
+            Self::Finish => "$finish",
+            Self::Stop => "$stop",
+        }
+    }
+
+    /// Whether the task ends the simulation rather than reporting alone.
+    pub fn ends(self) -> bool {
+        matches!(self, Self::Fatal | Self::Finish | Self::Stop)
+    }
+}
+
+/// One piece of what a task reports (Accellera Verilog-AMS LRM, 9.4.1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    /// Literal text, with its escape sequences resolved (9.4.2).
+    Text(String),
+    /// An expression argument, and the format it is displayed with (9.4.3).
+    Argument { value: Expr, format: Format },
+}
+
+/// How an argument of a task is displayed (Accellera Verilog-AMS LRM, 9.4.3,
+/// Tables 9-22 and 9-23).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// No format specification stands before the argument: an integer in
+    /// decimal, a real as `%g` displays it.
+    Default,
+    /// An integer format: the conversion of C the specification maps to,
+    /// with its flags, width and precision, as `%lld` or `%5llx`.
+    Integer(String),
+    /// A real format: the specification as C writes it, as `%g` or `%10.3f`.
+    Real(String),
 }
 
 /// One `if` or `else if` of a conditional statement.
@@ -660,6 +808,12 @@ pub enum Function {
     /// `$param_given(p)`: whether `p` was given a value from outside the
     /// module (Accellera Verilog-AMS LRM, clause 9).
     ParamGiven(ParamId),
+    /// `$mfactor`: the number of identical devices the instance stands for
+    /// (Accellera Verilog-AMS LRM, 6.3.6, 9.18).
+    Mfactor,
+    /// `$simparam("name" [, default])`: a real simulation parameter of the
+    /// simulator (Accellera Verilog-AMS LRM, 9.15).
+    SimParam(SimParamId),
 }
 
 impl Function {
@@ -671,6 +825,8 @@ impl Function {
             Self::Vt => "$vt",
             Self::Temperature => "$temperature",
             Self::ParamGiven(_) => "$param_given",
+            Self::Mfactor => "$mfactor",
+            Self::SimParam(_) => "$simparam",
         }
     }
 
@@ -683,6 +839,8 @@ impl Function {
             Self::Vt => (0, Some(1)),
             Self::Temperature => (0, Some(0)),
             Self::ParamGiven(_) => (1, Some(1)),
+            Self::Mfactor => (0, Some(0)),
+            Self::SimParam(_) => (1, Some(2)),
         }
     }
 }
@@ -1151,7 +1309,16 @@ impl Module {
             params: Vec::new(),
             vars: Vec::new(),
             analog: Vec::new(),
+            sim_params: Vec::new(),
         }
+    }
+
+    /// The simulation parameter `$simparam` asks for by `name`.
+    pub fn sim_param(&self, name: &str) -> Option<SimParamId> {
+        self.sim_params
+            .iter()
+            .position(|param| param.param == name)
+            .map(SimParamId)
     }
 
     /// The terminal `name` declares.
@@ -1936,6 +2103,7 @@ impl Analyzer {
             params: Vec::new(),
             vars: Vec::new(),
             analog: Vec::new(),
+            sim_params: Vec::new(),
         };
         self.bindings = vec![HashMap::new()];
         self.in_initial = false;
@@ -2623,6 +2791,7 @@ impl Analyzer {
             ast::StmtKind::Contribution(contribution) => self.contribution(contribution, span),
             ast::StmtKind::If(conditional) => self.conditional_statement(conditional),
             ast::StmtKind::Case(case) => self.case_statement(case),
+            ast::StmtKind::SystemTask(task) => self.task(task, span),
             ast::StmtKind::Unsupported(what) => {
                 self.error(
                     Kind::Unsupported,
@@ -2637,6 +2806,227 @@ impl Analyzer {
             ast::StmtKind::Invalid => StmtKind::Invalid,
         };
         Stmt { kind, span }
+    }
+
+    /// A system task of the analog block (Accellera Verilog-AMS LRM, 9.4,
+    /// 9.7): a display task, a severity task, or `$finish` or `$stop`. The
+    /// arguments are typed; the message is its literal text and its
+    /// arguments, each with the format a string before it gives it.
+    fn task(&mut self, task: &ast::SystemTask, span: Span) -> StmtKind {
+        let name = task.name.name.as_str();
+        let Some(kind) = TaskKind::from_name(name) else {
+            self.error(
+                Kind::Unsupported,
+                task.name.span,
+                format!("the semantic stage does not lower a call of `{name}` yet"),
+            );
+            return StmtKind::Invalid;
+        };
+        // `$finish` and `$stop` take the number of the diagnostics they
+        // print, which the interface has no slot for: typed, and not kept.
+        if matches!(kind, TaskKind::Finish | TaskKind::Stop) {
+            if task.args.len() > 1 {
+                self.error(
+                    Kind::InvalidCall,
+                    span,
+                    format!(
+                        "`{name}` takes at most 1 argument, the number of the diagnostics, found {}",
+                        task.args.len()
+                    ),
+                );
+                return StmtKind::Invalid;
+            }
+            for arg in &task.args {
+                if matches!(arg.kind, ast::ExprKind::Str(_)) {
+                    self.error(
+                        Kind::TypeMismatch,
+                        arg.span,
+                        format!("the argument of `{name}` is the number of the diagnostics, an integer, as in `{name}(1)`"),
+                    );
+                    return StmtKind::Invalid;
+                }
+                if self.expr(arg).is_invalid() {
+                    return StmtKind::Invalid;
+                }
+            }
+            return StmtKind::Task(Task {
+                kind,
+                parts: Vec::new(),
+                newline: kind != TaskKind::Write,
+                span,
+            });
+        }
+        let mut args = &task.args[..];
+        if kind == TaskKind::Fatal && !args.is_empty() {
+            // The first argument is the finish number, unless the message
+            // starts at once (9.7.3).
+            if !matches!(args[0].kind, ast::ExprKind::Str(_)) {
+                let number = self.expr(&args[0]);
+                if number.is_invalid() {
+                    return StmtKind::Invalid;
+                }
+                if number.ty == Type::Real {
+                    self.error(
+                        Kind::TypeMismatch,
+                        args[0].span,
+                        "the first argument of `$fatal` is the finish number, 0, 1 or 2",
+                    );
+                    return StmtKind::Invalid;
+                }
+                args = &args[1..];
+            }
+        }
+        // Each format specification takes its place in the message at once,
+        // and the argument after its string fills it: `pending` holds the
+        // places yet to fill, in order.
+        let mut parts = Vec::new();
+        let mut pending = Vec::new();
+        for arg in args {
+            match &arg.kind {
+                ast::ExprKind::Str(text) => {
+                    if !self.format(text, arg.span, &mut parts, &mut pending) {
+                        return StmtKind::Invalid;
+                    }
+                }
+                _ => {
+                    let value = self.expr(arg);
+                    if value.is_invalid() {
+                        continue;
+                    }
+                    match pending.first().copied() {
+                        None => parts.push(Part::Argument {
+                            value,
+                            format: Format::Default,
+                        }),
+                        Some(index) => {
+                            pending.remove(0);
+                            let Part::Argument {
+                                value: place,
+                                format,
+                            } = &mut parts[index]
+                            else {
+                                unreachable!("a format specification holds an argument's place")
+                            };
+                            // A real format displays an integer as a real.
+                            *place = match (&*format, value.ty) {
+                                (Format::Real(_), Type::Integer) => convert(Type::Real, value),
+                                _ => value,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(index) = pending.first() {
+            let Part::Argument { value, .. } = &parts[*index] else {
+                unreachable!("a format specification holds an argument's place")
+            };
+            self.error(
+                Kind::InvalidCall,
+                value.span,
+                "a format specification has no argument: for each % in a string, an expression follows it",
+            );
+            return StmtKind::Invalid;
+        }
+        StmtKind::Task(Task {
+            kind,
+            parts,
+            newline: kind != TaskKind::Write,
+            span,
+        })
+    }
+
+    /// The text of a string argument of a task (Accellera Verilog-AMS LRM,
+    /// 9.4.2, 9.4.3): its literal text, and the format each `%` gives an
+    /// argument after the string, which waits in `pending`. A specification
+    /// this stage does not write, or none at all after a `%`, is reported
+    /// where the string stands, and `false` is given.
+    fn format(
+        &mut self,
+        text: &str,
+        span: Span,
+        parts: &mut Vec<Part>,
+        pending: &mut Vec<usize>,
+    ) -> bool {
+        let mut literal = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find('%') {
+            let (before, after) = rest.split_at(at);
+            literal.push_str(before);
+            let spec = &after[1..];
+            if let Some(after) = spec.strip_prefix('%') {
+                literal.push('%');
+                rest = after;
+                continue;
+            }
+            let flags = spec
+                .chars()
+                .take_while(|c| matches!(c, '-' | '+' | ' ' | '#' | '0'))
+                .count();
+            let (width, suffix) = format_digits(&spec[flags..]);
+            let (precision, suffix) = match suffix.strip_prefix('.') {
+                Some(tail) => format_digits(tail),
+                None => ("", suffix),
+            };
+            // Bound the work of formatting one model-supplied numeric field,
+            // including the sizing pass in vsnprintf.
+            const MAX_FORMAT_FIELD: u32 = 4096;
+            for field in [width, precision] {
+                if !field.is_empty() && !field.parse::<u32>().is_ok_and(|n| n <= MAX_FORMAT_FIELD) {
+                    self.error(
+                        Kind::Unsupported,
+                        span,
+                        format!("message format width and precision must each be at most {MAX_FORMAT_FIELD}"),
+                    );
+                    return false;
+                }
+            }
+            let Some(conversion) = suffix.chars().next() else {
+                self.error(
+                    Kind::InvalidCall,
+                    span,
+                    "a `%` ends the string, and no format specification follows it",
+                );
+                return false;
+            };
+            let modifiers = &spec[..spec.len() - suffix.len()];
+            let lower = conversion.to_ascii_lowercase();
+            let format = match lower {
+                'd' | 'h' | 'o' => Format::Integer(format!(
+                    "%{modifiers}{}",
+                    match lower {
+                        'd' => "lld",
+                        'h' => "llx",
+                        _ => "llo",
+                    }
+                )),
+                'e'..='g' => Format::Real(format!("%{modifiers}{conversion}")),
+                _ => {
+                    self.error(
+                        Kind::Unsupported,
+                        span,
+                        format!(
+                            "the semantic stage does not write the format specification `%{conversion}` yet: `%d`, `%h`, `%o`, `%e`, `%f` and `%g` are written, in either case, with the flags, width and precision of C"
+                        ),
+                    );
+                    return false;
+                }
+            };
+            if !literal.is_empty() {
+                parts.push(Part::Text(std::mem::take(&mut literal)));
+            }
+            pending.push(parts.len());
+            parts.push(Part::Argument {
+                value: Expr::invalid(span),
+                format,
+            });
+            rest = &suffix[conversion.len_utf8()..];
+        }
+        literal.push_str(rest);
+        if !literal.is_empty() {
+            parts.push(Part::Text(literal));
+        }
+        true
     }
 
     /// A sequential block (Accellera Verilog-AMS LRM, 5.3.1): a scope of
@@ -3146,6 +3536,7 @@ impl Analyzer {
         let function = match name.name.as_str() {
             "$vt" => Some(Function::Vt),
             "$temperature" => Some(Function::Temperature),
+            "$mfactor" => Some(Function::Mfactor),
             _ => None,
         };
         if let Some(function) = function {
@@ -3158,14 +3549,19 @@ impl Analyzer {
                 span: name.span,
             };
         }
-        let message = if name.name == "$param_given" {
-            "`$param_given` takes the name of a parameter in parentheses, as in `$param_given(r)`"
-                .to_owned()
-        } else {
-            format!(
-                "`{}` is not a system function the stage reads: `$vt`, `$temperature` and `$param_given` are",
+        let message = match name.name.as_str() {
+            "$param_given" => {
+                "`$param_given` takes the name of a parameter in parentheses, as in `$param_given(r)`"
+                    .to_owned()
+            }
+            "$simparam" => {
+                "`$simparam` takes the name of a simulation parameter in parentheses, as in `$simparam(\"gmin\")`"
+                    .to_owned()
+            }
+            _ => format!(
+                "`{}` is not a system function the stage reads: `$vt`, `$temperature`, `$param_given`, `$simparam` and `$mfactor` are",
                 name.name
-            )
+            ),
         };
         self.error(Kind::InvalidCall, name.span, message);
         Expr::invalid(name.span)
@@ -3387,6 +3783,8 @@ impl Analyzer {
                 "$vt" => function = Some(Function::Vt),
                 "$temperature" => function = Some(Function::Temperature),
                 "$param_given" => return self.param_given(args, span),
+                "$simparam" => return self.sim_param(args, span),
+                "$mfactor" => function = Some(Function::Mfactor),
                 other => unread = Some(other),
             }
         }
@@ -3613,6 +4011,63 @@ impl Analyzer {
                 args: Vec::new(),
             },
             ty: Type::Integer,
+            span,
+        }
+    }
+
+    /// `$simparam("name" [, default])`: the value of a real simulation
+    /// parameter of the simulator, or the default where it supplies none
+    /// (Accellera Verilog-AMS LRM, 9.15). A call without a default makes
+    /// the parameter one the simulator shall supply.
+    fn sim_param(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+        if !(1..=2).contains(&args.len()) {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$simparam` takes 1 or 2 arguments, the name of a simulation parameter and its default, found {}",
+                    args.len()
+                ),
+            );
+            return Expr::invalid(span);
+        }
+        let (name, default) = (&args[0], args.get(1));
+        let ast::ExprKind::Str(name) = &name.kind else {
+            self.error(
+                Kind::TypeMismatch,
+                args[0].span,
+                "`$simparam` takes the name of a simulation parameter, a string, as in `$simparam(\"gmin\")`",
+            );
+            return Expr::invalid(span);
+        };
+        let id = match self.module.sim_params.iter().position(|p| &p.param == name) {
+            Some(index) => SimParamId(index),
+            None => {
+                self.module.sim_params.push(SimParam {
+                    param: name.clone(),
+                    required: false,
+                    span: args[0].span,
+                });
+                SimParamId(self.module.sim_params.len() - 1)
+            }
+        };
+        let mut checked = Vec::new();
+        match default {
+            Some(default) => {
+                let default = convert(Type::Real, self.expr(default));
+                if default.is_invalid() {
+                    return Expr::invalid(span);
+                }
+                checked.push(default);
+            }
+            None => self.module.sim_params[id.0].required = true,
+        }
+        Expr {
+            kind: ExprKind::Call {
+                function: Function::SimParam(id),
+                args: checked,
+            },
+            ty: Type::Real,
             span,
         }
     }
@@ -3991,6 +4446,12 @@ fn strip_conversion(expr: Expr) -> Expr {
     }
 }
 
+/// Split the decimal width or precision from the rest of a format specification.
+fn format_digits(text: &str) -> (&str, &str) {
+    let count = text.bytes().take_while(u8::is_ascii_digit).count();
+    text.split_at(count)
+}
+
 /// Whether `expr` is a constant expression (Accellera Verilog-AMS LRM,
 /// 4.2): made of numbers, parameters and mathematical functions of them
 /// alone, whichever of its parts an evaluation reaches.
@@ -4002,7 +4463,7 @@ fn is_constant(expr: &Expr) -> bool {
 /// on thermal voltage at an explicitly supplied, fixed temperature (9.15).
 fn is_static(expr: &Expr) -> bool {
     constant_with(expr, |function, arity| match function {
-        Function::Math(_) | Function::ParamGiven(_) => true,
+        Function::Math(_) | Function::ParamGiven(_) | Function::Mfactor => true,
         Function::Vt => arity == 1,
         _ => false,
     })
@@ -4516,7 +4977,6 @@ fn unsupported_name(what: ast::Unsupported) -> &'static str {
         Loop => "a loop",
         EventControl => "an analog event control",
         IndirectContribution => "an indirect contribution",
-        SystemTask => "a system task",
         ArrayElement => "an access to an element of an array",
         AnalogFunction => "an analog function declaration",
     }

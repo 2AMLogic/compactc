@@ -88,9 +88,13 @@
 //!   of clause 9 such as `$vt` and `$param_given`. Which name stands for a
 //!   parameter, a variable, an access function or a branch is not decided
 //!   here.
+//! - **System task enables**, `$strobe("x is %g", x);` and `$finish;`
+//!   (A.6.9), with their arguments read as expressions and kept with the
+//!   task. Which of them the stages after this one lower is for them to
+//!   say.
 //! - **Not read, but reported and kept in the tree**: loops (5.9), event
-//!   controls (5.10), indirect contributions (5.6.7), system tasks, elements
-//!   of arrays, and `analog function` declarations (4.7.1).
+//!   controls (5.10), indirect contributions (5.6.7), elements of arrays,
+//!   and `analog function` declarations (4.7.1).
 //!
 //! # Source
 //!
@@ -133,8 +137,8 @@ pub use ast::{
     BranchDecl, BranchTerminals, CaseItem, CaseKind, CaseStmt, Contribution, Declarator, Direction,
     DisciplineDecl, DisciplineItem, Domain, Exclusion, Expr, ExprKind, GroundDecl, Ident, IfArm,
     IfStmt, Item, ModuleDecl, ModuleItem, NatureAttribute, NatureDecl, NatureParent, NodeDecl,
-    Parameter, ParameterDecl, Port, PortDecl, Range, Side, SignalAccess, Stmt, StmtKind, Type,
-    UnaryOp, Unsupported, ValueRange, VarDecl,
+    Parameter, ParameterDecl, Port, PortDecl, Range, Side, SignalAccess, Stmt, StmtKind,
+    SystemTask, Type, UnaryOp, Unsupported, ValueRange, VarDecl,
 };
 pub use token::{Keyword, Number, Punct, Token, TokenKind};
 

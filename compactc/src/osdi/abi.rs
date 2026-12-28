@@ -37,9 +37,10 @@ pub mod symbol {
     /// `OSDI_DESCRIPTORS` (§2.1).
     pub const DESCRIPTORS: &str = "OSDI_DESCRIPTORS";
     /// `osdi_log` (§4.1.1): a function pointer the simulator writes. §4
-    /// leaves it optional, and this loader does without it; ngspice 47
-    /// refuses to instantiate a device of a library that does not export it
-    /// (measured, 2026-12-27), so [`crate::codegen`] exports it.
+    /// leaves it optional, and a library that emits no message needs none;
+    /// ngspice 47 refuses to instantiate a device of a library that does not
+    /// export it (measured, 2026-12-27), so [`crate::codegen`] exports it
+    /// and sends the messages of its tasks through it.
     pub const LOG: &str = "osdi_log";
     /// `OSDI_LIM_TABLE_LEN` (§4.2.1); absent means 0.
     pub const LIM_TABLE_LEN: &str = "OSDI_LIM_TABLE_LEN";
@@ -425,7 +426,9 @@ pub type LoadJacobianAlphaFn =
 /// which case `msg` is a constant (§4.1).
 pub type OsdiLogFn = unsafe extern "C" fn(handle: *mut c_void, msg: *mut c_char, lvl: u32);
 
-/// Flags of the `lvl` argument of [`OsdiLogFn`] (§6.7).
+/// Flags of the `lvl` argument of [`OsdiLogFn`] (§6.7). The levels are
+/// taken as the whole value a library gives a level of its own; this crate
+/// compares them as they are and masks nothing.
 pub mod log {
     /// Mask selecting the level (§6.7.1).
     pub const LVL_MASK: u32 = 8;

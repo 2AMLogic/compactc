@@ -482,9 +482,22 @@ fn out_of_bounds_parameters_are_reported() {
     let library = Library::open(fixture()).unwrap();
     let descriptor = library.descriptor(0).unwrap();
 
-    for (model, instance, stage, id) in [
-        (vec![("c", -1e-6)], vec![], "setup_model", C),
-        (vec![], vec![("rs", -1.0)], "setup_instance", RS),
+    // The messages the setup logged before it failed stay with the error.
+    let logged = |messages: &[(&str, u32)]| {
+        messages
+            .iter()
+            .map(|(text, level)| (text.to_string(), *level))
+            .collect::<Vec<_>>()
+    };
+    for (model, instance, stage, id, messages) in [
+        (vec![("c", -1e-6)], vec![], "setup_model", C, logged(&[])),
+        (
+            vec![],
+            vec![("rs", -1.0)],
+            "setup_instance",
+            RS,
+            logged(&[("compactc_probe: setup_model", log::LVL_INFO)]),
+        ),
     ] {
         assert_eq!(
             Device::setup(descriptor, 300.15, &model, &instance).err(),
@@ -495,9 +508,19 @@ fn out_of_bounds_parameters_are_reported() {
                     code: init_error::OUT_OF_BOUNDS,
                     parameter_id: Some(id)
                 }],
+                messages,
             })
         );
     }
+    // The message names what went wrong in the error's text.
+    let error = Device::setup(descriptor, 300.15, &[], &[("rs", -1.0)])
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().ends_with("; compactc_probe: setup_model"),
+        "{}",
+        error
+    );
     assert_eq!(
         Device::setup(descriptor, 300.15, &[("unknown", 1.0)], &[]).err(),
         Some(EvalError::UnknownParameter("unknown".into()))
