@@ -2118,14 +2118,22 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
         rendered.clone()
     };
 
-    // The resistor in its potential form is a branch equation over a flow,
-    // which the stamp does not cover: reported where the branch is declared.
-    let resistor = include_str!("fixtures/analog/resistor.va");
-    let rendered = compile("resistor.va", resistor);
+    // The flow through an entire port is a different quantity from a
+    // two-terminal branch current. Preserve its source location.
+    let port = "`include \"disciplines.vams\"\nmodule m(p,n);\n  inout p,n; electrical p,n;\n  analog I(n) <+ I(<p>);\nendmodule\n";
+    let rendered = compile("port.va", port);
     assert!(
-        rendered.contains("resistor.va:14:3: error: the branch is contributed to on its potential"),
+        rendered.contains("port.va:4:18: error:") && rendered.contains("flow probe through a port"),
         "{rendered}"
     );
+    let quiet = Options {
+        max_diagnostics: 0,
+        ..Options::default()
+    };
+    assert!(matches!(
+        codegen::c_source_text("port.va", port, &quiet),
+        Err(Error::Source(_))
+    ));
 
     // Each stage of the front end, with the file, line and column.
     let rendered = compile(
@@ -2832,6 +2840,28 @@ fn inline_model(
     let path = scratch.path().join("dut.osdi");
     codegen::compile_source("dut.va", &text, &path, options).unwrap();
     Library::open(&path).unwrap()
+}
+
+#[test]
+fn a_task_reading_branch_current_waits_for_that_current_to_repeat() {
+    let scratch = Scratch::new("task-branch-current");
+    let library = inline_model(
+        &scratch,
+        "branch (p,n) load;",
+        r#"I(load) <+ V(load);
+           $display("i=%g", I(load));"#,
+        &Options::default(),
+    );
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+    for current in [0.25, 0.5] {
+        device.evaluate(&[1.0, 0.0, current]).unwrap();
+    }
+    assert!(device.messages().is_empty());
+    device.evaluate(&[1.0, 0.0, 0.5]).unwrap();
+    assert_eq!(
+        device.messages(),
+        [("i=0.5\n".to_owned(), log::LVL_DISPLAY)]
+    );
 }
 
 #[test]

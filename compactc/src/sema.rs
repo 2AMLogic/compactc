@@ -1233,6 +1233,29 @@ impl Analyzed {
             .map(DisciplineId)
     }
 
+    /// The units of a nature: those of the base nature it is derived from
+    /// (3.6.1.2), when that one declares them.
+    pub(crate) fn nature_units(&self, mut id: NatureId) -> Option<&str> {
+        while let Some(parent) = self.natures[id.0].parent {
+            id = match parent {
+                NatureParent::Nature(parent) => parent,
+                NatureParent::Discipline { discipline, side } => {
+                    let discipline = &self.disciplines[discipline.0];
+                    match side {
+                        Side::Potential => discipline.potential?,
+                        Side::Flow => discipline.flow?,
+                    }
+                }
+            };
+        }
+        self.natures[id.0].attributes.iter().find_map(|attribute| {
+            match (attribute.name.name.as_str(), &attribute.value.kind) {
+                ("units", ast::ExprKind::Str(units)) => Some(units.as_str()),
+                _ => None,
+            }
+        })
+    }
+
     /// What went wrong, in the order it was found.
     pub fn diagnostics(&self) -> &Diagnostics {
         &self.diags
