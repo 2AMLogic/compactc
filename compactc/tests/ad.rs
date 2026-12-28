@@ -1555,18 +1555,6 @@ fn what_the_lowering_does_not_take_is_reported_where_it_stands() {
             "an expression that holds `ddt` is an argument of `ddx`",
         ),
         (
-            "  parameter integer k = 1;\n",
-            "I(a, b) <+ k << 2;",
-            "k << 2",
-            "the binary `<<` operator",
-        ),
-        (
-            "  parameter integer k = 1;\n",
-            "I(a, b) <+ k & 3;",
-            "k & 3",
-            "the binary `&` operator",
-        ),
-        (
             "",
             "if (V(a) > 0) V(a, b) <+ 1.0; else I(a, b) <+ 2.0;",
             "V(a, b) <+ 1.0",
@@ -1987,21 +1975,378 @@ fn integer_expressions_keep_their_division_and_conversion() {
     let ab = named(module, "ab");
     let unnamed = between(module, "a", "b");
 
-    // 7 / 2 is an integer division: the real quotient, truncated toward zero.
-    let truncated = find(lowered, |kind| matches!(kind, NodeKind::Trunc(_)));
-    let NodeKind::Trunc(quotient) = kind(lowered, truncated) else {
-        panic!("a truncation")
+    // 7 / 2 is an integer division: an integer operator over the two
+    // integers, which truncates toward zero, and no real quotient.
+    let NodeKind::IntBinary { lhs, rhs, .. } = kind(
+        lowered,
+        find(lowered, |kind| is_int_op(kind, BinaryOp::Div)),
+    ) else {
+        panic!("an integer division")
     };
-    let (op, lhs, rhs) = binary(lowered, *quotient);
     assert_eq!(
-        (op, kind(lowered, lhs), kind(lowered, rhs)),
-        (BinaryOp::Div, &NodeKind::Const(7.0), &NodeKind::Const(2.0))
+        (kind(lowered, *lhs), kind(lowered, *rhs)),
+        (&NodeKind::Const(7.0), &NodeKind::Const(2.0))
     );
-    // i = -2.5 rounds away from zero, and 2 ** 3 is an integer power.
-    assert_eq!(count(lowered, |kind| matches!(kind, NodeKind::Round(_))), 2);
+    // The sum (7 / 2) + i is an integer sum, and 2 ** 3 an integer power.
+    assert_eq!(count(lowered, |kind| is_int_op(kind, BinaryOp::Add)), 1);
+    assert_eq!(count(lowered, |kind| is_int_op(kind, BinaryOp::Pow)), 1);
+    // i = -2.5 rounds away from zero: the only rounding is the one the
+    // assignment makes. i * 0.5 is real, as the integer variable is
+    // converted: a real product, and no integer one.
+    assert_eq!(
+        count(lowered, |kind| matches!(kind, NodeKind::ToInteger(_))),
+        1
+    );
+    assert_eq!(count(lowered, |kind| is_int_op(kind, BinaryOp::Mul)), 0);
+    assert_eq!(
+        count(lowered, |kind| matches!(
+            kind,
+            NodeKind::Binary {
+                op: BinaryOp::Mul,
+                ..
+            }
+        )),
+        1
+    );
     let evaluated = lowered.evaluate(&Inputs::new());
     close(evaluated.contribution(lowered, unnamed).unwrap().0, 0.0);
     close(evaluated.contribution(lowered, ab).unwrap().0, 6.5);
+}
+
+/// Whether `kind` is the integer operator `op`.
+fn is_int_op(kind: &NodeKind, op: BinaryOp) -> bool {
+    matches!(kind, NodeKind::IntBinary { op: found, .. } if *found == op)
+}
+
+/// The integer parameters the models of the integer operator tests
+/// declare, with the values their inputs are given: the greatest integer,
+/// a small one, a negative one, the count of a shift and a divisor.
+const INTEGER_PARAMETERS: [(&str, i32); 5] =
+    [("k", i32::MAX), ("m", 3), ("n", -7), ("s", 1), ("d", 2)];
+
+/// A module `m` over the ports `a` and `b` with the integer parameters of
+/// [`INTEGER_PARAMETERS`], which contributes `expression` to the flow from
+/// `a` to `b`.
+fn integer_model(expression: &str) -> String {
+    framed(
+        "  parameter integer k = 1;\n  parameter integer m = 3;\n  parameter integer n = -7;\n  parameter integer s = 1;\n  parameter integer d = 2;\n",
+        &format!("    I(a, b) <+ {expression};\n"),
+    )
+}
+
+/// The inputs of an [`integer_model`], with the parameters set to the values
+/// of `overrides` and the rest to those of [`INTEGER_PARAMETERS`].
+fn integer_inputs(module: &Module, overrides: &[(&str, i32)]) -> Inputs {
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Temperature, TEMPERATURE);
+    for (name, value) in INTEGER_PARAMETERS {
+        let value = overrides
+            .iter()
+            .find(|(found, _)| *found == name)
+            .map_or(value, |(_, value)| *value);
+        inputs.set(parameter(module, name), f64::from(value));
+    }
+    inputs
+}
+
+/// An [`integer_model`] lowered, with its module.
+fn integer_lowered(text: &str) -> (sema::Analyzed, ad::Lowered) {
+    let (out, analyzed, lowered) = lower("integers.va", text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    (analyzed, lowered)
+}
+
+/// The flow from `a` to `b` of an [`integer_model`] as the in-process
+/// evaluator gives it, with the parameters of `overrides`: whether the
+/// evaluation reached an integer operator without a value, and its value.
+fn integer_value(text: &str, overrides: &[(&str, i32)]) -> (bool, Option<f64>) {
+    let (analyzed, lowered) = integer_lowered(text);
+    let lowered = &lowered;
+    let module = last_module(&analyzed);
+    let evaluated = lowered.evaluate(&integer_inputs(module, overrides));
+    let (value, charge) = evaluated
+        .contribution(lowered, between(module, "a", "b"))
+        .expect("the branch is contributed to");
+    assert_eq!(charge, None, "an integer is no charge");
+    (evaluated.failed(), value)
+}
+
+/// The contribution of an [`integer_model`] over `expression` is exactly
+/// the integer `expected`, which the lowering gives in-process.
+fn integer_result(expression: &str, overrides: &[(&str, i32)], expected: i32) {
+    let (failed, value) = integer_value(&integer_model(expression), overrides);
+    assert!(!failed, "{expression}: no operator without a value");
+    assert_eq!(value, Some(f64::from(expected)), "{expression}");
+}
+
+#[test]
+fn integer_operators_are_taken_over_32_bits_and_wrap() {
+    // Over the parameters k = 2147483647, m = 3 and n = -7: the results the
+    // integers of the language give, each exact.
+    for (expression, expected) in [
+        // The unary operators.
+        ("-n", 7),
+        ("-m", -3),
+        ("~m", -4),
+        ("!m", 0),
+        ("!0", 1),
+        // The sum, the difference and the product wrap where the result
+        // does not fit, and the wrapped intermediate compares less than
+        // zero: a product that would lose its low bits as a real keeps them.
+        ("k + 1", i32::MIN),
+        ("(k + 1) < 0", 1),
+        ("k + m", -2147483646),
+        ("k - m", i32::MAX - 3),
+        ("m - k", -2147483644),
+        ("k * k", 1),
+        ("k * 2", -2),
+        ("n * m", -21),
+        // The quotient and the remainder truncate toward zero.
+        ("n / m", -2),
+        ("n % m", -1),
+        ("7 / 3", 2),
+        ("7 % 3", 1),
+        ("-7 / -3", 2),
+        ("-7 % -3", -1),
+        // The one quotient that does not fit wraps, with a remainder of
+        // zero; a quotient by zero is zero.
+        ("-2147483648 / -1", i32::MIN),
+        ("-2147483648 % -1", 0),
+        ("1 / 0", 0),
+        // The power, with the product wrapping.
+        ("2 ** m", 8),
+        ("2 ** 31", i32::MIN),
+        ("2 ** 32", 0),
+        ("3 ** 21", 3i64.pow(21) as i32),
+        ("(-2) ** 31", i32::MIN),
+        ("(-2) ** 32", 0),
+        ("0 ** 0", 1),
+        // The logical shifts: the count is unsigned, and a count at or
+        // above the width shifts every bit out.
+        ("1 << 31", i32::MIN),
+        ("1 << 32", 0),
+        ("1 << -1", 0),
+        ("-1 >> 1", i32::MAX),
+        ("-1 >> 31", 1),
+        ("-1 >> 32", 0),
+        ("-1 >> -1", 0),
+        ("5 >> 1", 2),
+        // The one negative integer whose magnitude is not one, and the
+        // negation that wraps.
+        ("-2147483648", i32::MIN),
+        ("-(-2147483648)", i32::MIN),
+        ("-k", -2147483647),
+        // The comparisons, over the signed values.
+        ("k < 0", 0),
+        ("n < 0", 1),
+        ("n <= -7", 1),
+        ("n <= -8", 0),
+        ("m > k", 0),
+        ("k > m", 1),
+        ("m >= 3", 1),
+        ("m >= 4", 0),
+        ("k == m", 0),
+        ("k != m", 1),
+        ("-1 < 1", 1),
+        // The case equality and inequality: exact, over the integers.
+        ("k === m", 0),
+        ("k !== m", 1),
+        ("m === 3", 1),
+        ("m !== 3", 0),
+        ("-2147483648 === -2147483648", 1),
+        // The logical operators.
+        ("k && m", 1),
+        ("k && 0", 0),
+        ("0 || m", 1),
+        ("0 || 0", 0),
+        ("!k", 0),
+        // The bit-wise operators.
+        ("k & m", 3),
+        ("k | m", i32::MAX),
+        ("k ^ m", i32::MAX - 3),
+        ("k ~^ m", -2147483645),
+        ("k ^~ m", -2147483645),
+        ("-2147483648 & m", 0),
+        ("~0", -1),
+        // Operators of equal precedence associate to the left.
+        ("7 - 2 - 1", 4),
+        ("2 * 3 ** 2", 18),
+        ("1 | 6 ^ 5", 3),
+        ("k & m ^ m", 0),
+    ] {
+        integer_result(expression, &[], expected);
+    }
+    // Mixed with a real, the integer is converted: the real value of the
+    // wrapped integer, and no real arithmetic before the wrap.
+    for (expression, expected) in [
+        ("(k + 1) + 0.5", -2147483647.5),
+        ("(k * k) + 0.5", 1.5),
+        ("(k * 2) * 1.0", -2.0),
+        ("(k + 1) * 1.0 == -2147483648.0", 1.0),
+        ("(k + 1) < 0.0", 1.0),
+        ("n / 2.0", -3.5),
+        ("7 / 2 * 1.0", 3.0),
+        ("(2 ** 31) * 1.0 == -2147483648.0", 1.0),
+        ("k * 1.0", 2147483647.0),
+    ] {
+        let (failed, value) = integer_value(&integer_model(expression), &[]);
+        assert!(!failed, "{expression}: no operator without a value");
+        assert_eq!(value, Some(expected), "{expression}");
+    }
+}
+
+#[test]
+fn conversion_into_an_integer_variable_sets_the_value_for_every_use() {
+    for (real, expected) in [(1e10, i32::MAX), (-1e10, i32::MIN)] {
+        for (expr, value) in [
+            ("+x".to_owned(), f64::from(expected)),
+            ("x + 0.25".to_owned(), f64::from(expected) + 0.25),
+            (format!("x == {expected}"), 1.0),
+            (format!("x === {expected}"), 1.0),
+            (format!("x > {expected}"), 0.0),
+            (format!("x < {expected}"), 0.0),
+        ] {
+            let text = framed(
+                "  integer x;\n",
+                &format!("    x = {real:e}; I(a, b) <+ {expr};\n"),
+            );
+            let (out, analyzed, lowered) = lower("saturate.va", &text);
+            assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+            let evaluated = lowered.evaluate(&Inputs::new());
+            let branch = between(last_module(&analyzed), "a", "b");
+            assert_eq!(
+                evaluated.contribution(&lowered, branch),
+                Some((Some(value), None)),
+                "x = {real}, {expr}"
+            );
+            assert!(!evaluated.failed());
+        }
+    }
+}
+
+#[test]
+fn the_count_of_a_shift_is_read_at_evaluation() {
+    // The counts 0, 31, 32 and -1, and more: the shift reads its count
+    // where it is evaluated, from the parameter given.
+    for (count, left, right) in [
+        (0, 1, -1),
+        (1, 2, i32::MAX),
+        (30, 0x4000_0000, 3),
+        (31, i32::MIN, 1),
+        (32, 0, 0),
+        (33, 0, 0),
+        (-1, 0, 0),
+        (-32, 0, 0),
+        (i32::MAX, 0, 0),
+        (i32::MIN, 0, 0),
+    ] {
+        let overrides = [("s", count)];
+        integer_result("1 << s", &overrides, left);
+        integer_result("-1 >> s", &overrides, right);
+    }
+}
+
+#[test]
+fn an_integer_operator_without_a_value_fails_only_where_it_is_reached() {
+    // A remainder by zero, and a power by a negative exponent, have no
+    // value: the node holds `nan`, and the evaluation says it failed, where
+    // an integer operator reads it or not.
+    for (expression, overrides) in [
+        ("7 % 0", vec![]),
+        ("k % d", vec![("d", 0)]),
+        ("-2147483648 % 0", vec![]),
+        ("2 ** -1", vec![]),
+        ("k ** d", vec![("d", -2)]),
+        ("-k % (d - 2)", vec![]),
+    ] {
+        let (failed, value) = integer_value(&integer_model(expression), &overrides);
+        assert!(failed, "{expression}: the evaluation failed");
+        assert!(value.unwrap_or(0.0).is_nan(), "{expression}: {value:?}");
+    }
+    for (expression, overrides) in [
+        ("(7 % 0) + 1", vec![]),
+        ("(0 && 0) + (7 % 0)", vec![]),
+        ("1 * (k % d)", vec![("d", 0)]),
+    ] {
+        let (failed, _) = integer_value(&integer_model(expression), &overrides);
+        assert!(failed, "{expression}: the evaluation failed");
+    }
+    // The divisor that is not zero gives a value, and so does a quotient by
+    // zero and a power by an exponent that is not negative.
+    for (expression, overrides, expected) in [
+        ("k % d", vec![("d", -1)], 0),
+        ("k % d", vec![("d", 2)], 1),
+        ("2 ** d", vec![("d", 0)], 1),
+        ("2 ** d", vec![("d", 31)], i32::MIN),
+        ("-2147483648 / d", vec![("d", -1)], i32::MIN),
+        ("-2147483648 / d", vec![("d", 0)], 0),
+    ] {
+        integer_result(expression, &overrides, expected);
+    }
+    // Under a logical operator that settles without it, the operand is not
+    // evaluated, and nothing is reported.
+    for (expression, overrides, expected) in [
+        ("0 && (7 % 0)", vec![], 0),
+        ("1 || (7 % 0)", vec![], 1),
+        ("0 && (k % d)", vec![("d", 0)], 0),
+        ("1 || (k % d)", vec![("d", 0)], 1),
+        ("(k == 0) && (k % d)", vec![("d", 0)], 0),
+        ("(k != 0) || (k % d)", vec![("d", 0)], 1),
+    ] {
+        integer_result(expression, &overrides, expected);
+    }
+    // Nor is the alternative a selection does not take.
+    integer_result("1 ? 5 : 7 % 0", &[], 5);
+    integer_result("0 ? 7 % 0 : 5", &[], 5);
+    integer_result("(m == 3) ? 5 : 7 % 0", &[], 5);
+}
+
+#[test]
+fn an_integer_expression_over_the_bias_jumps_and_has_no_slope_inside_its_intervals() {
+    // A bias-dependent integer expression: the comparison of the voltage
+    // with a constant chooses the arm, and the bit-wise operator takes the
+    // value of the arm that runs. Alone, and added to a real term whose
+    // slope the stamp keeps.
+    for (tail, slope) in [("", 0.0), (" + 2.0 * V(a, b)", 2.0)] {
+        let text = over_voltage(&format!("(((v > 0.5) ? 3 : 7) & 5){tail}"));
+        let (out, analyzed, differentiated) = differentiate("jump.va", &text);
+        assert!(
+            !differentiated.jacobian().has_errors(),
+            "{}",
+            differentiated.jacobian().render(&out)
+        );
+        let module = last_module(&analyzed);
+        let lowered = differentiated.lowered();
+        assert_eq!(count(lowered, |kind| is_int_op(kind, BinaryOp::BitAnd)), 1);
+        let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
+        let nodes = [a, b];
+        let entries = differentiated.jacobian().entries().len();
+        assert_eq!(entries, if slope == 0.0 { 0 } else { 4 });
+        for (v, chosen) in [(0.2, 5.0), (0.8, 1.0)] {
+            let evaluated = lowered.evaluate(&voltage_inputs(module, v));
+            let residuals = residuals(differentiated.jacobian(), &evaluated, &nodes);
+            near(
+                Some(residuals[0].0),
+                chosen + slope * v,
+                "the residual of a",
+            );
+            near(
+                Some(residuals[1].0),
+                -(chosen + slope * v),
+                "the residual of b",
+            );
+            assert_eq!((residuals[0].1, residuals[1].1), (0.0, 0.0));
+            // The stamp: the slope of the real term alone, the same on
+            // both sides of the jump, and zero inside the interval of the
+            // integer expression.
+            let stamp = dense(differentiated.jacobian(), &evaluated, &nodes);
+            for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let sign = if row == col { 1.0 } else { -1.0 };
+                near(Some(stamp[row][col].0), sign * slope, "the entry");
+                assert_eq!(stamp[row][col].1, 0.0);
+            }
+        }
+    }
 }
 
 #[test]
@@ -5063,6 +5408,7 @@ fn fixture_inputs(module: &Module, v: f64) -> Inputs {
             Input::Param(ParamId(index)),
             match value {
                 Number::Int(value) => value as f64,
+                Number::WideBased(value) => f64::from(value as i32),
                 Number::Real(value) => value,
             },
         );
@@ -5410,6 +5756,89 @@ fn a_loop_reports_the_parameter_behind_a_setup_value() {
 }
 
 #[test]
+fn noise_preserves_real_arithmetic_and_integer_grouping() {
+    for (expression, expected) in [
+        ("white_noise(1.0) - n", 2147483648.0),
+        ("white_noise(1.0) + k + 1", 2147483648.0),
+        ("white_noise(1.0) + (k + 1)", -2147483648.0),
+        ("k + white_noise(1.0) + 1", 2147483648.0),
+    ] {
+        let inputs = [("n", i32::MIN), ("k", i32::MAX)];
+        assert_eq!(
+            integer_value(&integer_model(expression), &inputs),
+            (false, Some(expected)),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn decimal_integer_assignments_agree_with_adding_zero() {
+    for literal in ["-2147483648", "0", "2147483647"] {
+        let text = framed(
+            "  integer x;\n",
+            &format!("    x = {literal}; I(a, b) <+ x == x + 0;\n"),
+        );
+        let (analyzed, lowered) = integer_lowered(&text);
+        let evaluated = lowered.evaluate(&Inputs::new());
+        let branch = between(last_module(&analyzed), "a", "b");
+        assert_eq!(
+            evaluated.contribution(&lowered, branch),
+            Some((Some(1.0), None))
+        );
+    }
+}
+
+#[test]
+fn a_32_bit_literal_keeps_its_bits_in_the_integer_domain() {
+    for (expression, expected) in [
+        ("1 & 32'h8000_0000", 0.0),
+        ("1 & 32'sh8000_0000", 0.0),
+        ("32'h8000_0000 >> 31", 1.0),
+        ("32'hFFFF_FFFF + 0", -1.0),
+        ("32'h8000_0000 == -2147483648", 1.0),
+        ("-32'h8000_0000", -2147483648.0),
+        ("32'h8000_0000 * 1.0", 2147483648.0),
+        ("33'h0_8000_0000 * 1.0", 2147483648.0),
+        ("32'sh8000_0000 * 1.0", -2147483648.0),
+        ("(32'h8000_0000 + 0) * 1.0", -2147483648.0),
+        ("60'h800_0000_0000_0001 & 1", 1.0),
+    ] {
+        let (failed, value) = integer_value(&integer_model(expression), &[]);
+        assert!(!failed, "{expression}");
+        assert_eq!(value, Some(expected), "{expression}");
+    }
+}
+
+#[test]
+fn abs_of_the_signed_minimum_is_one_integer_to_every_use() {
+    for (expr, expected) in [
+        ("+x", -2147483648.0),
+        ("x + 0", -2147483648.0),
+        ("x == x + 0", 1.0),
+        ("x == 2147483647", 0.0),
+        ("x === 2147483647", 0.0),
+        ("x < 0", 1.0),
+    ] {
+        let text = framed(
+            "  parameter integer m = -2147483648;\n  integer x;\n",
+            &format!("    x = abs(m); I(a, b) <+ {expr};\n"),
+        );
+        let (out, analyzed, lowered) = lower("abs.va", &text);
+        assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+        let module = last_module(&analyzed);
+        let mut inputs = Inputs::new();
+        inputs.set(parameter(module, "m"), f64::from(i32::MIN));
+        let evaluated = lowered.evaluate(&inputs);
+        assert_eq!(
+            evaluated.contribution(&lowered, between(module, "a", "b")),
+            Some((Some(expected), None)),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
 fn simparam_mfactor_and_the_message_tasks_are_nodes_of_the_dag() {
     use compactc::sema::{Format, TaskKind};
 
@@ -5565,4 +5994,33 @@ fn the_dag_reaches_a_task_argument_only_through_its_enclosing_conditions() {
     assert_eq!(inactive.value(argument), None);
     assert_eq!(evaluate(1.0).value(argument), None);
     close(evaluate(4.0).value(argument), 4.0_f64.ln());
+}
+
+#[test]
+fn integer_errors_in_a_task_argument_follow_its_guards() {
+    let text = framed(
+        "  parameter integer d = 0;\n",
+        r#"if (V(a,b) >= 0) $display("%d", (V(a,b) > 0) && $simparam("gain", 7 % d));"#,
+    );
+    let (out, analyzed, lowered) = lower("task-check.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let probe = potential(between(module, "a", "b"));
+    let argument = argument(&lowered.messages()[0].parts[0]).0;
+    for (bias, gain, expected, failed) in [
+        (-1.0, None, None, false),
+        (0.0, None, Some(0.0), false),
+        (1.0, None, Some(1.0), true),
+        (1.0, Some(0.0), Some(0.0), false),
+    ] {
+        let mut inputs = Inputs::new();
+        inputs.set(probe, bias);
+        inputs.set(Input::Param(module.param("d").unwrap()), 0.0);
+        if let Some(gain) = gain {
+            inputs.set(Input::SimParam(module.sim_param("gain").unwrap()), gain);
+        }
+        let evaluated = lowered.evaluate(&inputs);
+        assert_eq!(evaluated.value(argument), expected, "at {bias} V");
+        assert_eq!(evaluated.failed(), failed, "at {bias} V");
+    }
 }

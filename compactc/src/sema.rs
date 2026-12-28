@@ -103,7 +103,11 @@
 //! other operand converted to real; the comparisons, the logical operators
 //! and `!` give an integer whatever their operands; `%`, the shifts, the
 //! case equality operators and the bit-wise operators take integers alone
-//! (`%` alone also takes reals, 4.2.4).
+//! (`%` alone also takes reals, 4.2.4). A constant expression is folded over
+//! integers of 32 bits, which wrap where a result does not fit
+//! (`integer_binary`): a remainder by zero is reported where it stands, a
+//! power by a negative exponent is no constant, and a quotient by zero is
+//! zero.
 //! The conditional operator gives a real when either of its alternatives is
 //! one. An assignment converts an integer to a real variable, and rounds a
 //! real to the nearest integer for an integer variable (5.7). Every
@@ -2204,7 +2208,7 @@ impl Analyzer {
     }
 
     fn nature_tolerance(&mut self, name: &str, value: &ast::Expr) -> Option<f64> {
-        let expr = self.expr(value);
+        let expr = convert(Type::Real, self.expr(value));
         if expr.is_invalid() {
             return None;
         }
@@ -2216,7 +2220,10 @@ impl Analyzer {
         }
         self.error(
             Kind::TypeMismatch,
-            result.err().flatten().unwrap_or(value.span),
+            result
+                .err()
+                .flatten()
+                .map_or(value.span, |outside| outside.span),
             format!("the abstol of `{name}` must be a finite numeric constant"),
         );
         None
@@ -2714,17 +2721,13 @@ impl Analyzer {
                 match evaluate(&self.module.params, &default) {
                     Ok(value) => Some(value),
                     Err(outside) => {
-                        let (span, message) = match outside {
-                            Some(span) => (span, OUTSIDE_DOMAIN.to_owned()),
-                            None => (
-                                default.span,
-                                format!(
-                                    "the default of the parameter `{}` is not a constant expression",
-                                    param.name.name
-                                ),
-                            ),
-                        };
-                        self.error(Kind::InvalidParameter, span, message);
+                        let span = default.span;
+                        let name = &param.name.name;
+                        self.diags.push(no_value(
+                            outside,
+                            span,
+                            format!("the default of the parameter `{name}` is not a constant expression"),
+                        ));
                         None
                     }
                 }
@@ -2736,7 +2739,7 @@ impl Analyzer {
             let ranges = param
                 .ranges
                 .iter()
-                .map(|range| self.value_range(range))
+                .map(|range| self.value_range(range, decl.ty))
                 .collect();
             self.module.params.push(Param {
                 name: param.name.clone(),
@@ -2756,15 +2759,15 @@ impl Analyzer {
         }
     }
 
-    fn value_range(&mut self, range: &ast::ValueRange) -> ValueRange {
+    fn value_range(&mut self, range: &ast::ValueRange, param_ty: Type) -> ValueRange {
         let branches = self.module.branches.len();
         let mut lowered = match range {
-            ast::ValueRange::From(range) => ValueRange::From(self.range(range)),
-            ast::ValueRange::Exclude(ast::Exclusion::Value(value)) => {
-                ValueRange::Exclude(Exclusion::Value(self.expr(value)))
-            }
+            ast::ValueRange::From(range) => ValueRange::From(self.range(range, param_ty)),
+            ast::ValueRange::Exclude(ast::Exclusion::Value(value)) => ValueRange::Exclude(
+                Exclusion::Value(promote_based_literal(param_ty, self.expr(value))),
+            ),
             ast::ValueRange::Exclude(ast::Exclusion::Range(range)) => {
-                ValueRange::Exclude(Exclusion::Range(self.range(range)))
+                ValueRange::Exclude(Exclusion::Range(self.range(range, param_ty)))
             }
         };
         // A bound that accesses a branch is no constant: report it here, and
@@ -2792,16 +2795,16 @@ impl Analyzer {
         lowered
     }
 
-    fn range(&mut self, range: &ast::Range) -> Range {
+    fn range(&mut self, range: &ast::Range, param_ty: Type) -> Range {
         Range {
-            lo: self.range_bound(&range.lo),
-            hi: self.range_bound(&range.hi),
+            lo: self.range_bound(&range.lo, param_ty),
+            hi: self.range_bound(&range.hi, param_ty),
             span: range.span,
         }
     }
 
     // Syntax 3-2 admits inf and -inf as complete endpoints only.
-    fn range_bound(&mut self, bound: &ast::Bound) -> Bound {
+    fn range_bound(&mut self, bound: &ast::Bound, param_ty: Type) -> Bound {
         let expr = &bound.value;
         let infinity = |span| Expr {
             kind: ExprKind::Const(Number::Real(f64::INFINITY)),
@@ -2816,7 +2819,7 @@ impl Analyzer {
             } if matches!(operand.kind, ast::ExprKind::Inf) => {
                 self.unary(UnaryOp::Minus, infinity(operand.span), expr.span)
             }
-            _ => self.expr(expr),
+            _ => promote_based_literal(param_ty, self.expr(expr)),
         };
         Bound {
             value,
@@ -3905,14 +3908,19 @@ impl Analyzer {
                 } else {
                     left.noise.extend(right.noise);
                 }
+                // A noise-only operand is zero in the residual, but its
+                // real type still promotes the other operand at this join.
                 left.value = match (left.value, right.value) {
-                    (value, None) => value,
-                    // Noise terms alone stand on the left: what is
-                    // subtracted from them keeps its sign.
-                    (None, Some(rhs)) if *op == BinaryOp::Sub => {
-                        Some(self.unary(UnaryOp::Minus, rhs, expr.span))
+                    (None, None) => None,
+                    (Some(value), None) => Some(convert(Type::Real, value)),
+                    (None, Some(rhs)) => {
+                        let rhs = convert(Type::Real, rhs);
+                        if *op == BinaryOp::Sub {
+                            Some(self.unary(UnaryOp::Minus, rhs, expr.span))
+                        } else {
+                            Some(rhs)
+                        }
                     }
-                    (None, value) => value,
                     (Some(lhs), Some(rhs)) => Some(self.joined(*op, lhs, rhs, expr.span)),
                 };
                 left
@@ -4178,6 +4186,14 @@ impl Analyzer {
     fn expr(&mut self, expr: &ast::Expr) -> Expr {
         let span = expr.span;
         match &expr.kind {
+            ast::ExprKind::Number(Number::Int(value)) if i32::try_from(*value).is_err() => {
+                self.error(
+                    Kind::MalformedNumber,
+                    span,
+                    "decimal integer literal is outside the signed 32-bit range",
+                );
+                Expr::invalid(span)
+            }
             ast::ExprKind::Number(number) => Expr::number(*number, span),
             ast::ExprKind::Inf => {
                 self.error(
@@ -4196,6 +4212,21 @@ impl Analyzer {
                 Expr::invalid(span)
             }
             ast::ExprKind::Ident(name) => self.identifier(name),
+            // The magnitude of the minimum integer only fits with its minus.
+            ast::ExprKind::Unary {
+                op: UnaryOp::Minus,
+                operand,
+            } if matches!(
+                operand.kind,
+                ast::ExprKind::Number(Number::Int(2_147_483_648))
+            ) =>
+            {
+                Expr {
+                    kind: ExprKind::Const(Number::Int(i32::MIN.into())),
+                    ty: Type::Integer,
+                    span,
+                }
+            }
             ast::ExprKind::Unary { op, operand } => {
                 let operand = self.expr(operand);
                 self.unary(*op, operand, span)
@@ -4683,6 +4714,11 @@ impl Analyzer {
                 format!("`{name}` takes {expected}, found {}", args.len()),
             );
         }
+        // Select the integer or real overload before promoting the arguments.
+        let overloaded = matches!(
+            function,
+            Function::Math(MathFunction::Abs | MathFunction::Min | MathFunction::Max)
+        );
         let mut checked = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
             let tolerance = matches!(
@@ -4709,6 +4745,7 @@ impl Analyzer {
                 arg
             } else {
                 match function.argument(index) {
+                    Argument::Real if overloaded => arg,
                     Argument::Real => convert(Type::Real, arg),
                     Argument::Integer if arg.ty == Type::Real => {
                         self.error(
@@ -4779,15 +4816,11 @@ impl Analyzer {
         }
         // `abs`, `min` and `max` of integers are integers (4.3.1).
         let mut ty = Type::Real;
-        if matches!(
-            function,
-            Function::Math(MathFunction::Abs | MathFunction::Min | MathFunction::Max)
-        ) && checked
-            .iter()
-            .all(|arg| unconverted_type(arg) == Type::Integer)
-        {
-            ty = Type::Integer;
-            checked = checked.into_iter().map(strip_conversion).collect();
+        if overloaded {
+            ty = checked
+                .iter()
+                .fold(Type::Integer, |ty, arg| unify(ty, arg.ty));
+            checked = checked.into_iter().map(|arg| convert(ty, arg)).collect();
         }
         Expr {
             kind: ExprKind::Call {
@@ -6057,10 +6090,21 @@ fn collect_block_names(stmt: &ast::Stmt, names: &mut HashMap<String, ModuleName>
     }
 }
 
+/// Preserve the literal's numeric value when a real context consumes it,
+/// including comparisons against a real parameter's bounds.
+fn promote_based_literal(to: Type, mut expr: Expr) -> Expr {
+    if let (Type::Real, ExprKind::Const(Number::WideBased(value))) = (to, &expr.kind) {
+        expr.kind = ExprKind::Const(Number::Real(*value as f64));
+        expr.ty = Type::Real;
+    }
+    expr
+}
+
 /// Converts `expr` to `to` when its type differs: an integer becomes a
 /// real, a real is rounded to the nearest integer (Accellera Verilog-AMS
 /// LRM, 4.2, 5.7). An invalid expression is returned as it is.
 fn convert(to: Type, expr: Expr) -> Expr {
+    let expr = promote_based_literal(to, expr);
     if expr.ty == to || expr.is_invalid() {
         return expr;
     }
@@ -6086,35 +6130,20 @@ fn unify(lhs: Type, rhs: Type) -> Type {
 
 fn number_type(number: Number) -> Type {
     match number {
-        Number::Int(_) => Type::Integer,
+        Number::Int(_) | Number::WideBased(_) => Type::Integer,
         Number::Real(_) => Type::Real,
     }
 }
 
 fn as_real(number: Number) -> f64 {
     match number {
-        Number::Int(value) => value as f64,
+        Number::Int(value) | Number::WideBased(value) => value as f64,
         Number::Real(value) => value,
     }
 }
 
 fn within(value: f64, lo: f64, lo_inclusive: bool, hi: f64, hi_inclusive: bool) -> bool {
     (value > lo || (lo_inclusive && value == lo)) && (value < hi || (hi_inclusive && value == hi))
-}
-
-/// The type of `expr` before the stage converted it.
-fn unconverted_type(expr: &Expr) -> Type {
-    match &expr.kind {
-        ExprKind::Convert { operand, .. } => operand.ty,
-        _ => expr.ty,
-    }
-}
-
-fn strip_conversion(expr: Expr) -> Expr {
-    match expr.kind {
-        ExprKind::Convert { operand, .. } => *operand,
-        _ => expr,
-    }
 }
 
 /// Split the decimal width or precision from the rest of a format specification.
@@ -6158,11 +6187,20 @@ fn constant_with(expr: &Expr, permits: impl Fn(Function, &[Expr]) -> bool + Copy
     }
 }
 
+/// Why a constant expression of the HIR has no value, and where it was
+/// found: a function or a power outside its domain, or an integer remainder
+/// by zero.
+#[derive(Clone, Copy)]
+struct Outside {
+    span: Span,
+    message: &'static str,
+}
+
 /// The value of a constant expression of the HIR: `None` when it is not a
-/// constant expression, or has no value.
-/// `Err` holds where a function or a power was evaluated outside its
-/// domain, when that is why there is no value.
-fn evaluate(params: &[Param], expr: &Expr) -> Result<Number, Option<Span>> {
+/// constant expression, or has no value. `Err` holds where a function or a
+/// power was evaluated outside its domain, or an integer remainder by zero,
+/// when that is why there is no value.
+fn evaluate(params: &[Param], expr: &Expr) -> Result<Number, Option<Outside>> {
     if !is_constant(expr) {
         return Err(None);
     }
@@ -6171,33 +6209,45 @@ fn evaluate(params: &[Param], expr: &Expr) -> Result<Number, Option<Span>> {
 }
 
 const OUTSIDE_DOMAIN: &str = "a constant function or power is evaluated outside its domain";
+const BY_ZERO: &str = "an integer remainder is taken by zero";
 
-/// An integer of the language, which is 32 bits wide (Accellera
-/// Verilog-AMS LRM, 3.2): `None` when `value` does not fit.
-fn integer(value: i64) -> Option<Number> {
-    i32::try_from(value)
-        .ok()
-        .map(|value| Number::Int(value.into()))
+/// The diagnostic of a constant expression without a value: what `outside`
+/// says of it, or that it is no constant expression.
+fn no_value(outside: Option<Outside>, span: Span, not_constant: String) -> Diagnostic {
+    match outside {
+        Some(Outside {
+            span: found,
+            message,
+        }) => Diagnostic::error(Kind::InvalidParameter, Some(found), message),
+        None => Diagnostic::error(Kind::InvalidParameter, Some(span), not_constant),
+    }
 }
 
-fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Span>) -> Option<Number> {
+/// Convert a real at an integer assignment or default. Ties round away from
+/// zero and overflow saturates. The runtime uses the lower endpoint for NaN,
+/// matching `compactc_to_int` in generated C.
+pub(crate) fn real_to_integer(value: f64) -> i32 {
+    if value.is_nan() {
+        i32::MIN
+    } else {
+        value.round() as i32
+    }
+}
+
+fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Outside>) -> Option<Number> {
     match &expr.kind {
-        ExprKind::Const(Number::Int(value)) => integer(*value),
+        ExprKind::Const(Number::WideBased(value)) => Some(Number::Int(i64::from(*value as i32))),
         ExprKind::Const(number) => Some(*number),
         ExprKind::Param(id) => params.get(id.0).and_then(|param| param.value),
         ExprKind::Convert { to, operand } => match (fold(params, operand, outside)?, to) {
             (Number::Int(value), Type::Real) => Some(Number::Real(value as f64)),
             (Number::Real(value), Type::Integer) if value.is_finite() => {
-                integer(value.round() as i64)
+                Some(Number::Int(real_to_integer(value).into()))
             }
             (Number::Real(_), Type::Integer) => None,
             (value, _) => Some(value),
         },
-        ExprKind::Unary { op, operand } => match (op, &operand.kind) {
-            // The one negative integer whose magnitude is not an integer.
-            (UnaryOp::Minus, ExprKind::Const(Number::Int(value))) => integer(value.checked_neg()?),
-            _ => eval_unary(*op, fold(params, operand, outside)?),
-        },
+        ExprKind::Unary { op, operand } => eval_unary(*op, fold(params, operand, outside)?),
         ExprKind::Binary { op, lhs, rhs } => {
             let lhs = fold(params, lhs, outside)?;
             // The logical operators stop at the operand that settles them
@@ -6211,10 +6261,28 @@ fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Span>) -> Option<Num
                     // A negative power of an integer is not this rule's.
                     let real = expr.ty == Type::Real;
                     if *op == BinaryOp::Pow && real && !MathFunction::Pow.in_domain(x, y) {
-                        outside.get_or_insert(expr.span);
+                        outside.get_or_insert(Outside {
+                            span: expr.span,
+                            message: OUTSIDE_DOMAIN,
+                        });
                         return None;
                     }
-                    eval_binary(*op, lhs, rhs)
+                    match (lhs, rhs) {
+                        (Number::Int(a), Number::Int(b)) => {
+                            let (Ok(a), Ok(b)) = (i32::try_from(a), i32::try_from(b)) else {
+                                return None;
+                            };
+                            let value = integer_binary(*op, a, b);
+                            if value.is_none() && *op == BinaryOp::Rem {
+                                outside.get_or_insert(Outside {
+                                    span: expr.span,
+                                    message: BY_ZERO,
+                                });
+                            }
+                            value.map(|value| Number::Int(value.into()))
+                        }
+                        _ => real_binary(*op, lhs, rhs),
+                    }
                 }
             }
         }
@@ -6238,12 +6306,16 @@ fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Span>) -> Option<Num
             let y = values.get(1).copied().unwrap_or(0.0);
             let value = function.apply(&values);
             if !function.in_domain(x, y) || value.is_nan() {
-                outside.get_or_insert(expr.span);
+                outside.get_or_insert(Outside {
+                    span: expr.span,
+                    message: OUTSIDE_DOMAIN,
+                });
                 return None;
             }
             match expr.ty {
-                // `abs`, `min` and `max` of integers.
-                Type::Integer => integer(value as i64),
+                // `abs`, `min` and `max` of integers, which wrap as the
+                // negation does: `abs(-2147483648)` is `-2147483648`.
+                Type::Integer => Some(Number::Int((value as i64 as i32).into())),
                 Type::Real => Some(Number::Real(value)),
             }
         }
@@ -6255,7 +6327,9 @@ fn eval_unary(op: UnaryOp, value: Number) -> Option<Number> {
     use UnaryOp::*;
     Some(match (op, value) {
         (Plus, value) => value,
-        (Minus, Number::Int(value)) => return integer(value.checked_neg()?),
+        // The sum, the difference and the product of integers wrap
+        // (Accellera Verilog-AMS LRM, 3.2), and so does the negation.
+        (Minus, Number::Int(value)) => Number::Int((value as i32).wrapping_neg().into()),
         (Minus, Number::Real(value)) => Number::Real(-value),
         (LogicalNot, value) => Number::Int((as_real(value) == 0.0) as i64),
         (BitNot, Number::Int(value)) => Number::Int(!value),
@@ -6271,40 +6345,78 @@ fn eval_unary(op: UnaryOp, value: Number) -> Option<Number> {
     })
 }
 
-fn eval_binary(op: BinaryOp, lhs: Number, rhs: Number) -> Option<Number> {
+/// An operator over two integers of the language, which are 32 bits wide
+/// and two's complement (Accellera Verilog-AMS LRM, 3.2, 4.2): the sum, the
+/// difference, the product and the power wrap where the result does not
+/// fit; the quotient and the remainder truncate toward zero (4.2.4), and
+/// `-2147483648 / -1` wraps as every other result does, with the remainder
+/// zero. The count of a shift is unsigned, and one past the width shifts
+/// every bit out (4.2.11); the logical shift fills with zeros, the
+/// arithmetic one with the sign. `None` where the language gives no value:
+/// a remainder by zero, which is an error (4.2.4), and a power by a
+/// negative exponent. A quotient by zero, which the language gives no
+/// result for either, is zero: [`crate::ad`] and the generated C give the
+/// same. Both operands stand for integers; the lowering takes each as one.
+pub(crate) fn integer_binary(op: BinaryOp, a: i32, b: i32) -> Option<i32> {
     use BinaryOp::*;
-    if let (Number::Int(a), Number::Int(b)) = (lhs, rhs) {
-        let (a, b) = (i32::try_from(a).ok()?, i32::try_from(b).ok()?);
-        // The count of a shift is unsigned, and one past the width shifts
-        // every bit out (4.2.11).
-        let count = b as u32;
-        let value: i32 = match op {
-            Add => a.checked_add(b)?,
-            Sub => a.checked_sub(b)?,
-            Mul => a.checked_mul(b)?,
-            Div => a.checked_div(b)?,
-            Rem => a.checked_rem(b)?,
-            Pow => a.checked_pow(u32::try_from(b).ok()?)?,
-            Lt => (a < b).into(),
-            Le => (a <= b).into(),
-            Gt => (a > b).into(),
-            Ge => (a >= b).into(),
-            Eq | CaseEq => (a == b).into(),
-            Ne | CaseNe => (a != b).into(),
-            Shl | Ashl => (a as u32).checked_shl(count).unwrap_or(0) as i32,
-            // The logical shift fills with zeros, the arithmetic one with
-            // the sign (4.2.11).
-            Shr => (a as u32).checked_shr(count).unwrap_or(0) as i32,
-            Ashr => a >> count.min(31),
-            BitAnd => a & b,
-            BitOr => a | b,
-            BitXor => a ^ b,
-            BitXnor => !(a ^ b),
-            LogAnd => (a != 0 && b != 0).into(),
-            LogOr => (a != 0 || b != 0).into(),
-        };
-        return Some(Number::Int(value.into()));
+    let count = b as u32;
+    Some(match op {
+        Add => a.wrapping_add(b),
+        Sub => a.wrapping_sub(b),
+        Mul => a.wrapping_mul(b),
+        Div => match b {
+            0 => 0,
+            -1 => a.wrapping_neg(),
+            _ => a / b,
+        },
+        Rem => {
+            return match b {
+                0 => None,
+                -1 => Some(0),
+                _ => Some(a % b),
+            }
+        }
+        Pow => return integer_pow(a, b),
+        Lt => (a < b).into(),
+        Le => (a <= b).into(),
+        Gt => (a > b).into(),
+        Ge => (a >= b).into(),
+        Eq | CaseEq => (a == b).into(),
+        Ne | CaseNe => (a != b).into(),
+        Shl | Ashl => (a as u32).checked_shl(count).unwrap_or(0) as i32,
+        Shr => (a as u32).checked_shr(count).unwrap_or(0) as i32,
+        Ashr => a >> count.min(31),
+        BitAnd => a & b,
+        BitOr => a | b,
+        BitXor => a ^ b,
+        BitXnor => !(a ^ b),
+        LogAnd => (a != 0 && b != 0).into(),
+        LogOr => (a != 0 || b != 0).into(),
+    })
+}
+
+/// `a ** b` over the integers, by squaring, with the product wrapping: the
+/// same result as `b` products would give. A negative exponent has no
+/// integer value.
+fn integer_pow(a: i32, b: i32) -> Option<i32> {
+    if b < 0 {
+        return None;
     }
+    let (mut result, mut base, mut exponent) = (1u32, a as u32, b as u32);
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            result = result.wrapping_mul(base);
+        }
+        base = base.wrapping_mul(base);
+        exponent >>= 1;
+    }
+    Some(result as i32)
+}
+
+/// An operator over two reals, or over an integer and a real: the integer
+/// converted. The comparisons and the logical operators give an integer.
+fn real_binary(op: BinaryOp, lhs: Number, rhs: Number) -> Option<Number> {
+    use BinaryOp::*;
     let (a, b) = (as_real(lhs), as_real(rhs));
     let flag = |holds: bool| Some(Number::Int(holds.into()));
     Some(Number::Real(match op {
@@ -6347,16 +6459,10 @@ fn check_ranges(params: &[Param], id: ParamId, diags: &mut Diagnostics) {
                 let excluded = match excluded {
                     Ok(excluded) => excluded,
                     Err(outside) => {
-                        let message = match outside {
-                            Some(_) => OUTSIDE_DOMAIN.to_owned(),
-                            None => {
-                                format!("the value `{name}` excludes is not a constant expression")
-                            }
-                        };
-                        diags.push(Diagnostic::error(
-                            Kind::InvalidParameter,
-                            Some(outside.unwrap_or(span)),
-                            message,
+                        diags.push(no_value(
+                            outside,
+                            span,
+                            format!("the value `{name}` excludes is not a constant expression"),
                         ));
                         continue;
                     }
@@ -6468,16 +6574,10 @@ fn bound(
     match evaluate(params, &bound.value) {
         Ok(value) => Some(as_real(value)),
         Err(outside) => {
-            let message = match outside {
-                Some(_) => OUTSIDE_DOMAIN.to_owned(),
-                None => format!(
-                    "the {which} bound of the range of `{name}` is not a constant expression"
-                ),
-            };
-            diags.push(Diagnostic::error(
-                Kind::InvalidParameter,
-                Some(outside.unwrap_or(bound.value.span)),
-                message,
+            diags.push(no_value(
+                outside,
+                bound.value.span,
+                format!("the {which} bound of the range of `{name}` is not a constant expression"),
             ));
             None
         }
@@ -6486,7 +6586,7 @@ fn bound(
 
 fn show_number(number: Number) -> String {
     match number {
-        Number::Int(value) => value.to_string(),
+        Number::Int(value) | Number::WideBased(value) => value.to_string(),
         Number::Real(value) => value.to_string(),
     }
 }
@@ -6798,16 +6898,23 @@ mod tests {
 
     #[test]
     fn what_the_stage_cannot_evaluate_is_not_a_constant() {
-        // An overflow, a division by zero, and a negative integer exponent.
+        // Two out-of-range literals, two remainders by zero and a negative
+        // integer exponent.
         let analyzed = parameters(concat!(
             "  parameter integer a = 3037000500 * 3037000500;\n",
-            "  parameter integer b = 1 / 0;\n",
             "  parameter integer c = 1 % 0;\n",
+            "  parameter integer c2 = 7 % (3 - 3);\n",
             "  parameter integer d = 2 ** -1;\n",
         ));
         assert_eq!(
             kinds(&analyzed),
-            [Kind::InvalidParameter; 4],
+            [
+                Kind::MalformedNumber,
+                Kind::MalformedNumber,
+                Kind::InvalidParameter,
+                Kind::InvalidParameter,
+                Kind::InvalidParameter,
+            ],
             "{}",
             analyzed
                 .diagnostics()
@@ -6816,9 +6923,78 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        for name in ["a", "b", "c", "d"] {
+        for name in ["a", "c", "c2", "d"] {
             assert_eq!(value(&analyzed, name), None, "{name}");
         }
+        // The remainder by zero is said where the remainder stands.
+        let messages: Vec<&str> = analyzed
+            .diagnostics()
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(messages[0].contains("signed 32-bit"), "{messages:?}");
+        assert_eq!(messages[1], messages[0]);
+        assert_eq!(messages[2], "an integer remainder is taken by zero");
+        assert_eq!(messages[3], "an integer remainder is taken by zero");
+        assert!(
+            messages[4].contains("not a constant expression"),
+            "{messages:?}"
+        );
+        let spans: Vec<Option<Span>> = analyzed.diagnostics().iter().map(|d| d.span).collect();
+        let module = &analyzed.modules[0];
+        let default = module[module.param("c").expect("the parameter")]
+            .default
+            .span;
+        assert_eq!(spans[2], Some(default), "anchored at the remainder");
+    }
+
+    #[test]
+    fn integer_arithmetic_wraps_and_a_quotient_by_zero_is_zero() {
+        // The sum, the difference, the product and the power wrap where the
+        // result does not fit (Accellera Verilog-AMS LRM, 3.2); the quotient
+        // and the remainder truncate toward zero, the quotient that does not
+        // fit wraps, and a quotient by zero is zero.
+        let analyzed = parameters(concat!(
+            "  parameter integer a = 2147483647 + 1;\n",
+            "  parameter integer b = 2147483647 * 2147483647;\n",
+            "  parameter integer c = -7 / 3;\n",
+            "  parameter integer d = -7 % 3;\n",
+            "  parameter integer e = -2147483648 / -1;\n",
+            "  parameter integer f = -2147483648 % -1;\n",
+            "  parameter integer g = 1 / 0;\n",
+            "  parameter integer h = 2 ** 31;\n",
+            "  parameter integer i = -(-2147483648);\n",
+            "  parameter integer j = 1 << 31;\n",
+            "  parameter integer k = -1 >> 1;\n",
+            "  parameter integer l = 5 === 5;\n",
+            "  parameter integer m = 5 !== 5;\n",
+            "  parameter integer n = -2147483648 - 1;\n",
+            "  parameter integer o = 3 ** 21;\n",
+            "  parameter integer q = 2 ** 0;\n",
+        ));
+        assert_eq!(kinds(&analyzed), []);
+        assert_eq!(
+            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "q"]
+                .map(|name| value(&analyzed, name)),
+            [
+                Some(Number::Int(i32::MIN as i64)),
+                Some(Number::Int(1)),
+                Some(Number::Int(-2)),
+                Some(Number::Int(-1)),
+                Some(Number::Int(i32::MIN as i64)),
+                Some(Number::Int(0)),
+                Some(Number::Int(0)),
+                Some(Number::Int(i32::MIN as i64)),
+                Some(Number::Int(i32::MIN as i64)),
+                Some(Number::Int(i32::MIN as i64)),
+                Some(Number::Int(i32::MAX as i64)),
+                Some(Number::Int(1)),
+                Some(Number::Int(0)),
+                Some(Number::Int(i32::MAX as i64)),
+                Some(Number::Int(3i64.pow(21) as i32 as i64)),
+                Some(Number::Int(1)),
+            ]
+        );
     }
 
     #[test]

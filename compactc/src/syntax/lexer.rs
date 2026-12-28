@@ -705,6 +705,7 @@ impl<'a, 'd> Lexer<'a, 'd> {
         } else {
             i64::try_from(value)
         } {
+            Ok(value) if i32::try_from(value).is_err() => Number::WideBased(value),
             Ok(value) => Number::Int(value),
             Err(_) => {
                 problem = problem.or(Some("it is too large for an integer"));

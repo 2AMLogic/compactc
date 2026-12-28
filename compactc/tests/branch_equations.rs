@@ -616,3 +616,40 @@ fn ddx_holds_a_branch_current_fixed_and_keeps_its_column() {
         assert_eq!(value.resistive, expected, "({row}, {col})");
     }
 }
+
+#[test]
+fn integer_operators_select_a_source_type_and_keep_discarded_checks() {
+    let text = r#"`include "disciplines.vams"
+        module integer_switch(p,n);
+          inout p,n; electrical p,n;
+          branch (p,n) path;
+          parameter integer mode = 0;
+          parameter integer d = 1;
+          analog begin
+            if (mode & 1) V(path) <+ 7 % d;
+            if (mode & 2) I(path) <+ 2;
+          end
+        endmodule"#;
+    let scratch = Scratch::new("branch-integer");
+    let output = scratch.path().join("switch.osdi");
+    codegen::compile_source("switch.va", text, &output, &Default::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    // The branch row is V - 3 as a voltage source and i - flow otherwise.
+    for (mode, d, row) in [
+        (0, 0, Some(0.25)),
+        (1, 4, Some(1.)),
+        (2, 0, Some(-1.75)),
+        (3, 4, Some(-1.75)),
+        // The remainder has executed although its contribution is discarded.
+        (1, 0, None),
+        (3, 0, None),
+    ] {
+        let params = [("mode", f64::from(mode)), ("d", f64::from(d))];
+        let mut device = Device::setup(descriptor, 300., &params, &[]).unwrap();
+        let found = device
+            .evaluate(&[5., 1., 0.25])
+            .map(|mut point| point.residuals().unwrap()[2].resistive);
+        assert_eq!(found.ok(), row, "mode={mode} d={d}");
+    }
+}
