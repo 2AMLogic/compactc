@@ -305,6 +305,14 @@ impl<'lib> Device<'lib> {
     /// Initialize all terminals at `temperature` in kelvin. Supply model
     /// defaults and instance overrides by name or alias (§§3.1–3.3). This
     /// numeric interface accepts scalar reals and exact i32 values.
+    ///
+    /// The setup routines of the library run here, in the order of the
+    /// interface: `setup_model`, then `setup_instance` with these values. A
+    /// library compiled by `compactc::codegen` computes in `setup_instance`
+    /// the values its `analog initial` blocks give, from the parameters as
+    /// they stand after the overrides and from `temperature`, and every
+    /// evaluation reads them. They are not computed again: a change of a
+    /// parameter or of the temperature is a new `Device`.
     pub fn setup(
         descriptor: Descriptor<'lib>,
         temperature: f64,

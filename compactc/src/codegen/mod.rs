@@ -60,6 +60,16 @@
 //! the default and the bounds are constant expressions of the parameters
 //! declared before them, evaluated as the model is set up.
 //!
+//! The `analog initial` blocks run in source order when a fresh instance is
+//! set up (Accellera Verilog-AMS LRM, 5.2.1). A later block can read a value
+//! assigned by an earlier one. After resolving the instance overrides and
+//! temperature, `setup_instance` computes the values needed for evaluation
+//! and stores them in that instance. Each call to `eval` reads those stored
+//! values. To use changed parameters or temperature, set up fresh instance
+//! storage (§3.3). Each instance of a shared model has its own values.
+//! The semantic stage reports contributions, access functions and analog
+//! operators in an initial block at their source locations.
+//!
 //! A parameter is a model parameter unless the attribute `type` says
 //! `instance` (§6.2.6-6.2.7): `(* type = "instance" *) parameter real w =
 //! 1;`. The `desc` and `units` attributes give the description and the units
