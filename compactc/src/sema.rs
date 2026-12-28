@@ -898,7 +898,7 @@ impl Task {
             .as_deref()
             .into_iter()
             .chain(self.parts.iter().filter_map(|part| match part {
-                Part::Text(_) => None,
+                Part::Text(_) | Part::ModuleName => None,
                 Part::Argument { value, .. } => Some(value),
             }))
     }
@@ -908,7 +908,7 @@ impl Task {
             .as_deref_mut()
             .into_iter()
             .chain(self.parts.iter_mut().filter_map(|part| match part {
-                Part::Text(_) => None,
+                Part::Text(_) | Part::ModuleName => None,
                 Part::Argument { value, .. } => Some(value),
             }))
     }
@@ -988,6 +988,9 @@ impl TaskKind {
 pub enum Part {
     /// Literal text, with its escape sequences resolved (9.4.2).
     Text(String),
+    /// The name of the module, which `%m` prints (9.4.3). It is a part of
+    /// its own so that the name is not copied for each conversion.
+    ModuleName,
     /// An expression argument, and the format it is displayed with (9.4.3).
     Argument { value: Expr, format: Format },
 }
@@ -3955,10 +3958,12 @@ impl Analyzer {
             }
             // `%m` takes no argument (Accellera Verilog-AMS LRM, 9.4.3,
             // Table 9-22). OSDI v0.3 gives a library no way to ask for the
-            // name of an instance, so the module's name stands for it. It
-            // joins the literal text and is never read as a format.
+            // name of an instance, so the module's name stands for it.
             if let Some(after) = spec.strip_prefix(['m', 'M']) {
-                literal.push_str(&self.module.name.name);
+                if !literal.is_empty() {
+                    parts.push(Part::Text(std::mem::take(&mut literal)));
+                }
+                parts.push(Part::ModuleName);
                 rest = after;
                 continue;
             }

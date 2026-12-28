@@ -5999,13 +5999,13 @@ fn system_tasks_are_lowered_with_their_message_and_its_formats() {
     fn argument(part: &Part) -> (&Expr, &Format) {
         match part {
             Part::Argument { value, format } => (value, format),
-            Part::Text(text) => panic!("an argument, found {text:?}"),
+            other => panic!("an argument, found {other:?}"),
         }
     }
     fn text_of(part: &Part) -> &str {
         match part {
             Part::Text(text) => text.as_str(),
-            Part::Argument { .. } => panic!("text"),
+            _ => panic!("text"),
         }
     }
     assert_eq!(strobe.kind, TaskKind::Strobe);

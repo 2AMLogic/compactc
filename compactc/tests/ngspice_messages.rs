@@ -314,22 +314,31 @@ endmodule"#;
         .saves(["i(v1)"]);
     let (status, output) = run_output(&harness, &scratch, "name.cir", &deck, &Analysis::Op);
     assert!(status.success(), "{output}");
-    eprintln!("{output}");
-    // The body is the module's name for both instances; what stands before
-    // it on the line is the simulator's own prefix, which names each.
-    for body in [
-        "format_probe",
-        "1.25 format_probe 7",
-        "twice format_probe and format_probe, escaped %m %M",
-    ] {
-        for instance in ["nfirst", "nsecond"] {
-            let found = output.lines().any(|line| {
-                line.strip_suffix(body)
-                    .is_some_and(|prefix| prefix.to_ascii_lowercase().contains(instance))
-            });
-            assert!(found, "no `{body}` from {instance}: {output}");
-        }
-    }
+    // Each line is `OSDI(level) instance: payload`, where all before the
+    // payload is the simulator's own.
+    let mut found: Vec<(&str, &str)> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("OSDI("))
+        .map(|line| {
+            line.split_once(") ")
+                .and_then(|(_, rest)| rest.split_once(": "))
+                .unwrap_or_else(|| panic!("an unexpected log line: {line}"))
+        })
+        .collect();
+    found.sort_unstable();
+    let mut expected: Vec<(&str, &str)> = ["nfirst", "nsecond"]
+        .into_iter()
+        .flat_map(|instance| {
+            [
+                "format_probe",
+                "1.25 format_probe 7",
+                "twice format_probe and format_probe, escaped %m %M",
+            ]
+            .map(|body| (instance, body))
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(found, expected, "{output}");
 }
 
 /// Run the analysis and retain both its plot and the simulator's console output.

@@ -2088,7 +2088,7 @@ fn c_function(function: MathFunction) -> &'static str {
 }
 
 /// Formats arguments already evaluated inside the task's execution guard.
-fn write_task_text(message: &Message, level: &str, indent: &str, out: &mut String) {
+fn write_task_text(message: &Message, level: &str, p: &str, indent: &str, out: &mut String) {
     let (first, remaining) = match message.parts.as_slice() {
         [MessagePart::Text(text), rest @ ..] => (text.as_str(), rest),
         parts => ("", parts),
@@ -2102,6 +2102,9 @@ fn write_task_text(message: &Message, level: &str, indent: &str, out: &mut Strin
         match part {
             MessagePart::Text(text) => {
                 let _ = writeln!(out, "{indent}msg = compactc_more(msg, {});", c_string(text));
+            }
+            MessagePart::ModuleName => {
+                let _ = writeln!(out, "{indent}msg = compactc_more(msg, {p}module_name);");
             }
             MessagePart::Argument {
                 node,
@@ -2359,11 +2362,29 @@ impl Model<'_> {
         self.write_structs(index, &prefix, out);
         self.write_tables(&prefix, out);
         self.write_access(&prefix, out);
+        self.write_module_name(&prefix, out);
         self.write_setup_model(&prefix, out)
             .and_then(|()| self.write_setup_instance(&prefix, out))
             .and_then(|()| self.write_eval(&prefix, out))?;
         self.write_loads(&prefix, out);
         Ok(())
+    }
+
+    /// Writes the module's name once, for every `%m` of its messages to
+    /// refer to, and nothing when none does.
+    fn write_module_name(&self, p: &str, out: &mut String) {
+        let used = self
+            .lowered()
+            .messages()
+            .iter()
+            .any(|message| message.parts.contains(&MessagePart::ModuleName));
+        if used {
+            let _ = writeln!(
+                out,
+                "static const char {p}module_name[] = {};",
+                c_string(self.name())
+            );
+        }
     }
 
     /// Writes the data of the module: what the simulator allocates for a
@@ -3333,7 +3354,7 @@ impl Model<'_> {
         }
         let mut task_text = String::new();
         for message in messages {
-            used.extend(self.write_task(message, &mut task_text)?);
+            used.extend(self.write_task(message, p, &mut task_text)?);
         }
         // The step bound of `$bound_step` (§5.1.20): every evaluation starts
         // with no bound, and each call whose conditions hold lowers it.
@@ -3589,7 +3610,12 @@ impl Model<'_> {
         Ok(used)
     }
 
-    fn write_task(&self, message: &Message, out: &mut String) -> Result<Used, Vec<Diagnostic>> {
+    fn write_task(
+        &self,
+        message: &Message,
+        p: &str,
+        out: &mut String,
+    ) -> Result<Used, Vec<Diagnostic>> {
         let mut used = Used::default();
         let skip = if message.kind == TaskKind::Fatal {
             "in->fatal_reported"
@@ -3627,7 +3653,7 @@ impl Model<'_> {
         used.extend(read);
         out.push_str(&text);
         if let Some(level) = level {
-            write_task_text(message, level, "        ", out);
+            write_task_text(message, level, p, "        ", out);
         }
         match message.kind {
             TaskKind::Finish => {

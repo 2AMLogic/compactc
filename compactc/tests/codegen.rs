@@ -3797,6 +3797,28 @@ endmodule
 }
 
 #[test]
+fn a_repeated_hierarchical_name_conversion_does_not_repeat_the_module_name() {
+    let name = "a_module_with_a_name_long_enough_to_count";
+    let occurrences = |conversions: usize| {
+        let source = format!(
+            "`include \"disciplines.vams\"\n\
+             module {name}(p, n);\n\
+             inout p, n;\n\
+             electrical p, n;\n\
+             analog begin\n\
+             I(p, n) <+ V(p, n);\n\
+             $strobe(\"{}\");\n\
+             end\n\
+             endmodule\n",
+            "%m".repeat(conversions)
+        );
+        let c = codegen::c_source_text("named.va", &source, &Options::default()).unwrap();
+        c.matches(name).count()
+    };
+    assert_eq!(occurrences(100), occurrences(1));
+}
+
+#[test]
 fn the_message_tasks_report_their_level_and_text_once_the_solution_holds() {
     let scratch = Scratch::new("codegen-messages");
     let output = scratch.path().join("reporter.osdi");

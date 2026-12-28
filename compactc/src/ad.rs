@@ -739,7 +739,7 @@ impl Message {
     pub(crate) fn arguments(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.parts.iter().filter_map(|part| match part {
             MessagePart::Argument { node, .. } => Some(*node),
-            MessagePart::Text(_) => None,
+            MessagePart::Text(_) | MessagePart::ModuleName => None,
         })
     }
 }
@@ -749,6 +749,8 @@ impl Message {
 pub enum MessagePart {
     /// Literal text.
     Text(String),
+    /// The name of the module, which `%m` prints.
+    ModuleName,
     /// An argument of the task, with the format it is displayed with and
     /// whether the language gives it the type integer.
     Argument {
@@ -2509,6 +2511,7 @@ impl<'a> Builder<'a> {
         for part in &task.parts {
             match part {
                 Part::Text(text) => parts.push(MessagePart::Text(text.clone())),
+                Part::ModuleName => parts.push(MessagePart::ModuleName),
                 Part::Argument { value, format } => {
                     let form = self.expr(value, env);
                     let Some(node) =
