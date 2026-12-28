@@ -1048,6 +1048,9 @@ struct Source {
     /// source and zero where it is a flow source, which it is until a
     /// contribution says otherwise.
     potential: NodeId,
+    /// A contribution responsible for this type, for a diagnostic if a
+    /// bias-dependent choice survives to the final branch equation.
+    switched_at: Span,
     /// Whether the path may retain a charge contributed to the flow, and to
     /// the potential. A charge of a sibling arm does not reach the path.
     charged: [bool; 2],
@@ -1078,9 +1081,6 @@ struct Builder<'a> {
     currents: HashSet<BranchId>,
     /// The source of each branch on the path being lowered.
     sources: Vec<Source>,
-    /// The latest contribution that changed the source type of each branch,
-    /// where a type that cannot be reconciled is reported.
-    switched: Vec<Span>,
     noise: Vec<NoiseSource>,
     guards: Vec<Guard>,
     /// The branch signals the DAG reads, in the order of its inputs, and
@@ -1106,7 +1106,6 @@ impl<'a> Builder<'a> {
             contributions: vec![None; module.branches.len()],
             currents: HashSet::new(),
             sources: Vec::new(),
-            switched: vec![module.span; module.branches.len()],
             noise: Vec::new(),
             guards: Vec::new(),
             probes: Vec::new(),
@@ -1118,6 +1117,7 @@ impl<'a> Builder<'a> {
         builder.one = builder.constant(&Number::Real(1.0), module.span);
         let flow = Source {
             potential: builder.zero,
+            switched_at: module.span,
             charged: [false; 2],
         };
         builder.sources = vec![flow; module.branches.len()];
@@ -1187,7 +1187,6 @@ impl<'a> Builder<'a> {
             contributions,
             currents,
             sources: Vec::new(),
-            switched: Vec::new(),
             noise,
             guards: Vec::new(),
             probes: Vec::new(),
@@ -1485,7 +1484,7 @@ impl<'a> Builder<'a> {
         // The value after the last arm that could have run is merged back
         // through the arms before it, each with the value of its own arm.
         for (condition, taken, sources) in path.into_iter().rev() {
-            self.join_sources(condition, sources, span);
+            self.join_sources(condition, &entry, sources, span);
             let mut merged = skipped.clone();
             self.merge(condition, taken, skipped, &mut merged, span);
             skipped = merged;
@@ -1493,24 +1492,33 @@ impl<'a> Builder<'a> {
         *env = skipped;
     }
 
-    /// Reconciles the sources of the arm `condition` runs, `taken`,
-    /// with those of the other arms. They may differ only where the
-    /// condition is fixed for the whole simulation.
-    fn join_sources(&mut self, condition: NodeId, taken: Vec<Source>, span: Span) {
+    /// Keeps the type selected by each path so later writes can accumulate
+    /// or discard the value on the side that path actually retained.
+    fn join_sources(
+        &mut self,
+        condition: NodeId,
+        entry: &[Source],
+        taken: Vec<Source>,
+        span: Span,
+    ) {
         for (branch, taken) in taken.into_iter().enumerate() {
             let skipped = self.sources[branch];
             for (charged, taken) in self.sources[branch].charged.iter_mut().zip(taken.charged) {
                 *charged |= taken;
             }
-            let (taken, skipped) = (taken.potential, skipped.potential);
-            if taken == skipped {
+            if taken.potential == skipped.potential {
                 continue;
             }
-            if !self.nodes[condition.0].time_invariant {
-                self.unsupported(self.switched[branch], "switching a branch between potential and flow under a bias-dependent condition is not supported");
-                continue;
+            // Keep a write from the bias-dependent arm, or from the arm that
+            // changed the incoming type when the selection introduces the switch.
+            if !self.nodes[taken.potential.0].time_invariant
+                || (self.nodes[skipped.potential.0].time_invariant
+                    && taken.potential != entry[branch].potential)
+            {
+                self.sources[branch].switched_at = taken.switched_at;
             }
-            self.sources[branch].potential = self.select(condition, taken, skipped, span);
+            self.sources[branch].potential =
+                self.select(condition, taken.potential, skipped.potential, span);
         }
     }
 
@@ -1624,7 +1632,7 @@ impl<'a> Builder<'a> {
             Side::Flow => (self.zero, potential),
         };
         self.sources[target.branch.0].potential = kind;
-        self.switched[target.branch.0] = span;
+        self.sources[target.branch.0].switched_at = span;
         let other = usize::from(target.side == Side::Flow);
         let charged = std::mem::take(&mut self.sources[target.branch.0].charged[other]);
         if conditional && charged {
@@ -1658,9 +1666,13 @@ impl<'a> Builder<'a> {
     /// Gives every retained contribution the source type its branch has at
     /// the end of the analog block.
     fn settle_sources(&mut self) {
-        for (contribution, source) in self.contributions.iter_mut().zip(&self.sources) {
-            if let Some(contribution) = contribution {
-                let potential = source.potential;
+        for branch in 0..self.sources.len() {
+            let source = self.sources[branch];
+            let potential = source.potential;
+            if !self.nodes[potential.0].time_invariant {
+                self.unsupported(source.switched_at, "switching a branch between potential and flow under a bias-dependent condition is not supported");
+            }
+            if let Some(contribution) = &mut self.contributions[branch] {
                 (contribution.side, contribution.potential_when) = if potential == self.zero {
                     (Side::Flow, None)
                 } else if potential == self.one {

@@ -386,6 +386,59 @@ fn the_order_of_parameter_switched_arms_does_not_matter() {
 }
 
 #[test]
+fn a_later_voltage_write_can_settle_a_bias_dependent_source_type() {
+    let scratch = Scratch::new("branch-write-order");
+    let optional = "if (V(ctl) > 0) V(out) <+ 1;";
+    let always = "V(out) <+ 2;";
+    for (index, [first, second]) in [[optional, always], [always, optional]]
+        .into_iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"`include "disciplines.vams"
+            module driver(out,ctl);
+              inout out,ctl; electrical out,ctl;
+              parameter real r = 0;
+              analog if (r == 0) begin
+                {first}
+                {second}
+              end else I(out) <+ V(out) / r;
+            endmodule"#
+        );
+        let output = scratch.path().join(format!("driver{index}.osdi"));
+        codegen::compile_source("driver.va", &text, &output, &Default::default()).unwrap();
+        let library = Library::open(&output).unwrap();
+        for r in [0., 2.] {
+            let mut device =
+                Device::setup(library.descriptor(0).unwrap(), 300., &[("r", r)], &[]).unwrap();
+            for (control, level) in [(-1., 2.), (1., 3.)] {
+                let mut point = device.evaluate(&[5., control, 0.25]).unwrap();
+                let (residual, derivatives) = if r == 0. {
+                    (5. - level, [1., 0., 0.])
+                } else {
+                    (0.25 - 5. / r, [-1. / r, 0., 1.])
+                };
+                let row = point.residuals().unwrap()[2];
+                assert_eq!(
+                    (row.resistive, row.reactive),
+                    (residual, 0.),
+                    "first={first} r={r} control={control}"
+                );
+                let stamp = point.jacobian().unwrap();
+                for (col, expected) in derivatives.into_iter().enumerate() {
+                    let entry = stamp.get(&(2, col)).copied().unwrap_or_default();
+                    assert_eq!(
+                        (entry.resistive, entry.reactive),
+                        (expected, 0.),
+                        "first={first} r={r} control={control} col={col}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_bias_condition_may_choose_between_drivers_of_one_type() {
     let text = r#"`include "disciplines.vams"
         module driver(out,ctl);

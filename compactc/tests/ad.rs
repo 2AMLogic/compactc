@@ -1554,6 +1554,12 @@ fn what_the_lowering_does_not_take_is_reported_where_it_stands() {
             "under a bias-dependent condition",
         ),
         (
+            "  parameter integer k = 1;\n",
+            "if (k) begin if (V(a) > 0) V(a, b) <+ 1.0; end else V(a, b) <+ 2.0;",
+            "V(a, b) <+ 1.0",
+            "under a bias-dependent condition",
+        ),
+        (
             "",
             "I(a, b) <+ I(<a>);",
             "I(<a>)",

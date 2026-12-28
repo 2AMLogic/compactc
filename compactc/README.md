@@ -133,10 +133,11 @@ chooses and nothing of the other, so the `sqrt` the diode evaluates below its
 built-in potential is not evaluated above it. `analog initial`, `casex` and
 `casez`, the analog operators other than `ddt`, `ddx` and `limexp`, the
 integer operators, a bias-dependent switch of source type and a port flow
-probe (`I(<p>)`) are reported the same way. The source type of a branch is
-followed along each path and reconciled where the paths join, so a condition
-on the bias may choose between contributions that leave the same type. The
-tests under `tests/ad.rs` lower the models of `tests/fixtures/analog` and evaluate their
+probe (`I(<p>)`) are reported the same way. For a given parameter setting,
+the final source type must be independent of bias. For example, a
+bias-controlled voltage write can add to an unconditional voltage write
+in either order. The tests under `tests/ad.rs` lower the models of
+`tests/fixtures/analog` and evaluate their
 DAGs at biases on both sides of the diode's barrier against values the test
 computes on its own.
 
