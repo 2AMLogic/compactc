@@ -1772,9 +1772,7 @@ impl<'a> Builder<'a> {
         // through the arms before it, each with the value of its own arm.
         for (condition, taken, sources) in path.into_iter().rev() {
             self.join_sources(condition, &entry, sources, span);
-            let mut merged = skipped.clone();
-            self.merge(condition, taken, skipped, &mut merged, span);
-            skipped = merged;
+            self.merge(condition, taken, &mut skipped, span);
         }
         *env = skipped;
     }
@@ -1809,14 +1807,11 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn merge(&mut self, condition: NodeId, taken: Env, skipped: Env, env: &mut Env, span: Span) {
-        for (index, (slot, (a, b))) in env
-            .iter_mut()
-            .zip(taken.into_iter().zip(skipped))
-            .enumerate()
-        {
+    fn merge(&mut self, condition: NodeId, taken: Env, skipped: &mut Env, span: Span) {
+        for (index, (a, slot)) in taken.into_iter().zip(skipped.iter_mut()).enumerate() {
             // A path that assigns a variable nothing leaves it at the value
             // it had: the one the `analog initial` blocks gave it, or zero.
+            let b = *slot;
             *slot = match (a, b) {
                 (Some(a), Some(b)) if a == b => Some(a),
                 (Some(a), Some(b)) => Some(self.selected(condition, a, b, span)),
