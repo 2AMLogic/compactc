@@ -689,7 +689,7 @@ fn the_ddx_diode_conducts_its_conductance_and_stamps_the_slope_of_it() {
     let library = Library::open(&output).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     assert_eq!(node_names(descriptor), ["a", "c"]);
-    assert_eq!(param_names(descriptor), ["is", "n"]);
+    assert_eq!(param_names(descriptor), ["m", "is", "n"]);
     assert_eq!(
         entries(descriptor),
         [(0, 0), (0, 1), (1, 0), (1, 1)],
@@ -699,15 +699,22 @@ fn the_ddx_diode_conducts_its_conductance_and_stamps_the_slope_of_it() {
         assert_eq!(entry.flags, jacobian_entry::RESIST);
         assert_eq!(entry.react_ptr_off, NO_OFFSET);
     }
-    let (is, n) = (1e-14, 1.2);
+    let (is, n, m) = (2e-14, 1.2, 3.0);
     let temperature = 300.15;
     let vt = P_K * temperature / P_Q;
-    let mut device = Device::setup(descriptor, temperature, &[("is", is), ("n", n)], &[]).unwrap();
+    let mut device = Device::setup(
+        descriptor,
+        temperature,
+        &[("is", is), ("n", n)],
+        &[("m", m)],
+    )
+    .unwrap();
     // Five biases on the smooth exponential branch, where the limited
     // exponential is the exponential and the conductance is far from zero.
     for v in [0.1, 0.25, 0.4, 0.5, 0.6] {
         let bias = [v, 0.0];
-        let conductance = is * (v / (n * vt)).exp() / (n * vt);
+        // The instance represents m identical junctions in parallel.
+        let conductance = m * is * (v / (n * vt)).exp() / (n * vt);
         let of_voltage = conductance / (n * vt);
         assert!(conductance > 1e-12, "a conductance far from zero");
         let mut point = device.evaluate(&bias).unwrap();
