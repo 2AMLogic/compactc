@@ -3,7 +3,8 @@
 A from-scratch, MIT-licensed Rust compiler for Verilog-A semiconductor compact device models, targeting both the Open Simulator Device Interface (OSDI) ABI and in-process batched SIMD evaluation kernels.
 
 **Status: early development; `compactc` compiles two-terminal resistor,
-capacitor and diode models to OSDI v0.3 libraries.** This repository holds
+capacitor and diode models and a four-terminal MOSFET to OSDI v0.3
+libraries.** This repository holds
 the plan, the clean-room MIT licence boundary and its CI gate, the `include`
 stage of the preprocessor, the lexer and the parser for nature, discipline
 and module declarations and for the analog block of a module
