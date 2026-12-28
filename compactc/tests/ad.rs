@@ -29,6 +29,8 @@ const PARALLEL_RC: &str = include_str!("fixtures/analog/parallel_rc.va");
 const DIODE: &str = include_str!("fixtures/analog/diode.va");
 const VCCS: &str = include_str!("fixtures/analog/vccs.va");
 const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
+const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
+const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
 
 const FIXTURES: [(&str, &str); 5] = [
     ("resistor.va", RESISTOR),
@@ -1524,9 +1526,15 @@ fn what_the_lowering_does_not_take_is_reported_where_it_stands() {
         ),
         (
             "",
-            "I(a, b) <+ ddx(V(a, b), V(a));",
+            "I(a, b) <+ ddx(V(a, b) * V(a, b), I(a));",
             "ddx(",
-            "the analog operator `ddx`",
+            "`ddx` with respect to the flow of a branch",
+        ),
+        (
+            "",
+            "I(a, b) <+ ddx(ddt(V(a, b)), V(a));",
+            "ddt(V(a, b))",
+            "an expression that holds `ddt` is an argument of `ddx`",
         ),
         (
             "  parameter integer k = 1;\n",
@@ -3367,6 +3375,357 @@ fn a_contribution_to_a_potential_and_a_reading_of_a_flow_are_reported_and_never_
 }
 
 #[test]
+fn ddx_with_respect_to_either_terminal_of_a_branch_gives_the_opposite_sign() {
+    // k V(a, b)^2 differentiated with respect to V(a) is 2kV, and with
+    // respect to V(b) its negative: the second argument names one unknown
+    // and adds no input, so the DAG reads the one potential and `k`.
+    let text = framed(
+        "  parameter real k = 2.0;\n  electrical c, d;\n",
+        concat!(
+            "    I(a, b) <+ ddx(k * V(a, b) * V(a, b), V(a));\n",
+            "    I(c, d) <+ ddx(k * V(a, b) * V(a, b), V(b));\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("signs.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| circuit_node(module, name));
+    assert_eq!(
+        lowered.inputs(),
+        [parameter(module, "k"), potential(between(module, "a", "b"))]
+    );
+    // The one derivative and its negative: the current of the second
+    // branch is the current of the first reversed.
+    let of_a = jacobian.residual(a).unwrap().static_part;
+    let of_b = jacobian.residual(c).unwrap().static_part;
+    assert_eq!(of_b, Some(negation(lowered, of_a.unwrap())));
+
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "a", "b")), 1.5);
+    inputs.set(parameter(module, "k"), 2.0);
+    let evaluated = lowered.evaluate(&inputs);
+    // 2kV = 6 leaves a, and -6 leaves c, which is 6 entering d; the stamp
+    // is 2k = 4 with the signs of the incidence, and -2k for the branch
+    // whose derivative reads the potential the other way round.
+    assert_eq!(
+        residuals(jacobian, &evaluated, &[a, b, c, d]),
+        [(6.0, 0.0), (-6.0, 0.0), (-6.0, 0.0), (6.0, 0.0)]
+    );
+    assert_eq!(
+        dense(jacobian, &evaluated, &[a, b, c, d]),
+        matrix([
+            [(4.0, 0.0), (-4.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            [(-4.0, 0.0), (4.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            [(-4.0, 0.0), (4.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            [(4.0, 0.0), (-4.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+        ])
+    );
+    assert_eq!(jacobian.entries().len(), 8);
+}
+
+#[test]
+fn ddx_shares_its_derivative_nodes_with_the_stamp() {
+    // The derivative of e with respect to V(a), where e reads V(a, b)
+    // alone, is the node the stamp gives the (a, a) entry of e, and what
+    // the stamp makes of that entry it makes of the `ddx`.
+    let text = framed(
+        "  parameter real k = 2.0;\n  electrical c;\n  real e;\n",
+        concat!(
+            "    e = k * V(a, b) * V(a, b) + limexp(V(a, b));\n",
+            "    I(a, b) <+ e;\n",
+            "    I(c) <+ ddx(e, V(a));\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("shared.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let [a, b, c] = ["a", "b", "c"].map(|name| circuit_node(module, name));
+    let static_part = |row, col| jacobian.entry(row, col).and_then(|entry| entry.static_part);
+    assert_eq!(jacobian.entries().len(), 6);
+    let of_e = static_part(a, a);
+    let twice = static_part(c, a);
+    assert_eq!(jacobian.residual(c).unwrap().static_part, of_e);
+    assert_eq!(static_part(a, b), Some(negation(lowered, of_e.unwrap())));
+    assert_eq!(static_part(c, b), Some(negation(lowered, twice.unwrap())));
+    assert_eq!((static_part(c, c), static_part(b, c)), (None, None));
+
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Temperature, TEMPERATURE);
+    inputs.set(potential(between(module, "a", "b")), 0.8);
+    inputs.set(parameter(module, "k"), 2.0);
+    let evaluated = lowered.evaluate(&inputs);
+    let (e, de, dde) = (
+        2.0 * 0.8 * 0.8 + 0.8f64.exp(),
+        4.0 * 0.8 + 0.8f64.exp(),
+        4.0 + 0.8f64.exp(),
+    );
+    assert_eq!(
+        residuals(jacobian, &evaluated, &[a, b, c]),
+        [(e, 0.0), (-e, 0.0), (de, 0.0)]
+    );
+    assert_eq!(
+        dense(jacobian, &evaluated, &[a, b, c]),
+        matrix([
+            [(de, 0.0), (-de, 0.0), (0.0, 0.0)],
+            [(-de, 0.0), (de, 0.0), (0.0, 0.0)],
+            [(dde, 0.0), (-dde, 0.0), (0.0, 0.0)]
+        ])
+    );
+}
+
+#[test]
+fn ddx_gathers_every_probe_that_reads_the_terminal_with_its_sign() {
+    // e = k V(a, b) V(a, c) reads the voltage of a through two branches,
+    // and the derivative with respect to it adds what each contributes.
+    // With respect to b or c, one branch contributes with a minus; with
+    // respect to a net nothing reads, nothing does.
+    let text = framed(
+        "  parameter real k = 2.0;\n  electrical c, s1, s2, s3, s4;\n  real e;\n",
+        concat!(
+            "    e = k * V(a, b) * V(a, c);\n",
+            "    I(s1) <+ ddx(e, V(a));\n",
+            "    I(s2) <+ ddx(e, V(b));\n",
+            "    I(s3) <+ ddx(e, V(c));\n",
+            "    I(s4) <+ ddx(e, V(s4));\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("gathers.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let [a, b, c, s1, s2, s3, s4] =
+        ["a", "b", "c", "s1", "s2", "s3", "s4"].map(|name| circuit_node(module, name));
+    assert_eq!(
+        lowered.inputs(),
+        [
+            parameter(module, "k"),
+            potential(between(module, "a", "b")),
+            potential(between(module, "a", "c"))
+        ]
+    );
+    assert_eq!(jacobian.entries().len(), 7);
+    for (row, col) in [(s4, a), (s4, b), (s4, c), (a, a), (s1, s1)] {
+        assert!(jacobian.entry(row, col).is_none(), "{row:?} {col:?}");
+    }
+    for node in [a, b, c] {
+        assert!(jacobian.residual(node).is_none());
+    }
+
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "a", "b")), 2.0);
+    inputs.set(potential(between(module, "a", "c")), 1.0);
+    inputs.set(parameter(module, "k"), 2.0);
+    let evaluated = lowered.evaluate(&inputs);
+    // k (V(a, c) + V(a, b)) = 6, -k V(a, c) = -2, -k V(a, b) = -4, 0.
+    assert_eq!(
+        residuals(jacobian, &evaluated, &[a, b, c, s1, s2, s3, s4]),
+        [
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (6.0, 0.0),
+            (-2.0, 0.0),
+            (-4.0, 0.0),
+            (0.0, 0.0)
+        ]
+    );
+    let value = |row, col| {
+        let entry = jacobian.entry(row, col);
+        (
+            stamped(&evaluated, entry.and_then(|entry| entry.static_part)),
+            stamped(&evaluated, entry.and_then(|entry| entry.charge)),
+        )
+    };
+    for (row, expected) in [
+        (s1, [4.0, -2.0, -2.0]),
+        (s2, [-2.0, 0.0, 2.0]),
+        (s3, [-2.0, 2.0, 0.0]),
+        (s4, [0.0, 0.0, 0.0]),
+    ] {
+        for (col, expected) in [a, b, c].into_iter().zip(expected) {
+            assert_eq!(value(row, col), (expected, 0.0), "{row:?} {col:?}");
+        }
+    }
+}
+
+#[test]
+fn ddx_with_respect_to_an_explicit_ground_is_the_voltage_of_its_net() {
+    // With g declared as the ground, V(p, g) is V(p) and V(g, p) its
+    // negative: the same unknown, with the orientation of the access.
+    let text = framed(
+        "  parameter real k = 2.0;\n  electrical g, s1, s2, s3;\n  ground g;\n",
+        concat!(
+            "    I(s1) <+ ddx(k * V(a) * V(a), V(a));\n",
+            "    I(s2) <+ ddx(k * V(a, g) * V(a, g), V(a, g));\n",
+            "    I(s3) <+ ddx(k * V(g, a) * V(g, a), V(g, a));\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("ground.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let [a, s1, s2, s3] = ["a", "s1", "s2", "s3"].map(|name| circuit_node(module, name));
+    let to_ground = module
+        .branches
+        .iter()
+        .position(|branch| branch.from == Terminal::Node(a) && branch.to == Terminal::Ground)
+        .map(BranchId)
+        .expect("the branch from a to the ground");
+    assert_eq!(
+        lowered.inputs(),
+        [parameter(module, "k"), potential(to_ground)]
+    );
+    assert_eq!(jacobian.entries().len(), 3);
+    // The first two residuals are the one derivative of the one node, and
+    // the third that derivative with the orientation of V(g, a): negated.
+    let of_a = jacobian.residual(s1).unwrap().static_part;
+    assert_eq!(jacobian.residual(s2).unwrap().static_part, of_a);
+    let of_reverse = jacobian.residual(s3).unwrap().static_part;
+    assert!(matches!(
+        lowered[of_reverse.unwrap()].kind,
+        NodeKind::Unary {
+            op: UnaryOp::Minus,
+            ..
+        }
+    ));
+    assert_ne!(of_reverse, of_a);
+    // The entries are the slope of each: one node for the first two.
+    let slope = jacobian.entry(s1, a).unwrap().static_part;
+    assert_eq!(jacobian.entry(s2, a).unwrap().static_part, slope);
+
+    let mut inputs = Inputs::new();
+    inputs.set(potential(to_ground), 1.5);
+    inputs.set(parameter(module, "k"), 2.0);
+    let evaluated = lowered.evaluate(&inputs);
+    // 2kV = 6, 6 and -6.
+    assert_eq!(
+        residuals(jacobian, &evaluated, &[a, s1, s2, s3]),
+        [(0.0, 0.0), (6.0, 0.0), (6.0, 0.0), (-6.0, 0.0)]
+    );
+    let value = |row| {
+        jacobian
+            .entry(row, a)
+            .and_then(|entry| entry.static_part)
+            .and_then(|node| evaluated.value(node))
+    };
+    assert_eq!(
+        (value(s1), value(s2), value(s3)),
+        (Some(4.0), Some(4.0), Some(-4.0))
+    );
+    assert!(jacobian.residual(a).is_none());
+}
+
+#[test]
+fn a_ddx_under_a_condition_gives_the_derivative_of_the_arm_that_runs() {
+    // `ddx` may stand under a condition that depends on the bias (4.5.15):
+    // the result is the derivative of the arm that runs, and its stamp
+    // that of the same arm.
+    let text = framed(
+        "  parameter real k = 2.0;\n",
+        concat!(
+            "    if (V(a, b) > 1.0) I(a, b) <+ ddx(k * V(a, b) * V(a, b), V(a));\n",
+            "    else I(a, b) <+ ddx(k * V(a, b), V(b));\n",
+        ),
+    );
+    let (out, analyzed, differentiated) = differentiate("arms.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
+    for (v, current, slope) in [(1.5, 6.0, 4.0), (0.5, -2.0, 0.0)] {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(between(module, "a", "b")), v);
+        inputs.set(parameter(module, "k"), 2.0);
+        let evaluated = lowered.evaluate(&inputs);
+        assert_eq!(
+            residuals(jacobian, &evaluated, &[a, b]),
+            [(current, 0.0), (-current, 0.0)],
+            "at {v}"
+        );
+        assert_eq!(
+            dense(jacobian, &evaluated, &[a, b]),
+            matrix([[(slope, 0.0), (-slope, 0.0)], [(-slope, 0.0), (slope, 0.0)]]),
+            "at {v}"
+        );
+    }
+}
+
+#[test]
+fn the_ddx_fixtures_lower_and_stamp_what_their_closed_forms_give() {
+    for (file, text) in [("ddx_diode.va", DDX_DIODE), ("ddx_probes.va", DDX_PROBES)] {
+        let (out, _, lowered) = lower(file, text);
+        assert!(!lowered.has_errors(), "{file}: {}", lowered.render(&out));
+        // Every node reads the nodes before it, and no two are the same
+        // operation: the derivative nodes the lowering makes are interned
+        // as those of the stamp are.
+        for (index, node) in lowered.nodes().iter().enumerate() {
+            assert!(
+                node.kind.operands().iter().all(|operand| operand.0 < index),
+                "{file}: node {index} reads {:?}",
+                node.kind.operands()
+            );
+            assert!(
+                !lowered.nodes()[index + 1..].contains(node),
+                "{file}: node {index} is repeated"
+            );
+        }
+        let mut seen = HashSet::new();
+        assert!(
+            lowered.inputs().iter().all(|input| seen.insert(*input)),
+            "{file}: an input is listed twice"
+        );
+    }
+
+    // The conductance of the diode, is exp(v / (n vt)) / (n vt), as the
+    // residual of the anode, and its slope with respect to the voltage,
+    // g / (n vt), as the entries with the signs of the terminals.
+    let (out, analyzed, differentiated) = differentiate("ddx_diode.va", DDX_DIODE);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (a, c) = (circuit_node(module, "a"), circuit_node(module, "c"));
+    // The second argument adds no input: the parameters and the potential
+    // the equation reads, in the order it reads them.
+    assert_eq!(
+        lowered.inputs(),
+        [
+            parameter(module, "is"),
+            potential(between(module, "a", "c")),
+            parameter(module, "n")
+        ]
+    );
+    for (v, temperature) in [(0.1, TEMPERATURE), (0.45, 350.0), (0.7, 273.15)] {
+        let vt = P_K * temperature / P_Q;
+        let conductance = 1e-14 * (v / (1.2 * vt)).exp() / (1.2 * vt);
+        let slope = conductance / (1.2 * vt);
+        let mut inputs = Inputs::new();
+        inputs.set(Input::Temperature, temperature);
+        inputs.set(potential(between(module, "a", "c")), v);
+        inputs.set(parameter(module, "is"), 1e-14);
+        inputs.set(parameter(module, "n"), 1.2);
+        let evaluated = lowered.evaluate(&inputs);
+        near(
+            evaluated.value(jacobian.residual(a).unwrap().static_part.unwrap()),
+            conductance,
+            &format!("at {v} V, {temperature} K: the conductance"),
+        );
+        for (row, col, sign) in [(a, a, 1.0), (a, c, -1.0), (c, a, -1.0), (c, c, 1.0)] {
+            near(
+                jacobian
+                    .entry(row, col)
+                    .and_then(|entry| entry.static_part)
+                    .and_then(|node| evaluated.value(node)),
+                sign * slope,
+                &format!("at {v} V, {temperature} K: the slope of the conductance"),
+            );
+        }
+    }
+    assert_eq!(jacobian.entries().len(), 4);
+}
+
+#[test]
 fn a_deep_dag_is_differentiated_without_a_recursion() {
     // A chain of sums 2000 deep: the differentiation follows it without a
     // recursion, and so does the evaluation.
@@ -4125,6 +4484,51 @@ fn a_hir_built_by_hand_is_lowered_or_reported_without_a_panic() {
     let lowered = ad::lower(&module, &options);
     assert_eq!(kinds(&lowered), [Kind::Unsupported]);
     assert_eq!(lowered.contributions().count(), 0);
+
+    // A ddx that names no variable, one whose variable is no access, one
+    // with respect to the flow of a branch, and one across two nets:
+    // reported, and nothing left to contribute.
+    let ddx = |args: Vec<Expr>| Expr {
+        kind: ExprKind::Call {
+            function: Function::Operator(AnalogOperator::Ddx),
+            args,
+        },
+        ty: Type::Real,
+        span: at_origin(),
+    };
+    let flow_probe = Expr {
+        kind: ExprKind::Probe(Probe {
+            branch,
+            nature: NatureId(0),
+            side: Side::Flow,
+            orientation: Orientation::Forward,
+            span: at_origin(),
+        }),
+        ty: Type::Real,
+        span: at_origin(),
+    };
+    for call in [
+        ddx(Vec::new()),
+        ddx(vec![voltage()]),
+        ddx(vec![voltage(), real(1.0)]),
+        ddx(vec![voltage(), flow_probe]),
+        ddx(vec![voltage(), voltage()]),
+    ] {
+        let module = hand_made(vec![contributes(call)]);
+        let lowered = ad::lower(&module, &options);
+        assert_eq!(kinds(&lowered), [Kind::Unsupported]);
+        let contribution = lowered.contribution(branch).unwrap();
+        assert!(contribution.static_part.is_none() && contribution.charge.is_none());
+    }
+    // With the second terminal the ground, the voltage is that of the
+    // first: its derivative with respect to itself is one.
+    let mut module = hand_made(vec![contributes(ddx(vec![voltage(), voltage()]))]);
+    module.branches[0].to = Terminal::Ground;
+    module.nodes.truncate(1);
+    let lowered = ad::lower(&module, &options);
+    assert!(!lowered.has_errors());
+    let derivative = lowered.contribution(branch).unwrap().static_part;
+    assert_eq!(kind(&lowered, derivative.unwrap()), &NodeKind::Const(1.0));
 }
 
 #[test]

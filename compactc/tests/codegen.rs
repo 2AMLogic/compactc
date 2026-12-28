@@ -27,6 +27,20 @@ const DIODE: &str = include_str!("fixtures/osdi/diode.va");
 const NOISY_RESISTOR: &str = include_str!("fixtures/osdi/noisy_resistor.va");
 const NOISY_DIODE: &str = include_str!("fixtures/osdi/noisy_diode.va");
 const MIXED_NOISE: &str = include_str!("fixtures/osdi/mixed_noise.va");
+const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
+const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
+
+/// The analytical tolerance of the tests: a residual or an entry of the
+/// loaded library agrees with the closed form to within this relative error.
+const ANALYTICAL: f64 = 1e-12;
+
+/// The finite-difference tolerance of the `ddx` tests: `check_jacobian`
+/// accepts the stamp within `absolute + relative * magnitude` of the slope
+/// it measures with a step of order eps^(1/3).
+const FINITE: Tolerance = Tolerance {
+    absolute: 1e-15,
+    relative: 1e-6,
+};
 
 /// A value no callback of the library computes, to fill a destination
 /// with before a callback that must write nothing runs.
@@ -82,11 +96,11 @@ fn libraries() -> &'static Libraries {
     })
 }
 
-/// Whether `actual` is `expected` to within a relative error of 1e-12, and
-/// exactly zero where zero is expected.
+/// Whether `actual` is `expected` to within [`ANALYTICAL`], relative to
+/// `expected` where it is not zero and to 1e-30 where it is.
 fn near(actual: f64, expected: f64, what: &str) {
     let error = (actual - expected).abs();
-    let bound = 1e-12 * expected.abs().max(1e-30);
+    let bound = ANALYTICAL * expected.abs().max(1e-30);
     assert!(
         error <= bound,
         "{what}: {actual:e} is not {expected:e}, by {error:e} over {bound:e}"
@@ -650,6 +664,266 @@ fn the_diode_matches_its_closed_form_on_both_sides_of_the_barrier_and_at_other_t
             assert_eq!(report.checked, 18);
         }
     }
+}
+
+#[test]
+fn the_ddx_diode_conducts_its_conductance_and_stamps_the_slope_of_it() {
+    // I(a, c) = ddx(is (limexp(vd / n vt) - 1), V(a)) is the partial of
+    // Shockley's equation with respect to the anode voltage: the
+    // conductance g = is exp(vd / n vt) / n vt, as the slope of the limited
+    // exponential is the exponential below its limit. Each Jacobian entry
+    // is the second derivative of the equation, g / n vt, with the sign of
+    // its terminals.
+    let scratch = Scratch::new("codegen-ddx-diode");
+    let output = scratch.path().join("ddx_diode.osdi");
+    let compiled = codegen::compile_source("ddx_diode.va", DDX_DIODE, &output, &Options::default())
+        .unwrap_or_else(|err| panic!("the fixture compiles: {err}"));
+    assert_eq!(compiled.modules, ["ddx_diode"]);
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(node_names(descriptor), ["a", "c"]);
+    assert_eq!(param_names(descriptor), ["is", "n"]);
+    assert_eq!(
+        entries(descriptor),
+        [(0, 0), (0, 1), (1, 0), (1, 1)],
+        "the slope with the signs of the incidence"
+    );
+    for entry in descriptor.jacobian_entries() {
+        assert_eq!(entry.flags, jacobian_entry::RESIST);
+        assert_eq!(entry.react_ptr_off, NO_OFFSET);
+    }
+    let (is, n) = (1e-14, 1.2);
+    let temperature = 300.15;
+    let vt = P_K * temperature / P_Q;
+    let mut device = Device::setup(descriptor, temperature, &[("is", is), ("n", n)], &[]).unwrap();
+    // Five biases on the smooth exponential branch, where the limited
+    // exponential is the exponential and the conductance is far from zero.
+    for v in [0.1, 0.25, 0.4, 0.5, 0.6] {
+        let bias = [v, 0.0];
+        let conductance = is * (v / (n * vt)).exp() / (n * vt);
+        let of_voltage = conductance / (n * vt);
+        assert!(conductance > 1e-12, "a conductance far from zero");
+        let mut point = device.evaluate(&bias).unwrap();
+        let residual = point.residuals().unwrap();
+        near(
+            residual[0].resistive,
+            conductance,
+            &format!("at {v} V: the conductance leaves the anode"),
+        );
+        near(
+            residual[1].resistive,
+            -conductance,
+            &format!("at {v} V: the conductance enters the cathode"),
+        );
+        near(residual[0].reactive, 0.0, "no charge");
+        near(residual[1].reactive, 0.0, "no charge");
+        let jacobian = point.jacobian().unwrap();
+        assert_eq!(jacobian.len(), 4);
+        for (row, col, sign) in [(0, 0, 1.0), (0, 1, -1.0), (1, 0, -1.0), (1, 1, 1.0)] {
+            let entry = jacobian[&(row, col)];
+            near(
+                entry.resistive,
+                sign * of_voltage,
+                &format!("at {v} V: the slope of the conductance at ({row}, {col})"),
+            );
+            near(entry.reactive, 0.0, "no capacitance");
+        }
+        // The finite differences of the loaded residuals agree with the
+        // stamp: two unknowns, two columns, two parts each.
+        let report = device.check_jacobian(&bias, FINITE).unwrap();
+        assert!(report.passed(), "at {v} V: {report:?}");
+        assert_eq!(report.checked, 8);
+        assert_eq!(report.tolerance, FINITE);
+    }
+}
+
+/// Compiles `text` to the library `name` under a scratch directory, and
+/// gives the one descriptor of the library.
+fn compiled(name: &str, text: &str) -> (Scratch, Library) {
+    let scratch = Scratch::new(&format!("codegen-{name}"));
+    let output = scratch.path().join(format!("{name}.osdi"));
+    codegen::compile_source(&format!("{name}.va"), text, &output, &Options::default())
+        .unwrap_or_else(|err| panic!("{name} compiles: {err}"));
+    let library = Library::open(&output).unwrap();
+    assert_eq!(library.len(), 1);
+    (scratch, library)
+}
+
+/// The index of the unknown named `name` in the voltage vector of `device`.
+fn slot(device: &Device<'_>, descriptor: Descriptor<'_>, name: &str) -> usize {
+    device
+        .unknowns()
+        .iter()
+        .position(|&node| {
+            descriptor
+                .nodes()
+                .nth(node)
+                .is_some_and(|found| found.name() == Some(name))
+        })
+        .unwrap_or_else(|| panic!("the unknown {name}"))
+}
+
+#[test]
+fn ddx_gathers_each_branch_and_names_the_ground_whichever_way_it_is_written() {
+    // Nine derivatives of k V^2, each on a branch of its own to the ground:
+    // of V(p, n)^2 with respect to V(p) and V(n), the one the negative of
+    // the other; of V(p, n) V(p, q) with respect to V(p), which both
+    // branches read, with respect to V(n) and V(q), and with respect to a
+    // net nothing reads; and of V(p)^2 with respect to V(p), V(p, g) and
+    // V(g, p), where g is declared as the ground.
+    let (_scratch, library) = compiled("ddx_probes", DDX_PROBES);
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(
+        node_names(descriptor),
+        ["p", "n", "q", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"],
+        "the ground is no unknown"
+    );
+    let k = 2e-3;
+    let mut device = Device::setup(descriptor, 300.15, &[("k", k)], &[]).unwrap();
+    let [p, n, q] = ["p", "n", "q"].map(|name| slot(&device, descriptor, name));
+    let s: Vec<usize> = (1..=9)
+        .map(|index| slot(&device, descriptor, &format!("s{index}")))
+        .collect();
+    for [vp, vn, vq] in [[0.3, -0.2, 0.1], [0.0, 0.0, 0.0], [-0.5, 0.25, 1.0]] {
+        let (vpn, vpq) = (vp - vn, vp - vq);
+        let mut bias = vec![0.0; 12];
+        bias[p] = vp;
+        bias[n] = vn;
+        bias[q] = vq;
+        // The currents: each the derivative the fixture names.
+        let currents = [
+            2.0 * k * vpn,
+            -2.0 * k * vpn,
+            k * (vpn + vpq),
+            -k * vpq,
+            -k * vpn,
+            0.0,
+            2.0 * k * vp,
+            2.0 * k * vp,
+            -2.0 * k * vp,
+        ];
+        let mut point = device.evaluate(&bias).unwrap();
+        let residual = point.residuals().unwrap();
+        for (index, expected) in currents.into_iter().enumerate() {
+            near(
+                residual[s[index]].resistive,
+                expected,
+                &format!("at {bias:?}: the current of s{}", index + 1),
+            );
+            near(residual[s[index]].reactive, 0.0, "no charge");
+        }
+        for node in [p, n, q] {
+            near(residual[node].resistive, 0.0, "no terminal takes a current");
+            near(residual[node].reactive, 0.0, "no charge");
+        }
+        // The Jacobian: each current is linear in the voltages it reads, so
+        // each entry is its slope, constant, and there is none for a column
+        // or a row of a net nothing reads.
+        let two_k = 2.0 * k;
+        let slopes: [(usize, [(usize, f64); 3]); 9] = [
+            (s[0], [(p, two_k), (n, -two_k), (q, 0.0)]),
+            (s[1], [(p, -two_k), (n, two_k), (q, 0.0)]),
+            (s[2], [(p, two_k), (n, -k), (q, -k)]),
+            (s[3], [(p, -k), (n, 0.0), (q, k)]),
+            (s[4], [(p, -k), (n, k), (q, 0.0)]),
+            (s[5], [(p, 0.0), (n, 0.0), (q, 0.0)]),
+            (s[6], [(p, two_k), (n, 0.0), (q, 0.0)]),
+            (s[7], [(p, two_k), (n, 0.0), (q, 0.0)]),
+            (s[8], [(p, -two_k), (n, 0.0), (q, 0.0)]),
+        ];
+        let jacobian = point.jacobian().unwrap();
+        assert_eq!(jacobian.len(), 14);
+        for (row, columns) in slopes {
+            for (col, expected) in columns {
+                let found = jacobian.get(&(row, col)).copied();
+                // The analytical tolerance is relative to 1e-30 at least,
+                // so an absent entry is checked against zero through it.
+                match (found, expected == 0.0) {
+                    (None, true) => {}
+                    (Some(entry), _) => {
+                        near(
+                            entry.resistive,
+                            expected,
+                            &format!("at {bias:?}: ({row}, {col})"),
+                        );
+                        near(entry.reactive, 0.0, "no capacitance");
+                    }
+                    (None, false) => panic!("at {bias:?}: the entry ({row}, {col}) is missing"),
+                }
+            }
+        }
+        let report = device.check_jacobian(&bias, FINITE).unwrap();
+        assert!(report.passed(), "at {bias:?}: {report:?}");
+        assert_eq!(report.checked, 12 * 12 * 2);
+    }
+}
+
+#[test]
+fn a_power_with_a_parameter_exponent_has_a_finite_stamp_at_a_base_of_zero() {
+    // I(p) = ddx(V(p)^k, V(p)) = k V(p)^(k-1), and its entry
+    // k (k-1) V(p)^(k-2): both vanish at k = 0, and the entry at k = 1.
+    let (_scratch, library) = compiled(
+        "ddx_power",
+        "`include \"disciplines.vams\"\n\
+         module ddx_power(p);\n\
+         inout p;\n\
+         electrical p;\n\
+         parameter real k = 1.0;\n\
+         analog I(p) <+ ddx(pow(V(p), k), V(p));\n\
+         endmodule\n",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    for (k, voltage, current, conductance) in [
+        (0.0, 0.0, 0.0, 0.0),
+        (1.0, 0.0, 1.0, 0.0),
+        (2.0, 0.0, 0.0, 2.0),
+        (0.0, 0.5, 0.0, 0.0),
+        (1.0, 0.5, 1.0, 0.0),
+        (3.0, 0.5, 0.75, 3.0),
+    ] {
+        let mut device = Device::setup(descriptor, 300.15, &[("k", k)], &[]).unwrap();
+        let p = slot(&device, descriptor, "p");
+        let mut point = device.evaluate(&[voltage]).unwrap();
+        let what = format!("at k = {k}, V = {voltage}");
+        near(point.residuals().unwrap()[p].resistive, current, &what);
+        // An entry that is not stamped is zero.
+        let entry = point.jacobian().unwrap().get(&(p, p)).copied();
+        near(
+            entry.map_or(0.0, |entry| entry.resistive),
+            conductance,
+            &what,
+        );
+    }
+}
+
+#[test]
+fn a_zero_partial_is_a_number_to_the_arithmetic_that_reads_it() {
+    // z = ddx(V(p), V(q)) is zero, so atan2(-z, -1) is atan2(-0.0, -1) = -pi,
+    // as it is of a literal zero, and tanh(1 / z) is tanh(inf) = 1.
+    let (_scratch, library) = compiled(
+        "ddx_zero",
+        "`include \"disciplines.vams\"\n\
+         module ddx_zero(p, q, a, b);\n\
+         inout p, q, a, b;\n\
+         electrical p, q, a, b;\n\
+         real z;\n\
+         analog begin\n\
+         z = ddx(V(p), V(q));\n\
+         I(a) <+ atan2(-z, -1.0);\n\
+         I(b) <+ tanh(1.0 / z);\n\
+         end\n\
+         endmodule\n",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let [p, q, a, b] = ["p", "q", "a", "b"].map(|name| slot(&device, descriptor, name));
+    let mut bias = [0.0; 4];
+    bias[p] = 0.25;
+    bias[q] = 0.5;
+    let mut point = device.evaluate(&bias).unwrap();
+    let residual = point.residuals().unwrap();
+    near(residual[a].resistive, -std::f64::consts::PI, "atan2");
+    near(residual[b].resistive, 1.0, "tanh");
 }
 
 #[test]

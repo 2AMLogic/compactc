@@ -119,9 +119,12 @@
 //! parameters and the temperature when an instance is set up. The unary
 //! reductions and the arithmetic shifts shall not stand in an
 //! analog block (4.2.10, 4.2.11). The second argument of `ddx` is one
-//! unknown (4.5.6), and the tolerance of `ddt` and `idt` may name a nature
-//! (4.5.3, 4.5.4). A constant function evaluated outside its domain is
-//! reported (4.3).
+//! unknown (4.5.6): the potential of a net, written to the ground or to a
+//! net declared as ground whichever way round, or the flow of a branch. A
+//! potential across two nets that are not the ground is reported at the
+//! access, and the tolerance of `ddt` and `idt` may name a nature (4.5.3,
+//! 4.5.4). A constant function evaluated outside its domain is reported
+//! (4.3).
 //! The blocks of each kind of a module act as one, in the order they are
 //! written (5.2.1, 6.2), so a later `analog initial` block reads what an
 //! earlier one assigned. An analog operator other than `ddx` shall not stand
@@ -3468,7 +3471,7 @@ impl Analyzer {
                             Kind::TypeMismatch,
                             arg.span,
                             format!(
-                                "argument {} of `{name}` shall be an access function applied to a branch, as in `V(a, b)`",
+                                "argument {} of `{name}` shall be an access function applied to a branch, as in `V(a)` or `I(ab)`",
                                 index + 1
                             ),
                         );
