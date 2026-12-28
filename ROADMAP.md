@@ -84,6 +84,15 @@ figure exists for the result.
     `compactc/tests/fixtures/analog`
     ([`compactc/src/sema.rs`](compactc/src/sema.rs),
     [`compactc/src/ad.rs`](compactc/src/ad.rs)).
+  - Setup-time initialization (#79): the assignments of the `analog
+    initial` blocks are lowered to values the analog block reads before it
+    assigns their variables
+    ([`compactc/src/ad.rs`](compactc/src/ad.rs)), and `setup_instance`
+    computes each once per instance, from its parameters and its
+    temperature, where `eval` reads it
+    ([`compactc/src/codegen/c.rs`](compactc/src/codegen/c.rs)); two instances
+    of one model hold a value each
+    ([`compactc/tests/codegen.rs`](compactc/tests/codegen.rs)).
   - A two-crate Cargo workspace, `compactc` and `compactc-harness`
     ([`Cargo.toml`](Cargo.toml)), and CI running fmt, strict clippy and
     tests on Linux x86_64 and Linux arm64, and the licence gate on Linux

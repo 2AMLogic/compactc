@@ -1,0 +1,25 @@
+// compactc test fixture: a resistor whose conductance is set up once, before
+// the simulation.
+//
+// Two `analog initial` blocks, in the order they are written, act as one
+// (5.2.1): the first gives x from the instance parameter p and the ambient
+// temperature, and the second reads it to give the conductance g. Each
+// instance computes both once, when it is set up, from its own parameters
+// and its own temperature, and the analog block reads g through a current
+// contribution. Written from scratch for the compactc tests from the
+// behaviour the Accellera Verilog-AMS Language Reference Manual defines for
+// analog initial blocks (5.2.1) and contributions (5.6.1).
+
+`include "disciplines.vams"
+
+module initialized_resistor(a, b);
+  inout a, b;
+  electrical a, b;
+  (* type = "instance" *) parameter real p = 1m from (0:inf);
+  real x, g;
+
+  analog initial x = p * $temperature;
+  analog initial g = x + 1.0;
+
+  analog I(a, b) <+ g * V(a, b);
+endmodule
