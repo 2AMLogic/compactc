@@ -1804,6 +1804,7 @@ fn model_text_stays_out_of_the_c_syntax_and_names_survive_it() {
             "  electrical p, \\n*/x ;\n",
             "  parameter real \\r*/??! = 1.0;\n",
             "  analog begin\n",
+            "    I(p, \\n*/x ) <+ $simparam(\"gain*/nominal\");\n",
             "    I(p, \\n*/x ) <+ V(p, \\n*/x ) / \\r*/??! ;\n",
             "    I(p, \\n*/x ) <+ white_noise(1.0, \"a*/ #error x /*\");\n",
             "    I(p, \\n*/x ) <+ white_noise(2.0, \"drain??!\");\n",
@@ -1820,6 +1821,10 @@ fn model_text_stays_out_of_the_c_syntax_and_names_survive_it() {
     assert_eq!(descriptor.name(), Some("m*/??/"));
     assert_eq!(node_names(descriptor), ["p", "n*/x"]);
     assert_eq!(param_names(descriptor), ["m", "r*/??!"]);
+    let mut device =
+        Device::setup_with(descriptor, 300.15, &[], &[], &[("gain*/nominal", 3.0)]).unwrap();
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    assert_eq!(point.residuals().unwrap()[0].resistive, 3.0);
     let sources: Vec<_> = descriptor.noise_sources().collect();
     let names: Vec<_> = sources.iter().map(|source| source.name()).collect();
     assert_eq!(
@@ -1959,6 +1964,13 @@ fn a_fixture_reads_gmin_and_a_parameter_the_simulator_does_not_supply() {
         1e-12 + 1e-3,
         "other parameters of the table are not read",
     );
+    // NaN is a supplied value for both a required and a defaulted name.
+    for params in [
+        vec![("gmin", f64::NAN)],
+        vec![("gmin", 0.0), ("sourceScaleFactor", f64::NAN)],
+    ] {
+        assert!(conductance(&[], &params).unwrap().is_nan());
+    }
     // A missing parameter without a default fails setup, and the message
     // names it: the fatal flag of §6.6.2, as no init error of §6.8 carries
     // a name.
@@ -2169,4 +2181,149 @@ fn a_task_under_a_condition_reports_where_the_condition_holds() {
     ] {
         assert!(c.contains(text), "{text:?} is not in the C");
     }
+}
+
+/// Compile a small two-terminal model and open its descriptor through the
+/// same entry point as the fixtures.
+fn inline_model(
+    scratch: &Scratch,
+    declarations: &str,
+    statements: &str,
+    options: &Options,
+) -> Library {
+    let text = format!(
+        "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
+         {declarations}\nanalog begin\n{statements}\nend\nendmodule\n"
+    );
+    let path = scratch.path().join("dut.osdi");
+    codegen::compile_source("dut.va", &text, &path, options).unwrap();
+    Library::open(&path).unwrap()
+}
+
+#[test]
+fn an_unconditional_fatal_formats_32_bit_integers_and_logs_once() {
+    let scratch = Scratch::new("codegen-unconditional-fatal");
+    let library = inline_model(
+        &scratch,
+        "",
+        r#"$fatal(1, "%h %o %d", -1, -1, -1);"#,
+        &Options::default(),
+    );
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for bias in [0.0, 1.0, 1.0] {
+        assert_eq!(
+            device.evaluate(&[bias, 0.0]).err(),
+            Some(EvalError::Evaluation(eval_ret::FATAL))
+        );
+    }
+    assert_eq!(
+        device.messages(),
+        [("ffffffff 37777777777 -1\n".to_owned(), log::LVL_FATAL)]
+    );
+}
+
+#[test]
+fn fatal_latches_across_bias_changes_and_combines_with_finish_and_stop() {
+    let scratch = Scratch::new("codegen-fatal-flags");
+    let library = inline_model(
+        &scratch,
+        "",
+        r#"
+        if (V(p,n) > 0) $fatal(1, "positive");
+        $finish;
+        $stop;
+    "#,
+        &Options::default(),
+    );
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for (bias, expected) in [
+        (1.0, eval_ret::FATAL),
+        (1.0, eval_ret::FATAL | eval_ret::FINISH | eval_ret::STOP),
+        (-1.0, eval_ret::FATAL),
+    ] {
+        assert_eq!(
+            device.evaluate(&[bias, 0.0]).err(),
+            Some(EvalError::Evaluation(expected))
+        );
+    }
+    assert_eq!(
+        device.messages(),
+        [("positive\n".to_owned(), log::LVL_FATAL)]
+    );
+}
+
+#[test]
+fn declared_m_and_the_instance_multiplier_have_independent_storage_and_access() {
+    let scratch = Scratch::new("codegen-explicit-m");
+    let library = inline_model(
+        &scratch,
+        r#"
+        parameter real m = 2;
+        (* type="instance" *) parameter integer M = 3;
+        parameter real VA_M = 5;
+    "#,
+        "I(p,n) <+ V(p,n) * (m + M + VA_M);",
+        &Options::default(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(param_names(descriptor), ["va_m__", "m", "va_m_", "VA_M"]);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(
+        device.evaluate(&[1.0, 0.0]).unwrap().residuals().unwrap()[0].resistive,
+        10.0
+    );
+    let mut device = Device::setup(
+        descriptor,
+        300.15,
+        &[("va_m_", 7.5)],
+        &[("va_m__", 4.0), ("m", 2.0)],
+    )
+    .unwrap();
+    assert_eq!(device.model_parameter("va_m_").unwrap(), 7.5);
+    assert_eq!(device.instance_parameter("va_m__").unwrap(), 4.0);
+    assert_eq!(
+        device.evaluate(&[1.0, 0.0]).unwrap().residuals().unwrap()[0].resistive,
+        33.0
+    );
+}
+
+#[test]
+fn inactive_task_arguments_and_nested_conditions_leave_the_floating_point_environment_alone() {
+    let scratch = Scratch::new("codegen-task-fenv");
+    // Use the platform's FE_INVALID, including on arm64.
+    let probe = scratch.write("exceptions.c", "#include <fenv.h>\n\
+        int take_invalid(void) { int flag = fetestexcept(FE_INVALID); feclearexcept(FE_INVALID); return flag; }\n");
+    let library = inline_model(
+        &scratch,
+        "",
+        r#"
+        if (V(p,n) == -2) $display("first evaluation is silent: %g", sqrt(V(p,n)));
+        if (V(p,n) > 0) begin
+            $display("sqrt %g", sqrt(V(p,n)));
+            if (sqrt(V(p,n)) > 0) $display("nested");
+        end
+    "#,
+        &Options {
+            c_flags: vec![probe.into_os_string()],
+            ..Options::default()
+        },
+    );
+    // SAFETY: this is the library just compiled with the C probe above.
+    let probe = unsafe { libloading::Library::new(scratch.path().join("dut.osdi")) }.unwrap();
+    let take_invalid =
+        unsafe { probe.get::<unsafe extern "C" fn() -> std::ffi::c_int>(b"take_invalid") }.unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for bias in [-2.0, -1.0, -1.0, 4.0, 4.0] {
+        // SAFETY: take_invalid takes no arguments and touches this thread's FP status.
+        unsafe { take_invalid() };
+        device.evaluate(&[bias, 0.0]).unwrap();
+        assert_eq!(unsafe { take_invalid() }, 0, "bias {bias}");
+    }
+    assert_eq!(
+        device.messages(),
+        [
+            ("sqrt 2\n".to_owned(), log::LVL_DISPLAY),
+            ("nested\n".to_owned(), log::LVL_DISPLAY),
+        ]
+    );
 }

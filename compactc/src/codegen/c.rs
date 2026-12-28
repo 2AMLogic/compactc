@@ -47,14 +47,11 @@
 //! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
 //! format their text in C and send it through `osdi_log` (§4.1.1) with the
 //! level of its task (§6.7). The interface has no flag that says an
-//! iteration was accepted, so the rule [`write_eval`] applies is that a
-//! task reports when two evaluations of the instance in a row see the same
-//! solution, the same `abstime` and the same voltage at every unknown: the
-//! iterations before that change the solution and report nothing, and the
-//! evaluations after it report nothing more. `$fatal` is the exception: it
-//! reports at once and returns the fatal flag (§6.6.2), once per instance;
-//! `$finish` and `$stop` return their flags (§6.6.3, §6.6.4) where the rule
-//! lets them report.
+//! iteration was accepted. The first repeat of `abstime` and every local
+//! voltage enables ordinary tasks. Several distinct sweep points can share
+//! those local values. `$fatal` logs immediately and latches the fatal flag
+//! (§6.6.2) for the instance. `$finish` and `$stop` add their flags
+//! (§6.6.3, §6.6.4) on the first repeat.
 //!
 //! The callbacks whose bodies read nothing of the module come once per
 //! library, not once per module, and every descriptor that needs one names
@@ -68,7 +65,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::ad::{self, Differentiated, Input, Lowered, MessagePart, NodeId, NodeKind, Residual};
+use crate::ad::{
+    self, Differentiated, Input, Lowered, Message, MessagePart, NodeId, NodeKind, Residual,
+};
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
     BinaryOp, Exclusion, MathFunction, Module, NodeId as CircuitNode, NodeKind as CircuitNodeKind,
@@ -135,6 +134,8 @@ struct Parameter {
     id: ParamId,
     /// The type it is declared with.
     ty: Type,
+    /// The name exposed by the OSDI descriptor.
+    name: String,
     /// The base of its C name: `p_<base>` holds the value, `given_<base>`
     /// whether it was set from outside the module.
     c_name: String,
@@ -245,15 +246,14 @@ fn attributes(
 
 /// The base of the C name of a parameter: its name when that is a C
 /// identifier, and its position in the source otherwise.
-fn c_name(param: &crate::sema::Param) -> String {
-    let name = &param.name.name;
+fn c_name(name: &str, span: Span) -> String {
     let plain = !name.is_empty()
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if plain {
-        name.clone()
+        name.to_owned()
     } else {
-        param.name.span.lo.0.to_string()
+        span.lo.0.to_string()
     }
 }
 
@@ -341,6 +341,13 @@ impl<'a> Model<'a> {
 
         // Take the node of each expression back, in the order they were given.
         let mut nodes = nodes.into_iter();
+        // ngspice sets the implicit multiplier through the public name m.
+        // A Verilog-A parameter m is a distinct declaration (LRM 6.3.6).
+        let mut names: BTreeSet<_> = source
+            .params
+            .iter()
+            .map(|param| param.name.name.to_ascii_lowercase())
+            .collect();
         let params: Vec<Parameter> = source
             .params
             .iter()
@@ -371,10 +378,18 @@ impl<'a> Model<'a> {
                         },
                     })
                     .collect();
+                let mut name = param.name.name.clone();
+                if name.eq_ignore_ascii_case("m") {
+                    name = "va_m".to_owned();
+                    while !names.insert(name.clone()) {
+                        name.push('_');
+                    }
+                }
                 Parameter {
                     id: ParamId(index),
                     ty: param.ty,
-                    c_name: c_name(param),
+                    c_name: c_name(&name, param.name.span),
+                    name,
                     scope,
                     default,
                     bounds,
@@ -447,10 +462,10 @@ impl<'a> Model<'a> {
     }
 
     /// The name of the parameter an entry of the table declares.
-    fn entry_name(&self, entry: &TableEntry) -> String {
+    fn entry_name(&self, entry: &TableEntry) -> &str {
         match entry {
-            TableEntry::Param(id) => self.source.params[id.0].name.name.clone(),
-            TableEntry::Multiplier => "m".to_owned(),
+            TableEntry::Param(id) => &self.param(*id).name,
+            TableEntry::Multiplier => "m",
         }
     }
 
@@ -560,6 +575,7 @@ fn prelude() -> String {
 
 #include <math.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -817,62 +833,45 @@ static char *compactc_more(char *msg, const char *text) {{
 
 /* `value` as the format of C `spec` prints it, appended to `msg` (Accellera
     Verilog-AMS LRM, 9.4.3). A piece longer than any buffer is still whole. */
-static char *compactc_format(char *msg, const char *spec, double value) {{
-    const int len = snprintf(0, 0u, spec, value);
-    char *text;
+static char *compactc_format(char *msg, const char *spec, ...) {{
+    va_list args;
+    va_start(args, spec);
+    const int len = vsnprintf(0, 0u, spec, args);
+    va_end(args);
     if (len < 0) {{
-        return msg;
+        free(msg);
+        return 0;
     }}
-    text = malloc((size_t)len + 1u);
+    char *text = malloc((size_t)len + 1u);
     if (text == 0) {{
         free(msg);
         return 0;
     }}
-    snprintf(text, (size_t)len + 1u, spec, value);
+    va_start(args, spec);
+    vsnprintf(text, (size_t)len + 1u, spec, args);
+    va_end(args);
     msg = compactc_more(msg, text);
     free(text);
     return msg;
 }}
 
-/* An integer of the language as the format of C `spec` prints it, `%lld`,
-    `%llx` or `%llo`, appended to `msg`. */
-static char *compactc_integer(char *msg, const char *spec, int32_t value) {{
-    const int len = snprintf(0, 0u, spec, (long long)value);
-    char *text;
-    if (len < 0) {{
-        return msg;
-    }}
-    text = malloc((size_t)len + 1u);
-    if (text == 0) {{
-        free(msg);
-        return 0;
-    }}
-    snprintf(text, (size_t)len + 1u, spec, (long long)value);
-    msg = compactc_more(msg, text);
-    free(text);
-    return msg;
-}}
-
-/* The value of the real simulation parameter `name` (§5.11), or NAN where
-    the simulator supplies none. */
-static double compactc_sim_param(const OsdiSimParas *params, const char *name) {{
-    size_t i;
-    if (params == 0 || params->names == 0 || params->vals == 0) {{
-        return NAN;
-    }}
-    for (i = 0u; params->names[i] != 0; i++) {{
-        if (strcmp(params->names[i], name) == 0) {{
-            return params->vals[i];
+/* A table entry can hold any double, including NAN (§5.11). */
+static const double *compactc_find_param(const OsdiSimParas *params, const char *name) {{
+    if (params != 0 && params->names != 0 && params->vals != 0) {{
+        for (size_t i = 0u; params->names[i] != 0; i++) {{
+            if (strcmp(params->names[i], name) == 0) {{
+                return &params->vals[i];
+            }}
         }}
     }}
-    return NAN;
+    return 0;
 }}
 
-/* Whether the simulator supplies no simulation parameter `name` (§5.11). */
-static int compactc_missing(const OsdiSimParas *params, const char *name) {{
-    const double value = compactc_sim_param(params, name);
-    return value != value;
+static double compactc_sim_param(const OsdiSimParas *params, const char *name) {{
+    const double *entry = compactc_find_param(params, name);
+    return entry ? *entry : NAN;
 }}
+
 "#,
         limit = literal(f64::MAX.ln()),
         slope = literal(f64::MAX.ln().exp()),
@@ -950,6 +949,9 @@ struct Block<'a> {
 impl<'a> Block<'a> {
     /// The text of the block and what it read.
     fn write(mut self, roots: &[NodeId]) -> Result<(String, Used), Diagnostic> {
+        if roots.is_empty() {
+            return Ok((String::new(), self.used));
+        }
         let lowered = self.model.lowered();
         let schedule = dag::schedule(lowered, roots);
         let mut out = String::new();
@@ -1130,6 +1132,14 @@ impl<'a> Block<'a> {
         match kind {
             NodeKind::Const(value) => Ok(literal(*value)),
             NodeKind::Input(input) => self.input(input, span),
+            NodeKind::SimParamGiven(id) => {
+                self.used.sim_params.insert(id.0);
+                Ok(format!(
+                    "(compactc_find_param({}, {}) != 0)",
+                    self.params,
+                    c_string(&self.model.source.sim_params[id.0].param)
+                ))
+            }
             NodeKind::Unary { op, operand } => match op {
                 UnaryOp::Minus => Ok(format!("(-{})", self.value(*operand)?)),
                 UnaryOp::LogicalNot => Ok(format!("((double)({} == 0.0))", self.value(*operand)?)),
@@ -1279,6 +1289,65 @@ fn c_function(function: MathFunction) -> &'static str {
         MathFunction::Acosh => "acosh",
         MathFunction::Atanh => "atanh",
     }
+}
+
+/// Formats arguments already evaluated inside the task's execution guard.
+fn write_task_text(message: &Message, level: &str, indent: &str, out: &mut String) {
+    let (first, remaining) = match message.parts.as_slice() {
+        [MessagePart::Text(text), rest @ ..] => (text.as_str(), rest),
+        parts => ("", parts),
+    };
+    let _ = writeln!(
+        out,
+        "{indent}char *msg = compactc_text({});",
+        c_string(first)
+    );
+    for part in remaining {
+        match part {
+            MessagePart::Text(text) => {
+                let _ = writeln!(out, "{indent}msg = compactc_more(msg, {});", c_string(text));
+            }
+            MessagePart::Argument {
+                node,
+                format,
+                integer,
+            } => {
+                let value = format!("a{}", node.0);
+                let (spec, value) = match format {
+                    Format::Integer(spec) if !spec.ends_with('d') => (
+                        spec.as_str(),
+                        format!("(unsigned long long)(uint32_t)compactc_to_int({value})"),
+                    ),
+                    Format::Integer(spec) => (
+                        spec.as_str(),
+                        format!("(long long)compactc_to_int({value})"),
+                    ),
+                    Format::Default if *integer => {
+                        ("%lld", format!("(long long)compactc_to_int({value})"))
+                    }
+                    Format::Real(spec) => (spec.as_str(), value),
+                    Format::Default => ("%g", value),
+                };
+                let _ = writeln!(
+                    out,
+                    "{indent}msg = compactc_format(msg, {}, {value});",
+                    c_string(spec)
+                );
+            }
+        }
+    }
+    if message.newline {
+        let _ = writeln!(out, "{indent}msg = compactc_more(msg, \"\\n\");");
+    }
+    let fallback = format!(
+        "compactc: the message of {} could not be formatted\n",
+        message.kind.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "{indent}compactc_log(handle, msg, {level}, {});",
+        c_string(&fallback)
+    );
 }
 
 /// The C type of the value of a parameter of the HIR.
@@ -1566,11 +1635,10 @@ impl Model<'_> {
             "    double p_m; /* m: the multiplier of the instance (6.3.6) */"
         );
         let _ = writeln!(out, "    bool given_m;");
-        if !self.lowered().messages().is_empty() {
-            let _ = writeln!(
-                out,
-                "    double last_solve[{nodes}]; /* the solution of the evaluation before, for the rule of the messages */"
-            );
+        if self.checks_repeat() {
+            if nodes > 0 {
+                let _ = writeln!(out, "    double last_solve[{nodes}];");
+            }
             let _ = writeln!(out, "    double last_abstime;");
             let _ = writeln!(out, "    bool repeated;");
         }
@@ -1717,7 +1785,7 @@ impl Model<'_> {
             let _ = writeln!(
                 out,
                 "static const char *const {p}names_{index}[] = {{ {} }};",
-                c_string(&self.entry_name(entry))
+                c_string(self.entry_name(entry))
             );
         }
         let _ = writeln!(
@@ -1786,18 +1854,18 @@ impl Model<'_> {
         let _ = writeln!(out, "    {p}Instance *in = inst;");
         let _ = writeln!(out, "    switch (id) {{");
         for (index, entry) in self.table.iter().enumerate() {
-            let (name, c_name, instance) = match entry {
+            let (c_name, instance) = match entry {
                 TableEntry::Param(id) => {
                     let param = self.param(*id);
-                    (
-                        self.source.params[id.0].name.name.clone(),
-                        param.c_name.clone(),
-                        param.scope == Scope::Instance,
-                    )
+                    (param.c_name.as_str(), param.scope == Scope::Instance)
                 }
-                TableEntry::Multiplier => ("m".to_owned(), "m".to_owned(), true),
+                TableEntry::Multiplier => ("m", true),
             };
-            let _ = writeln!(out, "    case {index}u: /* {} */", c_comment(&name));
+            let _ = writeln!(
+                out,
+                "    case {index}u: /* {} */",
+                c_comment(self.entry_name(entry))
+            );
             if instance {
                 let _ = writeln!(
                     out,
@@ -1973,7 +2041,32 @@ impl Model<'_> {
     /// the tasks and a missing simulation parameter log it once: the
     /// `fatal_reported` field of the instance data.
     fn logs_fatal_once(&self) -> bool {
-        !self.lowered().messages().is_empty() || self.requires_sim_params()
+        self.lowered()
+            .messages()
+            .iter()
+            .any(|task| task.kind == TaskKind::Fatal)
+            || self.requires_sim_params()
+    }
+
+    fn checks_repeat(&self) -> bool {
+        self.lowered()
+            .messages()
+            .iter()
+            .any(|task| task.kind != TaskKind::Fatal)
+    }
+
+    fn write_missing_param_log(&self, index: usize, indent: &str, out: &mut String) {
+        let message = format!(
+            "$simparam(\"{}\"): the simulator supplies no simulation parameter of that name, and the call gives no default\n",
+            self.source.sim_params[index].param
+        );
+        let fallback = "compactc: a $simparam parameter the simulator does not supply, and the call gives no default\n";
+        let _ = writeln!(
+            out,
+            "{indent}compactc_log(handle, compactc_text({}), OSDI_LOG_LVL_FATAL, {});",
+            c_string(&message),
+            c_string(fallback)
+        );
     }
 
     /// Writes the check that the simulator supplies every simulation
@@ -1988,24 +2081,13 @@ impl Model<'_> {
         required: impl IntoIterator<Item = usize>,
         out: &mut String,
     ) {
-        let fallback = "compactc: a $simparam parameter the simulator does not supply, and the call gives no default\n";
         for index in required {
-            let param = &self.source.sim_params[index];
-            let name = c_string(&param.param);
-            let message = format!(
-                "$simparam(\"{}\"): the simulator supplies no simulation parameter of that name, and the call gives no default\n",
-                param.param
-            );
+            let name = c_string(&self.source.sim_params[index].param);
             let _ = writeln!(
                 out,
-                "{indent}if (sim_params != 0 && compactc_missing(sim_params, {name})) {{"
+                "{indent}if (sim_params != 0 && compactc_find_param(sim_params, {name}) == 0) {{"
             );
-            let _ = writeln!(
-                out,
-                "{indent}    compactc_log(handle, compactc_text({}), OSDI_LOG_LVL_FATAL, {});",
-                c_string(&message),
-                c_string(fallback)
-            );
+            self.write_missing_param_log(index, &format!("{indent}    "), out);
             let _ = writeln!(out, "{indent}    res->flags |= OSDI_EVAL_FATAL;");
             let _ = writeln!(out, "{indent}}}");
         }
@@ -2127,17 +2209,16 @@ impl Model<'_> {
         let _ = writeln!(out, "    if (!in->given_m) {{");
         let _ = writeln!(out, "        in->p_m = 1.0;");
         let _ = writeln!(out, "    }}");
-        if !self.lowered().messages().is_empty() {
+        if self.checks_repeat() {
             let _ = writeln!(
                 out,
                 "    /* No evaluation yet: the rule of the messages compares the solution with the one before, which none is. */"
             );
-            let _ = writeln!(out, "    {{");
-            let _ = writeln!(out, "        uint32_t i;");
-            let _ = writeln!(out, "        for (i = 0u; i < {unknowns}u; i++) {{");
-            let _ = writeln!(out, "            in->last_solve[i] = NAN;");
-            let _ = writeln!(out, "        }}");
-            let _ = writeln!(out, "    }}");
+            if unknowns > 0 {
+                let _ = writeln!(out, "    for (uint32_t i = 0u; i < {unknowns}u; i++) {{");
+                let _ = writeln!(out, "        in->last_solve[i] = NAN;");
+                let _ = writeln!(out, "    }}");
+            }
             let _ = writeln!(out, "    in->last_abstime = NAN;");
             let _ = writeln!(out, "    in->repeated = false;");
         }
@@ -2203,7 +2284,7 @@ impl Model<'_> {
             .map(|(index, node)| (index, jacobian.residual(node).cloned()))
             .collect::<Vec<_>>();
         let messages = self.lowered().messages();
-        let mut roots = nodes
+        let roots = nodes
             .iter()
             .filter_map(|(_, residual)| residual.as_ref())
             .flat_map(|residual| {
@@ -2218,25 +2299,7 @@ impl Model<'_> {
                     .flat_map(|entry| [entry.static_part, entry.charge].into_iter().flatten()),
             )
             .collect::<Vec<_>>();
-        roots.extend(messages.iter().flat_map(|message| {
-            message
-                .parts
-                .iter()
-                .filter_map(|part| match part {
-                    MessagePart::Argument { node, .. } => Some(*node),
-                    MessagePart::Text(_) => None,
-                })
-                .chain(message.conditions.iter().map(|(condition, _)| *condition))
-        }));
-        let block = Block {
-            model: self,
-            scope: Scope::Instance,
-            params: "&info->paras",
-            prefix: "v",
-            indent: "    ".to_owned(),
-            used: Used::default(),
-        };
-        let (text, mut used) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        let (text, mut used) = self.eval_block(&roots, "v", "    ")?;
         // The arguments of the noise sources are computed under their flag
         // alone, in a block of their own: a noise analysis alone reads them.
         let noise = self.noise();
@@ -2248,30 +2311,17 @@ impl Model<'_> {
                     .flatten()
             })
             .collect();
-        let noise_text = if noise.is_empty() {
-            String::new()
-        } else {
-            let block = Block {
-                model: self,
-                scope: Scope::Instance,
-                params: "&info->paras",
-                prefix: "z",
-                indent: "        ".to_owned(),
-                used: Used::default(),
-            };
-            let (text, noise_used) = block
-                .write(&noise_roots)
-                .map_err(|diagnostic| vec![diagnostic])?;
-            used.extend(noise_used);
-            text
-        };
-        // The rule of the messages compares the solution at every unknown.
-        let unknowns: Vec<usize> = self.unknowns().map(|(index, _)| index).collect();
-        if !messages.is_empty() {
-            used.nodes.extend(unknowns.iter().copied());
+        let (noise_text, noise_used) = self.eval_block(&noise_roots, "z", "        ")?;
+        used.extend(noise_used);
+        let mut task_text = String::new();
+        if self.checks_repeat() {
+            let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
+            self.write_repeat_check(&unknowns, &mut task_text);
+            used.nodes.extend(unknowns);
         }
-        // A simulation parameter the block reads without a default is NaN
-        // where the simulator supplies none: the table is asked again.
+        for message in messages {
+            used.extend(self.write_task(message, &mut task_text)?);
+        }
         let missing: Vec<usize> = self.required_sim_params(Some(&used.sim_params)).collect();
         let scaled = !noise.is_empty()
             || !jacobian.entries().is_empty()
@@ -2396,186 +2446,118 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "    }}");
         }
-        if !messages.is_empty() {
-            self.write_messages(&unknowns, out);
-        }
-        for index in &missing {
-            let param = &self.source.sim_params[*index];
-            let message = format!(
-                "$simparam(\"{}\"): the simulator supplies no simulation parameter of that name, and the call gives no default\n",
-                param.param
-            );
+        out.push_str(&task_text);
+        for &index in &missing {
+            let name = c_string(&self.source.sim_params[index].param);
             let _ = writeln!(
                 out,
-                "    if (compactc_missing(&info->paras, {})) {{ /* `{}` supplies none */",
-                c_string(&param.param),
-                param.param
+                "    if (!in->fatal_reported && compactc_find_param(&info->paras, {name}) == 0) {{"
             );
-            let _ = writeln!(out, "        if (!in->fatal_reported) {{");
-            let _ = writeln!(
-                out,
-                "            compactc_log(handle, compactc_text({}), OSDI_LOG_LVL_FATAL, {});",
-                c_string(&message),
-                c_string("compactc: a $simparam parameter the simulator does not supply, and the call gives no default\n")
-            );
-            let _ = writeln!(out, "            in->fatal_reported = true;");
-            let _ = writeln!(out, "        }}");
-            let _ = writeln!(out, "        flags = OSDI_EVAL_FATAL;");
+            self.write_missing_param_log(index, "        ", out);
+            let _ = writeln!(out, "        in->fatal_reported = true;");
             let _ = writeln!(out, "    }}");
         }
         if messages.is_empty() && missing.is_empty() {
             let _ = writeln!(out, "    return 0u;");
         } else {
+            if self.logs_fatal_once() {
+                let _ = writeln!(out, "    if (in->fatal_reported) flags |= OSDI_EVAL_FATAL;");
+            }
             let _ = writeln!(out, "    return flags;");
         }
         let _ = writeln!(out, "}}");
         Ok(())
     }
 
-    /// Writes the messages of the tasks (§4.1.1, §6.7): the rule that lets
-    /// them report, then each task in the order it is written, where the
-    /// conditions that lead to it hold. The interface has no flag that says
-    /// an iteration was accepted, so the rule is that a task reports when two
-    /// evaluations of the instance in a row see the same solution: the same
-    /// `abstime` and the same voltage at every unknown. A simulator iterates
-    /// until its solution holds still and then evaluates the device once more
-    /// at it (measured with ngspice 47, 2026-12-28), so the message carries
-    /// the values the simulator accepted, once per point, and the iterations
-    /// before it report nothing. `$fatal` reports at once and returns the
-    /// fatal flag, whatever the iteration (9.7.3); `$finish` and `$stop`
-    /// return their flags where the rule lets them report (9.7.1, 9.7.2).
-    fn write_messages(&self, unknowns: &[usize], out: &mut String) {
-        let _ = writeln!(
-            out,
-            "    /* A task reports when two evaluations in a row see the same solution: the same abstime and the same voltage at every unknown. The iterations before that change the solution and report nothing; the evaluations after it report nothing more. */"
-        );
+    /// Evaluate a DAG block under its caller's guard. Its inputs are
+    /// included in the voltages and model data loaded by the eval prologue.
+    fn eval_block(
+        &self,
+        roots: &[NodeId],
+        prefix: &'static str,
+        indent: &str,
+    ) -> Result<(String, Used), Vec<Diagnostic>> {
+        Block {
+            model: self,
+            scope: Scope::Instance,
+            params: "&info->paras",
+            prefix,
+            indent: indent.to_owned(),
+            used: Used::default(),
+        }
+        .write(roots)
+        .map_err(|d| vec![d])
+    }
+
+    /// Only the first repeat of local time and voltages enables ordinary
+    /// tasks. OSDI v0.3 does not identify accepted simulation points.
+    fn write_repeat_check(&self, unknowns: &[usize], out: &mut String) {
         let _ = writeln!(out, "    int same = (info->abstime == in->last_abstime);");
         for index in unknowns {
             let _ = writeln!(
                 out,
-                "    same = same && (solve[in->node_mapping[{index}]] == in->last_solve[{index}]);"
+                "    same = same && (n{index} == in->last_solve[{index}]);"
             );
-        }
-        for index in unknowns {
-            let _ = writeln!(
-                out,
-                "    in->last_solve[{index}] = solve[in->node_mapping[{index}]];"
-            );
+            let _ = writeln!(out, "    in->last_solve[{index}] = n{index};");
         }
         let _ = writeln!(out, "    in->last_abstime = info->abstime;");
-        let _ = writeln!(out, "    const int accepted = same && !in->repeated;");
+        let _ = writeln!(out, "    const int first_repeat = same && !in->repeated;");
         let _ = writeln!(out, "    in->repeated = same;");
-        for message in self.lowered().messages() {
-            let name = message.kind.as_str();
-            let mut conditions = Vec::new();
-            if !matches!(message.kind, TaskKind::Fatal) {
-                conditions.push("accepted".to_owned());
-            }
-            conditions.extend(message.conditions.iter().map(|(condition, when)| {
-                format!("(v{} {} 0.0)", condition.0, if *when { "!=" } else { "==" })
-            }));
-            let guard = conditions.join(" && ");
-            // `$finish` and `$stop` say nothing: the simulator prints what
-            // its diagnostics ask (9.7.1, 9.7.2).
-            let level = match message.kind {
-                TaskKind::Strobe | TaskKind::Display | TaskKind::Write => {
-                    Some("OSDI_LOG_LVL_DISPLAY")
-                }
-                TaskKind::Info => Some("OSDI_LOG_LVL_INFO"),
-                TaskKind::Warning => Some("OSDI_LOG_LVL_WARN"),
-                TaskKind::Error => Some("OSDI_LOG_LVL_ERR"),
-                TaskKind::Fatal => Some("OSDI_LOG_LVL_FATAL"),
-                TaskKind::Finish | TaskKind::Stop => None,
-            };
-            let flag = match message.kind {
-                TaskKind::Fatal => Some("OSDI_EVAL_FATAL"),
-                TaskKind::Finish => Some("OSDI_EVAL_FINISH"),
-                TaskKind::Stop => Some("OSDI_EVAL_STOP"),
-                _ => None,
-            };
-            let reports = level.is_some();
-            let level = level.unwrap_or("");
-            let _ = writeln!(out, "    /* {} */", name);
-            let _ = writeln!(out, "    if ({guard}) {{");
-            if message.kind == TaskKind::Fatal {
-                let _ = writeln!(out, "        if (!in->fatal_reported) {{");
-            }
-            let body = |out: &mut String, indent: &str| {
-                if message.parts.is_empty() {
-                    let _ = writeln!(out, "{indent}char *msg = compactc_text(\"\");");
-                }
-                for part in &message.parts {
-                    match part {
-                        MessagePart::Text(text) => {
-                            if std::ptr::eq(part, &message.parts[0]) {
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}char *msg = compactc_text({});",
-                                    c_string(text)
-                                );
-                            } else {
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}msg = compactc_more(msg, {});",
-                                    c_string(text)
-                                );
-                            }
-                        }
-                        MessagePart::Argument {
-                            node,
-                            format,
-                            integer,
-                        } => {
-                            let call = match format {
-                                Format::Integer(spec) => {
-                                    format!(
-                                        "compactc_integer(msg, {}, compactc_to_int(v{}))",
-                                        c_string(spec),
-                                        node.0
-                                    )
-                                }
-                                Format::Real(spec) => {
-                                    format!("compactc_format(msg, {}, v{})", c_string(spec), node.0)
-                                }
-                                Format::Default if *integer => {
-                                    format!(
-                                        "compactc_integer(msg, \"%lld\", compactc_to_int(v{}))",
-                                        node.0
-                                    )
-                                }
-                                Format::Default => {
-                                    format!("compactc_format(msg, \"%g\", v{})", node.0)
-                                }
-                            };
-                            if std::ptr::eq(part, &message.parts[0]) {
-                                let _ = writeln!(out, "{indent}char *msg = compactc_text(\"\");");
-                            }
-                            let _ = writeln!(out, "{indent}msg = {call};");
-                        }
-                    }
-                }
-                if message.newline {
-                    let _ = writeln!(out, "{indent}msg = compactc_more(msg, \"\\n\");");
-                }
-                let fallback = format!("compactc: the message of {name} could not be formatted\n");
-                let _ = writeln!(
-                    out,
-                    "{indent}compactc_log(handle, msg, {level}, {});",
-                    c_string(&fallback)
-                );
-            };
-            if message.kind == TaskKind::Fatal {
-                body(out, "            ");
-                let _ = writeln!(out, "            in->fatal_reported = true;");
-                let _ = writeln!(out, "        }}");
-            } else if reports {
-                body(out, "        ");
-            }
-            if let Some(flag) = flag {
-                let _ = writeln!(out, "        flags = {flag};");
-            }
-            let _ = writeln!(out, "    }}");
+    }
+
+    fn write_task(&self, message: &Message, out: &mut String) -> Result<Used, Vec<Diagnostic>> {
+        let mut used = Used::default();
+        let skip = if message.kind == TaskKind::Fatal {
+            "in->fatal_reported"
+        } else {
+            "!first_repeat"
+        };
+        let _ = writeln!(out, "    do {{ /* {} */", message.kind.as_str());
+        let _ = writeln!(out, "        if ({skip}) break;");
+        // Short-circuit the path in source order. Each condition's DAG
+        // temporaries are local to its block, even for a long else-if chain.
+        for &(condition, when_true) in &message.conditions {
+            let (text, read) = self.eval_block(&[condition], "t", "            ")?;
+            used.extend(read);
+            let _ = writeln!(out, "        {{");
+            out.push_str(&text);
+            let skip_if = if when_true { "==" } else { "!=" };
+            let _ = writeln!(
+                out,
+                "            if (t{} {skip_if} 0.0) break;",
+                condition.0
+            );
+            let _ = writeln!(out, "        }}");
         }
+        let level = match message.kind {
+            TaskKind::Strobe | TaskKind::Display | TaskKind::Write => Some("OSDI_LOG_LVL_DISPLAY"),
+            TaskKind::Info => Some("OSDI_LOG_LVL_INFO"),
+            TaskKind::Warning => Some("OSDI_LOG_LVL_WARN"),
+            TaskKind::Error => Some("OSDI_LOG_LVL_ERR"),
+            TaskKind::Fatal => Some("OSDI_LOG_LVL_FATAL"),
+            TaskKind::Finish | TaskKind::Stop => None,
+        };
+        if let Some(level) = level {
+            let roots: Vec<_> = message.arguments().collect();
+            let (text, read) = self.eval_block(&roots, "a", "        ")?;
+            used.extend(read);
+            out.push_str(&text);
+            write_task_text(message, level, "        ", out);
+        }
+        match message.kind {
+            TaskKind::Finish => {
+                let _ = writeln!(out, "        flags |= OSDI_EVAL_FINISH;");
+            }
+            TaskKind::Stop => {
+                let _ = writeln!(out, "        flags |= OSDI_EVAL_STOP;");
+            }
+            TaskKind::Fatal => {
+                let _ = writeln!(out, "        in->fatal_reported = true;");
+            }
+            _ => {}
+        }
+        let _ = writeln!(out, "    }} while (0);");
+        Ok(used)
     }
 
     /// Writes the loads (§3.5-§3.14): the residuals into the right-hand side

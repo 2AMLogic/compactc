@@ -4201,8 +4201,8 @@ fn simparam_mfactor_and_the_message_tasks_are_nodes_of_the_dag() {
     }
 
     // A call with a default selects between what the simulator supplies
-    // and the default, over whether the value equals itself, which `nan`
-    // does not; a call without one is the value alone.
+    // and the default by presence of the name. A call without a default
+    // reads the value alone.
     let supplied = find(lowered, |kind| *kind == NodeKind::Input(gmin));
     let NodeKind::Select { condition, .. } = kind(
         lowered,
@@ -4214,8 +4214,8 @@ fn simparam_mfactor_and_the_message_tasks_are_nodes_of_the_dag() {
         panic!("the selection of the default")
     };
     assert_eq!(
-        binary(lowered, *condition),
-        (BinaryOp::Eq, supplied, supplied)
+        kind(lowered, *condition),
+        &NodeKind::SimParamGiven(module.sim_param("gmin").unwrap())
     );
     assert_eq!(
         count(lowered, |kind| matches!(
@@ -4250,6 +4250,9 @@ fn simparam_mfactor_and_the_message_tasks_are_nodes_of_the_dag() {
     close(Some(contribution(None, 2.0, 3.0)), 1e-12 + 2.0 + 3.0);
     close(Some(contribution(Some(1e-9), 0.5, 1.0)), 1e-9 + 0.5 + 1.0);
 
+    assert!(contribution(Some(f64::NAN), 0.5, 1.0).is_nan());
+    assert!(contribution(Some(1e-9), f64::NAN, 1.0).is_nan());
+
     // The two tasks, in order: their text and their arguments as nodes, the
     // conditions that lead to each, and the newline.
     let messages = lowered.messages();
@@ -4267,7 +4270,7 @@ fn simparam_mfactor_and_the_message_tasks_are_nodes_of_the_dag() {
     assert_eq!(kind(lowered, voltage), &NodeKind::Input(potential(ab)));
     assert_eq!((format, integer), (&Format::Real("%g".to_owned()), false));
     let (x, _, _) = argument(&display.parts[3]);
-    // The arguments are roots of the evaluation, reached with no input set.
+    // The contribution also reads x, even when its value is NaN.
     assert!(lowered.evaluate(&Inputs::new()).value(x).unwrap().is_nan());
     let (mfactor, format, _) = argument(&display.parts[5]);
     assert_eq!(kind(lowered, mfactor), &NodeKind::Input(Input::Mfactor));
@@ -4289,4 +4292,31 @@ fn simparam_mfactor_and_the_message_tasks_are_nodes_of_the_dag() {
         "{}",
         diagnostic.message
     );
+}
+
+#[test]
+fn the_dag_reaches_a_task_argument_only_through_its_enclosing_conditions() {
+    let text = framed(
+        "",
+        r#"
+        if (V(a,b) > 0)
+            if (sqrt(V(a,b)) > 1) $display("%g", ln(V(a,b)));
+    "#,
+    );
+    let (out, analyzed, lowered) = lower("guarded-task.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let message = &lowered.messages()[0];
+    let argument = argument(&message.parts[0]).0;
+    let inner_condition = message.conditions[1].0;
+    let branch = between(last_module(&analyzed), "a", "b");
+    let evaluate = |v| {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(branch), v);
+        lowered.evaluate(&inputs)
+    };
+    let inactive = evaluate(-1.0);
+    assert_eq!(inactive.value(inner_condition), None);
+    assert_eq!(inactive.value(argument), None);
+    assert_eq!(evaluate(1.0).value(argument), None);
+    close(evaluate(4.0).value(argument), 4.0_f64.ln());
 }

@@ -115,8 +115,8 @@
 //! given (`$param_given`, clause 9); `$vt` is a node over the temperature it
 //! is given, or over the circuit temperature (clause 9). A simulation
 //! parameter (`$simparam`, 9.15) is an input, `nan` where the simulator
-//! supplies none, and a call with a default selects between what is
-//! supplied and the default over whether the value equals itself. The
+//! supplies none. A call with a default tests the presence of the name
+//! independently of its value, which can itself be NaN. The
 //! multiplier of the instance (`$mfactor`, 6.3.6) is an input: the DAG
 //! describes one device, and the scaling of 6.3.6 is the generated library's
 //! `eval`, not this stage. Every node has a real value. An integer expression of the language is a real here whose
@@ -321,7 +321,7 @@ pub enum Input {
     Mfactor,
     /// The value of a real simulation parameter the simulator supplies,
     /// `$simparam` (Accellera Verilog-AMS LRM, 9.15): `nan` where it
-    /// supplies none, which the default of the call replaces.
+    /// supplies none. A call with a default separately tests presence.
     SimParam(SimParamId),
 }
 
@@ -332,6 +332,8 @@ pub enum NodeKind {
     Const(f64),
     /// An input of the circuit or of the instance.
     Input(Input),
+    /// Whether the simulator supplied a value for this name (LRM 9.15).
+    SimParamGiven(SimParamId),
     /// The unary `-`, or the logical `!` of a real, over its operand
     /// (Accellera Verilog-AMS LRM, 4.2).
     Unary {
@@ -393,7 +395,7 @@ impl NodeKind {
     pub fn operands(&self) -> Vec<NodeId> {
         use NodeKind::*;
         match self {
-            Const(_) | Input(_) => Vec::new(),
+            Const(_) | Input(_) | SimParamGiven(_) => Vec::new(),
             Unary { operand, .. } | Limexp(operand) | Round(operand) | Trunc(operand) => {
                 vec![*operand]
             }
@@ -413,6 +415,7 @@ impl NodeKind {
         match self {
             Const(value) => Key::Const(value.to_bits()),
             Input(input) => Key::Input(*input),
+            SimParamGiven(id) => Key::SimParamGiven(*id),
             Unary { op, operand } => Key::Unary(*op, *operand),
             Binary { op, lhs, rhs } => Key::Binary(*op, *lhs, *rhs),
             Select {
@@ -434,6 +437,7 @@ impl NodeKind {
 enum Key {
     Const(u64),
     Input(Input),
+    SimParamGiven(SimParamId),
     Unary(UnaryOp, NodeId),
     Binary(BinaryOp, NodeId, NodeId),
     Select(NodeId, NodeId, NodeId),
@@ -484,6 +488,16 @@ pub struct Message {
     pub conditions: Vec<(NodeId, bool)>,
     /// From the name of the task to the semicolon.
     pub span: Span,
+}
+
+impl Message {
+    /// The roots to evaluate when this task runs.
+    pub(crate) fn arguments(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.parts.iter().filter_map(|part| match part {
+            MessagePart::Argument { node, .. } => Some(*node),
+            MessagePart::Text(_) => None,
+        })
+    }
 }
 
 /// One piece of what a task reports.
@@ -625,18 +639,27 @@ impl Lowered {
                     .into_iter()
                     .flatten()
             }))
-            .chain(self.messages.iter().flat_map(|message| {
-                message
-                    .parts
-                    .iter()
-                    .filter_map(|part| match part {
-                        MessagePart::Argument { node, .. } => Some(*node),
-                        MessagePart::Text(_) => None,
-                    })
-                    .chain(message.conditions.iter().map(|(condition, _)| *condition))
-            }))
             .chain(self.roots.iter().copied());
-        let mut stack: Vec<Visit> = roots.map(Visit::Enter).collect();
+        self.evaluate_roots(roots, inputs, &mut values);
+        for message in &self.messages {
+            let enabled = message.conditions.iter().all(|&(condition, when_true)| {
+                self.evaluate_roots([condition], inputs, &mut values);
+                (values[condition.0] != Some(0.0)) == when_true
+            });
+            if enabled {
+                self.evaluate_roots(message.arguments(), inputs, &mut values);
+            }
+        }
+        Evaluated { values }
+    }
+
+    fn evaluate_roots(
+        &self,
+        roots: impl IntoIterator<Item = NodeId>,
+        inputs: &Inputs,
+        values: &mut [Option<f64>],
+    ) {
+        let mut stack: Vec<Visit> = roots.into_iter().map(Visit::Enter).collect();
         while let Some(visit) = stack.pop() {
             let NodeId(index) = visit.node();
             if values[index].is_some() {
@@ -670,11 +693,10 @@ impl Lowered {
                     }
                 }
                 Visit::Compute(_) => {
-                    values[index] = Some(self.compute(index, &values, inputs));
+                    values[index] = Some(self.compute(index, values, inputs));
                 }
             }
         }
-        Evaluated { values }
     }
 
     fn compute(&self, index: usize, values: &[Option<f64>], inputs: &Inputs) -> f64 {
@@ -682,6 +704,9 @@ impl Lowered {
         match &self.nodes[index].kind {
             NodeKind::Const(value) => *value,
             NodeKind::Input(input) => inputs.get(*input),
+            NodeKind::SimParamGiven(id) => {
+                f64::from(inputs.values.contains_key(&Input::SimParam(*id)))
+            }
             NodeKind::Unary { op, operand } => {
                 let x = value(*operand);
                 match op {
@@ -1150,7 +1175,7 @@ impl<'a> Builder<'a> {
             return id;
         }
         let time_invariant = match &kind {
-            NodeKind::Const(_) => true,
+            NodeKind::Const(_) | NodeKind::SimParamGiven(_) => true,
             NodeKind::Input(Input::Probe { .. }) => false,
             NodeKind::Input(_) => true,
             NodeKind::Unary { operand, .. }
@@ -1952,9 +1977,6 @@ impl<'a> Builder<'a> {
             Function::Mfactor => Form::of(self.intern(NodeKind::Input(Input::Mfactor), span)),
             Function::SimParam(id) => {
                 let supplied = self.intern(NodeKind::Input(Input::SimParam(id)), span);
-                // The value where the simulator supplies the parameter, and
-                // the default where it supplies none: `nan` is not equal to
-                // itself, so the default is the alternative it chooses then.
                 match args.first() {
                     None => Form::of(supplied),
                     Some(default) => {
@@ -1964,8 +1986,8 @@ impl<'a> Builder<'a> {
                         else {
                             return Form::zero();
                         };
-                        let same = self.binary(BinaryOp::Eq, supplied, supplied, span);
-                        Form::of(self.select(same, supplied, default, span))
+                        let present = self.intern(NodeKind::SimParamGiven(id), span);
+                        Form::of(self.select(present, supplied, default, span))
                     }
                 }
             }
@@ -2196,7 +2218,7 @@ impl<'a> Differentiator<'a> {
             .collect();
         let one = self.dag.one;
         match kind {
-            NodeKind::Const(_) => None,
+            NodeKind::Const(_) | NodeKind::SimParamGiven(_) => None,
             NodeKind::Input(input) => (input == self.probes[probe].0).then_some(one),
             NodeKind::Unary {
                 op: UnaryOp::Minus, ..

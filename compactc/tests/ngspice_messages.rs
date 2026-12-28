@@ -3,7 +3,7 @@
 //! the operating point, the AC response and the noise of three of it in
 //! parallel; a model that calls `$fatal` on a bad parameter stops the run
 //! with the model's own message, printed once; and the display tasks follow
-//! the rule of the generated library, one line per accepted point.
+//! the first consecutive repeat of local time and voltages.
 //!
 //! Without ngspice the test skips unless `COMPACTC_REQUIRE_NGSPICE` is set.
 
@@ -13,7 +13,7 @@ use std::f64::consts::TAU;
 
 use common::Scratch;
 use compactc::codegen;
-use compactc_harness::{AcScale, Analysis, Deck, Harness, RawFormat};
+use compactc_harness::{AcScale, Analysis, Deck, Harness, RawData, RawFormat};
 
 const REPORTER: &str = include_str!("fixtures/osdi/reporter.va");
 
@@ -203,7 +203,7 @@ fn a_fatal_on_a_bad_parameter_stops_the_ngspice_run_with_its_message() {
     };
     // A good parameter: the run completes, and the tasks print once each
     // for the point, through the message slot of §4.1.1.
-    let (status, output) = run_output(&harness, &scratch, "good.cir", &deck("r=1k"));
+    let (status, output) = run_output(&harness, &scratch, "good.cir", &deck("r=1k"), &Analysis::Op);
     assert!(status.success(), "{output}");
     assert_eq!(
         output.matches("strobe: v=1 id=1.000000e-03").count(),
@@ -236,21 +236,64 @@ fn a_fatal_on_a_bad_parameter_stops_the_ngspice_run_with_its_message() {
     assert!(output.contains("run simulation(s) aborted"), "{output}");
 }
 
-/// Runs `deck` once more under ngspice for its whole output: the operating
-/// point, with the file called `name` in `scratch`. The harness keeps the
-/// tail of the output of a failed run alone.
+#[test]
+fn four_dc_sweep_points_with_one_local_bias_report_once() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-fixed-bias");
+    let library = scratch.path().join("meter.osdi");
+    let model = r#"`include "disciplines.vams"
+module meter(p,n);
+  inout p,n; electrical p,n;
+  parameter real m = 2;
+  analog begin
+    I(p,n) <+ m * V(p,n);
+    $display("local voltage %g, m %g, multiplier %g", V(p,n), m, $mfactor);
+  end
+endmodule"#;
+    codegen::compile_source("meter.va", model, &library, &codegen::Options::default()).unwrap();
+    let deck = Deck::new("sweep an independent source")
+        .pre_osdi(&library)
+        .line("Vfixed p 0 1")
+        .line("Vsweep x 0 0")
+        .line("N1 p 0 measured m=3")
+        .line(".model measured meter va_m=5")
+        .saves(["v(p)", "i(vfixed)"]);
+    let sweep = Analysis::Dc {
+        source: "Vsweep".to_owned(),
+        start: 0.0,
+        stop: 3.0,
+        step: 1.0,
+    };
+    let (status, output) = run_output(&harness, &scratch, "sweep.cir", &deck, &sweep);
+    assert!(status.success(), "{output}");
+    let raw = RawData::parse(&std::fs::read(scratch.path().join("sweep.raw")).unwrap()).unwrap();
+    let fixed = raw.signal("v(p)").unwrap();
+    assert_eq!(fixed.sweep, [0.0, 1.0, 2.0, 3.0]);
+    assert!(fixed.samples.iter().all(|sample| sample.re == 1.0));
+    let current = raw.signal("i(vfixed)").unwrap();
+    assert!(current.samples.iter().all(|sample| sample.re == -15.0));
+    assert_eq!(
+        output.matches("local voltage 1, m 5, multiplier 3").count(),
+        1,
+        "{output}"
+    );
+}
+
+/// Run the analysis and retain both its plot and the simulator's console output.
 fn run_output(
     harness: &Harness,
     scratch: &Scratch,
     name: &str,
     deck: &Deck,
+    analysis: &Analysis,
 ) -> (std::process::ExitStatus, String) {
-    let text = deck
-        .render(&Analysis::Op, compactc_harness::RawFormat::Ascii)
-        .unwrap();
+    let text = deck.render(analysis, RawFormat::Ascii).unwrap();
     let path = scratch.write(name, &text);
     let output = std::process::Command::new(harness.ngspice().path())
-        .args(["-n", "-b"])
+        .args(["-n", "-b", "-r"])
+        .arg(path.with_extension("raw"))
         .arg(&path)
         .current_dir(scratch.path())
         .output()

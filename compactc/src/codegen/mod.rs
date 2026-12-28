@@ -92,11 +92,11 @@
 //! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
 //! format their text in C and send it through the message slot of §4.1.1
 //! with the level of their task (§6.7). The interface has no flag that says
-//! an iteration was accepted, so the rule the library applies is that a task
-//! reports when two evaluations of the instance in a row see the same
-//! solution: once per point, with the values the simulator accepted, and
-//! never once per iteration. `$fatal` reports at once and returns the fatal
-//! flag; `$finish` and `$stop` return their flags where the rule lets them
+//! an iteration was accepted. Ordinary tasks report on the first consecutive
+//! repeat of time and all local node voltages. Several accepted points can
+//! share those values, and an intermediate iteration can repeat them.
+//! `$fatal` logs once, immediately, and latches the fatal flag for the
+//! instance. `$finish` and `$stop` add their flags where the rule lets them
 //! report. The slot is optional in the interface, and ngspice 47 refuses a
 //! library without it (measured, 2026-12-27). What the generated libraries
 //! did in that simulator is recorded in `compactc/README.md`; the parity

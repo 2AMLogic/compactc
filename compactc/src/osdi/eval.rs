@@ -669,9 +669,9 @@ impl<'lib> Device<'lib> {
 }
 
 impl Evaluation<'_, '_> {
-    /// The flags `eval` returned (OSDI v0.3 §6.6): zero, or `eval_ret::FINISH`
-    /// or `eval_ret::STOP` once a `$finish` or `$stop` task has reported, which
-    /// the rule of [`Device::messages`] lets it do at an accepted solution.
+    /// The finish and stop bits returned by `eval` (OSDI v0.3 §6.6).
+    /// Generated libraries set these when the corresponding tasks run on
+    /// the first repeat of local time and voltages.
     pub fn flags(&self) -> u32 {
         self.flags
     }

@@ -182,12 +182,10 @@ the noise reaches the residuals or the Jacobian.
 The tasks that report a message or end the simulation are `Lowered::messages`:
 each with the node of every argument it displays, over the same DAG, and the
 conditions that lead to it. `$simparam` is an input of the simulator's table
-of §5.11, `nan` where the simulator supplies none, and a call with a default
-selects between what is supplied and the default over whether the value
-equals itself; `$mfactor` is an input. The DAG describes one device: the
-multiplier's scaling of 6.3.6 is applied by the generated library's `eval`,
-which multiplies the currents, the charges and the noise it stores by it,
-and not by this stage.
+of §5.11. A call with a default tests whether the name is in the table.
+A supplied NaN passes through as the value. `$mfactor` is another input.
+The DAG describes one device. The generated library's `eval` applies the
+multiplier to currents, charges and noise as specified in 6.3.6.
 
 `Lowered::differentiate` takes that DAG and adds the derivative of every
 contribution with respect to every branch potential it reads, by the chain
@@ -254,6 +252,12 @@ currents, the charges, the entries of the Jacobian and the noise powers it
 stores, so that the instance behaves as `m` devices in parallel, which 6.3.6
 asks and the simulator does not do itself (measured, 2026-12-28, below).
 
+A Verilog-A parameter named `m` is independent of `$mfactor`. In source
+expressions it keeps its declared name and default. The descriptor exposes
+it as `va_m` so a netlist can set it independently of the multiplier. Names
+are compared case-insensitively for this mapping, and trailing underscores
+are added to `va_m` until the exported name is free.
+
 `$simparam` reads the simulator's table of real parameters (§5.11) from the
 pointers the setup routines and `eval` are given, each time it is evaluated.
 A call with a default takes the default where the table holds no name of
@@ -267,23 +271,22 @@ is missing there, with the message once per instance.
 The tasks that report a message, `$strobe`, `$display`, `$write`, `$info`,
 `$warning`, `$error` and `$fatal`, format their text in C (9.4.2-9.4.3) and
 send it through `osdi_log` with the level of §6.7: display, info, warn, err
-or fatal, each message ending in a newline but `$write`. **The printing
-rule.** The interface has no flag that says an iteration was accepted, and
-`eval` is not told that a point has converged, although 9.4.6 asks that
-nothing be displayed before that; so the library applies this rule: a task
-reports when two evaluations of the instance in a row see the same solution,
-the same `abstime` and the same voltage at every unknown. The iterations
-before that change the solution and report nothing, and the evaluations
-after it report nothing more until the solution changes again. A simulator
-iterates until its solution holds still and then evaluates the device once
-more at it, so the message carries the values the simulator accepted, once
-per point. `$fatal` is the exception: it reports at once, whatever the
-iteration (9.7.3), and `eval` returns the fatal flag from then on, with the
-message logged once per instance. `$finish` and `$stop` follow the rule and
-return their flags (§6.6.3, §6.6.4) with an evaluation whose values stand.
-In process, `Device::messages` shows the rule: the first evaluation at a
-bias records nothing, the second at the same bias records every task the
-analog block reaches, and a new bias starts over.
+or fatal, each message ending in a newline but `$write`.
+
+**When tasks report.** OSDI v0.3 exposes the current time and local node
+voltages. On the first consecutive repeat of that time and every local
+voltage, `eval` runs the ordinary tasks whose conditions hold. Further
+identical evaluations are silent until time or a local voltage changes.
+The interface provides no convergence notification. An intermediate
+iteration can repeat the local values, and distinct accepted points can
+share them. For example, an ngspice 47 DC sweep of a separate source from
+0 to 3 V in 1 V steps gives four rows while a device held at 1 V displays
+its value once.
+
+`$fatal` reports immediately on the first evaluation that reaches it and
+the instance returns the fatal flag on that and every subsequent evaluation.
+`$finish` and `$stop` follow the repeat rule and contribute their flags
+(§6.6.3, §6.6.4) to the same evaluation.
 
 What the stamp extraction reports fails the compilation, with the file, line
 and column of the source: the resistor in its potential form, `V(ab) <+ r *
@@ -360,12 +363,11 @@ library:
   `simulatorVersion`, `sourceScaleFactor`, `epsmin`, `reltol`, `vntol` and
   `abstol`, and the table `eval` is given holds the values the simulator uses
   at that iteration, which its homotopy methods change (`iniLim`).
-- In an operating point, a DC sweep and a transient run, ngspice 47
-  evaluates a device once at each iteration that changes the solution and
-  twice in a row at the solution it accepts (in an operating point a third
-  time, with `CALC_OP`), so the printing rule gives one line per point. An
-  AC analysis and a noise analysis evaluate the device for the operating
-  point alone.
+- In the tested operating-point, DC and transient runs, ngspice 47
+  evaluated the device twice in a row at the accepted solution (a third
+  time with `CALC_OP` in the operating point). An AC analysis and a noise
+  analysis evaluated the operating point alone. A DC sweep that leaves the
+  device at a fixed voltage illustrates the local reporting rule above.
 - `eval` returning the fatal flag does not stop ngspice 47 at once: it goes
   on iterating, and abandons the run with exit code 1 and `run
   simulation(s) aborted`; the fatal message is printed as many times as the
