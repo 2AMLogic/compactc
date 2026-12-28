@@ -6,8 +6,10 @@
 
 mod common;
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr::fn_addr_eq;
 use std::sync::OnceLock;
 
 use common::Scratch;
@@ -22,6 +24,11 @@ const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
 const DIODE: &str = include_str!("fixtures/osdi/diode.va");
 const NOISY_RESISTOR: &str = include_str!("fixtures/osdi/noisy_resistor.va");
 const NOISY_DIODE: &str = include_str!("fixtures/osdi/noisy_diode.va");
+const MIXED_NOISE: &str = include_str!("fixtures/osdi/mixed_noise.va");
+
+/// A value no callback of the library computes, to fill a destination
+/// with before a callback that must write nothing runs.
+const SENTINEL: f64 = -6.02e23;
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI, as `compactc::ad` evaluates `$vt` with it.
@@ -87,6 +94,17 @@ fn close(actual: f64, expected: f64, tolerance: f64, what: &str) {
         (actual - expected).abs() <= tolerance,
         "{what}: {actual:e} is not within {tolerance:e} of {expected:e}"
     );
+}
+
+/// Zero-filled storage of `bytes`, aligned to 16: what §3 asks of a
+/// simulator for a model or an instance, as `Device::setup` keeps them.
+fn zeroed(bytes: u32) -> Vec<u128> {
+    vec![0u128; (bytes as usize).div_ceil(size_of::<u128>()).max(1)]
+}
+
+/// How many times `text` occurs in `c`.
+fn occurrences(c: &str, text: &str) -> usize {
+    c.matches(text).count()
 }
 
 /// The names of the unknowns of `descriptor`, the terminals first.
@@ -1200,6 +1218,273 @@ fn every_module_of_a_file_becomes_a_descriptor() {
         3e-12,
         "the charge of the second",
     );
+}
+
+#[test]
+fn the_no_op_callbacks_are_written_once_per_library_and_shared_by_its_descriptors() {
+    let c = codegen::c_source_text("mixed.va", MIXED_NOISE, &Options::default()).unwrap();
+    // One limiting no-op for the library, which both slots of each of the
+    // four descriptors name: one definition and eight references, and no
+    // module a pair of its own.
+    assert_eq!(occurrences(&c, "compactc_no_limit"), 9, "{c}");
+    assert_eq!(occurrences(&c, "static void compactc_no_limit("), 1, "{c}");
+    assert_eq!(
+        occurrences(
+            &c,
+            "        compactc_no_limit, compactc_no_limit, /* §5.1.31, §5.1.32 */"
+        ),
+        4,
+        "{c}"
+    );
+    for module in 0..4 {
+        let pair = format!("m{module}_load_limit_rhs");
+        assert!(!c.contains(&pair), "{pair} is still written:\n{c}");
+    }
+    // One noise no-op, a definition and the two references of the modules
+    // without a source; each module with a source has a load_noise of its
+    // own, which its descriptor names.
+    assert_eq!(occurrences(&c, "compactc_no_noise"), 3, "{c}");
+    assert_eq!(occurrences(&c, "static void compactc_no_noise("), 1, "{c}");
+    for (module, load) in [(0, "compactc_no_noise"), (1, "compactc_no_noise")] {
+        let slot = format!("        {load}, m{module}_load_residual_resist, m{module}_load_residual_react, /* §5.1.27-5.1.29 */");
+        assert_eq!(occurrences(&c, &slot), 1, "{slot:?}:\n{c}");
+        assert!(
+            !c.contains(&format!("static void m{module}_load_noise(")),
+            "{c}"
+        );
+    }
+    for module in [2, 3] {
+        let slot = format!("        m{module}_load_noise, m{module}_load_residual_resist, m{module}_load_residual_react, /* §5.1.27-5.1.29 */");
+        assert_eq!(occurrences(&c, &slot), 1, "{slot:?}:\n{c}");
+        assert_eq!(
+            occurrences(&c, &format!("static void m{module}_load_noise(")),
+            1,
+            "{c}"
+        );
+    }
+    // Both are the library's own: static, so no symbol leaves the library,
+    // and the exports of §2.1 and §4.1.1 are as they were.
+    assert!(c.contains("uint32_t OSDI_NUM_DESCRIPTORS = 4u;"), "{c}");
+    assert!(c.contains("OsdiDescriptor OSDI_DESCRIPTORS[4] = {"), "{c}");
+    assert!(
+        c.contains("void (*osdi_log)(void *handle, char *msg, unsigned int lvl) = 0;"),
+        "{c}"
+    );
+}
+
+#[test]
+fn the_shared_no_ops_write_nothing_and_each_module_with_noise_keeps_its_densities() {
+    let scratch = Scratch::new("codegen-shared-no-ops");
+    let output = scratch.path().join("mixed.osdi");
+    let compiled =
+        codegen::compile_source("mixed.va", MIXED_NOISE, &output, &Options::default()).unwrap();
+    assert_eq!(
+        compiled.modules,
+        ["quiet_r", "quiet_c", "thermal_r", "flicker_r"]
+    );
+    let library = Library::open(&output).unwrap();
+    let descriptors: Vec<_> = library.descriptors().collect();
+    assert_eq!(
+        descriptors
+            .iter()
+            .map(|descriptor| descriptor.name())
+            .collect::<Vec<_>>(),
+        [
+            Some("quiet_r"),
+            Some("quiet_c"),
+            Some("thermal_r"),
+            Some("flicker_r")
+        ]
+    );
+    // Every slot of every descriptor is populated, as of one module alone;
+    // the limiting slots all name the one function of the library.
+    for descriptor in &descriptors {
+        let raw = descriptor.raw();
+        for present in [
+            raw.load_noise.is_some(),
+            raw.load_residual_resist.is_some(),
+            raw.load_residual_react.is_some(),
+            raw.load_limit_rhs_resist.is_some(),
+            raw.load_limit_rhs_react.is_some(),
+            raw.load_spice_rhs_dc.is_some(),
+            raw.load_spice_rhs_tran.is_some(),
+            raw.load_jacobian_resist.is_some(),
+            raw.load_jacobian_react.is_some(),
+            raw.load_jacobian_tran.is_some(),
+        ] {
+            assert!(present, "{}", descriptor.name().unwrap());
+        }
+        assert!(
+            fn_addr_eq(
+                raw.load_limit_rhs_resist.unwrap(),
+                raw.load_limit_rhs_react.unwrap()
+            ),
+            "{}: both limiting slots name one function",
+            descriptor.name().unwrap()
+        );
+        assert!(fn_addr_eq(
+            raw.load_limit_rhs_resist.unwrap(),
+            descriptors[0].raw().load_limit_rhs_resist.unwrap()
+        ));
+    }
+    assert!(library.lim_functions().is_empty());
+    // The noise: the two modules without a source name one function, which
+    // the two with a source do not name; those name two of their own. The
+    // tables and the metadata say the same.
+    let quiet = descriptors[0].raw().load_noise.unwrap();
+    let load_noise = |index: usize| descriptors[index].raw().load_noise.unwrap();
+    assert!(fn_addr_eq(load_noise(1), quiet));
+    assert!(!fn_addr_eq(load_noise(2), quiet));
+    assert!(!fn_addr_eq(load_noise(3), quiet));
+    assert!(!fn_addr_eq(load_noise(2), load_noise(3)));
+    for (descriptor, sources) in descriptors.iter().zip([0, 0, 1, 1]) {
+        assert_eq!(descriptor.raw().num_noise_src, sources);
+        assert_eq!(descriptor.noise_sources().len() as u32, sources);
+        for node in descriptor.nodes() {
+            assert_eq!(node.raw().resist_limit_rhs_off, NO_OFFSET);
+            assert_eq!(node.raw().react_limit_rhs_off, NO_OFFSET);
+        }
+    }
+    assert_eq!(
+        descriptors[2].noise_sources().next().unwrap().name(),
+        Some("thermal")
+    );
+    assert_eq!(
+        descriptors[3].noise_sources().next().unwrap().name(),
+        Some("flicker")
+    );
+    // Through a module without a source, the three callbacks write nothing:
+    // destinations filled with a sentinel come back as they went in.
+    let raw = descriptors[0].raw();
+    let mut model = zeroed(raw.model_size);
+    let mut instance = zeroed(raw.instance_size);
+    let model = model.as_mut_ptr().cast::<c_void>();
+    let instance = instance.as_mut_ptr().cast::<c_void>();
+    let (mut rhs, mut densities, mut logarithms) = ([SENTINEL; 4], [SENTINEL; 4], [SENTINEL; 4]);
+    // SAFETY: §3 asks zero-filled, aligned storage of the sizes of the
+    // descriptor for the model and the instance. Each destination is valid
+    // for four doubles, which covers the two unknowns the limiting loads
+    // address and the `num_noise_src` doubles load_noise writes, of which
+    // this descriptor has none.
+    unsafe {
+        raw.load_limit_rhs_resist.unwrap()(instance, model, rhs.as_mut_ptr());
+        raw.load_limit_rhs_react.unwrap()(instance, model, rhs.as_mut_ptr());
+        raw.load_noise.unwrap()(
+            instance,
+            model,
+            1.0e3,
+            densities.as_mut_ptr(),
+            logarithms.as_mut_ptr(),
+        );
+    }
+    assert_eq!(rhs, [SENTINEL; 4], "the limiting loads");
+    assert_eq!(densities, [SENTINEL; 4], "load_noise");
+    assert_eq!(logarithms, [SENTINEL; 4], "ln_noise_dens");
+    // Each module with a source writes the density it declares, from its
+    // own parameters, and one without a source asks the library for nothing.
+    let (kf, ef) = (1e-12, 1.3);
+    for (temperature, r) in [(300.15, 1.0e3), (350.0, 2.5e3)] {
+        let mut device = Device::setup(descriptors[2], temperature, &[("r", r)], &[]).unwrap();
+        let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+        for freq in [1.0, 1.0e4] {
+            let written = point.noise_densities(freq).unwrap();
+            assert_eq!(written.len(), 1);
+            near(
+                written[0],
+                4.0 * P_K * temperature / r,
+                "at {temperature} K, {r} Ohm: the thermal noise of thermal_r",
+            );
+        }
+        let mut device = Device::setup(
+            descriptors[3],
+            temperature,
+            &[("r", r), ("kf", kf), ("ef", ef)],
+            &[],
+        )
+        .unwrap();
+        let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+        for freq in [1.0, 1.0e4] {
+            let written = point.noise_densities(freq).unwrap();
+            assert_eq!(written.len(), 1);
+            near(
+                written[0],
+                kf * freq.powf(-ef),
+                "at {freq} Hz: the flicker noise of flicker_r",
+            );
+        }
+    }
+    let mut device = Device::setup(descriptors[1], 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(point.noise_densities(1.0).unwrap(), Vec::<f64>::new());
+}
+
+#[test]
+fn a_library_in_which_every_module_has_a_noise_source_still_compiles_and_loads() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "`include \"constants.vams\"\n",
+        "module first(p, n);\n",
+        "  inout p, n;\n",
+        "  electrical p, n;\n",
+        "  parameter real r = 1k;\n",
+        "  analog I(p, n) <+ V(p, n) / r + white_noise(4.0 * `P_K * $temperature / r, \"thermal\");\n",
+        "endmodule\n",
+        "module second(p, n);\n",
+        "  inout p, n;\n",
+        "  electrical p, n;\n",
+        "  parameter real c = 1p;\n",
+        "  analog I(p, n) <+ c * ddt(V(p, n)) + white_noise(1e-24, \"white\");\n",
+        "endmodule\n",
+    );
+    // No module needs the noise no-op, so none is written; the limiting
+    // no-op is still the one of the library.
+    let c = codegen::c_source_text("pair.va", text, &Options::default()).unwrap();
+    assert!(!c.contains("compactc_no_noise"), "{c}");
+    assert_eq!(occurrences(&c, "compactc_no_limit"), 5, "{c}");
+    let scratch = Scratch::new("codegen-all-noisy");
+    let output = scratch.path().join("pair.osdi");
+    let compiled = codegen::compile_source("pair.va", text, &output, &Options::default()).unwrap();
+    assert_eq!(compiled.modules, ["first", "second"]);
+    let library = Library::open(&output).unwrap();
+    assert_eq!(library.len(), 2);
+    let first = library.descriptor(0).unwrap();
+    let second = library.descriptor(1).unwrap();
+    for descriptor in [first, second] {
+        let raw = descriptor.raw();
+        for present in [
+            raw.load_noise.is_some(),
+            raw.load_residual_resist.is_some(),
+            raw.load_residual_react.is_some(),
+            raw.load_limit_rhs_resist.is_some(),
+            raw.load_limit_rhs_react.is_some(),
+            raw.load_spice_rhs_dc.is_some(),
+            raw.load_spice_rhs_tran.is_some(),
+            raw.load_jacobian_resist.is_some(),
+            raw.load_jacobian_react.is_some(),
+            raw.load_jacobian_tran.is_some(),
+        ] {
+            assert!(present, "{}", descriptor.name().unwrap());
+        }
+        assert_eq!(raw.num_noise_src, 1);
+    }
+    assert!(!fn_addr_eq(
+        first.raw().load_noise.unwrap(),
+        second.raw().load_noise.unwrap()
+    ));
+    let mut device = Device::setup(first, 300.15, &[("r", 2.0e3)], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    let written = point.noise_densities(1.0).unwrap();
+    assert_eq!(written.len(), 1);
+    near(
+        written[0],
+        4.0 * P_K * 300.15 / 2.0e3,
+        "the thermal noise of the first",
+    );
+    let mut device = Device::setup(second, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    let written = point.noise_densities(1.0e3).unwrap();
+    assert_eq!(written.len(), 1);
+    near(written[0], 1e-24, "the white noise of the second");
 }
 
 #[test]
