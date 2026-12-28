@@ -286,6 +286,7 @@ fn generate(name: &str, text: &str, options: &Options) -> Result<(String, Vec<St
         .iter()
         .map(|module| {
             c::Model::lower(
+                &analyzed,
                 module,
                 // Model::lower collects recorded diagnostics to signal failure.
                 // Keep one internally even when the final report suppresses all.

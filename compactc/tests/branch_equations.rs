@@ -29,7 +29,12 @@ fn check(
         let flow = index >= terminals;
         assert_eq!(node.raw().is_flow, flow);
         assert_eq!(node.units(), Some(if flow { "A" } else { "V" }));
-        assert_eq!(node.residual_units(), Some(if flow { "V" } else { "A" }));
+        // In the probe fixture the load is a flow source, whose row is a flow.
+        let potential_row = flow && !(fixture == "osdi/current_probe.va" && index == 4);
+        assert_eq!(
+            node.residual_units(),
+            Some(if potential_row { "V" } else { "A" })
+        );
     }
     let mut device = Device::setup(descriptor, 300.0, params, &[]).unwrap();
     let mut point = device.evaluate(bias).unwrap();
@@ -332,5 +337,109 @@ fn ngspice_matches_a_builtin_inductor_in_ac_and_an_rl_step() {
             .unwrap();
         eprintln!("{analysis:?}: {report}");
         assert!(report.passes(), "{report}");
+    }
+}
+
+#[test]
+fn the_order_of_parameter_switched_arms_does_not_matter() {
+    let module = |body: &str| {
+        format!(
+            r#"`include "disciplines.vams"
+            module order(p,n);
+              inout p,n; electrical p,n;
+              branch (p,n) b;
+              parameter real r = 1 from [0:inf);
+              analog {body}
+            endmodule"#
+        )
+    };
+    let flow = "begin I(b) <+ V(b) / r; if (V(b) > 1) I(b) <+ (V(b) - 1) / r; end";
+    let bodies = [
+        format!("if (r == 0) V(b) <+ 0; else {flow}"),
+        format!("if (r != 0) {flow} else V(b) <+ 0;"),
+    ];
+    let scratch = Scratch::new("branch-arm-order");
+    for (index, body) in bodies.iter().enumerate() {
+        let output = scratch.path().join(format!("order{index}.osdi"));
+        codegen::compile_source("order.va", &module(body), &output, &Default::default()).unwrap();
+        let library = Library::open(&output).unwrap();
+        for r in [0., 2.] {
+            for v in [0.5, 3.] {
+                let descriptor = library.descriptor(0).unwrap();
+                let mut device = Device::setup(descriptor, 300., &[("r", r)], &[]).unwrap();
+                let mut point = device.evaluate(&[v, 0., 0.25]).unwrap();
+                let above = if v > 1. { 1. } else { 0. };
+                let (residual, dv, di) = if r == 0. {
+                    (v, 1., 0.)
+                } else {
+                    (0.25 - v / r - above * (v - 1.) / r, -(1. + above) / r, 1.)
+                };
+                assert_eq!(point.residuals().unwrap()[2].resistive, residual);
+                let stamp = point.jacobian().unwrap();
+                for (col, expected) in [dv, -dv, di].into_iter().enumerate() {
+                    let found = stamp.get(&(2, col)).copied().unwrap_or_default();
+                    assert_eq!(found.resistive, expected, "{index} r={r} v={v} col={col}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bias_condition_may_choose_between_drivers_of_one_type() {
+    let text = r#"`include "disciplines.vams"
+        module driver(out,ctl);
+          inout out,ctl; electrical out,ctl;
+          analog begin
+            I(out) <+ 7;
+            if (V(ctl) > 0) V(out) <+ 1; else V(out) <+ -1;
+          end
+        endmodule"#;
+    let scratch = Scratch::new("branch-driver");
+    let output = scratch.path().join("driver.osdi");
+    codegen::compile_source("driver.va", text, &output, &Default::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    for (control, level) in [(1., 1.), (-1., -1.)] {
+        let descriptor = library.descriptor(0).unwrap();
+        let mut device = Device::setup(descriptor, 300., &[], &[]).unwrap();
+        let mut point = device.evaluate(&[3., control, 0.25]).unwrap();
+        assert_eq!(point.residuals().unwrap()[2].resistive, 3. - level);
+    }
+    for body in [
+        "if (V(ctl) > 0) V(out) <+ 1;",
+        "if (V(ctl) > 0) V(out) <+ 1; else I(out) <+ 1;",
+        "begin I(out) <+ ddt(V(out)); if (V(ctl) > 0) begin V(out) <+ 1; I(out) <+ 1; end end",
+    ] {
+        let text = text.replace("if (V(ctl) > 0) V(out) <+ 1; else V(out) <+ -1;", body);
+        let error = codegen::compile_source("driver.va", &text, &output, &Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("bias-dependent"), "{body}: {error}");
+    }
+}
+
+#[test]
+fn a_thermal_branch_takes_its_units_from_its_discipline() {
+    let text = r#"`include "disciplines.vams"
+        module heat(a,b);
+          inout a,b; thermal a,b;
+          branch (a,b) path;
+          analog Temp(path) <+ 3.0 * Pwr(path);
+        endmodule
+        module source(a,b);
+          inout a,b; thermal a,b;
+          branch (a,b) path;
+          analog Pwr(path) <+ 3.0 + 0.5 * Pwr(path);
+        endmodule"#;
+    let scratch = Scratch::new("branch-thermal");
+    let output = scratch.path().join("heat.osdi");
+    codegen::compile_source("heat.va", text, &output, &Default::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    for (index, residual_units) in [(0, "K"), (1, "W")] {
+        let descriptor = library.descriptor(index).unwrap();
+        let flow = descriptor.nodes().nth(2).unwrap();
+        assert!(flow.raw().is_flow);
+        assert_eq!(flow.units(), Some("W"));
+        assert_eq!(flow.residual_units(), Some(residual_units));
     }
 }

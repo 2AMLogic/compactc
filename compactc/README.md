@@ -133,7 +133,9 @@ chooses and nothing of the other, so the `sqrt` the diode evaluates below its
 built-in potential is not evaluated above it. `analog initial`, `casex` and
 `casez`, the analog operators other than `ddt` and `limexp`, the integer
 operators, a bias-dependent switch of source type and a port flow probe
-(`I(<p>)`) are reported the same way. The tests under `tests/ad.rs`
+(`I(<p>)`) are reported the same way. The source type of a branch is followed
+along each path and reconciled where the paths join, so a condition on the
+bias may choose between contributions that leave the same type. The tests under `tests/ad.rs`
 lower the models of `tests/fixtures/analog` and evaluate their DAGs at biases
 on both sides of the diode's barrier against values the test computes on its
 own.
@@ -197,8 +199,11 @@ is negative. The mathematical functions are those of libm, and `limexp` has
 one helper of its own. The unknowns of the descriptor are the terminals, in
 the order of the module header, then the internal nodes the analog block
 branches to, then the branch currents in declaration or first-access order.
-A net declared as ground has no unknown. Electrical current nodes have units A,
-residual units V and `is_flow` set (OSDI v0.3 §5.4). Each Jacobian entry
+A net declared as ground has no unknown. A current node has `is_flow` set
+(OSDI v0.3 §5.4) and takes the units of the flow of its branch's discipline,
+A for an electrical branch and W for a thermal one. Its residual units are
+those of the potential (V, K) for a potential source, a switched source or an
+unsourced probe, and those of the flow for a flow source. Each Jacobian entry
 is the derivative of one residual with respect to an independent voltage or
 current, as `ad::Jacobian` stamps it (§2.4). `setup_model` and `setup_instance` fill in the default of every
 parameter that was not given and report a value outside the ranges of its

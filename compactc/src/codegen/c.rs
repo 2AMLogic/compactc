@@ -48,8 +48,8 @@ use std::fmt::Write as _;
 use crate::ad::{self, Differentiated, Input, Lowered, NodeId, NodeKind, Residual, Unknown};
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
-    BinaryOp, Exclusion, MathFunction, Module, NodeId as CircuitNode, NodeKind as CircuitNodeKind,
-    Orientation, ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
+    Analyzed, BinaryOp, Branch, Exclusion, MathFunction, Module, NatureId, NodeId as CircuitNode,
+    NodeKind as CircuitNodeKind, Orientation, ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
 };
 use crate::syntax as ast;
 
@@ -140,6 +140,8 @@ pub(super) struct Model<'a> {
     table: Vec<ParamId>,
     /// Descriptor index of each solver unknown, in the same order as the stamp.
     nodes: BTreeMap<Unknown, usize>,
+    /// The units of the flow and of the potential of each branch.
+    branch_units: Vec<(String, String)>,
     /// Whether `load_noise` writes the logarithm of each density into
     /// `ln_noise_dens` (§3.5).
     log_noise_density: bool,
@@ -225,6 +227,29 @@ fn is_ground(node: &crate::sema::Node) -> bool {
     node.ground.is_some() || matches!(node.kind, CircuitNodeKind::Ground)
 }
 
+/// The units of the flow and of the potential of `branch`, which its
+/// discipline gives (Accellera Verilog-AMS LRM, 3.6.2.1); empty where it
+/// gives none.
+fn branch_units(analyzed: &Analyzed, module: &Module, branch: &Branch) -> (String, String) {
+    let discipline = [&branch.from, &branch.to]
+        .into_iter()
+        .find_map(|terminal| match terminal {
+            Terminal::Node(node) => module[*node].discipline,
+            Terminal::Ground => None,
+        })
+        .map(|id| &analyzed.disciplines()[id.0]);
+    let units = |nature: Option<NatureId>| {
+        nature
+            .and_then(|id| analyzed.nature_units(id))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    (
+        units(discipline.and_then(|d| d.flow)),
+        units(discipline.and_then(|d| d.potential)),
+    )
+}
+
 /// The diagnostics of a pass that reported errors.
 fn collect(diags: &crate::preproc::Diagnostics, reported: &mut Vec<Diagnostic>) {
     if diags.has_errors() {
@@ -237,6 +262,7 @@ impl<'a> Model<'a> {
     /// library needs of its parameters. What a pass reports, or what the code
     /// generation cannot write, is the error, in the order it was found.
     pub(super) fn lower(
+        analyzed: &Analyzed,
         source: &'a Module,
         options: &ad::Options,
         log_noise_density: bool,
@@ -377,7 +403,13 @@ impl<'a> Model<'a> {
             .enumerate()
             .map(|(i, unknown)| (unknown, i))
             .collect();
+        let branch_units = source
+            .branches
+            .iter()
+            .map(|branch| branch_units(analyzed, source, branch))
+            .collect();
         Ok(Self {
+            branch_units,
             source,
             dag,
             params,
@@ -1427,12 +1459,25 @@ impl Model<'_> {
                 };
                 let (units, residual_units, is_flow) = match node {
                     Unknown::Voltage(_) => ("V", "A", false),
-                    Unknown::Current(_) => ("A", "V", true),
+                    Unknown::Current(branch) => {
+                        let (flow, potential) = &self.branch_units[branch.0];
+                        // The row of a flow source balances flows. That of a
+                        // probe or a potential source balances potentials,
+                        // which also labels a switched source.
+                        let flow_source = self
+                            .lowered()
+                            .contribution(branch)
+                            .is_some_and(|c| c.side == Side::Flow && c.potential_when.is_none());
+                        let residual = if flow_source { flow } else { potential };
+                        (flow.as_str(), residual.as_str(), true)
+                    }
                 };
                 let _ = writeln!(
                     out,
-                    "    {{ {}, \"{units}\", \"{residual_units}\", {}, {}, OSDI_NO_OFFSET, OSDI_NO_OFFSET, {is_flow} }},",
+                    "    {{ {}, {}, {}, {}, {}, OSDI_NO_OFFSET, OSDI_NO_OFFSET, {is_flow} }},",
                     c_string(&self.unknown_name(node)),
+                    c_string(units),
+                    c_string(residual_units),
                     offset(residual.and_then(|r| r.static_part), "resist_residual"),
                     offset(residual.and_then(|r| r.charge), "react_residual"),
                 );

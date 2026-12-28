@@ -905,6 +905,7 @@ impl Evaluated {
 pub fn lower(module: &Module, options: &Options) -> Lowered {
     let mut builder = Builder::new(module, options);
     builder.run();
+    builder.settle_sources();
     builder.finish()
 }
 
@@ -959,6 +960,13 @@ struct Builder<'a> {
     contributions: Vec<Option<Contribution>>,
     /// Branches with a potential contribution or a current probe anywhere in the block.
     currents: HashSet<BranchId>,
+    /// The source type of each branch on the path being lowered: a node that
+    /// is one where the branch is a potential source and zero where it is a
+    /// flow source, which it is until a contribution says otherwise.
+    sources: Vec<NodeId>,
+    /// The latest contribution that changed the source type of each branch,
+    /// where a type that cannot be reconciled is reported.
+    switched: Vec<Span>,
     noise: Vec<NoiseSource>,
     guards: Vec<Guard>,
     diags: Diagnostics,
@@ -975,12 +983,15 @@ impl<'a> Builder<'a> {
             one: NodeId(0),
             contributions: vec![None; module.branches.len()],
             currents: HashSet::new(),
+            sources: Vec::new(),
+            switched: vec![module.span; module.branches.len()],
             noise: Vec::new(),
             guards: Vec::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
         };
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
         builder.one = builder.constant(&Number::Real(1.0), module.span);
+        builder.sources = vec![builder.zero; module.branches.len()];
         builder
     }
 
@@ -1046,6 +1057,8 @@ impl<'a> Builder<'a> {
             nodes,
             contributions,
             currents,
+            sources: Vec::new(),
+            switched: Vec::new(),
             noise,
             guards: Vec::new(),
             diags,
@@ -1183,9 +1196,7 @@ impl<'a> Builder<'a> {
                 if let Some(value) = value {
                     let form = self.expr(value, env);
                     self.contribute(target, form, stmt.span);
-                } else if self.contributions[target.branch.0]
-                    .is_some_and(|c| c.side == Side::Potential)
-                {
+                } else if self.sources[target.branch.0] != self.zero {
                     // A noise-only flow write can still replace a potential source.
                     self.contribute(target, Form::zero(), stmt.span);
                 }
@@ -1285,35 +1296,56 @@ impl<'a> Builder<'a> {
         span: Span,
     ) {
         let depth = self.guards.len();
-        let mut path: Vec<(NodeId, Env)> = Vec::with_capacity(conditions.len());
+        let mut path: Vec<(NodeId, Env, Vec<NodeId>)> = Vec::with_capacity(conditions.len());
+        let entry = self.sources.clone();
         for (condition, first) in conditions.iter().zip(branches) {
             let condition = *condition;
             let mut taken = env.clone();
+            self.sources.clone_from(&entry);
             self.guards.push(Guard {
                 condition,
                 when_true: true,
             });
             self.statement(first, &mut taken);
             self.guards.pop();
-            path.push((condition, taken));
+            path.push((condition, taken, self.sources.clone()));
             self.guards.push(Guard {
                 condition,
                 when_true: false,
             });
         }
         let mut skipped = env.clone();
+        self.sources.clone_from(&entry);
         if let Some(stmt) = otherwise {
             self.statement(stmt, &mut skipped);
         }
         self.guards.truncate(depth);
         // The value after the last arm that could have run is merged back
         // through the arms before it, each with the value of its own arm.
-        for (condition, taken) in path.into_iter().rev() {
+        for (condition, taken, sources) in path.into_iter().rev() {
+            self.join_sources(condition, sources, span);
             let mut merged = skipped.clone();
             self.merge(condition, taken, skipped, &mut merged, span);
             skipped = merged;
         }
         *env = skipped;
+    }
+
+    /// Reconciles the source types of the arm `condition` runs, `taken`,
+    /// with those of the other arms. They may differ only where the
+    /// condition is fixed for the whole simulation.
+    fn join_sources(&mut self, condition: NodeId, taken: Vec<NodeId>, span: Span) {
+        for (branch, taken) in taken.into_iter().enumerate() {
+            let skipped = self.sources[branch];
+            if taken == skipped {
+                continue;
+            }
+            if !self.nodes[condition.0].time_invariant {
+                self.unsupported(self.switched[branch], "switching a branch between potential and flow under a bias-dependent condition is not supported");
+                continue;
+            }
+            self.sources[branch] = self.select(condition, taken, skipped, span);
+        }
     }
 
     fn merge(&mut self, condition: NodeId, taken: Env, skipped: Env, env: &mut Env, span: Span) {
@@ -1395,13 +1427,7 @@ impl<'a> Builder<'a> {
             static_part: None,
             charge: None,
         });
-        if retained.side != target.side || retained.potential_when.is_some() {
-            if conditional {
-                self.unsupported(span, "switching a branch between potential and flow under a bias-dependent condition is not supported");
-                return;
-            }
-            self.switch_source(&mut retained, target, span);
-        }
+        self.switch_source(&mut retained, target, conditional, span);
         retained.static_part = self.sum(retained.static_part, static_part, span);
         retained.charge = self.sum(retained.charge, charge, span);
         self.contributions[target.branch.0] = Some(retained);
@@ -1409,21 +1435,36 @@ impl<'a> Builder<'a> {
 
     /// LRM 5.6.1.3: executing a contribution on the opposite side discards
     /// the previously retained value and changes the type of the source.
-    fn switch_source(&mut self, retained: &mut Contribution, target: &Probe, span: Span) {
-        let active = self.guarded(self.one, span);
-        let discard = match (retained.potential_when, target.side) {
-            // The old and new types differ on every path reaching this write.
-            (None, _) => active,
-            (Some(potential), Side::Flow) => self.guarded(potential, span),
-            (Some(potential), Side::Potential) => {
+    fn switch_source(
+        &mut self,
+        retained: &mut Contribution,
+        target: &Probe,
+        conditional: bool,
+        span: Span,
+    ) {
+        let potential = self.sources[target.branch.0];
+        let (kind, differs) = match target.side {
+            Side::Potential if potential == self.one => return,
+            Side::Flow if potential == self.zero => return,
+            Side::Potential if potential == self.zero => (self.one, self.one),
+            Side::Potential => {
                 let flow = self.select(potential, self.zero, self.one, span);
-                self.guarded(flow, span)
+                (self.one, flow)
             }
+            Side::Flow => (self.zero, potential),
         };
+        self.sources[target.branch.0] = kind;
+        self.switched[target.branch.0] = span;
+        if conditional && retained.charge.is_some() {
+            self.unsupported(span, "a bias-dependent condition discards a contribution with `ddt`, and what is left cannot be written as the time derivative of a charge");
+            return;
+        }
+        let discard = self.guarded(differs, span);
         retained.static_part = self.clear_when(discard, retained.static_part, span);
         retained.charge = self.clear_when(discard, retained.charge, span);
         if target.side == Side::Potential {
             // Noise contributed to the flow is discarded on the same paths.
+            let active = self.guarded(self.one, span);
             for index in 0..self.noise.len() {
                 if self.noise[index].branch == target.branch {
                     let argument = self.noise[index].argument;
@@ -1436,23 +1477,21 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        if active == self.one {
-            retained.side = target.side;
-            retained.potential_when = None;
-        } else {
-            let is_potential = |side| {
-                if side == Side::Potential {
-                    self.one
+    }
+
+    /// Gives every retained contribution the source type its branch has at
+    /// the end of the analog block.
+    fn settle_sources(&mut self) {
+        for (contribution, &potential) in self.contributions.iter_mut().zip(&self.sources) {
+            if let Some(contribution) = contribution {
+                (contribution.side, contribution.potential_when) = if potential == self.zero {
+                    (Side::Flow, None)
+                } else if potential == self.one {
+                    (Side::Potential, None)
                 } else {
-                    self.zero
-                }
-            };
-            let previous = retained
-                .potential_when
-                .unwrap_or(is_potential(retained.side));
-            retained.potential_when =
-                Some(self.select(active, is_potential(target.side), previous, span));
-            retained.side = Side::Potential;
+                    (Side::Potential, Some(potential))
+                };
+            }
         }
     }
 
