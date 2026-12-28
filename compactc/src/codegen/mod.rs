@@ -83,16 +83,18 @@
 //! of the table of parameters (§5.3.3-5.3.4). Other attributes are kept in
 //! the HIR and not written.
 //!
-//! The noise functions `white_noise` and `flicker_noise` (Accellera
-//! Verilog-AMS LRM, 4.6.4) in a contribution to a flow each make one noise
-//! source of the descriptor (OSDI v0.3 §5.1.10-5.1.11, §5.2), attached to the
-//! nodes of the branch or to its current equation if one is present. The
-//! density is its power times the squared factor, over `freq^exp` for a flicker
-//! source, and nothing where a conditional statement leaves the
-//! contribution out. `eval` calculates what the density needs of the
-//! operating point when the flags ask for the noise sources (§6.5.5), and
-//! `load_noise` writes the density of each source into `noise_dens` (§3.5).
-//! The logarithm of §3.5 goes into `ln_noise_dens` only with
+//! The noise functions `white_noise`, `flicker_noise`, `noise_table` and
+//! `noise_table_log` (Accellera Verilog-AMS LRM, 4.6.4) in a contribution
+//! to a flow each make one noise source of the descriptor (OSDI v0.3
+//! §5.1.10-5.1.11, §5.2), attached to the nodes of the branch or to its
+//! current equation if one is present. The density is its power times the
+//! squared factor, over `freq^exp` for a flicker source, and the table
+//! interpolated at the frequency times the squared factor for a table
+//! source (4.6.4.3, 4.6.4.4), and nothing where a conditional statement
+//! leaves the contribution out. `eval` calculates what the density needs of
+//! the operating point when the flags ask for the noise sources (§6.5.5),
+//! and `load_noise` writes the density of each source into `noise_dens`
+//! (§3.5). The logarithm of §3.5 goes into `ln_noise_dens` only with
 //! [`Options::log_noise_density`]: ngspice 42 and 47 pass no array there
 //! (measured, 2026-12-27). The noise adds nothing to the residuals or to
 //! the Jacobian.
@@ -105,6 +107,15 @@
 //! reads the simulator's table of real parameters (§5.11); a call without a
 //! default whose parameter the simulator does not supply fails the setup by
 //! the fatal flag (§6.6.2) and a message naming it.
+//!
+//! `$port_connected(p)` (Accellera Verilog-AMS LRM, clause 9) reads the
+//! count of terminals `setup_instance` is given (§3.3): the port at
+//! position `k` of the module header is connected when `k` is below it.
+//! `$bound_step(expr)` (clause 9) is the step bound of §5.1.20, which
+//! `eval` stores into the instance data of a module whose analog block holds
+//! one: no bound at the start of every evaluation, then the smallest step of
+//! the calls whose conditions hold. `$discontinuity` is typed by the
+//! semantic stage and written to nothing.
 //!
 //! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
 //! format their text in C and send it through the message slot of §4.1.1
@@ -126,11 +137,12 @@
 //! produce located diagnostics. A parameter-controlled switch, including
 //! a series resistance of zero, uses a branch equation in both modes. A
 //! port declared as ground is reported because the interface needs a terminal
-//! for each port. No node collapses, no `$limit` function is written, and
-//! the library uses no state. A noise function anywhere but in
+//! for each port. No node collapses, no `$limit` function is written,
+//! `$discontinuity` is written to nothing, as the interface carries none of
+//! it, and the library uses no state. A noise function anywhere but in
 //! a contribution to a flow, multiplied by factors alone, is reported by the
-//! semantic stage where the call stands; `noise_table` and
-//! `noise_table_log` are not compiled.
+//! semantic stage where the call stands, as is a table of `noise_table` or
+//! `noise_table_log` that is not written inline.
 //!
 //! # The host toolchain
 //!

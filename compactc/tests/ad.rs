@@ -3,8 +3,9 @@
 //! reversed access; what can and cannot pass through `ddt`; the sharing of
 //! equivalent subexpressions; the values of variables after conditional
 //! statements; the alternative an arm that does not run never evaluates; the
-//! values the `analog initial` blocks give the analog block, computed once
-//! at setup; and what is reported of what the lowering does not take. The
+//! values the declarations and the `analog initial` blocks give the analog
+//! block, computed once at setup; and what is reported of what the lowering
+//! does not take. The
 //! Jacobian tests differentiate the same DAGs: the stamps of linear, grounded,
 //! shared-node, internal-node and control branches with the signs of the
 //! incidence; the closed form of the derivative of every function; the arm a
@@ -20,7 +21,8 @@ use compactc::preproc::{preprocess_source, BytePos, Options as SourceOptions, Pr
 use compactc::sema::{
     self, Analog, AnalogOperator, BinaryOp, Branch, BranchId, BranchKind, Direction, Expr,
     ExprKind, Function, Ident, IfArm, Kind, MathFunction, Module, NatureId, Node, NoiseFunction,
-    Number, Orientation, Param, ParamId, Probe, Side, Stmt, StmtKind, Terminal, Type, UnaryOp, Var,
+    NoisePoint, Number, Orientation, Param, ParamId, Probe, Side, Stmt, StmtKind, Terminal, Type,
+    UnaryOp, Var,
 };
 use compactc::syntax;
 
@@ -31,6 +33,8 @@ const VCCS: &str = include_str!("fixtures/analog/vccs.va");
 const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
 const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
 const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
+const INITIALIZED_RESISTOR: &str = include_str!("fixtures/osdi/initialized_resistor.va");
+const DECLARED_RESISTOR: &str = include_str!("fixtures/osdi/declared_resistor.va");
 
 const FIXTURES: [(&str, &str); 5] = [
     ("resistor.va", RESISTOR),
@@ -1857,6 +1861,283 @@ fn an_analog_initial_block_reads_param_given_and_branches_as_the_analog_block_do
                 .0,
             expected,
         );
+    }
+}
+
+#[test]
+fn a_value_declared_with_a_variable_is_in_place_before_the_analog_initial_blocks_run() {
+    // `x` is declared with a parameter expression and read by an initial
+    // block; `g` is declared with a value the initial block replaces; `h`
+    // is declared with a value no block touches. The analog block reads
+    // all three through setup inputs.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  parameter real p = 2.0;\n",
+        "  real x = p * 2.0, g = 1.0, h = 5.0;\n",
+        "  analog initial g = x + 1.0;\n",
+        "  analog begin\n",
+        "    I(a, b) <+ (g + x + h) * V(a, b);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, lowered) = lower("declared.va", text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let (x, g, h) = (
+        module.var("x").unwrap(),
+        module.var("g").unwrap(),
+        module.var("h").unwrap(),
+    );
+    let ab = between(module, "a", "b");
+
+    // The declared value of x is the value the initial block reads: g is
+    // left with x + 1 over that expression, and h with its declared value.
+    let setup: Vec<(sema::VarId, NodeId)> = lowered.setup_values().collect();
+    assert_eq!(
+        setup.iter().map(|(var, _)| *var).collect::<Vec<_>>(),
+        [x, g, h]
+    );
+    let [(_, value_of_x), (_, value_of_g), (_, value_of_h)] = &setup[..] else {
+        panic!("three values to set up")
+    };
+    assert_eq!(kind(lowered, *value_of_h), &NodeKind::Const(5.0));
+    assert_eq!(binary(lowered, *value_of_x).0, BinaryOp::Mul);
+    assert_eq!(
+        input(lowered, binary(lowered, *value_of_x).1),
+        parameter(module, "p")
+    );
+    let (op, lhs, rhs) = binary(lowered, *value_of_g);
+    assert_eq!(op, BinaryOp::Add);
+    let (product, one) = split(lowered, (lhs, rhs), |kind| {
+        matches!(kind, NodeKind::Binary { .. })
+    });
+    assert_eq!(
+        product, *value_of_x,
+        "the initial block read the declared value"
+    );
+    assert_eq!(kind(lowered, one), &NodeKind::Const(1.0));
+    assert!(lowered[*value_of_g].time_invariant);
+
+    // The analog block reads each variable as an input the instance set up.
+    let contribution = lowered.contribution(ab).unwrap();
+    let static_part = contribution.static_part.unwrap();
+    let reads = reachable(lowered, static_part);
+    for var in [x, g, h] {
+        let node = find(lowered, |kind| *kind == NodeKind::Input(Input::Setup(var)));
+        assert!(reads.contains(&node), "the contribution reads {var:?}");
+        assert!(lowered[node].time_invariant);
+    }
+
+    // The value of the parameter is the instance's: each evaluation gives
+    // what its own p asks for. (p*2) + (p*2 + 1) + 5 = 4p + 6, times V.
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 0.5);
+    for (p, expected) in [(3.0, 18.0), (0.5, 8.0)] {
+        inputs.set(parameter(module, "p"), p);
+        let evaluated = lowered.evaluate(&inputs);
+        close(evaluated.value(*value_of_x), 2.0 * p);
+        close(evaluated.value(*value_of_g), 2.0 * p + 1.0);
+        close(evaluated.value(*value_of_h), 5.0);
+        close(
+            evaluated.contribution(lowered, ab).unwrap().0,
+            expected * 0.5,
+        );
+    }
+}
+
+#[test]
+fn a_declared_value_is_converted_as_an_assignment_converts_it() {
+    // A real declared as an integer rounds to the nearest integer, ties
+    // away from zero; an integer declared as a real is a real.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  integer up = 2.5, down = -2.5, below = 7;\n",
+        "  real whole = 3;\n",
+        "  analog I(a, b) <+ (up * 100.0 + down * 10.0 + below + whole) * V(a, b);\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, lowered) = lower("rounded.va", text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let setup: Vec<(sema::VarId, NodeId)> = lowered.setup_values().collect();
+    assert_eq!(setup.len(), 4);
+    // A real rounds through a node of the DAG where an integer is declared;
+    // an integer needs no node, and the real takes the integer as it is.
+    for (name, expected_kind) in [
+        ("up", true),
+        ("down", true),
+        ("below", false),
+        ("whole", false),
+    ] {
+        let (var, node) = setup
+            .iter()
+            .find(|(var, _)| module[*var].name.name == name)
+            .unwrap();
+        assert_eq!(
+            matches!(kind(lowered, *node), NodeKind::ToInteger(_)),
+            expected_kind,
+            "{name}"
+        );
+        assert_eq!(module[*var].ty == Type::Integer, name != "whole", "{name}");
+    }
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 1.0);
+    let evaluated = lowered.evaluate(&inputs);
+    for (name, expected) in [("up", 3.0), ("down", -3.0), ("below", 7.0), ("whole", 3.0)] {
+        let (_, node) = setup
+            .iter()
+            .find(|(var, _)| module[*var].name.name == name)
+            .unwrap();
+        close(evaluated.value(*node), expected);
+    }
+    // 300 - 30 + 7 + 3 = 280.
+    close(evaluated.contribution(lowered, ab).unwrap().0, 280.0);
+
+    // A named block declares a variable as the module does: its value is
+    // set up once, and the analog block reads it there on every entry.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  analog begin : scope\n",
+        "    real t = 4.0;\n",
+        "    I(a, b) <+ t * V(a, b);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, lowered) = lower("scoped.va", text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let t = module.var("t").unwrap();
+    assert_eq!(module[t].depth, 1);
+    let [(var, value)] = lowered.setup_values().collect::<Vec<_>>()[..] else {
+        panic!("one value to set up")
+    };
+    assert_eq!(var, t);
+    assert_eq!(kind(lowered, value), &NodeKind::Const(4.0));
+    let mut inputs = Inputs::new();
+    let ab = between(module, "a", "b");
+    inputs.set(potential(ab), 2.0);
+    close(
+        lowered
+            .evaluate(&inputs)
+            .contribution(lowered, ab)
+            .unwrap()
+            .0,
+        8.0,
+    );
+}
+
+#[test]
+fn the_declared_resistor_is_the_initialized_resistor() {
+    // The fixture that declares its values and the fixture whose `analog
+    // initial` blocks assign them are the same device: the in-process
+    // evaluation of each gives the closed form of the conductance
+    // g = p * T + 1 in its residuals and its Jacobian, at every bias,
+    // temperature and instance parameter tried.
+    let (declared_out, declared_analyzed, declared) = lower("declared.va", DECLARED_RESISTOR);
+    let (initialized_out, initialized_analyzed, initialized) =
+        lower("initialized.va", INITIALIZED_RESISTOR);
+    assert!(!declared.has_errors(), "{}", declared.render(&declared_out));
+    assert!(
+        !initialized.has_errors(),
+        "{}",
+        initialized.render(&initialized_out)
+    );
+    let (declared_module, initialized_module) = (
+        last_module(&declared_analyzed),
+        last_module(&initialized_analyzed),
+    );
+    // The only value the analog block reads is g, over p and the
+    // temperature, in both.
+    for (lowered, module) in [
+        (&declared, declared_module),
+        (&initialized, initialized_module),
+    ] {
+        let setup: Vec<(sema::VarId, NodeId)> = lowered.setup_values().collect();
+        assert_eq!(
+            setup.iter().map(|(var, _)| *var).collect::<Vec<_>>(),
+            [module.var("g").unwrap()]
+        );
+        let (op, lhs, rhs) = binary(lowered, setup[0].1);
+        assert_eq!(op, BinaryOp::Add);
+        let (product, one) = split(lowered, (lhs, rhs), |kind| {
+            matches!(
+                kind,
+                NodeKind::Binary {
+                    op: BinaryOp::Mul,
+                    ..
+                }
+            )
+        });
+        assert_eq!(kind(lowered, one), &NodeKind::Const(1.0));
+        assert_eq!(
+            sorted([binary(lowered, product).1, binary(lowered, product).2]),
+            sorted([
+                find(lowered, |kind| *kind
+                    == NodeKind::Input(parameter(module, "p"))),
+                find(lowered, |kind| *kind == NodeKind::Input(Input::Temperature))
+            ])
+        );
+    }
+    let options = ad::Options::default();
+    let devices = [
+        (
+            declared.differentiate(declared_module, &options),
+            declared_module,
+        ),
+        (
+            initialized.differentiate(initialized_module, &options),
+            initialized_module,
+        ),
+    ];
+    for (device, _) in &devices {
+        assert!(!device.jacobian().has_errors());
+    }
+    let nodes = [
+        circuit_node(declared_module, "a"),
+        circuit_node(declared_module, "b"),
+    ];
+    for (temperature, p) in [(300.15, 2e-3), (273.15, 1e-3), (400.0, 4e-3)] {
+        let conductance = p * temperature + 1.0;
+        for bias in [[1.0, 0.0], [-0.3, 0.9], [0.5, 0.5]] {
+            let v = bias[0] - bias[1];
+            for (device, module) in &devices {
+                let mut inputs = Inputs::new();
+                inputs.set(Input::Temperature, temperature);
+                inputs.set(parameter(module, "p"), p);
+                inputs.set(potential(between(module, "a", "b")), v);
+                let evaluated = device.lowered().evaluate(&inputs);
+                let stamp = dense(device.jacobian(), &evaluated, &nodes);
+                for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    near(
+                        Some(stamp[row][col].0),
+                        if row == col {
+                            conductance
+                        } else {
+                            -conductance
+                        },
+                        "the Jacobian",
+                    );
+                    near(Some(stamp[row][col].1), 0.0, "no charge");
+                }
+                let found = residuals(device.jacobian(), &evaluated, &nodes);
+                near(Some(found[0].0), conductance * v, "the residual at a");
+                near(Some(found[1].0), -conductance * v, "the residual at b");
+                near(Some(found[0].1), 0.0, "no charge in the residual");
+            }
+        }
     }
 }
 
@@ -4742,8 +5023,9 @@ fn contributes_noise(power: Expr) -> Stmt {
             noise: vec![sema::NoiseSource {
                 function: NoiseFunction::White,
                 name: None,
-                power,
+                power: Some(power),
                 exponent: None,
+                table: Vec::new(),
                 factor: None,
                 span: at_origin(),
             }],
@@ -4814,6 +5096,7 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
             span: at_origin(),
             ty: Type::Real,
             depth: 0,
+            initial: None,
         }],
         analog: vec![Analog {
             initial: false,
@@ -4967,6 +5250,34 @@ fn a_hir_built_by_hand_is_lowered_or_reported_without_a_panic() {
     assert!(!lowered.has_errors());
     let derivative = lowered.contribution(branch).unwrap().static_part;
     assert_eq!(kind(&lowered, derivative.unwrap()), &NodeKind::Const(1.0));
+
+    // A declared value the semantic stage would not make, holding an
+    // access function, is reported where it stands and leaves the variable
+    // at zero; one it would make is the value the analog block reads.
+    let mut module = hand_made(vec![contributes(variable())]);
+    module.vars[0].initial = Some(voltage());
+    let lowered = ad::lower(&module, &options);
+    assert_eq!(kinds(&lowered), [Kind::Unsupported]);
+    assert!(lowered.setup_values().next().is_none());
+    close(
+        lowered
+            .evaluate(&Inputs::new())
+            .contribution(&lowered, branch)
+            .unwrap()
+            .0,
+        0.0,
+    );
+    module.vars[0].initial = Some(real(2.0));
+    let lowered = ad::lower(&module, &options);
+    assert!(!lowered.has_errors());
+    close(
+        lowered
+            .evaluate(&Inputs::new())
+            .contribution(&lowered, branch)
+            .unwrap()
+            .0,
+        2.0,
+    );
 }
 
 #[test]
@@ -5128,8 +5439,9 @@ fn a_noise_source_takes_the_flow_of_a_branch_and_factors_that_hold_no_ddt() {
     let mut source = sema::NoiseSource {
         function: NoiseFunction::White,
         name: None,
-        power: the_parameter(),
+        power: Some(the_parameter()),
         exponent: None,
+        table: Vec::new(),
         factor: None,
         span: at_origin(),
     };
@@ -5164,8 +5476,9 @@ fn a_noise_source_takes_the_flow_of_a_branch_and_factors_that_hold_no_ddt() {
     let source = sema::NoiseSource {
         function: NoiseFunction::Flicker,
         name: Some("flicker".to_owned()),
-        power: the_parameter(),
+        power: Some(the_parameter()),
         exponent: Some(real(1.0)),
+        table: Vec::new(),
         factor: Some(ddt(vec![voltage()])),
         span: at_origin(),
     };
@@ -5189,6 +5502,191 @@ fn a_noise_source_takes_the_flow_of_a_branch_and_factors_that_hold_no_ddt() {
         "{}",
         diagnostic.message
     );
+}
+
+/// The closed forms of the two tables of the fixture below, as Accellera
+/// Verilog-AMS LRM 4.6.4.3 and 4.6.4.4 give them, over the points `(1.0,
+/// 1e-20), (10.0, 1e-21), (100.0, 1e-22)` sorted by frequency.
+fn table_powers(freq: f64) -> (f64, f64) {
+    let points = [(1.0f64, 1e-20f64), (10.0, 1e-21), (100.0, 1e-22)];
+    // Below the lowest frequency and above the highest, the power of the end.
+    if freq <= 1.0 {
+        return (1e-20, 1e-20);
+    }
+    if freq >= 100.0 {
+        return (1e-22, 1e-22);
+    }
+    let (f1, p1, f2, p2) = if freq < 10.0 {
+        (points[0].0, points[0].1, points[1].0, points[1].1)
+    } else {
+        (points[1].0, points[1].1, points[2].0, points[2].1)
+    };
+    // The share of the way from one neighbour to the other: in the
+    // frequency for one table, in its base-10 logarithm for the other.
+    let t = (freq - f1) / (f2 - f1);
+    let tl = (freq.log10() - f1.log10()) / (f2.log10() - f1.log10());
+    (
+        p1 + (p2 - p1) * t,
+        10f64.powf(p1.log10() + (p2.log10() - p1.log10()) * tl),
+    )
+}
+
+#[test]
+fn noise_table_sources_lower_to_the_square_of_their_factor_over_their_table() {
+    // The pairs of the first table are written out of order: the semantic
+    // stage sorts them, and the lowering keeps the sorted table. A factor
+    // before and one after the call scale a source by their product's
+    // square; a source under an `if` contributes where the arm runs.
+    let declarations = concat!("  parameter real r = 2.0;\n", "  parameter real k = 3.0;\n",);
+    let text = framed(
+        declarations,
+        concat!(
+            "    I(a, b) <+ V(a, b) / r\n",
+            "      + noise_table('{10, 1e-21, 1.0, 1e-20, 100.0, 1e-22}, \"linear\")\n",
+            "      + k * noise_table_log('{1.0, 1e-20, 10.0, 1e-21, 100, 1e-22}) * 2.0;\n",
+            "    if (V(a, b) > 0.5) I(a, b) <+ k * noise_table('{1.0, 1e-20, 10.0, 1e-21, 100.0, 1e-22});\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("tables.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let branch = between(module, "a", "b");
+    let sources = lowered.noise_sources();
+    assert_eq!(sources.len(), 3);
+    let point = |frequency, power| NoisePoint { frequency, power };
+    let sorted = [point(1.0, 1e-20), point(10.0, 1e-21), point(100.0, 1e-22)];
+    for (source, (function, name)) in sources.iter().zip([
+        (NoiseFunction::Table, Some("linear")),
+        (NoiseFunction::TableLog, None),
+        (NoiseFunction::Table, None),
+    ]) {
+        assert_eq!(
+            (source.function, source.name.as_deref(), source.branch),
+            (function, name, branch)
+        );
+        assert_eq!(source.table, sorted);
+        assert_eq!(source.exponent, None);
+        assert!(
+            out.source_map().snippet(source.span).is_some(),
+            "the call is written in the model"
+        );
+    }
+    // Without a factor the argument is the constant one, and nothing of
+    // the source reaches the inputs of the DAG.
+    assert_eq!(kind(&lowered, sources[0].argument), &NodeKind::Const(1.0));
+    let inputs = |volts: f64| {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(branch), volts);
+        inputs.set(parameter(module, "r"), 2.0);
+        inputs.set(parameter(module, "k"), 3.0);
+        inputs
+    };
+    // The argument of a source with factors is their product's square,
+    // under the conditions that lead to it.
+    let evaluated = lowered.evaluate(&inputs(0.25));
+    close(evaluated.value(sources[1].argument), 36.0);
+    let (_, then, otherwise) = selection(&lowered, sources[2].argument);
+    assert!(matches!(kind(&lowered, otherwise), NodeKind::Const(0.0)));
+    // The arm does not run at a quarter of a volt.
+    close(evaluated.value(sources[2].argument), 0.0);
+    // The density is the table at the frequency times the argument: at the
+    // points of the table, between them, below the lowest and above the
+    // highest.
+    let frequencies = [0.1, 1.0, 10f64.sqrt(), 10.0, 50.0, 100.0, 1.0e4];
+    for freq in frequencies {
+        let (linear, logarithmic) = table_powers(freq);
+        close(evaluated.noise_density(&lowered, 0, freq), linear);
+        close(
+            evaluated.noise_density(&lowered, 1, freq),
+            36.0 * logarithmic,
+        );
+        close(evaluated.noise_density(&lowered, 2, freq), 0.0);
+    }
+    for (freq, power) in [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)] {
+        close(evaluated.noise_density(&lowered, 0, freq), power);
+        close(evaluated.noise_density(&lowered, 1, freq), 36.0 * power);
+    }
+    // Where the arm runs, the argument is the square of the factor.
+    let evaluated = lowered.evaluate(&inputs(1.0));
+    close(evaluated.value(then), 9.0);
+    close(evaluated.value(sources[2].argument), 9.0);
+    for freq in frequencies {
+        let (linear, _) = table_powers(freq);
+        close(evaluated.noise_density(&lowered, 2, freq), 9.0 * linear);
+    }
+    assert_eq!(evaluated.noise_density(&lowered, 3, 1.0), None);
+
+    // The interpolation on its own: the power written at a point of the
+    // table, exactly; the ends held outside; a frequency that is no number
+    // gives none; a table of one pair is one power; and no pair gives none.
+    let table = [point(1.0, 1e-20), point(10.0, 1e-21), point(100.0, 1e-22)];
+    for (freq, power) in [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)] {
+        for logarithmic in [false, true] {
+            assert_eq!(
+                ad::noise_table_density(&table, freq, logarithmic),
+                Some(power)
+            );
+        }
+    }
+    assert_eq!(ad::noise_table_density(&table, 1e-3, false), Some(1e-20));
+    assert_eq!(ad::noise_table_density(&table, 1e9, true), Some(1e-22));
+    // A decade per point: the logarithmic table gives the mean power of
+    // its neighbours at the geometric mean of their frequencies, and the
+    // linear one the mean power at the arithmetic mean.
+    let geometric = 10f64.sqrt();
+    assert!(matches!(
+        ad::noise_table_density(&table, geometric, true),
+        Some(power) if (power - 10f64.powf(-20.5)).abs() < 1e-4 * power
+    ));
+    assert_eq!(
+        ad::noise_table_density(&table, 5.5, false),
+        Some(1e-20 + (1e-21 - 1e-20) * 0.5)
+    );
+    // A frequency that is no number gives none; zero is below the lowest
+    // frequency of this table, so the logarithm is never taken of it.
+    assert!(ad::noise_table_density(&table, f64::NAN, false)
+        .unwrap()
+        .is_nan());
+    assert_eq!(ad::noise_table_density(&table, 0.0, true), Some(1e-20));
+    assert_eq!(
+        ad::noise_table_density(&[point(1.0, 1e-20)], 1e9, false),
+        Some(1e-20)
+    );
+    assert_eq!(ad::noise_table_density(&[], 1.0, false), None);
+}
+
+#[test]
+fn a_table_source_built_by_hand_is_lowered_without_a_panic() {
+    // A table function whose table is empty, which no source of an accepted
+    // module holds, gives no density rather than a panic.
+    let source = sema::NoiseSource {
+        function: NoiseFunction::TableLog,
+        name: None,
+        power: None,
+        exponent: None,
+        table: Vec::new(),
+        factor: Some(the_parameter()),
+        span: at_origin(),
+    };
+    let statement = Stmt {
+        kind: StmtKind::Contribution {
+            target: current(),
+            value: None,
+            noise: vec![source],
+        },
+        span: at_origin(),
+    };
+    let lowered = ad::lower(&hand_made(vec![statement]), &ad::Options::default());
+    assert!(!lowered.has_errors());
+    let [source] = lowered.noise_sources() else {
+        panic!("one noise source")
+    };
+    assert!(source.table.is_empty());
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Param(sema::ParamId(0)), 1.0);
+    let evaluated = lowered.evaluate(&inputs);
+    close(evaluated.value(source.argument), 1.0);
+    assert_eq!(evaluated.noise_density(&lowered, 0, 1.0), None);
 }
 
 #[test]
@@ -6023,4 +6521,295 @@ fn integer_errors_in_a_task_argument_follow_its_guards() {
         assert_eq!(evaluated.value(argument), expected, "at {bias} V");
         assert_eq!(evaluated.failed(), failed, "at {bias} V");
     }
+}
+
+// ---- Ports, the step bound and the discontinuity ----
+
+#[test]
+fn port_connected_is_an_input_fixed_per_instance() {
+    let text = framed(
+        "",
+        concat!(
+            "    I(a, b) <+ $port_connected(b) * V(a, b);\n",
+            "    if ($port_connected(a)) I(a, b) <+ ddt(V(a, b));\n",
+            "    $display(\"%d\", $port_connected(b));\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("ports.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let (a, b) = (module.node("a").unwrap(), module.node("b").unwrap());
+    let ab = between(module, "a", "b");
+    // The inputs: the connection of each port the model asks about, and the
+    // branch potential. One node per port, however many times it is asked,
+    // and each depends on no branch signal.
+    let listed: HashSet<Input> = lowered.inputs().iter().copied().collect();
+    assert_eq!(
+        listed,
+        [Input::Connected(a), Input::Connected(b), potential(ab)]
+            .into_iter()
+            .collect()
+    );
+    for input in [Input::Connected(a), Input::Connected(b)] {
+        let node = find(lowered, |kind| *kind == NodeKind::Input(input));
+        assert!(lowered[node].time_invariant, "{input:?}");
+    }
+    assert_eq!(
+        count(lowered, |kind| matches!(
+            kind,
+            NodeKind::Input(Input::Connected(_))
+        )),
+        2
+    );
+    // The task displays the node of the connection the contribution reads.
+    let (shown, _, integer) = argument(&lowered.messages()[0].parts[0]);
+    assert_eq!(
+        (kind(lowered, shown), integer),
+        (&NodeKind::Input(Input::Connected(b)), true)
+    );
+    // With `b` connected the branch is a 1 S conductance, and with `a`
+    // connected a 1 F capacitance as well: a condition on the connection is
+    // constant through the simulation, so a charge may stand under it.
+    for (a_on, b_on) in [(1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)] {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(ab), 2.0);
+        inputs.set(Input::Connected(a), a_on);
+        inputs.set(Input::Connected(b), b_on);
+        let (static_part, charge) = lowered.evaluate(&inputs).contribution(lowered, ab).unwrap();
+        close(static_part, b_on * 2.0);
+        close(charge, a_on * 2.0);
+    }
+}
+
+#[test]
+fn a_dollar_spelled_mathematical_function_shares_the_nodes_of_its_keyword() {
+    let text = framed(
+        "  real x;\n",
+        concat!(
+            "    x = ln(2.0) + $ln(2.0);\n",
+            "    x = log(2.0) + $log10(2.0);\n",
+            "    x = $min(x, $max(x, 1.0));\n",
+            "    I(a, b) <+ x;\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("aliases.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    // Two calls of one function, one written with the keyword and one with
+    // `$`, are one node: the HIR has already made them the same call.
+    for function in [
+        MathFunction::Ln,
+        MathFunction::Log,
+        MathFunction::Min,
+        MathFunction::Max,
+    ] {
+        assert_eq!(
+            count(
+                lowered,
+                |kind| matches!(kind, NodeKind::Function { function: found, .. } if *found == function)
+            ),
+            1,
+            "{function:?}"
+        );
+    }
+    // The value is that of the keywords: `log` is the decimal logarithm,
+    // so x is 2 log10 2, below the 1.0 of the maximum.
+    let ab = between(last_module(&analyzed), "a", "b");
+    let mut inputs = Inputs::new();
+    inputs.set(potential(ab), 0.0);
+    close(
+        lowered
+            .evaluate(&inputs)
+            .contribution(lowered, ab)
+            .unwrap()
+            .0,
+        2.0 * 2.0_f64.log10(),
+    );
+}
+
+#[test]
+fn bound_step_gathers_the_smallest_step_of_the_calls_that_run() {
+    let text = framed(
+        "  parameter real base = 1e-6;\n  parameter integer d = 0;\n",
+        concat!(
+            "    I(a, b) <+ V(a, b);\n",
+            "    $bound_step(base);\n",
+            "    if (V(a, b) > 0.5) $bound_step(1e-7 * (1.0 + abs(V(a, b))));\n",
+            "    if (V(a, b) < -0.5) $bound_step(1e-8);\n",
+            "    if (V(a, b) > 1e3) $bound_step(7 % d);\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("steps.va", &text);
+    let lowered = &lowered;
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.has_bound_step());
+    let module = last_module(&analyzed);
+    let ab = between(module, "a", "b");
+    let (base, d) = (module.param("base").unwrap(), module.param("d").unwrap());
+    // The calls in the order they are written: the first under no
+    // condition, the others under one that holds when it is true, and the
+    // checks of each with it.
+    let steps = lowered.bound_steps();
+    assert_eq!(steps.len(), 4);
+    assert!(steps[0].conditions.is_empty());
+    assert_eq!(
+        kind(lowered, steps[0].bound),
+        &NodeKind::Input(Input::Param(base))
+    );
+    assert_eq!(steps[1].conditions.len(), 1);
+    assert!(steps[1].conditions[0].1);
+    assert_eq!(steps[2].conditions.len(), 1);
+    assert!(steps[2].conditions[0].1);
+    assert_eq!(steps[3].conditions.len(), 1);
+    assert!(steps[3].conditions[0].1);
+
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Param(base), 1e-6);
+    inputs.set(Input::Param(d), 0.0);
+    // Below every threshold: the unconditional bound alone.
+    inputs.set(potential(ab), 0.25);
+    assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(1e-6));
+    // A negative step binds nothing; zero is a request like any other.
+    for (step, expected) in [(-1e-9, f64::INFINITY), (0.0, 0.0)] {
+        inputs.set(Input::Param(base), step);
+        assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(expected));
+    }
+    inputs.set(Input::Param(base), 1e-6);
+    // Above the first threshold, the smaller of the two that run: 2e-7 at 1 V.
+    inputs.set(potential(ab), 1.0);
+    assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(2e-7));
+    // Below the second: 1e-8.
+    inputs.set(potential(ab), -1.0);
+    assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(1e-8));
+    // A call that does not run binds nothing and checks nothing: at 1 V the
+    // remainder by zero is not reached. Where it runs, the step is not a
+    // number, which binds nothing, and the failure is reported.
+    inputs.set(potential(ab), 1.0);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        (evaluated.bound_step(), evaluated.failed()),
+        (Some(2e-7), false)
+    );
+    inputs.set(potential(ab), 2e3);
+    let evaluated = lowered.evaluate(&inputs);
+    assert_eq!(
+        (evaluated.bound_step(), evaluated.failed()),
+        (Some(1e-6), true)
+    );
+
+    // An evaluation that runs no call leaves no bound from an earlier one.
+    let text = framed(
+        "",
+        concat!(
+            "    I(a, b) <+ V(a, b);\n",
+            "    if (V(a, b) > 1e3) $bound_step(1e-6);\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("never.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let probe = potential(between(last_module(&analyzed), "a", "b"));
+    for (bias, expected) in [(2e3, 1e-6), (1.0, f64::INFINITY), (2e3, 1e-6)] {
+        let mut inputs = Inputs::new();
+        inputs.set(probe, bias);
+        assert_eq!(lowered.evaluate(&inputs).bound_step(), Some(expected));
+    }
+
+    // The argument may be a value computed at setup, and is then what
+    // makes that value needed.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  real t;\n",
+        "  analog initial t = 1e-6;\n",
+        "  analog begin\n",
+        "    I(a, b) <+ V(a, b);\n",
+        "    $bound_step(t);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, lowered) = lower("setup-step.va", text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let t = last_module(&analyzed).var("t").unwrap();
+    let setup: Vec<_> = lowered.setup_values().collect();
+    assert_eq!(setup.len(), 1);
+    assert_eq!(setup[0].0, t);
+    // The setup value is the constant the block gave, and the call reads it
+    // through the input of the variable.
+    assert_eq!(kind(&lowered, setup[0].1), &NodeKind::Const(1e-6));
+    assert_eq!(
+        kind(&lowered, lowered.bound_steps()[0].bound),
+        &NodeKind::Input(Input::Setup(t))
+    );
+
+    // A module without a `$bound_step` has no step bound at all.
+    let (_, _, lowered) = lower("steps.va", &framed("", "    I(a, b) <+ V(a, b);\n"));
+    assert!(lowered.bound_steps().is_empty());
+    assert!(!lowered.has_bound_step());
+    assert_eq!(lowered.evaluate(&Inputs::new()).bound_step(), None);
+}
+
+#[test]
+fn discontinuity_lowers_to_nothing_and_bound_step_obeys_the_rules_of_a_value() {
+    // The interface carries no discontinuity: the task leaves no node, no
+    // message and no diagnostic, and the DAG is that of the model without it.
+    let with = framed(
+        "",
+        concat!(
+            "    $discontinuity;\n",
+            "    $discontinuity(3);\n",
+            "    I(a, b) <+ V(a, b);\n",
+        ),
+    );
+    let (out, _, lowered) = lower("discontinuity.va", &with);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    assert!(lowered.messages().is_empty());
+    assert!(lowered.bound_steps().is_empty());
+    let without = framed("", "    I(a, b) <+ V(a, b);\n");
+    let (_, _, plain) = lower("discontinuity.va", &without);
+    assert_eq!(lowered.nodes().len(), plain.nodes().len());
+    assert_eq!(lowered.inputs(), plain.inputs());
+
+    // An argument that holds `ddt` is no step a simulator can take.
+    let text = framed("", "    $bound_step(ddt(V(a, b)));\n");
+    let (out, _, lowered) = lower("ddt-step.va", &text);
+    let diagnostic = only_diagnostic(&out, &lowered, "ddt-step.va", &text, "ddt(");
+    assert!(
+        diagnostic
+            .message
+            .contains("is an argument of `$bound_step`"),
+        "{}",
+        diagnostic.message
+    );
+
+    // Before the simulation, there is no step to bound and no solution to
+    // be discontinuous at.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(a, b);\n",
+        "  inout a, b;\n",
+        "  electrical a, b;\n",
+        "  analog initial $bound_step(1e-6);\n",
+        "  analog initial $discontinuity;\n",
+        "  analog I(a, b) <+ V(a, b);\n",
+        "endmodule\n",
+    );
+    let (out, _, lowered) = lower("initial-tasks.va", text);
+    assert_eq!(kinds(&lowered), [Kind::Unsupported, Kind::Unsupported]);
+    let diagnostics: Vec<_> = lowered.diagnostics().iter().collect();
+    for (diagnostic, needle) in diagnostics.iter().zip(["$bound_step(", "$discontinuity;"]) {
+        let (line, column) = place(text, needle);
+        assert_eq!(
+            anchored(&out, diagnostic),
+            ("initial-tasks.va", line, column)
+        );
+    }
+    assert!(diagnostics[0]
+        .message
+        .contains("does not support `$bound_step` in an `analog initial` block"));
+    assert!(diagnostics[1]
+        .message
+        .contains("does not support `$discontinuity` in an `analog initial` block"));
 }

@@ -85,12 +85,13 @@
 //!
 //! An assignment names the value of its expression (5.7), so a variable is
 //! replaced by the expression last assigned to it, and a variable nothing
-//! has assigned yet stands at the value the `analog initial` blocks left it
-//! with, or at zero. An `if` statement (5.8.1) runs one of its arms: after
-//! it, a variable an arm assigns holds the value of the arm that ran, and a
-//! variable an arm does not assign keeps the value it had. Each is a
-//! selection, `condition ? then : otherwise`, over the values of the two
-//! paths. A `case` statement (5.8.3) is a chain of the same selections,
+//! has assigned yet stands at the value its declaration and the `analog
+//! initial` blocks left it with, or at zero. An `if` statement (5.8.1) runs
+//! one of its arms: after it, a variable an arm assigns holds the value of
+//! the arm that ran, and a variable an arm does not assign keeps the value
+//! it had. Each is a selection, `condition ? then : otherwise`, over the
+//! values of the two paths. A `case` statement (5.8.3) is a chain of the
+//! same selections,
 //! each over the equality of the selector with one of its labels, with its
 //! `default` item last. A contribution inside an arm contributes its value
 //! where the arm runs and nothing elsewhere.
@@ -127,11 +128,13 @@
 //!
 //! # Setup values
 //!
+//! A variable declared with a value holds it before anything else (3.2).
 //! The `analog initial` blocks of a module run once, before the simulation,
-//! and act as one block in the order they are written (5.2.1). Their
-//! assignments are lowered first, each variable holding the value of its
-//! last assignment. These expressions can read the instance multiplier and
-//! simulator parameters supplied at setup. [`Lowered::setup_values`] lists
+//! and act as one block in the order they are written (5.2.1): each reads
+//! that value, and their assignments leave each variable the value of its
+//! last assignment, over the declared value where no block assigns it.
+//! These expressions can read the instance multiplier and simulator
+//! parameters supplied at setup. [`Lowered::setup_values`] lists
 //! the initial values needed by contributions, noise sources and tasks.
 //! A simulator computes each once at instance setup. The analog block
 //! reads it as [`Input::Setup`],
@@ -155,9 +158,11 @@
 //!
 //! The inputs are the branch signals the model reads, its parameters, the
 //! circuit temperature (`$temperature`, 9.15), whether a parameter was given
-//! (`$param_given`, clause 9) and the values the `analog initial` blocks
-//! left the variables with; `$vt` is a node over the temperature it is
-//! given, or over the circuit temperature (clause 9). A simulation
+//! (`$param_given`, clause 9), whether the simulator connected a port of
+//! the instance (`$port_connected`, clause 9) and the values the
+//! declarations and the `analog initial` blocks left the variables with;
+//! `$vt` is a node over the temperature it is given, or over the circuit
+//! temperature (clause 9). A simulation
 //! parameter (`$simparam`, 9.15) is an input, `nan` where the simulator
 //! supplies none. A call with a default tests the presence of the name
 //! independently of its value, which can itself be NaN. The
@@ -362,15 +367,20 @@
 //!
 //! # Noise sources
 //!
-//! The noise functions `white_noise` and `flicker_noise` (4.6.4) add a
-//! noise source to the flow of the branch a contribution writes, and nothing
-//! to the value the contribution adds in every other analysis: so the
-//! residuals and the Jacobian are those of the contribution without them.
-//! Each source is one [`NoiseSource`] over the same DAG. Its argument is the
-//! power times the square of the factor the function is multiplied by, and
-//! the exponent of a flicker source is a node of its own; the density of a
-//! white source is its argument, and that of a flicker source is its
-//! argument over `f^exp`, which [`Evaluated::noise_density`] evaluates. A
+//! The noise functions `white_noise`, `flicker_noise`, `noise_table` and
+//! `noise_table_log` (4.6.4) add a noise source to the flow of the branch a
+//! contribution writes, and nothing to the value the contribution adds in
+//! every other analysis: so the residuals and the Jacobian are those of the
+//! contribution without them. Each source is one [`NoiseSource`] over the
+//! same DAG. Its argument is the power times the square of the factor the
+//! function is multiplied by, and the exponent of a flicker source is a node
+//! of its own; the density of a white source is its argument, and that of a
+//! flicker source is its argument over `f^exp`, which
+//! [`Evaluated::noise_density`] evaluates. A table source keeps its table
+//! as it was sorted by the semantic stage, and its argument is the square of
+//! its factor alone: its density is the table interpolated at the frequency
+//! (4.6.4.3, 4.6.4.4), linearly in the frequency or in the base-10
+//! logarithms of both, times its argument. A
 //! contribution under a condition that depends on the bias adds its noise
 //! where the arm runs and nothing elsewhere: the argument is a selection
 //! over zero. A noise source contributed to a potential, and a power or a
@@ -387,6 +397,14 @@
 //! the DAG: the generated library sends it through `osdi_log` where its rule
 //! lets it report ([`crate::codegen`]).
 //!
+//! `$bound_step(expr)` is [`Lowered::bound_steps`], the same way: the node
+//! of the largest time step allowed, and the conditions that lead to it.
+//! [`Evaluated::bound_step`] is the smallest step the calls an evaluation
+//! reaches ask for, and infinite where it reaches none, as a call that does
+//! not run binds nothing. `$discontinuity` is lowered to nothing: what it
+//! tells the simulator is for the stage that evaluates the DAG, and OSDI
+//! v0.3 carries none of it ([`crate::codegen`]).
+//!
 //! # Diagnostics
 //!
 //! What the lowering does not take is reported where it stands: a statement
@@ -396,9 +414,10 @@
 //! holds `ddt`; a bias-dependent change of source type; a flow through a
 //! port (`I(<p>)`); and a noise source contributed to a potential, or one
 //! whose power or factor holds `ddt`. In an `analog
-//! initial` block, a contribution, an access function and an analog
-//! operator, which need the solution the block runs before, are reported
-//! where they stand as well. One pass records at most
+//! initial` block, a contribution, an access function, an analog operator
+//! or a system task, which need the solution the block runs before or the
+//! simulation it runs in, are reported where they stand as well. One pass
+//! records at most
 //! [`Options::max_diagnostics`] of them and counts the rest. Nothing in a HIR
 //! makes a pass panic or loop.
 //!
@@ -416,7 +435,7 @@ use crate::sema::{
     LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt,
     StmtKind, Task, Terminal, Type, UnaryOp, VarId,
 };
-pub use crate::sema::{Format, NoiseFunction, SimParamId, TaskKind};
+pub use crate::sema::{Format, NoiseFunction, NoisePoint, SimParamId, TaskKind};
 
 /// How many iterations the loops of a module may run in all, counted as
 /// the lowering unrolls them: one for every time any loop runs its
@@ -470,6 +489,11 @@ pub enum Input {
     /// Whether a parameter was given a value from outside the module,
     /// `$param_given` (Accellera Verilog-AMS LRM, clause 9): 1 or 0.
     Given(ParamId),
+    /// Whether the simulator connected the port of the instance,
+    /// `$port_connected` (Accellera Verilog-AMS LRM, clause 9): 1 or 0. The
+    /// value is fixed when the instance is set up, and depends on no branch
+    /// signal.
+    Connected(CircuitNode),
     /// The number of identical devices the instance stands for, `$mfactor`
     /// (Accellera Verilog-AMS LRM, 6.3.6, 9.18).
     Mfactor,
@@ -477,10 +501,11 @@ pub enum Input {
     /// `$simparam` (Accellera Verilog-AMS LRM, 9.15): `nan` where it
     /// supplies none. A call with a default separately tests presence.
     SimParam(SimParamId),
-    /// The value a variable holds after the `analog initial` blocks (Accellera
-    /// Verilog-AMS LRM, 5.2.1), which an instance computes once, when it is
-    /// set up, from [`Lowered::setup_values`], and which stays constant in
-    /// time as a parameter does.
+    /// The value a variable holds after its declaration and the
+    /// `analog initial` blocks (Accellera Verilog-AMS LRM, 3.2, 5.2.1),
+    /// which an instance computes once, when it is set up, from
+    /// [`Lowered::setup_values`], and which stays constant in time as a
+    /// parameter does.
     Setup(VarId),
 }
 
@@ -713,6 +738,21 @@ pub enum MessagePart {
     },
 }
 
+/// A `$bound_step` of the analog block (Accellera Verilog-AMS LRM, clause
+/// 9), over the DAG: the largest time step it allows, where it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundStep {
+    /// The largest time step allowed, in seconds.
+    pub bound: NodeId,
+    /// The conditions of the statements that lead to the call, and the way
+    /// each goes: the call runs where every one of them holds.
+    pub conditions: Vec<(NodeId, bool)>,
+    /// Fallible integer operations evaluated with the argument.
+    pub(crate) checks: Vec<NodeId>,
+    /// From the name of the task to the semicolon.
+    pub span: Span,
+}
+
 /// What becomes of a variable in the `analog initial` blocks (Accellera
 /// Verilog-AMS LRM, 5.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -736,6 +776,9 @@ pub struct Lowered {
     /// The system tasks of the analog block that report or end the
     /// simulation, in the order they are written.
     messages: Vec<Message>,
+    /// The `$bound_step` calls of the analog block, in the order they are
+    /// written.
+    bounds: Vec<BoundStep>,
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
     setup: Vec<Option<Setup>>,
@@ -783,12 +826,18 @@ pub struct NoiseSource {
     /// The argument of the source: its power times the square of the factor
     /// it is multiplied by, where the conditions that lead to the
     /// contribution hold and zero elsewhere. The density of a white source
-    /// is its argument; a flicker source has the argument at 1 Hz.
+    /// is its argument; a flicker source has the argument at 1 Hz; a table
+    /// source has the square of its factor alone, as the table gives its
+    /// power.
     pub argument: NodeId,
     /// The exponent `exp` of a flicker source, which its density varies in
     /// proportion to `1/f^exp` with; zero where the source contributes
     /// nothing.
     pub exponent: Option<NodeId>,
+    /// The table of a `noise_table` or `noise_table_log` source
+    /// (Accellera Verilog-AMS LRM, 4.6.4.3, 4.6.4.4), its points sorted by
+    /// frequency; empty for any other source.
+    pub table: Vec<NoisePoint>,
     /// From the name of the function to the closing parenthesis.
     pub span: Span,
 }
@@ -820,11 +869,25 @@ impl Lowered {
         &self.messages
     }
 
-    /// The variables the analog block reads with the value the `analog
-    /// initial` blocks left them, in the order they are declared, with the
-    /// node of each value (Accellera Verilog-AMS LRM, 5.2.1): what an
-    /// instance computes once, when it is set up, over its parameters, its
-    /// temperature and simulator inputs, and what the analog block then reads
+    /// The `$bound_step` calls of the analog block (Accellera Verilog-AMS
+    /// LRM, clause 9), in the order they are written, with the node of
+    /// the step each allows and the conditions that lead to it.
+    pub fn bound_steps(&self) -> &[BoundStep] {
+        &self.bounds
+    }
+
+    /// Whether the analog block holds a `$bound_step`: the descriptor of
+    /// the generated library then names a step bound, and none otherwise.
+    pub fn has_bound_step(&self) -> bool {
+        !self.bounds.is_empty()
+    }
+
+    /// The variables the analog block reads with the value its declaration
+    /// and the `analog initial` blocks left it, in the order they are
+    /// declared, with the node of each value (Accellera Verilog-AMS LRM,
+    /// 3.2, 5.2.1): what an instance computes once, when it is set up, over
+    /// its parameters, its temperature and simulator inputs, and what the
+    /// analog block then reads
     /// as [`Input::Setup`]. Only values that reach an output, including a
     /// noise source, task condition, task argument or integer error check, need instance storage.
     pub fn setup_values(&self) -> impl Iterator<Item = (VarId, NodeId)> + '_ {
@@ -877,12 +940,15 @@ impl Lowered {
 
     /// The DAG evaluated at `inputs`, from its contributions, from the
     /// noise sources and from the roots the Jacobian extraction added. The
-    /// `analog initial` blocks are evaluated first, once, and [`Input::Setup`]
-    /// reads what they gave, as an instance set up once does. A node the
-    /// evaluation does not reach, because a selection passes it over, has no
+    /// declared values and the `analog initial` blocks are evaluated first,
+    /// once, and [`Input::Setup`] reads what they gave, as an instance set
+    /// up once does. A node the evaluation does not reach, because a
+    /// selection passes it over, has no
     /// value.
     /// Checks from executed statements run even if their assigned values have no users.
-    /// A task's arguments and their checks are evaluated when its conditions hold.
+    /// A task's arguments and their checks are evaluated when its conditions hold,
+    /// and a `$bound_step` argument when its conditions hold, which
+    /// [`Evaluated::bound_step`] then gathers.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
         self.reach(
@@ -917,7 +983,42 @@ impl Lowered {
                     .any(|node| values[node.0].is_some_and(f64::is_nan));
             }
         }
-        Evaluated { values, failed }
+        // The calls an evaluation reaches take the smallest of their steps;
+        // an evaluation that reaches none leaves no bound, as the simulator
+        // reads the slot after every evaluation.
+        let bound_step = if self.bounds.is_empty() {
+            None
+        } else {
+            Some(self.bounds.iter().fold(f64::INFINITY, |bound, step| {
+                let enabled = step.conditions.iter().all(|&(condition, when_true)| {
+                    self.reach(std::iter::once(condition), inputs, &mut values);
+                    (values[condition.0] != Some(0.0)) == when_true
+                });
+                if !enabled {
+                    return bound;
+                }
+                self.reach(
+                    std::iter::once(step.bound).chain(step.checks.iter().copied()),
+                    inputs,
+                    &mut values,
+                );
+                failed |= step
+                    .checks
+                    .iter()
+                    .any(|node| values[node.0].is_some_and(f64::is_nan));
+                // A negative step and one that is not a number bind
+                // nothing.
+                match values[step.bound.0] {
+                    Some(value) if value >= 0.0 => bound.min(value),
+                    _ => bound,
+                }
+            }))
+        };
+        Evaluated {
+            values,
+            failed,
+            bound_step,
+        }
     }
 
     fn output_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
@@ -949,15 +1050,26 @@ impl Lowered {
             return;
         }
         let mut live = vec![false; self.nodes.len()];
-        // Task arguments and guards may be the only consumers of setup values.
-        let task_roots = self.messages.iter().flat_map(|message| {
-            message
-                .conditions
-                .iter()
-                .map(|&(node, _)| node)
-                .chain(message.arguments())
-                .chain(message.checks.iter().copied())
-        });
+        // Task arguments and guards may be the only consumers of setup values,
+        // and so may the argument of a `$bound_step`.
+        let task_roots = self
+            .messages
+            .iter()
+            .flat_map(|message| {
+                message
+                    .conditions
+                    .iter()
+                    .map(|&(node, _)| node)
+                    .chain(message.arguments())
+                    .chain(message.checks.iter().copied())
+            })
+            .chain(self.bounds.iter().flat_map(|step| {
+                step.conditions
+                    .iter()
+                    .map(|&(node, _)| node)
+                    .chain(std::iter::once(step.bound))
+                    .chain(step.checks.iter().copied())
+            }));
         for root in self.output_roots().chain(task_roots) {
             live[root.0] = true;
         }
@@ -1313,6 +1425,9 @@ impl Inputs {
 pub struct Evaluated {
     values: Vec<Option<f64>>,
     failed: bool,
+    /// The step bound of [`Self::bound_step`]: `None` when the module holds
+    /// no `$bound_step`.
+    bound_step: Option<f64>,
 }
 
 impl Evaluated {
@@ -1327,6 +1442,15 @@ impl Evaluated {
     /// selection passes over is not reached, and reports nothing.
     pub fn failed(&self) -> bool {
         self.failed
+    }
+
+    /// The largest time step this evaluation allows, in seconds, or `None`
+    /// when the module holds no `$bound_step` (Accellera Verilog-AMS LRM,
+    /// clause 9): the smallest step among the calls whose conditions hold,
+    /// and infinite where none does, as a call that does not run binds
+    /// nothing. A step that is not a number binds nothing either.
+    pub fn bound_step(&self) -> Option<f64> {
+        self.bound_step
     }
 
     /// The static part and the charge of what `branch` accumulates, as
@@ -1346,16 +1470,62 @@ impl Evaluated {
 
     /// The power spectral density that `source` of `lowered` contributes at
     /// the frequency `freq` hertz (Accellera Verilog-AMS LRM, 4.6.4): the
-    /// argument of a white source, and the argument of a flicker source over
-    /// `freq^exp`. `None` when `source` is no source of `lowered`.
+    /// argument of a white source, the argument of a flicker source over
+    /// `freq^exp`, and the argument of a table source times its table at
+    /// `freq` ([`noise_table_density`]). `None` when `source` is no source
+    /// of `lowered`, or its table holds no point.
     pub fn noise_density(&self, lowered: &Lowered, source: usize, freq: f64) -> Option<f64> {
         let source = lowered.noise.get(source)?;
         let argument = self.value(source.argument)?;
-        Some(match source.exponent {
+        let density = match source.exponent {
             None => argument,
             Some(exponent) => argument * freq.powf(-self.value(exponent)?),
-        })
+        };
+        if !source.function.is_table() {
+            return Some(density);
+        }
+        Some(
+            density
+                * noise_table_density(
+                    &source.table,
+                    freq,
+                    source.function == NoiseFunction::TableLog,
+                )?,
+        )
     }
+}
+
+/// The power a noise table gives at the frequency `freq` (Accellera
+/// Verilog-AMS LRM, 4.6.4.3, 4.6.4.4): `table` holds its points sorted by
+/// frequency. Below the lowest frequency the power is the one there, and
+/// above the highest the one there. Between two neighbours `(f1, p1)` and
+/// `(f2, p2)` it is interpolated: linearly in the frequency for
+/// `noise_table`, `p1 + (p2 - p1) (freq - f1) / (f2 - f1)`, and in the
+/// base-10 logarithms of both for `noise_table_log`, which `logarithmic`
+/// asks for, `10^(log p1 + (log p2 - log p1) (log freq - log f1) / (log f2
+/// - log f1))`. At a point of the table the power is the one written there.
+/// `None` when the table holds no point.
+pub fn noise_table_density(table: &[NoisePoint], freq: f64, logarithmic: bool) -> Option<f64> {
+    let mut below = 0;
+    while below + 1 < table.len() && freq > table[below + 1].frequency {
+        below += 1;
+    }
+    let first = *table.get(below)?;
+    if below + 1 == table.len() || freq <= first.frequency {
+        return Some(first.power);
+    }
+    let next = table[below + 1];
+    if freq >= next.frequency {
+        return Some(next.power);
+    }
+    let (f1, p1, f2, p2) = (first.frequency, first.power, next.frequency, next.power);
+    Some(if logarithmic {
+        let (lg, l1, l2) = (freq.log10(), f1.log10(), f2.log10());
+        let (q1, q2) = (p1.log10(), p2.log10());
+        10f64.powf(q1 + (q2 - q1) * (lg - l1) / (l2 - l1))
+    } else {
+        p1 + (p2 - p1) * (freq - f1) / (f2 - f1)
+    })
 }
 
 /// Lowers the analog block of `module` to its static and charge expressions.
@@ -1451,6 +1621,7 @@ struct Builder<'a> {
     sources: Vec<Source>,
     noise: Vec<NoiseSource>,
     messages: Vec<Message>,
+    bounds: Vec<BoundStep>,
     guards: Vec<Guard>,
     /// Defaults of scoped parameters, indexed by their lexical binding.
     /// Only module parameters are independent inputs to the device.
@@ -1497,6 +1668,7 @@ impl<'a> Builder<'a> {
             sources: Vec::new(),
             noise: Vec::new(),
             messages: Vec::new(),
+            bounds: Vec::new(),
             guards: Vec::new(),
             local_params: HashMap::new(),
             unrolled: 0,
@@ -1522,13 +1694,26 @@ impl<'a> Builder<'a> {
     }
 
     fn run(&mut self) {
-        // The `analog initial` blocks run first, in the order they are
-        // written, and act as one block (5.2.1): what they leave each
-        // variable with is computed once, when an instance is set up.
+        // A variable declared with a value holds it before anything else
+        // (3.2). The `analog initial` blocks run first, in the order they
+        // are written, and act as one block (5.2.1): each reads that value
+        // and replaces it as it assigns the variable, and what they leave
+        // each variable with is computed once, when an instance is set up.
         self.initial = true;
-        let mut env: Env = vec![None; self.module.vars.len()];
-        self.bind_local_params(&env);
-        for block in self.module.analog_initial() {
+        let module = self.module;
+        let none = Vec::new();
+        // Block-scoped parameters first: an initial value can read one.
+        self.bind_local_params(&none);
+        let mut env: Env = module
+            .vars
+            .iter()
+            .map(|var| {
+                var.initial
+                    .as_ref()
+                    .map(|initial| self.expr(initial, &none))
+            })
+            .collect();
+        for block in module.analog_initial() {
             self.statement(&block.statement, &mut env);
         }
         self.initial = false;
@@ -1540,8 +1725,8 @@ impl<'a> Builder<'a> {
                     needed: false,
                 });
         }
-        let mut env: Env = vec![None; self.module.vars.len()];
-        for block in self.module.analog() {
+        let mut env: Env = vec![None; module.vars.len()];
+        for block in module.analog() {
             self.statement(&block.statement, &mut env);
         }
     }
@@ -1560,6 +1745,7 @@ impl<'a> Builder<'a> {
             currents: self.currents,
             noise: self.noise,
             messages: self.messages,
+            bounds: self.bounds,
             setup: self.setup,
             roots,
             checks: self.checks,
@@ -1583,6 +1769,7 @@ impl<'a> Builder<'a> {
             noise,
             checks,
             messages,
+            bounds,
             setup,
             diags,
             ..
@@ -1605,6 +1792,7 @@ impl<'a> Builder<'a> {
             noise,
             checks,
             messages,
+            bounds,
             guards: Vec::new(),
             local_params: HashMap::new(),
             unrolled: 0,
@@ -1914,7 +2102,16 @@ impl<'a> Builder<'a> {
                     ),
                 );
             }
+            // OSDI v0.3 carries no discontinuity: the task lowers to nothing.
+            StmtKind::Task(task) if task.kind == TaskKind::Discontinuity => {}
             StmtKind::Task(task) => self.task(task, env),
+            StmtKind::BoundStep(value) if self.initial => {
+                self.unsupported(
+                    stmt.span,
+                    "the lowering does not support `$bound_step` in an `analog initial` block yet",
+                );
+            }
+            StmtKind::BoundStep(value) => self.bound_step(value, stmt.span, env),
             StmtKind::Invalid => {
                 self.unsupported(
                     stmt.span,
@@ -2011,6 +2208,7 @@ impl<'a> Builder<'a> {
         let mut sim_params = BTreeSet::new();
         let mut multiplier = false;
         let mut temperature = false;
+        let mut connection = false;
         let mut seen = vec![false; self.nodes.len()];
         let mut stack = vec![node];
         while let Some(node) = stack.pop() {
@@ -2021,6 +2219,7 @@ impl<'a> Builder<'a> {
             match self.nodes[node.0].kind {
                 NodeKind::Input(Input::Probe { .. }) => bias = true,
                 NodeKind::Input(Input::Mfactor) => multiplier = true,
+                NodeKind::Input(Input::Connected(_)) => connection = true,
                 NodeKind::Input(Input::SimParam(id)) | NodeKind::SimParamGiven(id) => {
                     sim_params.insert(self.module.sim_params[id.0].param.as_str());
                 }
@@ -2050,6 +2249,9 @@ impl<'a> Builder<'a> {
         }
         for name in sim_params {
             depends.push(format!("the simulation parameter `{name}`"));
+        }
+        if connection {
+            depends.push("the connection of a port, through `$port_connected`".to_owned());
         }
         if temperature {
             depends.push("the temperature of the circuit".to_owned());
@@ -2193,6 +2395,29 @@ impl<'a> Builder<'a> {
             conditions,
             checks: self.checks.analog.split_off(start),
             span: task.span,
+        });
+    }
+
+    /// `$bound_step(expr)` (Accellera Verilog-AMS LRM, clause 9): the step
+    /// it allows is a node of the DAG, and the call runs where the
+    /// conditions that lead to it hold. What becomes of the step is for the
+    /// stage that evaluates the DAG.
+    fn bound_step(&mut self, value: &Expr, span: Span, env: &Env) {
+        let start = self.checks.analog.len();
+        let form = self.expr(value, env);
+        let Some(bound) = self.plain(form, "is an argument of `$bound_step`", value.span) else {
+            return;
+        };
+        let conditions = self
+            .guards
+            .iter()
+            .map(|guard| (guard.condition, guard.when_true))
+            .collect();
+        self.bounds.push(BoundStep {
+            bound,
+            conditions,
+            checks: self.checks.analog.split_off(start),
+            span,
         });
     }
 
@@ -2485,8 +2710,9 @@ impl<'a> Builder<'a> {
 
     /// A noise source contributed to the flow of `target` (Accellera
     /// Verilog-AMS LRM, 4.6.4). Its argument is the power times the square
-    /// of the factor, under the conditions that lead to the contribution;
-    /// the density has no sign, and the orientation of the target
+    /// of the factor, under the conditions that lead to the contribution,
+    /// and the square of the factor alone for a source whose power a table
+    /// gives; the density has no sign, and the orientation of the target
     /// orders the terminals of the source.
     fn noise_source(&mut self, target: &Probe, source: &crate::sema::NoiseSource, env: &Env) {
         let span = source.span;
@@ -2497,9 +2723,16 @@ impl<'a> Builder<'a> {
             );
             return;
         }
-        let power = self.expr(&source.power, env);
-        let Some(mut argument) = self.plain(power, "is the power of a noise source", span) else {
-            return;
+        let mut argument = match &source.power {
+            Some(power) => {
+                let power = self.expr(power, env);
+                let Some(argument) = self.plain(power, "is the power of a noise source", span)
+                else {
+                    return;
+                };
+                argument
+            }
+            None => self.one,
         };
         if let Some(factor) = &source.factor {
             let factor = self.expr(factor, env);
@@ -2529,6 +2762,7 @@ impl<'a> Builder<'a> {
             name: source.name.clone(),
             argument,
             exponent,
+            table: source.table.clone(),
             span,
         });
     }
@@ -3019,6 +3253,9 @@ impl<'a> Builder<'a> {
                     "a call of an analog function stands in the HIR: the semantic stage inlines every call, and the lowering takes none",
                 );
                 Form::zero()
+            }
+            Function::PortConnected(id) => {
+                Form::of(self.intern(NodeKind::Input(Input::Connected(id)), span))
             }
             Function::Mfactor => Form::of(self.intern(NodeKind::Input(Input::Mfactor), span)),
             Function::SimParam(id) => {

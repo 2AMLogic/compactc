@@ -87,8 +87,8 @@ pub enum Kind {
     UnexpectedToken,
     /// A construct of the language that a stage does not support yet: a
     /// `forever` loop or an event control in an analog block for the parser,
-    /// a filter or a noise table for the semantic stage, or a loop the
-    /// lowering cannot count for the differentiation.
+    /// a filter, or a table given by a file or an array, for the semantic
+    /// stage, or a loop the lowering cannot count for the differentiation.
     Unsupported,
     /// A name denotes nothing the construct needs: it is declared nowhere,
     /// or it is declared as another kind of thing.

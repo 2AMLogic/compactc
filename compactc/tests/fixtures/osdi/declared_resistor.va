@@ -1,0 +1,27 @@
+// compactc test fixture: a resistor whose conductance is set up once, before
+// the simulation, from the value a variable is declared with.
+//
+// The value of a declaration is in place before any `analog initial` block
+// runs (3.2): `x` holds `p * $temperature` from its declaration, the initial
+// block reads it and replaces the `1.0` `g` was declared with, and the
+// analog block reads `g` through a current contribution. The device is the
+// one of `initialized_resistor.va`, which two `analog initial` blocks
+// write: g = p * $temperature + 1. Each instance computes it once, when it
+// is set up, from its own parameters and its own temperature. Written from
+// scratch for the compactc tests from the behaviour the Accellera
+// Verilog-AMS Language Reference Manual defines for variable declarations
+// (3.2), analog initial blocks (5.2.1) and contributions (5.6.1).
+
+`include "disciplines.vams"
+
+module declared_resistor(a, b);
+  inout a, b;
+  electrical a, b;
+  (* type = "instance" *) parameter real p = 1m from (0:inf);
+  real x = p * $temperature;
+  real g = 1.0;
+
+  analog initial g = x + 1.0;
+
+  analog I(a, b) <+ g * V(a, b);
+endmodule

@@ -22,6 +22,11 @@
 //! while an attribute instance is open. A `(*` inside an open instance is
 //! a `(*` again, which the parser reports: attribute instances are not
 //! nested.
+//!
+//! `'{` is one token, the apostrophe and the brace written together: it
+//! opens an assignment pattern (4.6.4.3). An apostrophe with white space or
+//! another character after it begins no based number, and is a token of
+//! its own, which the parser reports.
 
 use std::ops::Range;
 
@@ -32,6 +37,7 @@ use super::token::{Keyword, Number, Punct, Token, TokenKind};
 /// The operators and punctuation, the longest first, so that a longer one is
 /// never cut into shorter ones.
 const OPERATORS: &[(&[u8], Punct)] = &[
+    (b"'{", Punct::PatternOpen),
     (b"<<<", Punct::Ashl),
     (b">>>", Punct::Ashr),
     (b"===", Punct::CaseEq),
@@ -1070,9 +1076,9 @@ mod tests {
     #[test]
     fn operators_are_taken_as_long_as_possible() {
         let operators = [
-            "<<<", ">>>", "===", "!==", "**", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "<+",
-            "~&", "~|", "~^", "^~", "+", "-", "*", "/", "%", "!", "~", "&", "|", "^", "<", ">",
-            "=", "?", ":", ",", ";", ".", "'", "#", "@", "(", ")", "[", "]", "{", "}",
+            "'{", "<<<", ">>>", "===", "!==", "**", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>",
+            "<+", "~&", "~|", "~^", "^~", "+", "-", "*", "/", "%", "!", "~", "&", "|", "^", "<",
+            ">", "=", "?", ":", ",", ";", ".", "'", "#", "@", "(", ")", "[", "]", "{", "}",
         ];
         assert_eq!(texts(&operators.join(" ")), operators);
         assert_eq!(
@@ -1132,6 +1138,54 @@ mod tests {
         assert_eq!(
             texts("(* a (* b *) c *) d"),
             ["(*", "a", "(*", "b", "*)", "c", "*", ")", "d"]
+        );
+    }
+
+    #[test]
+    fn an_apostrophe_and_a_brace_written_together_open_an_assignment_pattern() {
+        use Number as N;
+        use TokenKind::{Keyword as Kw, Punct as P, Str};
+        // `'{` is one token wherever it stands; what follows it is lexed as
+        // the ordinary tokens of the expressions in the pattern.
+        assert_eq!(
+            kinds("noise_table_log('{1, 1e-20, 'hFF, -2, x}, \"t\")"),
+            [
+                Kw(Keyword::NoiseTableLog),
+                P(Punct::LParen),
+                P(Punct::PatternOpen),
+                TokenKind::Number(N::Int(1)),
+                P(Punct::Comma),
+                TokenKind::Number(N::Real(1e-20)),
+                P(Punct::Comma),
+                TokenKind::Number(N::Int(255)),
+                P(Punct::Comma),
+                P(Punct::Minus),
+                TokenKind::Number(N::Int(2)),
+                P(Punct::Comma),
+                TokenKind::Ident,
+                P(Punct::RBrace),
+                P(Punct::Comma),
+                Str,
+                P(Punct::RParen),
+            ]
+        );
+        // An apostrophe apart from a brace is a token of its own, and a
+        // based number keeps its reading.
+        assert_eq!(
+            texts("'{ ' { 'd3 'hFF '{"),
+            ["'{", "'", "{", "'d3", "'hFF", "'{"]
+        );
+        assert_eq!(
+            places(&preprocessed("x =\n  '{1, 2}")),
+            [
+                "test.va:1:1 \"x\"",
+                "test.va:1:3 \"=\"",
+                "test.va:2:3 \"'{\"",
+                "test.va:2:5 \"1\"",
+                "test.va:2:6 \",\"",
+                "test.va:2:8 \"2\"",
+                "test.va:2:9 \"}\"",
+            ]
         );
     }
 

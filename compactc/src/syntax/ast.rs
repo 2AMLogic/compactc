@@ -100,6 +100,10 @@ pub enum ExprKind {
     /// `I(<p>)`: the flow into the module through the port (Accellera
     /// Verilog-AMS LRM, 5.4.3, A.8.2).
     PortAccess(Box<SignalAccess>),
+    /// An assignment pattern `'{ a, b, ... }` (Accellera Verilog-AMS LRM,
+    /// 4.6.4.3): its entries as a flat list, in the order they are written.
+    /// The inline table `noise_table` and `noise_table_log` read is one.
+    List(Vec<Expr>),
     /// The expression the parser expected and did not find.
     Missing,
 }

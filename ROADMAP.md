@@ -84,6 +84,17 @@ figure exists for the result.
     `compactc/tests/fixtures/analog`
     ([`compactc/src/sema.rs`](compactc/src/sema.rs),
     [`compactc/src/ad.rs`](compactc/src/ad.rs)).
+  - Noise tables (#94): `noise_table` and `noise_table_log` (4.6.4.3,
+    4.6.4.4) with their table written inline as an assignment pattern
+    `'{f1, p1, f2, p2, ...}`, which the lexer and the parser read
+    ([`compactc/src/syntax/`](compactc/src/syntax/)), the semantic stage
+    checks and sorts by frequency
+    ([`compactc/src/sema.rs`](compactc/src/sema.rs)), and the lowering and
+    the generated `load_noise` interpolate at the frequency, linearly or in
+    the base-10 logarithms of both
+    ([`compactc/src/ad.rs`](compactc/src/ad.rs),
+    [`compactc/src/codegen/c.rs`](compactc/src/codegen/c.rs)); a file name
+    or an array as the input is refused.
   - Setup-time initialization (#79): the assignments of the `analog
     initial` blocks are lowered to values the analog block reads before it
     assigns their variables
@@ -141,9 +152,9 @@ In the README plan, with no issue filed yet. An Architect proposal here should
 cite the plan item it advances.
 
 - **Numerical conditioning guards** beyond `limexp` (smooth clamping), and
-  the noise #67 left out (correlated noise, `noise_table` and
-  `noise_table_log`), from plan item 3. #3 and its children cover `dI/dV`
-  and `dQ/dV` only.
+  the noise #67 and #94 left out (correlated noise, and a `noise_table`
+  input read from a file or an array), from plan item 3. #3 and its
+  children cover `dI/dV` and `dQ/dV` only.
 - **CMC standard models beyond R/C/diode** (EKV, PSP 103, BSIM-CMG 107/111),
   verified in ngspice, from plan item 4.
 - **OSDI v0.4**, named beside v0.3 in plan item 4. Every filed issue targets

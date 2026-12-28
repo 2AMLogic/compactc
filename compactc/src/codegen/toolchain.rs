@@ -19,14 +19,11 @@ const CANDIDATES: [&str; 3] = ["cc", "gcc", "clang"];
 
 /// The flags every compilation is given: a C99 shared library, with
 /// expression contraction off and nothing else that would change a value.
-const FLAGS: [&str; 6] = [
-    "-std=c99",
-    "-O2",
-    "-fPIC",
-    "-shared",
-    "-ffp-contract=off",
-    "-lm",
-];
+const FLAGS: [&str; 5] = ["-std=c99", "-O2", "-fPIC", "-shared", "-ffp-contract=off"];
+
+/// The libraries to link. They follow the source: a linker that keeps only
+/// the libraries needed so far would drop one named ahead of it.
+const LIBRARIES: [&str; 1] = ["-lm"];
 
 /// Why the host toolchain could not compile the emitted C.
 #[derive(Debug)]
@@ -136,6 +133,7 @@ fn line(compiler: &OsStr, flags: &[OsString], source: &Path, output: &Path) -> S
         output.display().to_string(),
         source.display().to_string(),
     ]);
+    words.extend(LIBRARIES.map(str::to_owned));
     words.join(" ")
 }
 
@@ -151,6 +149,7 @@ pub(super) fn compile(
         .arg("-o")
         .arg(library)
         .arg(source)
+        .args(LIBRARIES)
         .output();
     let result = match run {
         Ok(result) => result,

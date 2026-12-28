@@ -86,9 +86,10 @@
 //! - **Parameters** (3.4), with their defaults evaluated and checked against
 //!   their ranges and exclusions (3.4.2), the attributes written before them
 //!   kept as they are written (2.9), and **variables** (3.2) of the module and
-//!   of its named blocks (5.3.2). A name resolves to the nearest
-//!   declaration that precedes it. Accessor imports use the complete module
-//!   namespace (3.13.2).
+//!   of its named blocks (5.3.2), with the initial value a declaration gives
+//!   typed and converted as an assignment converts it (5.7). A name resolves
+//!   to the nearest declaration that precedes it. Accessor imports use the
+//!   complete module namespace (3.13.2).
 //! - **Analog functions** (4.7): the `input`, `output` and `inout`
 //!   declarations of the arguments, in the order they are written; the
 //!   `parameter`, `integer` and `real` declarations of the body, which give
@@ -117,8 +118,14 @@
 //! `limexp`, `absdelay`, `transition` and `slew` (4.5), and `$vt` (clause 9)
 //! take real arguments, an integer argument converted, and give a real; the
 //! direction of `last_crossing` is an integer, and the second argument of
-//! `ddx` is a branch access. `$param_given` (clause 9) takes the name of a
-//! parameter and gives an integer. `$simparam("name" [, default])` (9.15)
+//! `ddx` is a branch access. A mathematical function is also called with
+//! `$` before its keyword, as `$sqrt(x)`, and `log` as `$log10`: the call
+//! lowers to the same node as the keyword, in a parameter default as well.
+//! `$param_given` (clause 9) takes the name of a parameter and gives an
+//! integer. `$port_connected` (clause 9) takes the name of a port of the
+//! module and gives an integer, 1 where the simulator connected that port
+//! of the instance and 0 where it left it open; like `$mfactor` it is
+//! fixed per instance. `$simparam("name" [, default])` (9.15)
 //! takes the name of a simulation parameter as a string and an optional
 //! default, and gives a real; a call without a default makes the parameter
 //! one the simulator shall supply, which the module records. `$mfactor`
@@ -134,11 +141,21 @@
 //! holds no contribution, no access function and no analog operator (5.2.1):
 //! it runs once, before the circuit has a solution, and the assignments it
 //! holds are kept for the stages after this one, which compute them from the
-//! parameters and the temperature when an instance is set up.
+//! parameters and the temperature when an instance is set up. The initial
+//! value of a variable declaration is in place before those blocks run, so
+//! it takes what an assignment of those blocks takes, but no variable, no
+//! access function and no analog operator either; each is reported where it
+//! stands and the variable keeps no initial value. An initial value in the
+//! declaration of a net is reported there as well: the interface gives an
+//! unknown no starting value.
 //!
 //! The system task enables are lowered as [`StmtKind::Task`] (9.4, 9.7): the
 //! display tasks `$strobe`, `$display` and `$write`, the severity tasks
-//! `$info`, `$warning`, `$error` and `$fatal`, and `$finish` and `$stop`.
+//! `$info`, `$warning`, `$error` and `$fatal`, `$finish` and `$stop`, and
+//! `$discontinuity`, whose optional argument is a constant integer the
+//! stage types and does not keep. `$bound_step(expr)` is
+//! [`StmtKind::BoundStep`]: the largest time step the simulator may take
+//! from where it stands, a real expression.
 //! A string argument is literal text with its escape sequences resolved
 //! (9.4.2), and a format specification in it (9.4.3) gives the argument
 //! after the string its format: `%d`, `%h` and `%o` for an integer and
@@ -166,17 +183,28 @@
 //! under a condition that is not constant (4.5.15, 5.8). `abs`, `min` and
 //! `max` of integers give an integer (4.3.1).
 //!
-//! The noise functions `white_noise(pwr [, name])` and `flicker_noise(pwr,
-//! exp [, name])` (4.6.4) add a noise source to the flow of the branch a
-//! contribution writes, and to nothing else: in every other analysis the
-//! contribution adds its value alone. The value of a contribution is a sum
-//! of terms, and a term is either an expression that holds no noise
-//! function, or one noise function multiplied by factors alone, before it
-//! or after it; its source is the power times the square of the factors. A
-//! noise function anywhere else, in an assignment, in another function,
-//! multiplied by another noise function, subtracted, negated, divided by or
-//! contributed to a potential, is reported where the call stands.
-//! `noise_table` and `noise_table_log` are not lowered.
+//! The noise functions `white_noise(pwr [, name])`, `flicker_noise(pwr,
+//! exp [, name])`, `noise_table(input [, name])` and
+//! `noise_table_log(input [, name])` (4.6.4) add a noise source to the flow
+//! of the branch a contribution writes, and to nothing else: in every other
+//! analysis the contribution adds its value alone. The value of a
+//! contribution is a sum of terms, and a term is either an expression that
+//! holds no noise function, or one noise function multiplied by factors
+//! alone, before it or after it; its source is the power times the square
+//! of the factors. A noise function anywhere else, in an assignment, in
+//! another function, multiplied by another noise function, subtracted,
+//! negated, divided by or contributed to a potential, is reported where the
+//! call stands.
+//! The input of a table function (4.6.4.3, 4.6.4.4) is an assignment
+//! pattern `'{f1, p1, f2, p2, ...}` of frequencies in hertz and the powers
+//! at them, written inline: each entry is a number, or an expression of
+//! numbers alone, evaluated when the model is compiled, so that no value an
+//! instance gives can leave the table stale. The pairs are sorted by
+//! frequency; an empty pattern, an odd number of entries, a frequency given
+//! twice, a negative entry, and a zero one where `noise_table_log` takes its
+//! logarithm, are reported where they stand. A file name or an array as the
+//! input is reported as not supported. An assignment pattern anywhere else
+//! is reported where it stands.
 //!
 //! An analog function shall have at least one argument (4.7.1), each typed
 //! by a declaration of its body and declared `input`, `output` or `inout`
@@ -543,6 +571,10 @@ pub struct Var {
     pub ty: Type,
     /// How many blocks the variable is declared in: 0 in the module itself.
     pub depth: usize,
+    /// The value the declaration gives it, typed and converted to its type
+    /// (3.2): in place before any `analog initial` block runs, which reads
+    /// it and replaces it as it assigns the variable.
+    pub initial: Option<Expr>,
 }
 
 /// An analog block of a module (Accellera Verilog-AMS LRM, 5.2).
@@ -766,9 +798,14 @@ pub enum StmtKind {
     /// runs the number of times the loop says.
     Loop(LoopStmt),
     /// A system task that reports or ends the simulation (Accellera
-    /// Verilog-AMS LRM, 9.4, 9.7): a display task, a severity task, or
-    /// `$finish` or `$stop`.
+    /// Verilog-AMS LRM, 9.4, 9.7) or tells the simulator of a discontinuity:
+    /// a display task, a severity task, `$finish`, `$stop` or
+    /// `$discontinuity`.
     Task(Task),
+    /// `$bound_step(expr)`: the largest time step the simulator may take
+    /// from where the statement stands, in seconds (Accellera Verilog-AMS
+    /// LRM, clause 9), with its value converted to a real.
+    BoundStep(Expr),
     /// A statement the stage left out: one the parser could not read, one
     /// the parser or this stage does not support yet, or one reported by
     /// this stage. Its error is reported, if there was one to report.
@@ -798,8 +835,9 @@ pub struct LoopStmt {
     pub body: Box<Stmt>,
 }
 
-/// A system task of the analog block that reports a message or ends the
-/// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7).
+/// A system task of the analog block that reports a message, ends the
+/// simulation or tells the simulator of a discontinuity (Accellera
+/// Verilog-AMS LRM, 9.4, 9.7, clause 9).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
     /// Which task it is.
@@ -840,7 +878,8 @@ impl Task {
 }
 
 /// The system tasks of the analog block that report or end the simulation
-/// (Accellera Verilog-AMS LRM, 9.4, 9.7).
+/// (Accellera Verilog-AMS LRM, 9.4, 9.7) or tell it of a discontinuity
+/// (clause 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TaskKind {
     /// `$strobe`: displays when the simulator has converged (9.4.1).
@@ -861,6 +900,9 @@ pub enum TaskKind {
     Finish,
     /// `$stop`: suspends the simulation (9.7.2).
     Stop,
+    /// `$discontinuity`: the model may be discontinuous where the task
+    /// stands (Accellera Verilog-AMS LRM, clause 9).
+    Discontinuity,
 }
 
 impl TaskKind {
@@ -877,6 +919,7 @@ impl TaskKind {
             "$fatal" => Self::Fatal,
             "$finish" => Self::Finish,
             "$stop" => Self::Stop,
+            "$discontinuity" => Self::Discontinuity,
             _ => return None,
         })
     }
@@ -893,6 +936,7 @@ impl TaskKind {
             Self::Fatal => "$fatal",
             Self::Finish => "$finish",
             Self::Stop => "$stop",
+            Self::Discontinuity => "$discontinuity",
         }
     }
 
@@ -969,6 +1013,9 @@ pub enum Function {
     /// and its inlining: the stage inlines every call into the analog
     /// block that stands in it, so the HIR it hands on holds none.
     User(FunctionId),
+    /// `$port_connected(p)`: whether the simulator connected the port `p`
+    /// of this instance (Accellera Verilog-AMS LRM, clause 9).
+    PortConnected(NodeId),
     /// `$mfactor`: the number of identical devices the instance stands for
     /// (Accellera Verilog-AMS LRM, 6.3.6, 9.18).
     Mfactor,
@@ -987,6 +1034,7 @@ impl Function {
             Self::Temperature => "$temperature",
             Self::ParamGiven(_) => "$param_given",
             Self::User(_) => "an analog function",
+            Self::PortConnected(_) => "$port_connected",
             Self::Mfactor => "$mfactor",
             Self::SimParam(_) => "$simparam",
         }
@@ -1002,6 +1050,7 @@ impl Function {
             Self::Temperature => (0, Some(0)),
             Self::ParamGiven(_) => (1, Some(1)),
             Self::User(_) => (0, None),
+            Self::PortConnected(_) => (1, Some(1)),
             Self::Mfactor => (0, Some(0)),
             Self::SimParam(_) => (1, Some(2)),
         }
@@ -1097,6 +1146,19 @@ impl MathFunction {
             Atanh => Self::Atanh,
             _ => return None,
         })
+    }
+
+    /// The mathematical function a system name writes (Accellera Verilog-AMS
+    /// LRM, 4.3): `$log10` for `log`, which takes the decimal logarithm,
+    /// and `$` before the keyword of every other one; `None` for any other
+    /// name.
+    fn from_system_name(name: &str) -> Option<Self> {
+        match name {
+            "$log10" => Some(Self::Log),
+            // Table 4-14 pairs `log` with `$log10` alone.
+            "$log" => None,
+            _ => Keyword::lookup(name.strip_prefix('$')?).and_then(Self::from_keyword),
+        }
     }
 
     /// The keyword the function is written with.
@@ -1267,6 +1329,13 @@ pub enum NoiseFunction {
     /// `flicker_noise`: the power given at 1 Hz, varying in proportion to
     /// `1/f^exp` (4.6.4.2).
     Flicker,
+    /// `noise_table`: the power interpolated linearly in the frequency
+    /// between the points of a table (4.6.4.3).
+    Table,
+    /// `noise_table_log`: the power interpolated linearly in the base-10
+    /// logarithms of the power and of the frequency between the points of
+    /// a table (4.6.4.4).
+    TableLog,
 }
 
 impl NoiseFunction {
@@ -1274,6 +1343,8 @@ impl NoiseFunction {
         match keyword {
             Keyword::WhiteNoise => Some(Self::White),
             Keyword::FlickerNoise => Some(Self::Flicker),
+            Keyword::NoiseTable => Some(Self::Table),
+            Keyword::NoiseTableLog => Some(Self::TableLog),
             _ => None,
         }
     }
@@ -1283,6 +1354,8 @@ impl NoiseFunction {
         match self {
             Self::White => "white_noise",
             Self::Flicker => "flicker_noise",
+            Self::Table => "noise_table",
+            Self::TableLog => "noise_table_log",
         }
     }
 
@@ -1292,8 +1365,24 @@ impl NoiseFunction {
         match self {
             Self::White => (1, 2),
             Self::Flicker => (2, 3),
+            Self::Table | Self::TableLog => (1, 2),
         }
     }
+
+    /// Whether the function reads its power from a table.
+    pub fn is_table(self) -> bool {
+        matches!(self, Self::Table | Self::TableLog)
+    }
+}
+
+/// One point of a noise table (Accellera Verilog-AMS LRM, 4.6.4.3): the
+/// power at a frequency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoisePoint {
+    /// The frequency, in hertz.
+    pub frequency: f64,
+    /// The power spectral density at the frequency.
+    pub power: f64,
 }
 
 /// A noise source a contribution adds to the flow of its branch (Accellera
@@ -1307,11 +1396,16 @@ pub struct NoiseSource {
     /// summary (4.6.4.1), when one was given.
     pub name: Option<String>,
     /// The power: the power spectral density of a white source, and the one
-    /// at 1 Hz of a flicker source.
-    pub power: Expr,
+    /// at 1 Hz of a flicker source. `None` for a source whose power a table
+    /// gives.
+    pub power: Option<Expr>,
     /// The exponent `exp` a flicker source varies in proportion to
     /// `1/f^exp` with (4.6.4.2).
     pub exponent: Option<Expr>,
+    /// The table of a `noise_table` or `noise_table_log` source
+    /// (4.6.4.3, 4.6.4.4), its points sorted by frequency; empty for any
+    /// other source.
+    pub table: Vec<NoisePoint>,
     /// The factor the source is multiplied by, converted to a real, when
     /// one is written: the density of the source is its power times the
     /// square of the factor.
@@ -1605,6 +1699,7 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         module: Module::vacant(),
         bindings: vec![HashMap::new()],
         in_initial: false,
+        in_declaration: false,
         conditional: false,
         in_analog: false,
         in_function: None,
@@ -1811,6 +1906,10 @@ struct Analyzer {
     /// The scopes inside one another, the module's first.
     bindings: Vec<HashMap<String, Binding>>,
     in_initial: bool,
+    /// Whether the expression being typed is the initial value of a variable
+    /// declaration, which is in place before any `analog initial` block
+    /// runs and shall read no variable.
+    in_declaration: bool,
     /// Whether what is being lowered runs under a condition that is not
     /// constant.
     conditional: bool,
@@ -2351,6 +2450,20 @@ impl Analyzer {
         );
     }
 
+    /// Where an expression computed when an instance is set up stands, when
+    /// it shall read nothing the solution of the circuit gives: an `analog
+    /// initial` block (5.2.1), or the initial value of a variable
+    /// declaration (3.2), which is in place before those blocks run.
+    fn setup_context(&self) -> Option<&'static str> {
+        if self.in_initial {
+            Some("in an `analog initial` block")
+        } else if self.in_declaration {
+            Some("in the initial value of a variable declaration")
+        } else {
+            None
+        }
+    }
+
     fn module(&mut self, decl: &ast::ModuleDecl) {
         self.module = Module {
             name: decl.name.clone(),
@@ -2365,6 +2478,7 @@ impl Analyzer {
         };
         self.bindings = vec![HashMap::new()];
         self.in_initial = false;
+        self.in_declaration = false;
         self.conditional = false;
         self.without_discipline.clear();
         self.in_analog = false;
@@ -2597,7 +2711,7 @@ impl Analyzer {
                 self.error(
                     Kind::Unsupported,
                     initial.span,
-                    "the semantic stage does not lower an initial value in the declaration of a net yet",
+                    "the semantic stage does not lower an initial value in the declaration of a net: the interface gives an unknown no starting value, so the solver would never read it",
                 );
             }
         }
@@ -2678,24 +2792,50 @@ impl Analyzer {
                 continue;
             }
             let id = VarId(self.module.vars.len());
+            // The variable is bound after its initial value is typed, as a
+            // parameter is after its default: the value cannot name the
+            // variable it belongs to.
+            let initial = match &var.initial {
+                // A call is inlined with fresh copies of the variables of
+                // the function, which carry no initial value.
+                Some(value) if self.in_function.is_some() => {
+                    self.error(
+                        Kind::Unsupported,
+                        value.span,
+                        "the semantic stage does not lower an initial value in a variable declaration of an analog function: assign the variable in the body",
+                    );
+                    None
+                }
+                value => value
+                    .as_ref()
+                    .and_then(|value| self.initial_value(value, decl.ty)),
+            };
             self.module.vars.push(Var {
                 name: var.name.clone(),
                 span: var.span,
                 ty: decl.ty,
                 depth,
+                initial,
             });
             self.bindings
                 .last_mut()
                 .expect("a scope")
                 .insert(var.name.name.clone(), Binding::Var(id));
-            if let Some(initial) = &var.initial {
-                self.error(
-                    Kind::Unsupported,
-                    initial.span,
-                    "the semantic stage does not lower an initial value in the declaration of a variable yet",
-                );
-            }
         }
+    }
+
+    /// The initial value of a variable declaration (Accellera Verilog-AMS
+    /// LRM, 3.2), typed and converted to the type of the variable as an
+    /// assignment converts it (5.7). It is in place before any `analog
+    /// initial` block runs and is computed with one when an instance is set
+    /// up, so it takes what an assignment of those blocks takes, but no
+    /// variable: no access function, no analog operator (5.2.1). `None`
+    /// when it was reported.
+    fn initial_value(&mut self, value: &ast::Expr, ty: Type) -> Option<Expr> {
+        self.in_declaration = true;
+        let value = convert(ty, self.expr(value));
+        self.in_declaration = false;
+        (!value.is_invalid()).then_some(value)
     }
 
     /// Declares the parameters of one declaration, types their defaults and
@@ -3076,6 +3216,7 @@ impl Analyzer {
             span: name.span,
             ty: returns,
             depth: 1,
+            initial: None,
         });
         if !name.name.is_empty() {
             self.bindings
@@ -3200,8 +3341,7 @@ impl Analyzer {
                     self.break_recursion_in(from, value, reaches);
                 }
                 for source in noise {
-                    self.break_recursion_in(from, &mut source.power, reaches);
-                    for part in [&mut source.exponent, &mut source.factor]
+                    for part in [&mut source.power, &mut source.exponent, &mut source.factor]
                         .into_iter()
                         .flatten()
                     {
@@ -3241,6 +3381,7 @@ impl Analyzer {
                     self.break_recursion_in(from, argument, reaches);
                 }
             }
+            StmtKind::BoundStep(value) => self.break_recursion_in(from, value, reaches),
             StmtKind::Loop(loop_stmt) => {
                 for part in [&mut loop_stmt.initial, &mut loop_stmt.step]
                     .into_iter()
@@ -3501,11 +3642,15 @@ impl Analyzer {
     }
 
     /// A system task of the analog block (Accellera Verilog-AMS LRM, 9.4,
-    /// 9.7): a display task, a severity task, or `$finish` or `$stop`. The
+    /// 9.7): a display task, a severity task, `$finish`, `$stop` or
+    /// `$discontinuity`, or `$bound_step`. For a task that reports, the
     /// arguments are typed; the message is its literal text and its
     /// arguments, each with the format a string before it gives it.
     fn task(&mut self, task: &ast::SystemTask, span: Span) -> StmtKind {
         let name = task.name.name.as_str();
+        if name == "$bound_step" {
+            return self.bound_step(&task.args, span);
+        }
         let Some(kind) = TaskKind::from_name(name) else {
             self.error(
                 Kind::Unsupported,
@@ -3515,6 +3660,11 @@ impl Analyzer {
             return StmtKind::Invalid;
         };
         let mut finish_number = None;
+        if kind == TaskKind::Discontinuity {
+            return self.discontinuity(&task.args, span);
+        }
+        // `$finish` and `$stop` take the number of the diagnostics they
+        // print, which the interface has no slot for: typed, and not kept.
         if matches!(kind, TaskKind::Finish | TaskKind::Stop) {
             if task.args.len() > 1 {
                 self.error(
@@ -3630,6 +3780,99 @@ impl Analyzer {
             newline: kind != TaskKind::Write,
             span,
         })
+    }
+
+    /// `$discontinuity [ ( n ) ]`: the model may be discontinuous where the
+    /// task stands, and `n`, a constant integer, is a hint to the time-step
+    /// control of the simulator (Accellera Verilog-AMS LRM, clause 9). The
+    /// hint is typed and not kept: OSDI v0.3 has no field or flag that
+    /// carries a discontinuity, so the library tells the simulator nothing.
+    fn discontinuity(&mut self, args: &[ast::Expr], span: Span) -> StmtKind {
+        if args.len() > 1 {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$discontinuity` takes at most 1 argument, a constant integer, found {}",
+                    args.len()
+                ),
+            );
+            return StmtKind::Invalid;
+        }
+        if let Some(arg) = args.first() {
+            let hint = self.expr(arg);
+            if hint.is_invalid() {
+                return StmtKind::Invalid;
+            }
+            if !is_constant(&hint) {
+                self.error(
+                    Kind::InvalidCall,
+                    arg.span,
+                    "the argument of `$discontinuity` shall be a constant integer expression, as in `$discontinuity(3)`",
+                );
+                return StmtKind::Invalid;
+            }
+            if hint.ty == Type::Real {
+                self.error(
+                    Kind::TypeMismatch,
+                    arg.span,
+                    "the argument of `$discontinuity` is a constant integer, found a real",
+                );
+                return StmtKind::Invalid;
+            }
+            // The value, with each parameter at its default, is checked
+            // before the hint is dropped.
+            let invalid = match evaluate(&self.module.params, &hint) {
+                Ok(Number::Int(order)) if order < -1 => Some(format!(
+                    "the argument of `$discontinuity` is a non-negative integer or -1, found {order}"
+                )),
+                Err(Some(outside)) => Some(outside.message.to_owned()),
+                _ => None,
+            };
+            if let Some(message) = invalid {
+                self.error(Kind::InvalidCall, arg.span, message);
+                return StmtKind::Invalid;
+            }
+        }
+        StmtKind::Task(Task {
+            kind: TaskKind::Discontinuity,
+            finish_number: None,
+            parts: Vec::new(),
+            newline: false,
+            span,
+        })
+    }
+
+    /// `$bound_step(expr)`: the largest time step the simulator may take
+    /// from where the statement stands, in seconds (Accellera Verilog-AMS
+    /// LRM, clause 9), with its value converted to a real.
+    fn bound_step(&mut self, args: &[ast::Expr], span: Span) -> StmtKind {
+        let [arg] = args else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$bound_step` takes 1 argument, the largest time step, found {}",
+                    args.len()
+                ),
+            );
+            return StmtKind::Invalid;
+        };
+        let value = convert(Type::Real, self.expr(arg));
+        if value.is_invalid() {
+            return StmtKind::Invalid;
+        }
+        // A step the text itself makes negative is an error; one that
+        // depends on a parameter or the bias is known only as it runs.
+        if evaluate(&[], &value).is_ok_and(|step| as_real(step) < 0.0) {
+            self.error(
+                Kind::InvalidCall,
+                arg.span,
+                "the argument of `$bound_step` shall not be negative",
+            );
+            return StmtKind::Invalid;
+        }
+        StmtKind::BoundStep(value)
     }
 
     /// The text of a string argument of a task (Accellera Verilog-AMS LRM,
@@ -4026,14 +4269,24 @@ impl Analyzer {
         } else {
             (args, None)
         };
-        let mut checked = Vec::with_capacity(operands.len());
-        for operand in operands {
-            let operand = convert(Type::Real, self.expr(operand));
-            if operand.is_invalid() {
-                return None;
+        let (power, exponent, table) = if function.is_table() {
+            // A table gives the power; there is none of its own.
+            (None, None, self.noise_table(function, &operands[0])?)
+        } else {
+            let mut checked = Vec::with_capacity(operands.len());
+            for operand in operands {
+                let operand = convert(Type::Real, self.expr(operand));
+                if operand.is_invalid() {
+                    return None;
+                }
+                checked.push(operand);
             }
-            checked.push(operand);
-        }
+            let mut checked = checked.into_iter();
+            let power = checked.next().expect("the arity gives a power");
+            let exponent = checked.next();
+            debug_assert!(checked.next().is_none());
+            (Some(power), exponent, Vec::new())
+        };
         let mut factor = None;
         for operand in factors {
             let operand = convert(Type::Real, self.expr(operand));
@@ -4045,15 +4298,12 @@ impl Analyzer {
                 Some(lhs) => self.joined(BinaryOp::Mul, lhs, operand, span),
             });
         }
-        let mut checked = checked.into_iter();
-        let power = checked.next().expect("the arity gives a power");
-        let exponent = checked.next();
-        debug_assert!(checked.next().is_none());
         Some(NoiseSource {
             function,
             name: given,
             power,
             exponent,
+            table,
             factor,
             span,
         })
@@ -4077,6 +4327,163 @@ impl Analyzer {
                 static_intrinsic(function, args.len()) && args.iter().all(|arg| self.is_static(arg))
             }
         })
+    }
+
+    /// The table a `noise_table` or `noise_table_log` call reads (Accellera
+    /// Verilog-AMS LRM, 4.6.4.3, 4.6.4.4): the assignment pattern written
+    /// inline, `'{f1, p1, f2, p2, ...}`, as its points sorted by frequency.
+    /// `None`, reported where it stands, for any other input, for a pattern
+    /// that is empty or holds an odd number of entries, and for one with a
+    /// point the compiler refuses. Each entry is evaluated here, so it shall
+    /// read no parameter: a table fixed at a default would stay stale under
+    /// an override.
+    fn noise_table(
+        &mut self,
+        function: NoiseFunction,
+        input: &ast::Expr,
+    ) -> Option<Vec<NoisePoint>> {
+        let name = function.as_str();
+        let ast::ExprKind::List(entries) = &input.kind else {
+            if !input.is_missing() {
+                let unsupported = if matches!(input.kind, ast::ExprKind::Str(_)) {
+                    "a file"
+                } else {
+                    "an array or another expression"
+                };
+                self.error(
+                    Kind::Unsupported,
+                    input.span,
+                    format!(
+                        "the input of `{name}` shall be a table of frequencies and powers written inline, as in `{name}('{{1.0, 1e-20, 1e3, 1e-22}})` (Accellera Verilog-AMS LRM, 4.6.4.3): the compiler does not support {unsupported} as the input"
+                    ),
+                );
+            }
+            return None;
+        };
+        if entries.is_empty() {
+            self.error(
+                Kind::InvalidCall,
+                input.span,
+                format!(
+                    "the table of `{name}` is empty: it shall hold a frequency and the power at it, at the least"
+                ),
+            );
+            return None;
+        }
+        if entries.len() % 2 != 0 {
+            self.error(
+                Kind::InvalidCall,
+                input.span,
+                format!(
+                    "the table of `{name}` holds {} entries, an odd number: each frequency is followed by the power at it",
+                    entries.len()
+                ),
+            );
+            return None;
+        }
+        let mut points: Vec<(NoisePoint, Span)> = Vec::with_capacity(entries.len() / 2);
+        let mut complete = true;
+        for pair in entries.chunks(2) {
+            let frequency = self.table_entry(function, &pair[0], "frequency");
+            let power = self.table_entry(function, &pair[1], "power");
+            match (frequency, power) {
+                (Some(frequency), Some(power)) => {
+                    points.push((NoisePoint { frequency, power }, pair[0].span))
+                }
+                _ => complete = false,
+            }
+        }
+        if !complete {
+            return None;
+        }
+        // The pairs need not be written in order (4.6.4.3). The sort is
+        // stable, so of two equal frequencies the one written later is
+        // reported.
+        points.sort_by(|a, b| a.0.frequency.total_cmp(&b.0.frequency));
+        for neighbours in points.windows(2) {
+            if neighbours[0].0.frequency == neighbours[1].0.frequency {
+                self.error(
+                    Kind::InvalidCall,
+                    neighbours[1].1,
+                    format!(
+                        "the table of `{name}` gives the frequency {:?} twice: each frequency shall be given once",
+                        neighbours[1].0.frequency
+                    ),
+                );
+                return None;
+            }
+        }
+        Some(points.into_iter().map(|(point, _)| point).collect())
+    }
+
+    /// The value of one entry of a noise table (Accellera Verilog-AMS LRM,
+    /// 4.6.4.3): a number, or an expression of numbers alone, which the
+    /// compiler evaluates when it compiles the model. `None`, reported at
+    /// the entry, when it cannot be evaluated then, when it is not finite
+    /// or is negative, or when it is zero and `function` interpolates in
+    /// its logarithm.
+    fn table_entry(
+        &mut self,
+        function: NoiseFunction,
+        entry: &ast::Expr,
+        what: &str,
+    ) -> Option<f64> {
+        let typed = self.expr(entry);
+        if typed.is_invalid() {
+            return None;
+        }
+        let name = function.as_str();
+        let value = match evaluate(&[], &typed) {
+            Ok(number) => as_real(number),
+            Err(reason) => {
+                let (span, why) = match reason {
+                    Some(outside) => (outside.span, outside.message),
+                    None => (
+                        entry.span,
+                        "reads a parameter, a variable or a signal, whose value an instance or a solution gives",
+                    ),
+                };
+                self.error(
+                    Kind::Unsupported,
+                    span,
+                    format!(
+                        "an entry of the table of `{name}` shall be a number, or an expression of numbers alone, as the compiler evaluates the table when it compiles the model (Accellera Verilog-AMS LRM, 4.6.4.3): this one {why}"
+                    ),
+                );
+                return None;
+            }
+        };
+        if !value.is_finite() {
+            self.error(
+                Kind::InvalidCall,
+                entry.span,
+                format!(
+                    "the {what} {value:?} of the table of `{name}` is not a finite number (Accellera Verilog-AMS LRM, 4.6.4.3)"
+                ),
+            );
+            return None;
+        }
+        if value < 0.0 {
+            self.error(
+                Kind::InvalidCall,
+                entry.span,
+                format!(
+                    "the {what} {value:?} of the table of `{name}` is negative: a frequency and a power shall not be (Accellera Verilog-AMS LRM, 4.6.4.3)"
+                ),
+            );
+            return None;
+        }
+        if value == 0.0 && function == NoiseFunction::TableLog {
+            self.error(
+                Kind::InvalidCall,
+                entry.span,
+                format!(
+                    "the {what} {value:?} of the table of `noise_table_log` is zero: the logarithm the table interpolates in is undefined there (Accellera Verilog-AMS LRM, 4.6.4.4)"
+                ),
+            );
+            return None;
+        }
+        Some(value)
     }
 
     fn conditional_statement(&mut self, conditional: &ast::IfStmt) -> StmtKind {
@@ -4239,6 +4646,14 @@ impl Analyzer {
             } => self.conditional(condition, then, otherwise, span),
             ast::ExprKind::Call { callee, args } => self.call(callee, args, span),
             ast::ExprKind::PortAccess(access) => self.port_access(access),
+            ast::ExprKind::List(_) => {
+                self.error(
+                    Kind::Unsupported,
+                    span,
+                    "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)",
+                );
+                Expr::invalid(span)
+            }
             ast::ExprKind::Missing => Expr::invalid(span),
         }
     }
@@ -4257,11 +4672,24 @@ impl Analyzer {
                 ty: self.module.params[id.0].ty,
                 span,
             },
-            Some(Binding::Var(id)) => Expr {
-                kind: ExprKind::Var(id),
-                ty: self.module.vars[id.0].ty,
-                span,
-            },
+            Some(Binding::Var(id)) => {
+                if self.in_declaration {
+                    self.error(
+                        Kind::InvalidContext,
+                        span,
+                        format!(
+                            "`{}` is a variable and shall not be read in the initial value of a variable declaration: the value is in place before any assignment runs, so it shall be a constant or parameter expression",
+                            name.name
+                        ),
+                    );
+                    return Expr::invalid(span);
+                }
+                Expr {
+                    kind: ExprKind::Var(id),
+                    ty: self.module.vars[id.0].ty,
+                    span,
+                }
+            }
             Some(Binding::Function(_)) => {
                 self.error(
                     Kind::InvalidCall,
@@ -4342,19 +4770,45 @@ impl Analyzer {
                 span: name.span,
             };
         }
-        let message = match name.name.as_str() {
-            "$param_given" => {
-                "`$param_given` takes the name of a parameter in parentheses, as in `$param_given(r)`"
-                    .to_owned()
+        let message = match MathFunction::from_system_name(&name.name) {
+            Some(function) => {
+                let (_, most) = function.arity();
+                let arguments = match most {
+                    Some(1) => format!("{}(x)", name.name),
+                    _ => format!("{}(x, y)", name.name),
+                };
+                format!(
+                    "`{}` takes its argument{} in parentheses, as in `{arguments}`",
+                    name.name,
+                    if most == Some(1) { "" } else { "s" }
+                )
             }
-            "$simparam" => {
-                "`$simparam` takes the name of a simulation parameter in parentheses, as in `$simparam(\"gmin\")`"
-                    .to_owned()
-            }
-            _ => format!(
-                "`{}` is not a system function the stage reads: `$vt`, `$temperature`, `$param_given`, `$simparam` and `$mfactor` are",
-                name.name
-            ),
+            None => match name.name.as_str() {
+                "$param_given" => {
+                    "`$param_given` takes the name of a parameter in parentheses, as in `$param_given(r)`"
+                        .to_owned()
+                }
+                "$simparam" => {
+                    "`$simparam` takes the name of a simulation parameter in parentheses, as in `$simparam(\"gmin\")`"
+                        .to_owned()
+                }
+                "$port_connected" => {
+                    "`$port_connected` takes the name of a port in parentheses, as in `$port_connected(p)`"
+                        .to_owned()
+                }
+                "$bound_step" => {
+                    "`$bound_step` is a system task and stands as a statement, as in `$bound_step(1e-6);`"
+                        .to_owned()
+                }
+                "$discontinuity" => {
+                    "`$discontinuity` is a system task and stands as a statement, as in `$discontinuity;`"
+                        .to_owned()
+                }
+                _ => format!(
+                    "`{}` is not a system function the stage reads: `$vt`, `$temperature`, `$param_given`, `$simparam`, `$mfactor` and `$port_connected` are",
+                    name.name
+                ),
+            },
         };
         self.error(Kind::InvalidCall, name.span, message);
         Expr::invalid(name.span)
@@ -4581,6 +5035,11 @@ impl Analyzer {
                 unread = Some(keyword.as_str());
             }
         }
+        // A mathematical function is also called with `$` before its
+        // keyword (4.3), and `log` as `$log10`.
+        if function.is_none() {
+            function = MathFunction::from_system_name(&callee.name).map(Function::Math);
+        }
         if function.is_none() && callee.name.starts_with('$') {
             match callee.name.as_str() {
                 "$vt" => function = Some(Function::Vt),
@@ -4588,6 +5047,7 @@ impl Analyzer {
                 "$param_given" => return self.param_given(args, span),
                 "$simparam" => return self.sim_param(args, span),
                 "$mfactor" => function = Some(Function::Mfactor),
+                "$port_connected" => return self.port_connected(args, span),
                 other => unread = Some(other),
             }
         }
@@ -4618,7 +5078,7 @@ impl Analyzer {
             );
             return Expr::invalid(span);
         };
-        self.intrinsic(function, args, span)
+        self.intrinsic(function, &callee.name, args, span)
     }
 
     /// Types the call of the analog user-defined function `id` of the
@@ -4633,6 +5093,19 @@ impl Analyzer {
             arguments,
             ..
         } = self.signatures[id.0].clone();
+        // Calls are inlined into analog blocks alone, and an initial value
+        // is no part of one.
+        if self.in_declaration {
+            self.error(
+                Kind::InvalidContext,
+                span,
+                format!(
+                    "the analog function `{}` shall not be called in the initial value of a variable declaration: call it in an `analog initial` block",
+                    name.name
+                ),
+            );
+            return Expr::invalid(span);
+        }
         let miscounted = args.len() != arguments.len();
         if miscounted {
             let expected = arguments.len();
@@ -4692,10 +5165,17 @@ impl Analyzer {
         }
     }
 
-    /// Types the arguments of an intrinsic call and the call itself.
-    fn intrinsic(&mut self, function: Function, args: &[ast::Expr], span: Span) -> Expr {
+    /// Types the arguments of an intrinsic call and the call itself, which
+    /// the source writes `written`.
+    fn intrinsic(
+        &mut self,
+        function: Function,
+        written: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Expr {
         let (least, most) = function.arity();
-        let name = function.as_str();
+        let name = written;
         let miscounted = args.len() < least || most.is_some_and(|most| args.len() > most);
         if miscounted {
             let expected = match most {
@@ -4791,16 +5271,14 @@ impl Analyzer {
             // next (4.5.15): it stands in an analog block alone, outside
             // every loop, and under a constant condition alone, `ddx`
             // excepted, which keeps no state.
-            let context = if self.in_initial {
-                Some("in an `analog initial` block")
-            } else if self.in_function.is_some() {
-                Some("in an analog function")
-            } else if self.loops > 0 {
-                Some("in a loop")
-            } else if self.conditional && operator != AnalogOperator::Ddx {
-                Some("under a condition that is not constant")
-            } else {
-                None
+            let context = match self.setup_context() {
+                Some(context) => Some(context),
+                None if self.in_function.is_some() => Some("in an analog function"),
+                None if self.loops > 0 => Some("in a loop"),
+                None if self.conditional && operator != AnalogOperator::Ddx => {
+                    Some("under a condition that is not constant")
+                }
+                None => None,
             };
             if let Some(context) = context {
                 self.error(
@@ -4893,6 +5371,76 @@ impl Analyzer {
         Expr {
             kind: ExprKind::Call {
                 function: Function::ParamGiven(param),
+                args: Vec::new(),
+            },
+            ty: Type::Integer,
+            span,
+        }
+    }
+
+    /// `$port_connected(p)`: whether the simulator connected the port `p`
+    /// of this instance (Accellera Verilog-AMS LRM, clause 9). The argument
+    /// names a port of the module header, and nothing else: a net of the
+    /// body, a ground, a parameter or a variable is not a port.
+    fn port_connected(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+        let [arg] = args else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$port_connected` takes 1 argument, the name of a port, found {}",
+                    args.len()
+                ),
+            );
+            return Expr::invalid(span);
+        };
+        let ast::ExprKind::Ident(name) = &arg.kind else {
+            self.error(
+                Kind::TypeMismatch,
+                arg.span,
+                "`$port_connected` takes the name of a port, as in `$port_connected(p)`",
+            );
+            return Expr::invalid(span);
+        };
+        let port = match self.lookup(&name.name) {
+            Some(Binding::Node(id)) => {
+                if matches!(self.module.nodes[id.0].kind, NodeKind::Port { .. }) {
+                    Some(id)
+                } else {
+                    self.error(
+                        Kind::Undeclared,
+                        name.span,
+                        format!(
+                            "`{}` is not a port: `$port_connected` names a port of the module header",
+                            name.name
+                        ),
+                    );
+                    None
+                }
+            }
+            Some(_) => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a port", name.name),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    Kind::Undeclared,
+                    name.span,
+                    format!("`{}` is not a declared port", name.name),
+                );
+                None
+            }
+        };
+        let Some(port) = port else {
+            return Expr::invalid(span);
+        };
+        Expr {
+            kind: ExprKind::Call {
+                function: Function::PortConnected(port),
                 args: Vec::new(),
             },
             ty: Type::Integer,
@@ -5031,11 +5579,11 @@ impl Analyzer {
         branch: &ast::AccessBranch,
         span: Span,
     ) -> Option<Probe> {
-        if self.in_initial {
+        if let Some(context) = self.setup_context() {
             self.error(
                 Kind::InvalidContext,
                 span,
-                "an access function shall not be used in an `analog initial` block",
+                format!("an access function shall not be used {context}"),
             );
             return None;
         }
@@ -5308,7 +5856,9 @@ impl InlineNode<'_> {
                     StmtKind::Contribution { value, noise, .. } => {
                         pending.extend(value.iter().map(|expr| (Expression(expr), child)));
                         for source in noise {
-                            for expr in std::iter::once(&source.power)
+                            for expr in source
+                                .power
+                                .iter()
                                 .chain(&source.exponent)
                                 .chain(&source.factor)
                             {
@@ -5355,6 +5905,7 @@ impl InlineNode<'_> {
                     StmtKind::Task(task) => {
                         pending.extend(task.arguments().map(|expr| (Expression(expr), child)));
                     }
+                    StmtKind::BoundStep(value) => pending.push((Expression(value), child)),
                     StmtKind::Loop(loop_stmt) => {
                         pending.push((Expression(&loop_stmt.condition), child));
                         pending.extend(
@@ -5423,6 +5974,7 @@ impl<'a> Inliner<'a> {
             span,
             ty,
             depth,
+            initial: None,
         });
         id
     }
@@ -5438,6 +5990,7 @@ impl<'a> Inliner<'a> {
             span,
             ty,
             depth,
+            initial: None,
         });
         id
     }
@@ -5515,7 +6068,9 @@ impl<'a> Inliner<'a> {
                 // The HIR stores residual and noise operands separately, but
                 // they are evaluated together before the contribution is made.
                 let operands = value.iter().chain(noise.iter().flat_map(|source| {
-                    std::iter::once(&source.power)
+                    source
+                        .power
+                        .iter()
                         .chain(&source.exponent)
                         .chain(&source.factor)
                 }));
@@ -5529,7 +6084,8 @@ impl<'a> Inliner<'a> {
                     .map(|source| NoiseSource {
                         function: source.function,
                         name: source.name.clone(),
-                        power: next(),
+                        power: source.power.as_ref().map(|_| next()),
+                        table: source.table.clone(),
                         exponent: source.exponent.as_ref().map(|_| next()),
                         factor: source.factor.as_ref().map(|_| next()),
                         span: source.span,
@@ -5563,6 +6119,13 @@ impl<'a> Inliner<'a> {
                 }
                 out.push(Stmt {
                     kind: StmtKind::Task(task),
+                    span,
+                });
+            }
+            StmtKind::BoundStep(value) => {
+                let value = self.expression(value, copies, depth, out);
+                out.push(Stmt {
+                    kind: StmtKind::BoundStep(value),
                     span,
                 });
             }
@@ -6161,11 +6724,14 @@ fn is_constant(expr: &Expr) -> bool {
     })
 }
 
-/// A simulation-constant guard may also depend on parameter presence or
-/// on thermal voltage at an explicitly supplied, fixed temperature (9.15).
+/// A simulation-constant guard may also depend on parameter presence, on
+/// the connection of a port of the instance, or on thermal voltage at an explicitly supplied, fixed temperature (9.15).
 fn static_intrinsic(function: Function, arity: usize) -> bool {
     match function {
-        Function::Math(_) | Function::ParamGiven(_) | Function::Mfactor => true,
+        Function::Math(_)
+        | Function::ParamGiven(_)
+        | Function::PortConnected(_)
+        | Function::Mfactor => true,
         Function::Vt => arity == 1,
         _ => false,
     }
@@ -6669,8 +7235,8 @@ fn unsupported_name(what: ast::Unsupported) -> &'static str {
 }
 
 /// Whether the keyword names an analog operator the stage does not type:
-/// one that takes arrays of coefficients, a noise table, an analysis
-/// function, or the generic `potential` and `flow`.
+/// one that takes arrays of coefficients, an analysis function, or the
+/// generic `potential` and `flow`.
 fn unread_callee(keyword: Keyword) -> bool {
     use Keyword::*;
     matches!(
@@ -6686,8 +7252,6 @@ fn unread_callee(keyword: Keyword) -> bool {
             | ZiZp
             | Analysis
             | AcStim
-            | NoiseTable
-            | NoiseTableLog
             | Potential
             | Flow
     )

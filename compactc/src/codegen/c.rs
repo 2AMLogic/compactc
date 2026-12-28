@@ -27,8 +27,9 @@
 //! parameter whose default or bound holds such a node as out of bounds
 //! (§5.8, §6.8.1).
 //!
-//! The `analog initial` blocks of a module (Accellera Verilog-AMS LRM, 5.2.1)
-//! supply initial values to the analog block. On fresh instance storage,
+//! The values the variables are declared with (Accellera Verilog-AMS LRM,
+//! 3.2) and the `analog initial` blocks of a module (5.2.1) supply initial
+//! values to the analog block. On fresh instance storage,
 //! `setup_instance` computes the values needed by the analog outputs after
 //! setting the effective parameters and temperature. Each call to `eval`
 //! reads the values stored in that instance.
@@ -45,7 +46,11 @@
 //! the square of its factor, when the flags ask for the noise sources
 //! (§6.5.5), and `load_noise` writes the density of each source at the
 //! frequency it is given into `noise_dens` (§3.5): the argument of a white
-//! source, and the argument of a flicker source over `freq^exp`. The
+//! source, and the argument of a flicker source over `freq^exp`. A source
+//! whose power a table gives (4.6.4.3, 4.6.4.4) has the square of its
+//! factor alone for argument; its table is a constant array of the library,
+//! and its density is that argument times the table interpolated at the
+//! frequency by `compactc_noise_table`, a helper of the prelude. The
 //! natural logarithm of each density goes into `ln_noise_dens` only when
 //! [`Options::log_noise_density`] is set, as ngspice 42 and 47 pass no array
 //! there (measured, 2026-12-27).
@@ -60,6 +65,21 @@
 //! whose parameter the simulator does not supply fails the setup by the
 //! fatal flag of §6.6.2 and a message that names the parameter, as no init
 //! error of §6.8 carries a name.
+//!
+//! `$port_connected(p)` (Accellera Verilog-AMS LRM, clause 9) reads whether
+//! the simulator connected the port: `setup_instance` is told how many
+//! terminals the instance has, and the port at position `k` of the module
+//! header is connected when `k` is below that count (§3.3, §5.1.3); the
+//! instance keeps a flag per port the model asks about. `$bound_step(expr)`
+//! (clause 9) is the step bound of §5.1.20: a descriptor whose module holds
+//! one names the `double` of the instance data that `eval` stores the
+//! largest allowed step to, and a module without one leaves the offset
+//! unused. `eval` starts every evaluation with no bound and, in a
+//! time-domain analysis (`ANALYSIS_TRAN`, 9.17.2), takes the smallest step
+//! among the calls whose conditions hold, so an evaluation that runs none
+//! binds nothing; a negative step binds nothing either. `$discontinuity` is typed by the semantic
+//! stage and written to nothing: the interface has no field or flag that
+//! carries it.
 //!
 //! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
 //! format their text in C and send it through `osdi_log` (§4.1.1) with the
@@ -593,20 +613,53 @@ impl<'a> Model<'a> {
         self.lowered().noise_sources()
     }
 
+    /// Whether the analog block holds a `$bound_step`, so that the
+    /// descriptor names a step bound (§5.1.20) and `eval` stores one.
+    fn has_bound_step(&self) -> bool {
+        self.lowered().has_bound_step()
+    }
+
     fn setup_name(&self, var: crate::sema::VarId) -> String {
         let ident = &self.source[var].name;
         c_name(&ident.name, ident.span)
     }
 
-    /// The values the `analog initial` blocks give the analog block
-    /// (Accellera Verilog-AMS LRM, 5.2.1), in the order the variables are
-    /// declared: the node of each, and the base of the C name of its
-    /// variable, `s_<base>` in the instance holding the value.
+    /// The values the declarations and the `analog initial` blocks give the
+    /// analog block (Accellera Verilog-AMS LRM, 3.2, 5.2.1), in the order
+    /// the variables are declared: the node of each, and the base of the C
+    /// name of its variable, `s_<base>` in the instance holding the value.
     fn setup(&self) -> Vec<(NodeId, String)> {
         self.lowered()
             .setup_values()
             .map(|(var, node)| (node, self.setup_name(var)))
             .collect()
+    }
+
+    /// The ports the model asks `$port_connected` about, in the order the
+    /// DAG first reads them, with the position of each among the terminals
+    /// (§5.1.3) and the base of the C name of its flag, `connected_<base>`
+    /// in the instance.
+    fn connected_ports(&self) -> Vec<(usize, String)> {
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for input in self.lowered().inputs() {
+            let Input::Connected(port) = input else {
+                continue;
+            };
+            let node = &self.source.nodes[port.0];
+            let name = c_name(&node.name.name, node.name.span);
+            let position = self
+                .source
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| matches!(node.kind, CircuitNodeKind::Port { .. }))
+                .position(|(index, _)| index == port.0)
+                .expect("`$port_connected` names a port of the module header");
+            if found.iter().all(|(taken, _)| *taken != position) {
+                found.push((position, name));
+            }
+        }
+        found
     }
 
     /// The node of a noise source a terminal of its branch stands for
@@ -723,6 +776,7 @@ fn prelude() -> String {
 #define OSDI_CALC_RESIST_JACOBIAN 4u
 #define OSDI_CALC_REACT_JACOBIAN 8u
 #define OSDI_CALC_NOISE 16u
+#define OSDI_ANALYSIS_TRAN 8192u
 
 /* §6.6, §6.8 */
 #define OSDI_EVAL_FINISH 4u
@@ -889,6 +943,41 @@ static void compactc_report(OsdiInitInfo *res, const OsdiInitError *errors, uint
 COMPACTC_INLINE double compactc_limexp(double x) {{
     const double limit = {limit};
     return (x < limit) ? exp(x) : (x - limit + 1.0) * {slope};
+}}
+
+/* The power a noise table gives at a frequency (Accellera Verilog-AMS LRM,
+   4.6.4.3, 4.6.4.4): `table` holds `pairs` of a frequency in hertz and the
+   power there, sorted by frequency. Below the lowest frequency the power is
+   the one there, and above the highest the one there; at a point of the
+   table it is the one written. Between two neighbours (f1, p1) and (f2, p2)
+   it is interpolated linearly in the frequency, p1 + (p2 - p1) (freq - f1)
+   / (f2 - f1), or, for noise_table_log, linearly in the base-10 logarithm
+   of both, 10^(log p1 + (log p2 - log p1) (log freq - log f1) / (log f2 -
+   log f1)), which `logarithmic` asks for. */
+COMPACTC_INLINE double compactc_noise_table(const double *table, uint32_t pairs, double freq, int logarithmic) {{
+    uint32_t below = 0u;
+    while (below + 1u < pairs && freq > table[2u * below + 2u]) {{
+        below++;
+    }}
+    const double f1 = table[2u * below];
+    const double p1 = table[2u * below + 1u];
+    if (below + 1u == pairs || freq <= f1) {{
+        return p1;
+    }}
+    const double f2 = table[2u * below + 2u];
+    const double p2 = table[2u * below + 3u];
+    if (freq >= f2) {{
+        return p2;
+    }}
+    if (logarithmic) {{
+        const double lg = log10(freq);
+        const double l1 = log10(f1);
+        const double l2 = log10(f2);
+        const double q1 = log10(p1);
+        const double q2 = log10(p2);
+        return pow(10.0, q1 + (q2 - q1) * (lg - l1) / (l2 - l1));
+    }}
+    return p1 + (p2 - p1) * (freq - f1) / (f2 - f1);
 }}
 
 /* A real of the language converted to an integer of 32 bits, which saturates
@@ -1370,6 +1459,20 @@ impl<'a> Block<'a> {
                 let name = &self.model.param(*id).c_name;
                 Ok(format!("(double)({home}->given_{name})"))
             }
+            Input::Connected(port) => match self.scope {
+                Scope::Instance => {
+                    let node = &self.model.source.nodes[port.0];
+                    Ok(format!(
+                        "(double)(in->connected_{})",
+                        c_name(&node.name.name, node.name.span)
+                    ))
+                }
+                Scope::Model => Err(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(span),
+                    "$port_connected is read where the parameters of a model are set up: it tells of the terminals of an instance, which no constant expression of a model names",
+                )),
+            },
             Input::Setup(var) => match self.scope {
                 Scope::Instance => Ok(format!("in->s_{}", self.model.setup_name(*var))),
                 Scope::Model => Err(Diagnostic::error(
@@ -1790,6 +1893,13 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         } else {
             format!("{p}load_noise")
         };
+        // A module with a `$bound_step` stores the step bound of §5.1.20
+        // in its instance data; one without leaves the offset unused.
+        let bound_step = if model.has_bound_step() {
+            format!("(uint32_t)offsetof({p}Instance, bound_step)")
+        } else {
+            "OSDI_NO_OFFSET".to_owned()
+        };
         let _ = writeln!(out, "    /* {} */", c_comment(model.name()));
         let _ = writeln!(out, "    {{");
         let _ = writeln!(out, "        {}, /* §5.1.1 */", c_string(model.name()));
@@ -1843,7 +1953,10 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
             out,
             "        0u, OSDI_NO_OFFSET, /* §5.1.18, §5.1.19: no state */"
         );
-        let _ = writeln!(out, "        OSDI_NO_OFFSET, /* §5.1.20: no $bound_step */");
+        let _ = writeln!(
+            out,
+            "        {bound_step}, /* §5.1.20: the step bound of $bound_step, or none */"
+        );
         let _ = writeln!(
             out,
             "        (uint32_t)sizeof({p}Instance), (uint32_t)sizeof({p}Model), /* §5.1.21, §5.1.22 */"
@@ -1963,6 +2076,20 @@ impl Model<'_> {
             "    double p_m; /* m: the multiplier of the instance (6.3.6) */"
         );
         let _ = writeln!(out, "    bool given_m;");
+        // Whether the simulator connected each port `$port_connected` asks
+        // about, which `setup_instance` reads from the count of terminals.
+        for (_, name) in self.connected_ports() {
+            let _ = writeln!(
+                out,
+                "    bool connected_{name}; /* $port_connected, set at setup (§3.3) */"
+            );
+        }
+        if self.has_bound_step() {
+            let _ = writeln!(
+                out,
+                "    double bound_step; /* §5.1.20: the step $bound_step allows */"
+            );
+        }
         if self.checks_repeat() {
             if nodes > 0 {
                 let _ = writeln!(out, "    double last_solve[{nodes}];");
@@ -1976,7 +2103,7 @@ impl Model<'_> {
         for (_, name) in self.setup() {
             let _ = writeln!(
                 out,
-                "    double s_{}; /* the value `{}` holds after the `analog initial` blocks (5.2.1) */",
+                "    double s_{}; /* the value `{}` holds after its declaration and the `analog initial` blocks (3.2, 5.2.1) */",
                 name,
                 c_comment(&name),
             );
@@ -2136,6 +2263,34 @@ impl Model<'_> {
                     source.function.as_str(),
                     c_comment(self.terminal_name(from)),
                     c_comment(self.terminal_name(to)),
+                );
+            }
+            let _ = writeln!(out, "}};");
+        }
+        // The table of each source whose power a table gives (4.6.4.3): a
+        // frequency in hertz and the power there, pair after pair, as the
+        // semantic stage sorted them.
+        for (index, source) in noise.iter().enumerate() {
+            if source.table.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "/* The table of `{}` (Accellera Verilog-AMS LRM, 4.6.4.3, 4.6.4.4): a frequency in Hz and the power there, per pair. */",
+                source.function.as_str()
+            );
+            let _ = writeln!(
+                out,
+                "static const double {p}noise_table_{index}[{}] = {{",
+                2 * source.table.len()
+            );
+            for point in &source.table {
+                let _ = writeln!(
+                    out,
+                    "    {}, {},",
+                    literal(point.frequency),
+                    literal(point.power)
                 );
             }
             let _ = writeln!(out, "}};");
@@ -2611,12 +2766,30 @@ impl Model<'_> {
             "static void {p}setup_instance(void *handle, void *inst, void *model, double temperature, uint32_t num_terminals, OsdiSimParas *sim_params, OsdiInitInfo *res) {{"
         );
         let _ = writeln!(out, "    {p}Instance *in = inst;");
-        let _ = writeln!(out, "    (void)num_terminals;");
+        let connected = self.connected_ports();
+        if connected.is_empty() {
+            let _ = writeln!(out, "    (void)num_terminals;");
+        }
         if !asks {
             let _ = writeln!(out, "    (void)handle;");
             let _ = writeln!(out, "    (void)sim_params;");
         }
         let _ = writeln!(out, "    in->temperature = temperature;");
+        // The terminals are the first nodes, in the order of the source
+        // (§5.1.3-§5.1.4): the simulator connected the first `num_terminals`
+        // of them, and left the rest open (§3.3).
+        for (position, name) in &connected {
+            let _ = writeln!(
+                out,
+                "    in->connected_{name} = ({position}u < num_terminals); /* $port_connected */"
+            );
+        }
+        if self.has_bound_step() {
+            let _ = writeln!(
+                out,
+                "    in->bound_step = INFINITY; /* no step bound before the first evaluation (§5.1.20) */"
+            );
+        }
         // The multiplier of an instance the line gave none is one: the
         // instance is a single device (6.3.6, Table 9-29).
         let _ = writeln!(
@@ -2689,7 +2862,7 @@ impl Model<'_> {
         if !setup_text.is_empty() {
             let _ = writeln!(
                 out,
-                "    /* The `analog initial` blocks, once per instance, after its parameters and its temperature are set (5.2.1). */"
+                "    /* The values the variables hold after their declarations and the `analog initial` blocks, once per instance, after its parameters and its temperature are set (3.2, 5.2.1). */"
             );
             out.push_str(&setup_text);
             for (node, name) in &setup {
@@ -2771,6 +2944,13 @@ impl Model<'_> {
         for message in messages {
             used.extend(self.write_task(message, &mut task_text)?);
         }
+        // The step bound of `$bound_step` (§5.1.20): every evaluation starts
+        // with no bound, and each call whose conditions hold lowers it.
+        let steps = self.lowered().bound_steps();
+        let mut bound_text = String::new();
+        for step in steps {
+            used.extend(self.write_bound_step(step, &mut bound_text)?);
+        }
         let missing: Vec<usize> = self.required_sim_params(Some(&used.sim_params)).collect();
         let scaled = !noise.is_empty()
             || !jacobian.entries().is_empty()
@@ -2790,6 +2970,12 @@ impl Model<'_> {
             let _ = writeln!(out, "    (void)handle;");
         }
         let _ = writeln!(out, "    uint32_t flags = 0u; /* §6.6 */");
+        if !steps.is_empty() {
+            let _ = writeln!(
+                out,
+                "    in->bound_step = INFINITY; /* $bound_step: no bound unless a call of this evaluation sets one (§5.1.20) */"
+            );
+        }
         if scaled {
             let _ = writeln!(
                 out,
@@ -2895,6 +3081,14 @@ impl Model<'_> {
             let _ = writeln!(out, "    }}");
         }
         out.push_str(&task_text);
+        if !steps.is_empty() {
+            let _ = writeln!(
+                out,
+                "    if ((info->flags & OSDI_ANALYSIS_TRAN) != 0u) {{ /* $bound_step is ignored outside a time-domain analysis (9.17.2) */"
+            );
+            out.push_str(&bound_text);
+            let _ = writeln!(out, "    }}");
+        }
         for &index in &missing {
             let name = c_string(&self.source.sim_params[index].param);
             let _ = writeln!(
@@ -2950,6 +3144,42 @@ impl Model<'_> {
         let _ = writeln!(out, "    in->repeated = same;");
     }
 
+    /// A `$bound_step` (§5.1.20): where the conditions that lead to it hold,
+    /// its argument lowers the step bound of the instance. Every evaluation
+    /// of a time-domain analysis runs it; no rule of repeat applies.
+    fn write_bound_step(
+        &self,
+        step: &ad::BoundStep,
+        out: &mut String,
+    ) -> Result<Used, Vec<Diagnostic>> {
+        let mut used = Used::default();
+        let _ = writeln!(out, "    do {{ /* $bound_step */");
+        for &(condition, when_true) in &step.conditions {
+            let (text, read) = self.eval_block(&[condition], &[], "t", "            ")?;
+            used.extend(read);
+            let _ = writeln!(out, "        {{");
+            out.push_str(&text);
+            let skip_if = if when_true { "==" } else { "!=" };
+            let _ = writeln!(
+                out,
+                "            if (t{} {skip_if} 0.0) break;",
+                condition.0
+            );
+            let _ = writeln!(out, "        }}");
+        }
+        let (text, read) = self.eval_block(&[step.bound], &step.checks, "a", "        ")?;
+        used.extend(read);
+        out.push_str(&text);
+        // A negative step and one that is not a number bind nothing.
+        let bound = step.bound.0;
+        let _ = writeln!(
+            out,
+            "        if (a{bound} >= 0.0 && a{bound} < in->bound_step) in->bound_step = a{bound};"
+        );
+        let _ = writeln!(out, "    }} while (0);");
+        Ok(used)
+    }
+
     fn write_task(&self, message: &Message, out: &mut String) -> Result<Used, Vec<Diagnostic>> {
         let mut used = Used::default();
         let skip = if message.kind == TaskKind::Fatal {
@@ -2980,7 +3210,8 @@ impl Model<'_> {
             TaskKind::Warning => Some("OSDI_LOG_LVL_WARN"),
             TaskKind::Error => Some("OSDI_LOG_LVL_ERR"),
             TaskKind::Fatal => Some("OSDI_LOG_LVL_FATAL"),
-            TaskKind::Finish | TaskKind::Stop => None,
+            // Lowered to nothing: the interface carries no discontinuity.
+            TaskKind::Discontinuity | TaskKind::Finish | TaskKind::Stop => None,
         };
         if let Some(level) = level {
             let roots: Vec<_> = message.arguments().collect();
@@ -3223,11 +3454,13 @@ impl Model<'_> {
     /// Writes `load_noise` (§3.5): the density of each noise source at the
     /// frequency given, from the argument `eval` stored. A white source has
     /// its argument for density; a flicker source has its argument over
-    /// `freq^exp` (Accellera Verilog-AMS LRM, 4.6.4.2). The natural
-    /// logarithm of each density goes to `ln_noise_dens` only when the
-    /// compilation asks for it: ngspice 42 and 47 pass no array there
-    /// (measured, 2026-12-27). A module without a noise source gets no
-    /// function: its descriptor names the no-op of the library.
+    /// `freq^exp` (Accellera Verilog-AMS LRM, 4.6.4.2); and a table source
+    /// its argument times its table at `freq` (4.6.4.3, 4.6.4.4), which the
+    /// helper of the prelude interpolates. The natural logarithm of each
+    /// density goes to `ln_noise_dens` only when the compilation asks for
+    /// it: ngspice 42 and 47 pass no array there (measured, 2026-12-27). A
+    /// module without a noise source gets no function: its descriptor names
+    /// the no-op of the library.
     fn write_load_noise(&self, p: &str, out: &mut String) {
         let noise = self.noise();
         if noise.is_empty() {
@@ -3255,7 +3488,14 @@ impl Model<'_> {
         }
         for (index, source) in noise.iter().enumerate() {
             let _ = writeln!(out, "    /* {} (4.6.4) */", source.function.as_str());
-            if source.exponent.is_some() {
+            if source.function.is_table() {
+                let _ = writeln!(
+                    out,
+                    "    noise_dens[{index}] = in->noise_argument[{index}] * compactc_noise_table({p}noise_table_{index}, {}u, freq, {}u);",
+                    source.table.len(),
+                    usize::from(source.function == ad::NoiseFunction::TableLog)
+                );
+            } else if source.exponent.is_some() {
                 let _ = writeln!(
                     out,
                     "    noise_dens[{index}] = in->noise_argument[{index}] * pow(freq, -in->noise_exponent[{index}]);"

@@ -20,7 +20,8 @@ by name or alias.
 Pass one voltage or branch current per `Device::unknowns()` entry to
 `evaluate`. A collapsed group shares one voltage and the global reference is fixed at zero.
 `Evaluation::residuals` and `Evaluation::jacobian` use that same order.
-`Evaluation::bound_step` reads the step bound for that bias, when present.
+`Evaluation::bound_step` reads the step bound, when present, which a
+transient evaluation (`Device::evaluate_transient`) sets.
 `Device::setup_with` gives the setup routines and every `eval` a table of
 simulation parameters by name and value, as a simulator supplies them to
 `$simparam` (§5.11). `Device::messages` records up to 64 messages with the
@@ -43,8 +44,10 @@ same declarations with `rustc` and a C linker, evaluate it in-process
 and compare operating point, AC and transient results with closed forms
 (`tests/ngspice_layout.rs`). `tests/ngspice_noise.rs` compiles a resistor
 with its thermal noise and compares the `onoise_spectrum` ngspice gives it
-with the one it gives its built-in resistor. The SPICE right-hand side alone
-cannot establish the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
+with the one it gives its built-in resistor, and compiles a resistor whose
+noise is written in a `noise_table` and a `noise_table_log` and compares the
+spectrum with the one the test interpolates by hand. The SPICE right-hand
+side alone cannot establish the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
 `cargo test -p compactc --test osdi_loader an_external_v03 -- --nocapture`
 to check the stored current and charge, their positive voltage derivatives
 (OSDI §2.4), and the finite differences on an independent nonlinear RC.
@@ -74,10 +77,13 @@ statement, as the statement of an analog block is. The expressions they hold
 take the operators, the mathematical functions, the analog operators such as
 `ddt` and `limexp`, the system functions such as `$vt` and `$param_given`,
 and the calls of the analog functions of the module. Statements can also
-invoke system tasks such as `$strobe("x is %g", x);` and `$finish;`. Name
-resolution follows parsing. `forever` loops, `return` statements, event
-controls, indirect contributions and elements of arrays are reported as
-unsupported and kept in the tree. Both stages are written from
+invoke system tasks such as `$strobe("x is %g", x);` and `$finish;`. An
+assignment pattern `'{a, b, ...}` is read as an expression that holds its
+entries as a list: the inline table `noise_table` and `noise_table_log` read
+(4.6.4.3). Name resolution follows parsing, as does the check of where a
+pattern may stand. `forever` loops, `return` statements, event controls,
+indirect contributions and elements of arrays are reported as unsupported and
+kept in the tree. Both stages are written from
 the published Accellera Verilog-AMS Language Reference Manual and cite its
 clauses.
 
@@ -106,13 +112,23 @@ explicit node for each conversion it inserts, and checks the assignments, the
 contributions, the case statements and the calls of the mathematical
 functions, the analog operators `ddt`, `idt`, `limexp`, `absdelay`,
 `transition`, `slew`, `ddx` and `last_crossing`, and the system functions
-`$vt`, `$param_given`, `$simparam` and `$mfactor`, and the noise functions `white_noise` and
-`flicker_noise` where they may stand: as a term of the value of a
-contribution to a flow, alone or multiplied by factors (4.6.4). Each such
-term is one `sema::NoiseSource` of the contribution, with its power, its
-exponent and its factor; the value of the contribution is what the other
-terms add. A noise function anywhere else, in an assignment, in another
-function, multiplied by another noise function, subtracted, negated, divided
+`$vt`, `$param_given`, `$port_connected`, `$simparam` and `$mfactor`, and the noise functions `white_noise`,
+`flicker_noise`, `noise_table` and `noise_table_log` where they may stand:
+as a term of the value of a contribution to a flow, alone or multiplied by
+factors (4.6.4). Each such term is one `sema::NoiseSource` of the
+contribution, with its power, its exponent, its table and its factor; the
+value of the contribution is what the other terms add. The input of a table
+function is an assignment pattern `'{f1, p1, f2, p2, ...}` of frequencies
+in hertz and the powers at them, written inline; the HIR holds the points
+sorted by frequency, as `sema::NoisePoint`s, whatever the order they are
+written in (4.6.4.3). Each entry is evaluated when the model is compiled and
+shall read no parameter, so that no value an instance gives can leave the
+table stale; an entry the compiler cannot evaluate, an empty pattern, an odd
+number of entries, a frequency given twice, a negative entry and a zero one
+where `noise_table_log` takes its logarithm are reported where they stand,
+and a file name or an array as the input is reported as not supported.
+A noise function anywhere else, in an assignment, in another function,
+multiplied by another noise function, subtracted, negated, divided
 by or contributed to a potential, is reported where the call stands. It then
 lowers each module to a typed HIR. An access
 function applied to a net names the branch from that net to the ground, and
@@ -121,12 +137,17 @@ is written, the HIR holds the one branch, and the accesses differ in
 orientation alone, so that `V(p, n)` and `I(n, p) <+` meet on one branch with
 opposite orientations. A named branch stays a branch of its own, so that two
 named branches over the same terminals, such as the junction and the
-capacitance of the diode, remain distinguishable. What cannot be resolved or
-typed is reported where it stands, with the file, line and column, and left
-out of the HIR; the other analog operators, the initial values of
-declarations and a statement the parser could not read are reported the same
-way. The models under `tests/fixtures/analog` pass through all three stages
-with no diagnostic.
+capacitance of the diode, remain distinguishable. A variable declared with
+a value, `real x = 0.0;` (3.2), keeps it typed and converted to its type as
+an assignment converts it (5.7): the value may name parameters and read what
+an assignment of an `analog initial` block may read, but no variable, no
+access function and no analog operator, each reported where it stands. An
+initial value in the declaration of a net is reported too, as the interface
+gives an unknown no starting value. What cannot be resolved or typed is
+reported where it stands, with the file, line and column, and left out of
+the HIR; the other analog operators and a statement the parser could not
+read are reported the same way. The models under `tests/fixtures/analog`
+pass through all three stages with no diagnostic.
 
 An analog function (4.7) is typed as an analog block of its own: its
 arguments take their types from the declarations of its body (4.7.1), the
@@ -156,29 +177,51 @@ of `soft_step.va` the same as that of the model with its functions written
 out, within 1e-12 relative.
 
 **System names.** The stages accept the system functions `$vt`,
-`$temperature`, `$param_given`, `$simparam("name" [, default])` (9.15) and
-`$mfactor` (6.3.6, 9.18); the display tasks `$strobe`, `$display` and
-`$write` (9.4.1); the severity tasks `$info`, `$warning`, `$error` and
-`$fatal` (9.7.3); and `$finish` and `$stop` (9.7.1-9.7.2). Calls in task
-arguments run in argument order, including in the optional finish number
-that OSDI omits. A string argument gives
+`$temperature`, `$param_given`, `$port_connected(p)` and
+`$simparam("name" [, default])` (9.15), and `$mfactor` (6.3.6, 9.18).
+`$port_connected` (clause 9) takes the name of a port of the module header
+and gives an integer, 1 where the simulator connected that port of the
+instance and 0 where it left it open; it is fixed per instance, as `$mfactor`
+is, so an analog operator may stand under a condition that reads it. The
+mathematical functions are also called with `$` before their keyword, as
+`$sqrt(x)` and `$min(x, y)`, and `log` as `$log10` (4.3): each lowers to the
+same nodes as its keyword, in a parameter default as well as the analog
+block. The display tasks `$strobe`, `$display` and `$write` (9.4.1), the
+severity tasks `$info`, `$warning`, `$error` and `$fatal` (9.7.3), whose
+first argument, when it is not a string, is the finish number and is not
+kept, and `$finish` and `$stop` (9.7.1-9.7.2), whose number of diagnostics
+is typed and not kept, are accepted (calls of analog functions in task
+arguments run in argument order, the finish number included); so are `$discontinuity` and
+`$bound_step(expr)` (clause 9). `$discontinuity` stands alone or with a
+constant integer, non-negative or -1, which is checked with each parameter
+at its default and not kept: OSDI v0.3 has no field or
+flag that carries a discontinuity, so the compiled library tells the
+simulator nothing of it, whatever the hint says, `-1` included, which is
+the hint the language ties to `$limit`; `$limit` is not compiled either.
+`$bound_step` takes one real expression, the largest step in
+seconds the simulator may take from where the statement stands; what the
+library does with it is below. A string argument gives
 its text with the escape sequences of 9.4.2, and the format specifications
 `%d`, `%h` and `%o` for an integer and `%e`, `%f` and `%g` for a real, in
 either case, with C flags, width and precision. Width and precision may each
 be at most 4096. Both `%h` and `%H` print lowercase hexadecimal digits, and
 `%%` prints a percent sign. An argument without a specification prints as a
 decimal integer or as `%g` for a real. A real under `%d`, `%h` or `%o` is
-rounded to the nearest integer, as an assignment to an integer rounds (5.7). **Still refused**, each reported
+rounded to the nearest integer, as an assignment to an integer rounds (5.7).
+`$port_connected` with a name that is not a port of the header,
+`$discontinuity` with an argument that is not a constant integer of at
+least -1, `$bound_step` with other than one expression or with a negative
+constant, `$log` (`log` is written `$log10`), and a `$`-spelled function
+without its argument list are reported where they stand. **Still refused**,
+each reported
 where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
 `$yposition`, `$angle`, `$hflip` and `$vflip`; `$abstime`; `$debug` and
 `$monitor`; the file tasks `$fopen`, `$fclose`, `$fgets`, `$fdisplay`,
 `$fwrite`, `$fstrobe`, `$fmonitor`, `$fscanf`, `$sscanf`, `$swrite`,
 `$sformat`, `$feof`, `$ferror`, `$fflush`, `$rewind`, `$fseek` and `$ftell`;
 `$random`, `$arandom` and the `$dist_*` and `$rdist_*` functions;
-`$realtobits` and `$bitstoreal`; the analog kernel tasks `$discontinuity`,
-`$limit` and `$bound_step`; `$simprobe`, `$port_connected`, `$table_model`
-and the node aliases; the mathematical aliases `$ln` to `$clog2` (their
-keywords `ln` to `clog2` are read); the format specifications `%b`, `%c`,
+`$realtobits` and `$bitstoreal`; `$limit`; `$simprobe`, `$table_model` and
+the node aliases; `$clog2`; the format specifications `%b`, `%c`,
 `%s`, `%l`, `%m`, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
 name, which the Accellera Verilog-AMS LRM lists in its Tables 9-1 to 9-20
 for the analog context.
@@ -259,8 +302,14 @@ The noise sources of a module are nodes of the same DAG, apart from its
 contributions: `Lowered::noise_sources` gives each with the branch it is
 contributed to, its argument (the power times the square of its factor) and
 the exponent of a flicker source, and `Evaluated::noise_density` evaluates
-the density at a frequency. A contribution under a condition that depends on
-the bias adds its noise where the arm runs and nothing elsewhere. Nothing of
+the density at a frequency. A source whose power a table gives keeps its
+table as the semantic stage sorted it and has the square of its factor alone
+for argument; its density is the table at the frequency times that argument,
+which `ad::noise_table_density` interpolates: linearly in the frequency for
+`noise_table`, and in the base-10 logarithms of both for `noise_table_log`
+(4.6.4.3, 4.6.4.4), holding the power of an end outside the table.
+A contribution under a condition that depends on the bias adds its noise
+where the arm runs and nothing elsewhere. Nothing of
 the noise reaches the residuals or the Jacobian.
 
 The tasks that report a message or end the simulation are `Lowered::messages`:
@@ -334,11 +383,17 @@ out-of-range value by its index in the table (§5.8, §6.8.1). A default and a b
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
 
-The `analog initial` blocks run in source order on fresh instance storage
+The values variables are declared with (3.2) come first, then the
+`analog initial` blocks in source order, on fresh instance storage: a block
+reads what a declaration gave a variable, and its assignment replaces it
 (5.2.1). After applying the parameter overrides and setting the temperature,
 `setup_instance` stores the values needed by `eval`, including values read
-only by a system task's condition or message. Initial assignments can read
-`$mfactor` and the setup-time `$simparam` table. System tasks in an
+only by a system task's condition or message. A declared value and an
+initial assignment can read `$mfactor` and the setup-time `$simparam` table.
+A value of a variable declared in a named block is set up the same way,
+once, and not on each entry to the block. An integer remainder by zero or a
+power by a negative exponent in a declared value fails the setup with the
+fatal flag, as one in an initial block does. System tasks in an
 `analog initial` block currently produce a compilation diagnostic.
 Each instance of a shared model keeps its own values across evaluations.
 To use a changed
@@ -382,6 +437,30 @@ naming the parameter and the call goes through `osdi_log` at the fatal
 level. `eval` asks the table again and returns the flag where the parameter
 is missing there, with the message once per instance.
 
+`$port_connected(p)` reads what the simulator told `setup_instance` (§3.3):
+the terminals are the first nodes of the descriptor, in the order of the
+source (§5.1.3-§5.1.4), and the port at position `k` is connected when `k`
+is below the number of terminals the instance has. The instance keeps a
+flag for each port the model asks about, which `setup_instance` sets from
+that count and every evaluation reads; a model that asks about nothing
+stores none.
+
+`$bound_step(expr)` is the step bound of §5.1.20. The descriptor of a
+module whose analog block holds one names the `double` of its instance data
+that `eval` stores the largest allowed step to, and
+`Evaluation::bound_step` reads it; a module without one leaves the offset
+unused. Every evaluation starts with no bound, written as an infinite step.
+The statement is ignored outside a time-domain analysis (9.17.2): `eval`
+computes the argument and its checks under `ANALYSIS_TRAN` alone, so
+`Device::evaluate`, a DC operating point, reads an infinite step and
+`Device::evaluate_transient` reads the bound. `Lowered::evaluate` has no
+analysis and gives the bound of a time-domain one. There each call whose
+conditions hold lowers the step to the smallest asked for; zero is a
+request like any other, and a negative step or one that is not a number
+binds nothing. An evaluation that executes
+no call therefore leaves no bound from an earlier one. `$discontinuity` is
+written to nothing, as the interface carries none of it.
+
 The tasks that report a message, `$strobe`, `$display`, `$write`, `$info`,
 `$warning`, `$error` and `$fatal`, format their text in C (9.4.2-9.4.3) and
 send it through `osdi_log` with the level of §6.7: display, info, warn, err
@@ -408,7 +487,8 @@ flux. A series resistance that switches to a zero-voltage source at zero
 ohms keeps its branch equation in both modes and needs no node collapse.
 A port declared as ground is reported at its source location, as the
 interface has no terminal for the reference node. No `$limit` function
-is written, and the library uses no state.
+is written, `$discontinuity` is written to nothing, and the library uses no
+state.
 
 A noise source is one entry of the descriptor's table (§5.1.10-5.1.11,
 §5.2): the name given in Verilog-A, or a null pointer, and the two nodes of
@@ -418,8 +498,12 @@ argument of each source when its flags include `CALC_NOISE` (§6.5.5): the
 power times the square of the factor, zero where a conditional statement
 leaves the contribution out; and `load_noise` writes the density of each
 source at the frequency it is given into `noise_dens` (§3.5): the argument
-for a white source, and the argument over `freq^exp` for a flicker one. The
-natural logarithm that §3.5 asks for in `ln_noise_dens` is written only
+for a white source, the argument over `freq^exp` for a flicker one, and the
+argument times the table at the frequency for a source whose power a table
+gives (4.6.4.3, 4.6.4.4). Each such table is a constant array of the
+library, its pairs sorted by frequency, which `compactc_noise_table`, a
+helper of the prelude, interpolates. The natural logarithm that §3.5 asks
+for in `ln_noise_dens` is written only
 when `Options::log_noise_density` is set: ngspice 42 and 47 pass no array
 of doubles for it (measured, 2026-12-27, below), and a library that writes
 through that pointer crashes ngspice 47 and hangs 42.
@@ -434,8 +518,9 @@ and moved into place once it exists.
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
 `tests/fixtures/osdi/initialized_resistor.va`, the capacitor under
 `tests/fixtures/analog`, `tests/fixtures/osdi/diode.va`, the six fixtures with
-analog functions and loops under `tests/fixtures/analog`, and the two fixtures
-with noise, `noisy_resistor.va` and `noisy_diode.va`, with the host compiler.
+analog functions and loops under `tests/fixtures/analog`, and the three
+fixtures with noise, `noisy_resistor.va`, `noisy_diode.va` and
+`table_resistor.va`, with the host compiler.
 That diode has the junction of `diode.va` behind a series resistance that is
 an instance parameter, at an internal node which is a row and a column of the
 Jacobian. The tests open each library with `Library` and check the names,
@@ -452,7 +537,15 @@ file. They need no ngspice. The same
 file compiles a model with an internal node per integer operator, with the C
 held to `-Wall -Wextra -Werror -Wshadow`, and checks every operator at the
 defaults, under overridden operands, at the counts of a shift, and at the
-divisor that makes a remainder fail.
+divisor that makes a remainder fail. The same C options compile models
+with `$port_connected`, `$bound_step` and `$discontinuity`: a model whose
+second terminal is optional gives the current of each of its two branches as
+`setup_instance` is given two terminals or one, which the test calls as a
+simulator does; a model with three `$bound_step` under conditions stores the
+smallest step of the calls that run, an infinite one where none does, and a
+model without one names no offset and gives no bound; and `$discontinuity`
+reaches no message slot, no flag and no rule of repeat. A `$`-spelled
+mathematical function gives the default and the current of its keyword.
 
 The resistor of `initialized_resistor.va` takes its conductance from two
 `analog initial` blocks: the first gives `x = p * $temperature` from an
@@ -467,6 +560,25 @@ takes the newly expected value; that the C computes the value in
 temperature again; that a model with no instance parameter initializes from
 its model parameters, with the effective default and with the model line;
 and that an empty initial block lowers and compiles to no value.
+
+The resistor of `declared_resistor.va` is the same device written with a
+declared value: `x` is declared `p * $temperature`, `g` is declared `1.0`, and
+one `analog initial` block reads `x` to replace the `1.0` with `x + 1`. Its
+tests check that the in-process evaluation of both fixtures gives the closed
+form `g = p * T + 1` in its residuals and its Jacobian at three biases, three
+temperatures and three instance parameters; that the loaded libraries agree
+on every residual and every Jacobian entry, with the parameter at its
+default, on the model line and on the instance line; that two instances of
+its model, with different overrides of `p` and different temperatures, keep
+their own conductances while their evaluations interleave; and that the
+conductance is computed once in `setup_instance`. A real declared as an
+integer rounds to the nearest integer, ties away from zero, through the same
+node of the DAG an assignment rounds through, and an integer declared as a
+real is a real. `tests/ngspice_setup.rs` loads both resistors into ngspice
+behind 12 ohm: they give the same operating point to within `1e-12 + 1e-9`
+relative, and both the closed form at 300.15 K; and two instances of one
+model with `p = 2m` and `p = 4m` solved in one circuit, with a third under a
+model line giving `p = 1m`, each give their own closed form.
 
 The `branch_equations` integration tests check the added current rows and
 columns against closed forms and finite differences. With an external ngspice
@@ -497,8 +609,15 @@ ef = 1.3, a factor that scales the density by its square, a negative one and
 one that depends on the bias, a source under an `if` that contributes nothing
 where the arm does not run, and the shot noise 2 q id of the diode on the
 nodes of its junction; and the residuals and the Jacobian are those of the
-fixtures without the noise. A noise function where no noise source stands
-fails the compilation with the file, line and column of the call.
+fixtures without the noise. The two tables of `table_resistor.va` are
+checked at their points, between them and outside them against a line in the
+frequency and one in the base-10 logarithm of both, as each factor and the
+multiplier `m` scale them; the module that writes the same pairs out of
+order gives the same densities; the densities are those of
+`Evaluated::noise_density` over the lowering of the same fixture; and the C
+holds each table as one constant array, read through the one helper.
+A noise function where no noise source stands fails the compilation with
+the file, line and column of the call.
 
 Measured on 2026-12-27 with `ngspice-47` run strictly as a black box, on an
 Intel Xeon Platinum 8488C under Ubuntu 24.04 with `cc` 13.3.0 building the
@@ -575,6 +694,20 @@ library:
   ngspice -n -b -r noise.raw noise.cir    # onoise_spectrum = 4.071372237219290e-09 V/sqrt(Hz)
   ```
 
+- Measured on 2026-12-28 on the same host with the same tools: a resistor
+  whose noise is a `noise_table` and a `noise_table_log` (Accellera
+  Verilog-AMS LRM, 4.6.4.3, 4.6.4.4), the fixture `table_resistor.va` with
+  both sources (`a=2 b=0.5`) and with either alone, gives at every point of
+  a sweep from 0.1 Hz to 1 kHz with two points per decade the
+  `onoise_spectrum` the test interpolates by hand, to within 1e-13
+  relative: at the three points of the tables, at one frequency between
+  each two of them, and at two below and two above them. The module that
+  writes the same pairs out of order gives the same spectrum. The
+  comparison is reproduced by
+  `cargo test -p compactc --test ngspice_noise -- --nocapture`, whose
+  `table check at ... Hz` lines give, for each frequency, the spectrum
+  ngspice gave and the one computed by hand.
+
 - A resistor compiled from `I(p, n) <+ V(p, n) / r + white_noise(4.0 * P_K * $temperature / r, "thermal")`
   with `P_K` of `constants.vams` and r = 1 kΩ, between an input node at
   ground and the output, gives the `onoise_spectrum` 4.071372237219290e-09
@@ -590,6 +723,27 @@ library:
   the interface has no unknown for, is written with `UINT32_MAX` as its
   second node; ngspice-42 and ngspice-47 make it a source between the
   terminal and the ground (`a_noise_source_to_the_reference_node_is_heard_by_ngspice`).
+- An instance line that names one node of a two-terminal model, `N1 p load`
+  for `module load(p, n)`, gives `setup_instance` one terminal in ngspice 47,
+  and `$port_connected(n)` reads 0: a model that conducts 1 mS from `p` to `n`
+  while `n` is connected and 0.5 mS from `p` to the ground while it is open drew 1 mA and 0.5 mA at 1 V in the operating point and
+  at every point of a transient run. The ngspice-42 build of Ubuntu 24.04
+  (`42+ds-3build1`), which CI runs, refuses that line with `could not find a
+  valid modelname`, so there the test checks the connected case only and says
+  that it skipped the open one (measured 2026-12-28;
+  `ngspice_tells_the_library_which_terminals_it_connected`).
+- ngspice 42 (the same build) and ngspice 47 honour the step bound of §5.1.20:
+  a 1 kΩ resistor with `$bound_step(1e-6)` in its analog block took 1005
+  accepted time points over a 1 ms `.tran` run, the largest step 1.0e-6 s,
+  where the same model with the call under a condition that never holds, and a
+  model without `$bound_step`, each took 59 with a largest step of 2.0e-5 s.
+  An infinite bound binds nothing. The decks are written without the
+  `.option interp` the harness adds to a transient deck, as that option places
+  the output on the print grid instead of the accepted points (measured
+  2026-12-28; `ngspice_honours_the_step_bound_the_library_stores`). Both tests
+  are in `tests/ngspice_ports_and_steps.rs` and reproduce with
+  `cargo test -p compactc --test ngspice_ports_and_steps -- --nocapture`,
+  where `NGSPICE_BIN` chooses the simulator.
 
 These are observations of what a generated library needs to load, not the
 DC, AC and transient parity checks of #14, which also cover macOS arm64.
@@ -626,8 +780,8 @@ three give the same results, which `tests/sema.rs`, `tests/ad.rs` and
   `Evaluated::failed` in-process. A loaded library’s `eval` includes
   `OSDI_EVAL_FATAL` (§6.6.2) alongside any task flags from that evaluation.
   `setup_model` reports a failed default or bound as an out-of-bounds
-  error on its parameter. If an `analog initial` block reaches either error,
-  `setup_instance` sets the fatal flag. An executed assignment reports its error even if a
+  error on its parameter. If a declared value or an `analog initial` block
+  reaches either error, `setup_instance` sets the fatal flag. An executed assignment reports its error even if a
   later statement overwrites the variable. A skipped statement, ternary
   arm or short-circuited operand produces no error.
 - The logical shifts `<<` and `>>` fill with zeros and take their count as

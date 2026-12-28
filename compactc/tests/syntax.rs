@@ -1058,6 +1058,7 @@ fn calls_in<'a>(expr: &'a compactc::syntax::Expr, out: &mut Vec<&'a str>) {
             out.push(callee.name.as_str());
             args.iter().for_each(|arg| calls_in(arg, out));
         }
+        ExprKind::List(entries) => entries.iter().for_each(|entry| calls_in(entry, out)),
         ExprKind::PortAccess(_)
         | ExprKind::Number(_)
         | ExprKind::Str(_)
@@ -1454,6 +1455,89 @@ fn the_vccs_fixture_reads_its_case_and_its_labels() {
         whole.starts_with("case (law)") && whole.ends_with("endcase"),
         "{whole}"
     );
+}
+
+#[test]
+fn an_assignment_pattern_is_read_as_a_list_of_its_entries() {
+    // The inline table of `noise_table` (Accellera Verilog-AMS LRM,
+    // 4.6.4.3): `'{` opens it, its entries are expressions, and the pattern
+    // is one expression that covers them all. The same pattern in an
+    // assignment is read the same way; where one may stand is for the
+    // semantic stage.
+    let (out, parsed) = read_model(
+        "tables.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module m(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  real x;\n",
+            "  analog begin\n",
+            "    I(p, n) <+ noise_table('{1.0, 1e-20, 1e3, 1e-22}, \"table\")\n",
+            "      + noise_table_log('{10, -2e-20});\n",
+            "    x = '{1, 2 * 3};\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    );
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let [analog] = analog_blocks(&parsed)[..] else {
+        panic!("one analog block")
+    };
+    let StmtKind::Block(block) = &analog.statement.kind else {
+        panic!("a block")
+    };
+    let [StmtKind::Contribution(contribution), StmtKind::Assignment(assignment)] =
+        &block.statements.iter().map(|s| &s.kind).collect::<Vec<_>>()[..]
+    else {
+        panic!("a contribution and an assignment: {:?}", block.statements)
+    };
+    let map = out.source_map();
+    // The value of the contribution is a sum of the two calls, each with
+    // its pattern for the first argument.
+    let ExprKind::Binary { lhs, rhs, .. } = &contribution.value.kind else {
+        panic!("a sum: {:?}", contribution.value)
+    };
+    fn unpack(
+        call: &compactc::syntax::Expr,
+    ) -> (&str, &[compactc::syntax::Expr], &[compactc::syntax::Expr]) {
+        let ExprKind::Call { callee, args } = &call.kind else {
+            panic!("a call: {call:?}")
+        };
+        let ExprKind::List(entries) = &args[0].kind else {
+            panic!("an assignment pattern: {:?}", args[0])
+        };
+        (callee.name.as_str(), args, entries)
+    }
+    let written = |entry: &compactc::syntax::Expr| map.snippet(entry.span);
+    let (name, args, entries) = unpack(lhs);
+    assert_eq!(name, "noise_table");
+    assert_eq!(map.snippet(args[0].span), Some("'{1.0, 1e-20, 1e3, 1e-22}"));
+    assert_eq!(
+        entries.iter().map(written).collect::<Vec<_>>(),
+        [Some("1.0"), Some("1e-20"), Some("1e3"), Some("1e-22")]
+    );
+    assert_eq!(args.len(), 2);
+    assert!(matches!(&args[1].kind, ExprKind::Str(name) if name == "table"));
+    let (name, args, entries) = unpack(rhs);
+    assert_eq!(name, "noise_table_log");
+    assert_eq!(map.snippet(args[0].span), Some("'{10, -2e-20}"));
+    assert_eq!(args.len(), 1);
+    assert_eq!(
+        entries.iter().map(written).collect::<Vec<_>>(),
+        [Some("10"), Some("-2e-20")]
+    );
+    assert!(matches!(entries[1].kind, ExprKind::Unary { .. }));
+    // In an assignment, the pattern is the value: a list of two entries.
+    let ExprKind::List(entries) = &assignment.value.kind else {
+        panic!("an assignment pattern: {:?}", assignment.value)
+    };
+    assert_eq!(map.snippet(assignment.value.span), Some("'{1, 2 * 3}"));
+    assert_eq!(
+        entries.iter().map(written).collect::<Vec<_>>(),
+        [Some("1"), Some("2 * 3")]
+    );
+    assert!(matches!(entries[1].kind, ExprKind::Binary { .. }));
 }
 
 #[test]
