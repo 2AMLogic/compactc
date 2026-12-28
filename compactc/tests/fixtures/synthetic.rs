@@ -112,6 +112,7 @@ struct Instance {
     rs: f64,
     rs_given: bool,
     collapsed: [bool; 2],
+    state_idx: u32,
     eval_flags: u32,
     resist_residual: [f64; 3],
     react_residual: [f64; 3],
@@ -284,8 +285,18 @@ static PROBE: Frozen<OsdiDescriptor> = Frozen(OsdiDescriptor {
         offset_of!(Instance, node_mapping) as u32
     },
     jacobian_ptr_resist_offset: offset_of!(Instance, jacobian_ptr_resist) as u32,
-    num_states: if cfg!(malformed = "states") { 1 } else { 0 },
-    state_idx_off: if cfg!(malformed = "states") { 0 } else { NO_OFFSET },
+    num_states: if cfg!(any(stateful, malformed = "states")) {
+        1
+    } else {
+        0
+    },
+    state_idx_off: if cfg!(stateful) {
+        offset_of!(Instance, state_idx) as u32
+    } else if cfg!(malformed = "states") {
+        0
+    } else {
+        NO_OFFSET
+    },
     bound_step_offset: if cfg!(unused = "bound_step") {
         NO_OFFSET
     } else {
@@ -468,6 +479,18 @@ unsafe extern "C" fn eval(
         let info = &*info;
         let solution = |node: usize| *info.prev_solve.add(inst.node_mapping[node] as usize);
         let (vp, vn, vm) = (solution(0), solution(1), solution(2));
+        // Exercise a model with internal state independent of limiting.
+        // Negative bias rejects the iteration after writing a trial value.
+        if cfg!(stateful) {
+            if info.prev_state.is_null() || info.next_state.is_null() {
+                return abi::eval_ret::FATAL;
+            }
+            let index = inst.state_idx as usize;
+            *info.next_state.add(index) = *info.prev_state.add(index) + 1.0;
+            if vp < 0.0 {
+                return abi::eval_ret::FATAL;
+            }
+        }
         inst.bound_step = 1e-3 * (1.0 + vn.abs());
         let (series, series_slope) = if inst.collapsed[0] || inst.rs <= 0.0 {
             (0.0, 0.0)
@@ -496,6 +519,13 @@ unsafe extern "C" fn eval(
             slope,
         ];
         inst.jacobian_react = [0.0, 0.0, 0.0, capacitance, -capacitance, -capacitance, capacitance];
+        if cfg!(state_current) {
+            // A current that follows the incoming state, which no entry of
+            // the Jacobian differentiates.
+            let extra = *info.prev_state.add(inst.state_idx as usize);
+            inst.resist_residual[0] += extra;
+            inst.resist_residual[2] -= extra;
+        }
         if cfg!(malformed = "sign") {
             inst.jacobian_react[MN] *= -1.0;
         }

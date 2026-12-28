@@ -1,0 +1,29 @@
+// compactc test fixture: the diode of limited_diode.va without $limit.
+//
+// The same junction, with vd = V(a, c) and no limiting: what the limited
+// model gives wherever the simulator applies no limiting and at a converged
+// point, where $limit returns the value of its access function (9.17.3).
+// Written from scratch for the compactc tests.
+
+`include "disciplines.vams"
+`include "constants.vams"
+
+module unlimited_diode(a, c);
+  inout a, c;
+  electrical a, c;
+  (* desc = "saturation current", units = "A" *)
+  parameter real is = 1e-14 from (0:inf);
+  (* units = "F" *) parameter real cjo = 1e-12 from [0:inf);
+
+  real vd, vte, vcrit, id, qd;
+
+  analog begin
+    vte = $vt;
+    vcrit = vte * ln(vte / (sqrt(2.0) * is));
+    vd = V(a, c);
+    id = is * (exp(vd / vte) - 1.0);
+    qd = cjo * vd;
+    I(a, c) <+ id;
+    I(a, c) <+ ddt(qd);
+  end
+endmodule
