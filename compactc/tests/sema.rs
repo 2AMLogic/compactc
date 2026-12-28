@@ -4826,6 +4826,46 @@ fn a_function_that_calls_itself_directly_or_indirectly_is_reported_at_the_call()
 }
 
 #[test]
+fn a_cycle_of_calls_that_are_all_in_arguments_is_reported_as_recursion() {
+    let text = with_functions(
+        concat!(
+            "  analog function real h;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    begin h = x + 1.0; end\n",
+            "  endfunction\n",
+            "  analog function real aa;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    begin aa = h(bb(x - 1.0)); end\n",
+            "  endfunction\n",
+            "  analog function real bb;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    begin bb = h(aa(x - 1.0)); end\n",
+            "  endfunction\n",
+        ),
+        "    y = aa(r);\n",
+    );
+    let (out, parsed, analyzed) = lower_any("m.va", &text);
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let found = anchors(&out, &analyzed);
+    assert_eq!(found.len(), 2, "{}", analyzed.render(&out));
+    for ((kind, line, column), call) in found.into_iter().zip(["bb(x - 1.0)", "aa(x - 1.0)"]) {
+        assert_eq!(kind, Kind::InvalidCall);
+        assert_eq!((line, column), place(&text, call));
+    }
+    assert!(
+        analyzed
+            .diagnostics()
+            .iter()
+            .all(|d| d.message.ends_with("(4.7.3)")),
+        "{}",
+        analyzed.render(&out)
+    );
+}
+
+#[test]
 fn a_loop_shall_hold_no_contribution_and_no_analog_operator() {
     for (body, needle, kind, message) in [
         (

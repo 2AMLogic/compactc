@@ -4448,6 +4448,70 @@ fn a_model_with_a_function_and_the_same_model_written_out_give_the_same_stamp() 
 }
 
 #[test]
+fn a_call_that_is_read_under_a_condition_keeps_every_arm_of_the_chain() {
+    // Calls in the conditions of `else if` arms (two of them, with arms
+    // without a call between and after), and in an alternative of `? :`.
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(p, n);\n",
+        "  inout p, n;\n",
+        "  electrical p, n;\n",
+        "  parameter real g = 1m from (0:inf);\n",
+        "  real v, y;\n",
+        "  analog function real f;\n",
+        "    input u;\n",
+        "    real u;\n",
+        "    begin f = u - 0.5; end\n",
+        "  endfunction\n",
+        "  analog begin\n",
+        "    v = V(p, n);\n",
+        "    if (v > 3.0) y = v;\n",
+        "    else if (f(v) > 1.0) y = 2.0 * v;\n",
+        "    else if (v > 1.0) y = 3.0 * v;\n",
+        "    else if (f(v) > 0.0) y = 4.0 * v;\n",
+        "    else if (v > 0.0) y = 5.0 * v;\n",
+        "    else y = 6.0 * v;\n",
+        "    y = y + (v > 2.0 ? v * v : f(v * v));\n",
+        "    I(p, n) <+ g * y;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let (out, analyzed, differentiated) = differentiate("chain.va", text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (p, n) = (circuit_node(module, "p"), circuit_node(module, "n"));
+    // One bias for each arm of the chain, in the order of the arms.
+    for (v, factor) in [
+        (3.5_f64, 1.0),
+        (2.5, 2.0),
+        (1.25, 3.0),
+        (0.75, 4.0),
+        (0.25, 5.0),
+        (-0.5, 6.0),
+    ] {
+        let (chosen, chosen_slope) = if v > 2.0 {
+            (v * v, 2.0 * v)
+        } else {
+            (v * v - 0.5, 2.0 * v)
+        };
+        let evaluated = lowered.evaluate(&fixture_inputs(module, v));
+        let residual = residuals(jacobian, &evaluated, &[p, n]);
+        let stamp = dense(jacobian, &evaluated, &[p, n]);
+        near(
+            Some(residual[0].0),
+            1e-3 * (factor * v + chosen),
+            &format!("at v = {v}: the current"),
+        );
+        near(
+            Some(stamp[0][0].0),
+            1e-3 * (factor + chosen_slope),
+            &format!("at v = {v}: the slope"),
+        );
+    }
+}
+
+#[test]
 fn nested_loops_over_a_call_are_unrolled_as_the_module_is_compiled() {
     let text = concat!(
         "`include \"disciplines.vams\"\n",

@@ -980,6 +980,8 @@ struct Builder<'a> {
     unrolled: usize,
     /// Set once a loop has been reported for running past [`MAX_ITERATIONS`],
     /// so that the loops nested in it and around it are not reported too.
+    /// Every later loop that needs another iteration is left out unreported:
+    /// the one report is an error, so no model is made of what is left.
     exhausted: bool,
     /// The value of a node that depends on nothing but constants, once
     /// asked for: `None` when it reads an input or has no defined value.

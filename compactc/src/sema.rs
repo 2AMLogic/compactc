@@ -4605,11 +4605,13 @@ fn called(stmt: &Stmt) -> Vec<FunctionId> {
                 expression(then, found);
                 expression(otherwise, found);
             }
-            ExprKind::Call {
-                function: Function::User(id),
-                ..
-            } => found.push(*id),
-            ExprKind::Call { args, .. } => args.iter().for_each(|arg| expression(arg, found)),
+            ExprKind::Call { function, args } => {
+                if let Function::User(id) = function {
+                    found.push(*id);
+                }
+                // A call in an argument is a call of the function too.
+                args.iter().for_each(|arg| expression(arg, found));
+            }
             ExprKind::Const(_)
             | ExprKind::Param(_)
             | ExprKind::Var(_)
@@ -4886,18 +4888,17 @@ impl<'a> Inliner<'a> {
                 condition,
                 statement,
             }];
+            arms.append(&mut tail);
             if head.is_empty() {
-                arms.append(&mut tail);
                 tail = arms;
             } else {
                 head.push(Stmt {
                     kind: StmtKind::If {
-                        arms: tail,
+                        arms,
                         otherwise: fallback,
                     },
                     span,
                 });
-                tail = Vec::new();
                 fallback = Some(Box::new(Stmt {
                     kind: StmtKind::Block(head),
                     span,
@@ -5115,7 +5116,9 @@ impl<'a> Inliner<'a> {
     /// argument at zero and an `inout` argument at the value of its
     /// variable (4.7.2.2, 4.7.2.3); then the body; then the `output` and
     /// `inout` arguments copied back to their variables. The call is the
-    /// variable the function returns through.
+    /// variable the function returns through. The copies back are made in
+    /// the order the arguments are declared, so where one variable is given
+    /// for two of them, the one declared last is what it holds.
     fn inline(
         &mut self,
         id: FunctionId,
