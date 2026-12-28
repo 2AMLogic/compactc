@@ -1,8 +1,22 @@
-//! Stateless device evaluation following OSDI v0.3 §§2.2–2.4.
+//! Device evaluation following OSDI v0.3 §§2.2–2.4.
 //!
 //! Like the loader, this requires a trusted library. We check the declared
 //! layout before use, but only the library can guarantee that its callbacks
 //! obey it, including the type and lifetime of the pointers returned by access.
+//!
+//! [`Device::evaluate`] runs `eval` as a DC operating point with limiting
+//! off (OSDI v0.3 §6.5.9): a `$limit` call gives the value of its access
+//! function. Every evaluation supplies the model's state buffers.
+//! [`Device::evaluate_limited`] applies the `$limit` functions: the
+//! callbacks a simulator installed with
+//! [`super::loader::Library::set_limit_function`] (§4.2.2) are called with
+//! the value of the previous iteration, which the device keeps for each
+//! state slot of the descriptor (§5.1.18-§5.1.19), and the value of this
+//! iteration becomes the one the next reads. [`Device::state`] and
+//! [`Device::set_state`] show and replace that value. What the loads add
+//! for the limiting right-hand side of §2.4 is read by
+//! [`Evaluation::stored_limit_rhs`], [`Evaluation::load_limit_rhs`] and
+//! [`Evaluation::load_spice_rhs`].
 
 use std::alloc::Layout;
 use std::cell::RefCell;
@@ -32,7 +46,6 @@ pub struct SetupError {
 /// Failure to set up or evaluate a device.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EvalError {
-    States(u32),
     InvalidOffset(&'static str, u32),
     InvalidNode(u32),
     MissingCallback(&'static str),
@@ -51,6 +64,10 @@ pub enum EvalError {
         expected: usize,
         actual: usize,
     },
+    StateCount {
+        expected: usize,
+        actual: usize,
+    },
     ShortDestination,
     InvalidBias,
     InvalidFrequency,
@@ -61,7 +78,6 @@ pub enum EvalError {
 impl fmt::Display for EvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::States(n) => write!(f, "device requires {n} unsupported state slots"),
             Self::InvalidOffset(name, offset) => write!(f, "invalid {name} at byte {offset}"),
             Self::InvalidNode(index) => write!(f, "node index {index} is out of range"),
             Self::MissingCallback(name) => write!(f, "missing OSDI callback {name}"),
@@ -88,6 +104,9 @@ impl fmt::Display for EvalError {
             }
             Self::VoltageCount { expected, actual } => {
                 write!(f, "expected {expected} voltages, got {actual}")
+            }
+            Self::StateCount { expected, actual } => {
+                write!(f, "expected {expected} state values, got {actual}")
             }
             Self::ShortDestination => write!(f, "load destination omits a mapped slot"),
             Self::InvalidBias => write!(f, "voltages must be finite"),
@@ -178,6 +197,9 @@ pub struct Device<'lib> {
     unknowns: Vec<usize>,
     resist: Vec<f64>,
     react: Vec<f64>,
+    // One double per state slot: what `eval` reads, and what it wrote.
+    state: Vec<f64>,
+    next_state: Vec<f64>,
     messages: Messages,
 }
 
@@ -186,8 +208,9 @@ pub struct Device<'lib> {
 pub struct Evaluation<'a, 'lib> {
     device: &'a mut Device<'lib>,
     solution: Vec<f64>,
-    /// The flags `eval` returned (OSDI v0.3 §6.6): zero, or `FINISH` or `STOP`
-    /// after a `$finish` or `$stop` task the library let report.
+    /// The flags `eval` returned (OSDI v0.3 §6.6): zero, `FINISH` or `STOP`
+    /// after a `$finish` or `$stop` task the library let report, and `LIM`
+    /// after a `$limit` callback reduced a change.
     flags: u32,
 }
 
@@ -273,9 +296,6 @@ fn validate(descriptor: Descriptor<'_>) -> Result<(), EvalError> {
     }
 
     let raw = descriptor.raw();
-    if raw.num_states != 0 {
-        return Err(EvalError::States(raw.num_states));
-    }
     let mut regions = Vec::new();
     let mut field = |name, offset: u32, count: u32, storage: Storage| {
         if count == 0 {
@@ -310,6 +330,14 @@ fn validate(descriptor: Descriptor<'_>) -> Result<(), EvalError> {
         raw.jacobian_ptr_resist_offset,
         raw.num_jacobian_entries,
         pointer,
+    )?;
+    // The indices of the state slots (§5.1.19), which this writes as a
+    // simulator does before any evaluation reads them.
+    field(
+        "state_idx_off",
+        raw.state_idx_off,
+        raw.num_states,
+        Storage::Exclusive(Layout::new::<u32>()),
     )?;
     if raw.bound_step_offset != NO_OFFSET {
         field(
@@ -412,6 +440,8 @@ impl<'lib> Device<'lib> {
             unknowns: Vec::new(),
             resist: vec![0.0; raw.num_jacobian_entries as usize],
             react: vec![0.0; raw.num_jacobian_entries as usize],
+            state: vec![0.0; raw.num_states as usize],
+            next_state: vec![0.0; raw.num_states as usize],
             sim_params: SimParams::new(sim_params).into_table(),
             messages: Vec::new(),
         };
@@ -618,26 +648,65 @@ impl<'lib> Device<'lib> {
                     .write(slot as u32);
             }
         }
+        // The state slots live at the index of each in the state vectors
+        // (§5.1.19), which hold one double per slot.
+        for (i, _) in self.state.iter().enumerate() {
+            // SAFETY: §5.1.19, one validated u32 per state slot.
+            unsafe {
+                self.instance
+                    .as_mut_ptr()
+                    .byte_add(raw.state_idx_off as usize)
+                    .cast::<u32>()
+                    .add(i)
+                    .write(i as u32);
+            }
+        }
     }
 
     /// Evaluate at the given bias, one voltage or branch current per [`Self::unknowns`] entry.
     /// Every evaluation also asks for the arguments of the noise sources
     /// (§6.5.5), so that [`Evaluation::noise_densities`] may follow it.
+    ///
+    /// Limiting is off (OSDI v0.3 §6.5.9): a `$limit` call gives the value
+    /// of its access function. The model can still update internal state.
     pub fn evaluate(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
-        self.evaluate_as(bias, calc::ANALYSIS_DC | calc::ANALYSIS_STATIC)
+        self.evaluate_as(bias, calc::ANALYSIS_DC | calc::ANALYSIS_STATIC, None)
     }
 
     /// [`Self::evaluate`] as a transient analysis at time zero asks for it,
     /// where [`Self::evaluate`] asks as a DC operating point does: a model
     /// bounds the time step in a time-domain analysis alone.
     pub fn evaluate_transient(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
-        self.evaluate_as(bias, calc::ANALYSIS_TRAN)
+        self.evaluate_as(bias, calc::ANALYSIS_TRAN, None)
+    }
+
+    /// [`Self::evaluate`] with the `$limit` functions applied (OSDI v0.3
+    /// §6.5.9): each call of the model gives its limiting function the value
+    /// of its access function, the value its state slot holds and its
+    /// arguments, and what the function returns is what the model is
+    /// evaluated at. The value of this iteration goes into the state slot
+    /// for the next one, as [`Self::state`] shows. With `init`, the
+    /// functions are asked for an initial value instead (§6.5.10), as a
+    /// simulator does for its first evaluation. A function the simulator
+    /// did not install limits nothing (§4.2.2).
+    ///
+    /// A `$finish` or `$stop` the library let report is in the flags of the
+    /// evaluation; so is a callback having reduced a change (§6.6.1), which
+    /// [`Evaluation::limited`] tells, and which a simulator answers by
+    /// iterating on.
+    pub fn evaluate_limited(
+        &mut self,
+        bias: &[f64],
+        init: bool,
+    ) -> Result<Evaluation<'_, 'lib>, EvalError> {
+        self.evaluate_as(bias, calc::ANALYSIS_DC | calc::ANALYSIS_STATIC, Some(init))
     }
 
     fn evaluate_as(
         &mut self,
         bias: &[f64],
         analysis: u32,
+        limiting: Option<bool>,
     ) -> Result<Evaluation<'_, 'lib>, EvalError> {
         if bias.len() != self.unknowns.len() {
             return Err(EvalError::VoltageCount {
@@ -652,12 +721,15 @@ impl<'lib> Device<'lib> {
         solution.push(0.0); // global reference
         let inst = self.instance_ptr();
         let model = self.model_ptr();
+        // §5.10.4–5.10.5: internal state is independent of ENABLE_LIM.
+        // Carry forward slots the model leaves unwritten this iteration.
+        self.next_state.copy_from_slice(&self.state);
         let mut info = OsdiSimInfo {
             paras: self.sim_params.as_raw(),
             abstime: 0.0,
             prev_solve: solution.as_mut_ptr(),
-            prev_state: null_mut(),
-            next_state: null_mut(),
+            prev_state: self.state.as_mut_ptr(),
+            next_state: self.next_state.as_mut_ptr(),
             flags: calc::RESIST_RESIDUAL
                 | calc::REACT_RESIDUAL
                 | calc::RESIST_JACOBIAN
@@ -669,31 +741,79 @@ impl<'lib> Device<'lib> {
                 | calc::NOISE
                 | analysis,
         };
-        // SAFETY: §§3.4, 5.10. Setup initialized the buffers and mapping,
-        // including the reference slot. No states or limiting are enabled.
-        let flags = with_log(&mut self.messages, || unsafe {
-            self.descriptor.raw().eval.unwrap()(null_mut(), inst, model, &mut info)
-        });
+        if let Some(init) = limiting {
+            info.flags |= calc::ENABLE_LIM | if init { calc::INIT_LIM } else { 0 };
+        }
+        let flags = {
+            let _guard = super::loader::LIM_SLOT.read().unwrap();
+            // SAFETY: §§3.4, 5.10. The solution and state vectors cover all
+            // mapped indices. The read lock prevents callback replacement
+            // during the call, including through other opens of this library.
+            with_log(&mut self.messages, || unsafe {
+                self.descriptor.raw().eval.unwrap()(null_mut(), inst, model, &mut info)
+            })
+        };
         // A `$finish` or `$stop` the library let report (§6.6.3-§6.6.4) ends
         // the simulation, not this evaluation: its values stand, and the
-        // flags say what the caller should do. Any other flag is a failure.
-        if flags & !(eval_ret::FINISH | eval_ret::STOP) != 0 {
+        // flags say what the caller should do. With limiting on, `LIM` says
+        // a callback reduced a change (§6.6.1), which the next iteration
+        // sees through the state. Any other flag is a failure.
+        let accepted =
+            eval_ret::FINISH | eval_ret::STOP | if limiting.is_some() { eval_ret::LIM } else { 0 };
+        if flags & !accepted != 0 {
             return Err(EvalError::Evaluation(flags));
         }
+        // Commit only after a successful evaluation.
+        std::mem::swap(&mut self.state, &mut self.next_state);
         Ok(Evaluation {
             device: self,
             solution,
             flags,
         })
     }
+
+    /// Internal model state for the next evaluation (§5.10.4), initially
+    /// zero. A limiting function reads its slot as the preceding iteration's
+    /// value (§4.2). A stateless descriptor gives an empty slice.
+    pub fn state(&self) -> &[f64] {
+        &self.state
+    }
+
+    /// Replaces the value each state slot holds for the next evaluation: a
+    /// simulator restoring the state of a time step it discarded (OSDI v0.3
+    /// §5.10.4). The slice shall hold one value per slot.
+    pub fn set_state(&mut self, state: &[f64]) -> Result<(), EvalError> {
+        if state.len() != self.state.len() {
+            return Err(EvalError::StateCount {
+                expected: self.state.len(),
+                actual: state.len(),
+            });
+        }
+        self.state.copy_from_slice(state);
+        Ok(())
+    }
 }
 
 impl Evaluation<'_, '_> {
-    /// The finish and stop bits returned by `eval` (OSDI v0.3 §6.6).
-    /// Generated libraries set these when the corresponding tasks run on
-    /// the first repeat of time and all local voltages and branch currents.
+    /// The flags `eval` returned (OSDI v0.3 §6.6): the finish and stop bits,
+    /// which generated libraries set when the corresponding tasks run on
+    /// the first repeat of time and all local voltages and branch currents,
+    /// and the limit bit, which [`Self::limited`] tells apart.
     pub fn flags(&self) -> u32 {
         self.flags
+    }
+
+    /// Whether a `$limit` callback reduced the change of an access function
+    /// in this evaluation (OSDI v0.3 §6.6.1): the simulator must not let
+    /// the solution converge here, and iterates on. Always false without
+    /// [`Device::evaluate_limited`].
+    pub fn limited(&self) -> bool {
+        self.flags & eval_ret::LIM != 0
+    }
+
+    /// Internal state after this evaluation (§5.10.5), as [`Device::state`] gives it.
+    pub fn state(&self) -> &[f64] {
+        self.device.state()
     }
 }
 
@@ -730,6 +850,62 @@ impl Evaluation<'_, '_> {
                 reactive: read(node.raw().react_residual_off),
             })
             .collect()
+    }
+
+    /// The terms of the limiting right-hand side at the node offsets
+    /// (OSDI v0.3 §5.4.6-§5.4.7), before collapsing rows: what `eval`
+    /// stored under the limit flags of §6.5.7-§6.5.8, zero where a node has
+    /// none, and zero everywhere where no callback limited, as without
+    /// [`Device::evaluate_limited`].
+    pub fn stored_limit_rhs(&self) -> Vec<Values> {
+        let read = |offset| {
+            if offset == NO_OFFSET {
+                0.0
+            } else {
+                self.device.read_double(offset)
+            }
+        };
+        self.device
+            .descriptor
+            .nodes()
+            .map(|node| Values {
+                resistive: read(node.raw().resist_limit_rhs_off),
+                reactive: read(node.raw().react_limit_rhs_off),
+            })
+            .collect()
+    }
+
+    /// Add the terms of the limiting right-hand side alone (OSDI v0.3
+    /// §3.8-§3.9), the resistive ones into `r` and the reactive ones into
+    /// `q`, in independent unknown order with one slot for ground at the
+    /// end, as [`Self::load_residuals`] adds the residuals. `load_spice_rhs`
+    /// adds the same terms among its own.
+    pub fn load_limit_rhs(&mut self, r: &mut [f64], q: &mut [f64]) -> Result<(), EvalError> {
+        if r.len() < self.solution.len() || q.len() < self.solution.len() {
+            return Err(EvalError::ShortDestination);
+        }
+        let raw = self.device.descriptor.raw();
+        let resist = raw
+            .load_limit_rhs_resist
+            .ok_or(EvalError::MissingCallback("load_limit_rhs_resist"))?;
+        let react = raw
+            .load_limit_rhs_react
+            .ok_or(EvalError::MissingCallback("load_limit_rhs_react"))?;
+        // SAFETY: §§3.8–3.9 add to initialized arrays covering all mapped
+        // slots, after eval requested both limit terms.
+        unsafe {
+            resist(
+                self.device.instance_ptr(),
+                self.device.model_ptr(),
+                r.as_mut_ptr(),
+            );
+            react(
+                self.device.instance_ptr(),
+                self.device.model_ptr(),
+                q.as_mut_ptr(),
+            );
+        }
+        Ok(())
     }
 
     /// Residuals assembled by the library, in independent unknown order.

@@ -631,6 +631,49 @@ fn a_descriptor_that_leaves_optional_offsets_unused_loads() {
 }
 
 #[test]
+fn internal_state_advances_in_dc_and_transient_without_limiting() {
+    let scratch = Scratch::new("stateful");
+    let path = common::compile(scratch.path(), "stateful", &fixture_source(), &["stateful"]);
+    let library = Library::open(&path).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let bias = [0.5, 0.0];
+    assert_eq!(device.evaluate(&bias).unwrap().state(), [1.0]);
+    assert_eq!(
+        device.evaluate(&[-0.5, 0.0]).err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+    assert_eq!(device.state(), [1.0]);
+    assert_eq!(device.evaluate_transient(&bias).unwrap().state(), [2.0]);
+}
+
+#[test]
+fn a_jacobian_check_holds_the_incoming_state_and_restores_it() {
+    let scratch = Scratch::new("state-check");
+    let path = common::compile(
+        scratch.path(),
+        "state_check",
+        &fixture_source(),
+        &["stateful", "state_current"],
+    );
+    let library = Library::open(&path).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    device.set_state(&[0.75]).unwrap();
+    let report = device
+        .check_jacobian(&[0.5, 0.0], Tolerance::default())
+        .unwrap();
+    assert!(report.passed(), "{report:?}");
+    assert_eq!(device.state(), [0.75]);
+    // The center evaluates and a probe below zero is rejected.
+    assert_eq!(
+        device
+            .check_jacobian(&[0.0, 0.0], Tolerance::default())
+            .err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+    assert_eq!(device.state(), [0.75]);
+}
+
+#[test]
 fn a_malformed_descriptor_is_rejected() {
     for (problem, expected, text) in [
         (
@@ -964,7 +1007,8 @@ fn unsafe_layouts_and_unavailable_loads_return_errors() {
         let err = result.unwrap_err();
         match fault {
             "jac_node" | "collapse_node" => assert_eq!(err, EvalError::InvalidNode(3)),
-            "states" => assert_eq!(err, EvalError::States(1)),
+            // A state index where the node mapping lives (§5.1.19).
+            "states" => assert_eq!(err, EvalError::InvalidOffset("node_mapping_offset", 0)),
             "eval_flags" => assert_eq!(err, EvalError::Evaluation(eval_ret::FATAL)),
             "null_load" => assert_eq!(err, EvalError::MissingCallback("load_jacobian_react")),
             _ => assert!(

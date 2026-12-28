@@ -134,7 +134,17 @@
 //! that reads it; a condition that reads `$simparam` is not constant, as the
 //! simulator may change its parameters as it iterates. A call of another
 //! number of arguments, or
-//! of no function of the language, is reported. The other analog operators,
+//! of no function of the language, is reported.
+//! `$limit(access, "name", args)` (9.17.3) takes an access function applied
+//! to a branch, the name of a built-in limiting function of the simulator as
+//! a string, and the arguments that function takes: two for `"pnjlim"`, the
+//! step size and the critical voltage, and one for `"fetlim"`, the threshold
+//! voltage; it gives a real. The call is [`ExprKind::Limit`], which the
+//! lowering writes as a node of its own, as the value it gives may depend on
+//! the previous iteration. A first argument that is not an access function,
+//! a name that is an identifier (a user-defined analog function), a name
+//! other than `"pnjlim"` and `"fetlim"`, another number of arguments, and
+//! the form with no name are reported where they stand. The other analog operators,
 //! which take arrays of coefficients, are reported as
 //! [`Kind::Unsupported`] where they stand. `casex` and `casez` compare bits,
 //! so what they compare shall be integers (5.8.3). An `analog initial` block
@@ -717,6 +727,10 @@ pub enum ExprKind {
         /// The arguments, in order.
         args: Vec<Expr>,
     },
+    /// `$limit(access, "name", args)` (Accellera Verilog-AMS LRM, 9.17.3):
+    /// the value of an access function, limited from iteration to iteration
+    /// by a built-in function of the simulator.
+    Limit(Limit),
     /// A nature given where a tolerance is taken, as the last argument of
     /// `ddt` and `idt` (Accellera Verilog-AMS LRM, 4.5.3, 4.5.4).
     Nature(NatureId),
@@ -1449,6 +1463,58 @@ pub struct NoiseSource {
     pub factor: Option<Expr>,
     /// From the name of the function to the closing parenthesis.
     pub span: Span,
+}
+
+/// A `$limit` call (Accellera Verilog-AMS LRM, 9.17.3): the simulator limits
+/// the change of an access function's value from one iteration to the next
+/// with a built-in function of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limit {
+    /// Call identity after preprocessing and function expansion. Separate
+    /// calls can share the diagnostic span of one macro invocation.
+    pub site: usize,
+    /// The built-in limiting function of the simulator the string names.
+    pub function: LimitFunction,
+    /// The access function whose value is limited, in the orientation it is
+    /// written in.
+    pub probe: Probe,
+    /// The arguments the limiting function takes after its name, converted to
+    /// reals: the step size `vte` and the critical voltage `vcrit` for
+    /// `pnjlim`, the threshold voltage for `fetlim`.
+    pub args: Vec<Expr>,
+    /// From the name of the function to the closing parenthesis.
+    pub span: Span,
+}
+
+/// A built-in limiting function of the simulator that `$limit` names
+/// (Accellera Verilog-AMS LRM, 9.17.3), by its string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LimitFunction {
+    /// `"pnjlim"`: limiting the argument of an exponential, as the junction
+    /// of a diode; it takes a step size and a critical voltage.
+    Pnjlim,
+    /// `"fetlim"`: limiting the potential across the oxide of a MOS
+    /// transistor; it takes a threshold voltage.
+    Fetlim,
+}
+
+impl LimitFunction {
+    /// The string that names the function in `$limit`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pnjlim => "pnjlim",
+            Self::Fetlim => "fetlim",
+        }
+    }
+
+    /// How many arguments the function takes after its name, and what the
+    /// language calls them.
+    pub fn arity(self) -> (usize, &'static str) {
+        match self {
+            Self::Pnjlim => (2, "the step size vte and the critical voltage vcrit"),
+            Self::Fetlim => (1, "the threshold voltage"),
+        }
+    }
 }
 
 /// What type an argument of an intrinsic function takes.
@@ -3485,6 +3551,11 @@ impl Analyzer {
                     }
                 }
             }
+            ExprKind::Limit(limit) => {
+                for arg in &mut limit.args {
+                    self.break_recursion_in(from, arg, reaches);
+                }
+            }
             ExprKind::Const(_)
             | ExprKind::Param(_)
             | ExprKind::SimParamGiven(_)
@@ -3527,6 +3598,8 @@ impl Analyzer {
             sim_params: &mut module.sim_params,
             body_heights,
             call_depths,
+            limit_sites: 0,
+            task_argument: false,
             nesting: 1, // `one` may group the analog statement and its calls in a block.
             diags: &mut self.diags,
             expansions: 0,
@@ -3699,6 +3772,14 @@ impl Analyzer {
         let name = task.name.name.as_str();
         if name == "$bound_step" {
             return self.bound_step(&task.args, span);
+        }
+        if name == "$limit" {
+            self.error(
+                Kind::InvalidCall,
+                task.name.span,
+                "`$limit` is a system function and stands in an expression, as in `vd = $limit(V(a, c), \"pnjlim\", vte, vcrit);`",
+            );
+            return StmtKind::Invalid;
         }
         let Some(kind) = TaskKind::from_name(name) else {
             self.error(
@@ -4855,6 +4936,10 @@ impl Analyzer {
                     "`$bound_step` is a system task and stands as a statement, as in `$bound_step(1e-6);`"
                         .to_owned()
                 }
+                "$limit" => {
+                    "`$limit` takes its arguments in parentheses, as in `$limit(V(a, c), \"pnjlim\", vte, vcrit)`"
+                        .to_owned()
+                }
                 "$discontinuity" => {
                     "`$discontinuity` is a system task and stands as a statement, as in `$discontinuity;`"
                         .to_owned()
@@ -5103,6 +5188,7 @@ impl Analyzer {
                 "$simparam" => return self.sim_param(args, span),
                 "$mfactor" => function = Some(Function::Mfactor),
                 "$port_connected" => return self.port_connected(args, span),
+                "$limit" => return self.limit(args, span),
                 other => unread = Some(other),
             }
         }
@@ -5499,6 +5585,116 @@ impl Analyzer {
                 args: Vec::new(),
             },
             ty: Type::Integer,
+            span,
+        }
+    }
+
+    /// `$limit(access, "name" [, args])` (Accellera Verilog-AMS LRM,
+    /// 9.17.3): the value of an access function, limited from iteration to
+    /// iteration by the built-in function of the simulator the string names.
+    /// The compiler writes `"pnjlim"`, with its step size and critical
+    /// voltage, and `"fetlim"`, with its threshold voltage. The language
+    /// leaves the choice to the simulator where no name is given, or a name
+    /// it does not know, and lets the name be a user-defined analog
+    /// function; OSDI v0.3 identifies a built-in by name and arity,
+    /// so those calls are reported rather than written to something the
+    /// simulator would not recognise.
+    fn limit(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+        let Some(access) = args.first() else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                "`$limit` takes an access function, the name of a limiting function of the simulator and its arguments, as in `$limit(V(a, c), \"pnjlim\", vte, vcrit)`",
+            );
+            return Expr::invalid(span);
+        };
+        let access = self.expr(access);
+        if access.is_invalid() {
+            return Expr::invalid(span);
+        }
+        let ExprKind::Probe(probe) = access.kind else {
+            self.error(
+                Kind::TypeMismatch,
+                args[0].span,
+                "the first argument of `$limit` shall be an access function applied to a branch, as in `V(a, c)`",
+            );
+            return Expr::invalid(span);
+        };
+        let Some(name) = args.get(1) else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                "`$limit` names the limiting function of the simulator as a string after the access function, as in `$limit(V(a, c), \"pnjlim\", vte, vcrit)`: the language leaves the choice to the simulator where no name is given, and OSDI v0.3 has no entry for a call that names none",
+            );
+            return Expr::invalid(span);
+        };
+        let written = name.span;
+        let function = match &name.kind {
+            ast::ExprKind::Str(name) => match name.as_str() {
+                "pnjlim" => LimitFunction::Pnjlim,
+                "fetlim" => LimitFunction::Fetlim,
+                other => {
+                    self.error(
+                        Kind::Unsupported,
+                        written,
+                        format!(
+                            "`$limit` names the limiting function `{other}` of the simulator, which the compiler does not write: `\"pnjlim\"` and `\"fetlim\"` are the ones it names"
+                        ),
+                    );
+                    return Expr::invalid(span);
+                }
+            },
+            ast::ExprKind::Ident(_) => {
+                self.error(
+                    Kind::Unsupported,
+                    written,
+                    "`$limit` names a built-in limiting function of the simulator as a string, `\"pnjlim\"` or `\"fetlim\"`; a user-defined analog function as the limiting function is not compiled",
+                );
+                return Expr::invalid(span);
+            }
+            _ => {
+                self.error(
+                    Kind::TypeMismatch,
+                    written,
+                    "`$limit` names a built-in limiting function of the simulator as a string, as in `\"pnjlim\"`",
+                );
+                return Expr::invalid(span);
+            }
+        };
+        let (expected, what) = function.arity();
+        let rest = &args[2..];
+        if rest.len() != expected {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$limit` with `\"{}\"` takes {expected} argument{} after the name, {what}, found {}",
+                    function.as_str(),
+                    if expected == 1 { "" } else { "s" },
+                    rest.len()
+                ),
+            );
+        }
+        let mut checked = Vec::with_capacity(rest.len());
+        for arg in rest {
+            let arg = convert(Type::Real, self.expr(arg));
+            if arg.is_invalid() {
+                return Expr::invalid(span);
+            }
+            checked.push(arg);
+        }
+        if rest.len() != expected {
+            return Expr::invalid(span);
+        }
+        Expr {
+            kind: ExprKind::Limit(Limit {
+                site: 0, // Assigned during inlining, before loops are unrolled.
+                function,
+                probe,
+                args: checked,
+                span,
+            }),
+            ty: Type::Real,
             span,
         }
     }
@@ -5902,6 +6098,9 @@ impl InlineNode<'_> {
                         };
                         pending.extend(args.iter().map(|arg| (Expression(arg), arg_depth)));
                     }
+                    ExprKind::Limit(limit) => {
+                        pending.extend(limit.args.iter().map(|arg| (Expression(arg), child)));
+                    }
                     ExprKind::Const(_)
                     | ExprKind::Param(_)
                     | ExprKind::SimParamGiven(_)
@@ -6024,6 +6223,10 @@ struct Inliner<'a> {
     body_heights: Vec<usize>,
     /// Depth at each call site in its original, immutably borrowed tree.
     call_depths: HashMap<*const Expr, usize>,
+    /// Number of distinct limiting calls in the expanded module so far.
+    limit_sites: usize,
+    /// Capture stateful calls in the task's phase-guarded argument steps.
+    task_argument: bool,
     /// Depth at which the current body's statements are being inserted.
     nesting: usize,
     diags: &'a mut Diagnostics,
@@ -6196,12 +6399,14 @@ impl<'a> Inliner<'a> {
             StmtKind::Task(source) => {
                 let mut task = source.clone();
                 task.argument_steps.caller_variables = self.vars.len();
+                let outer = std::mem::replace(&mut self.task_argument, true);
                 let arguments = self.eager_operands(
                     source.arguments(),
                     copies,
                     depth,
                     &mut task.argument_steps.statements,
                 );
+                self.task_argument = outer;
                 for (argument, value) in task.arguments_mut().zip(arguments) {
                     *argument = value;
                 }
@@ -6212,7 +6417,9 @@ impl<'a> Inliner<'a> {
             }
             StmtKind::BoundStep { value, .. } => {
                 let caller_variables = self.vars.len();
+                let outer = std::mem::replace(&mut self.task_argument, true);
                 let (statements, value) = self.operand(value, copies, depth);
+                self.task_argument = outer;
                 out.push(Stmt {
                     kind: StmtKind::BoundStep {
                         argument_steps: ArgumentSteps {
@@ -6572,6 +6779,26 @@ impl<'a> Inliner<'a> {
                 function: *function,
                 args: self.eager_operands(args, copies, depth, out),
             },
+            ExprKind::Limit(limit) => {
+                let args = self.eager_operands(&limit.args, copies, depth, out);
+                self.limit_sites += 1;
+                let kind = ExprKind::Limit(Limit {
+                    site: self.limit_sites,
+                    function: limit.function,
+                    probe: limit.probe.clone(),
+                    args,
+                    span: limit.span,
+                });
+                if self.task_argument {
+                    let value = Expr {
+                        kind,
+                        ty: expr.ty,
+                        span,
+                    };
+                    return self.capture("limited", value, depth, out);
+                }
+                kind
+            }
         };
         Expr {
             kind,

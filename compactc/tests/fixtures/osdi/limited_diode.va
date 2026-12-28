@@ -1,0 +1,35 @@
+// compactc test fixture: a junction diode whose voltage $limit limits.
+//
+// Between the anode a and the cathode c sits a junction: the current is
+// Shockley's equation over the plain exponential, which overflows at a high
+// forward bias, and the stored charge is a capacitance times the same
+// voltage. The junction voltage vd is what $limit gives for V(a, c): the
+// simulator limits its change from one iteration to the next with its
+// built-in pnjlim, which takes the thermal voltage and the critical voltage
+// of 9.17.3. unlimited_diode.va is this model with vd = V(a, c) and no
+// $limit; the tests compile both and run them in-process and in ngspice,
+// where the same operating point is expected with and without limiting.
+// Written from scratch for the compactc tests.
+
+`include "disciplines.vams"
+`include "constants.vams"
+
+module limited_diode(a, c);
+  inout a, c;
+  electrical a, c;
+  (* desc = "saturation current", units = "A" *)
+  parameter real is = 1e-14 from (0:inf);
+  (* units = "F" *) parameter real cjo = 1e-12 from [0:inf);
+
+  real vd, vte, vcrit, id, qd;
+
+  analog begin
+    vte = $vt;
+    vcrit = vte * ln(vte / (sqrt(2.0) * is));
+    vd = $limit(V(a, c), "pnjlim", vte, vcrit);
+    id = is * (exp(vd / vte) - 1.0);
+    qd = cjo * vd;
+    I(a, c) <+ id;
+    I(a, c) <+ ddt(qd);
+  end
+endmodule
