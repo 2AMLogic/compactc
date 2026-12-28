@@ -33,6 +33,7 @@ const NOISY_DIODE: &str = include_str!("fixtures/osdi/noisy_diode.va");
 const MIXED_NOISE: &str = include_str!("fixtures/osdi/mixed_noise.va");
 const TABLE_RESISTOR: &str = include_str!("fixtures/osdi/table_resistor.va");
 const MOSFET: &str = include_str!("fixtures/osdi/mosfet.va");
+const EKV: &str = include_str!("fixtures/osdi/ekv26.va");
 const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
 const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
 
@@ -2928,12 +2929,20 @@ fn the_c_source_alone_names_the_model_and_its_routines() {
         assert!(c.contains(text), "{text:?} is not in the C:\n{c}");
     }
     assert!(!c.contains("sqrt("), "the resistor calls no function:\n{c}");
-    // The diode keeps its selection as an if over the arm that runs.
+    // The diode computes what stands under an arm only when the arm runs:
+    // each `sqrt` is in the function of a value that its reader calls, none
+    // in what every evaluation computes, and the selections are ternaries.
     let c = codegen::c_source_text("diode.va", DIODE, &Options::default()).unwrap();
-    let guard = c.find("if ((").expect("a guard");
-    let sqrt = c.find("sqrt(").expect("the sqrt");
-    assert!(guard < sqrt, "the sqrt stands under an arm:\n{c}");
-    assert!(c.contains("? v"), "the selections are ternaries:\n{c}");
+    let sqrts: Vec<_> = c.match_indices("sqrt(").collect();
+    assert!(!sqrts.is_empty(), "the diode takes a square root:\n{c}");
+    for (at, _) in sqrts {
+        let function = c[..at].rfind("\nstatic ").expect("a function");
+        assert!(
+            c[function..].starts_with("\nstatic COMPACTC_NOINLINE double m0_v"),
+            "the sqrt stands in the function of its value:\n{c}"
+        );
+    }
+    assert!(c.contains("? m0_v"), "an arm calls its value:\n{c}");
 }
 
 /// The shared libraries the generated library needs, as the platform's
@@ -5439,7 +5448,7 @@ fn port_connected_reads_the_terminals_the_simulator_connected() {
     for written in [
         "bool connected_n;",
         "in->connected_n = (1u < num_terminals);",
-        "(double)(in->connected_n)",
+        "(double)(c->in->connected_n)",
     ] {
         assert!(c.contains(written), "{written:?} is not in the C:\n{c}");
     }
@@ -6079,5 +6088,69 @@ fn the_mosfet_matches_the_square_law_and_its_jacobian_the_finite_differences() {
                 assert_eq!(report.checked, 4 * 4 * 2);
             }
         }
+    }
+}
+
+/// The number of lines of the longest function body of `c`, from the line
+/// that opens it to the brace that closes it.
+fn longest_function(c: &str) -> usize {
+    let (mut longest, mut open) = (0, None);
+    for (number, line) in c.lines().enumerate() {
+        if line.starts_with("static ") && line.ends_with(") {") {
+            open = Some(number);
+        } else if line == "}" {
+            if let Some(start) = open.take() {
+                longest = longest.max(number - start + 1);
+            }
+        }
+    }
+    longest
+}
+
+/// The C of the EKV 2.6 fixture was 85,493 bytes in 2,304 lines when these
+/// bounds were set. A change that passes them makes every large model slower
+/// to build, so raise them only for a reason.
+#[test]
+fn the_generated_c_of_the_ekv_model_stays_within_its_size() {
+    let c = codegen::c_source_text("ekv26.va", EKV, &Options::default()).unwrap();
+    assert!(c.len() <= 100_000, "{} bytes of C", c.len());
+    assert!(c.lines().count() <= 2_700, "{} lines", c.lines().count());
+}
+
+#[test]
+fn no_function_of_the_generated_c_grows_with_the_analog_block() {
+    let scratch = Scratch::new("codegen-long-block");
+    // A chain that every evaluation computes, and one under a condition,
+    // each longer than one function holds.
+    let model = |steps: usize| {
+        let chain = |name: &str| format!("{name} = 0.5*{name} + V(p,n);\n").repeat(steps);
+        format!(
+            "x = 0; y = 0;\n{}if (V(p,n) > 0) begin\n{}end\nI(p,n) <+ x + y;",
+            chain("x"),
+            chain("y")
+        )
+    };
+    let c = |steps| {
+        let text = format!(
+            "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
+             real x, y;\nanalog begin\n{}\nend\nendmodule\n",
+            model(steps)
+        );
+        codegen::c_source_text("dut.va", &text, &Options::default()).unwrap()
+    };
+    let (short, long) = (longest_function(&c(1_000)), longest_function(&c(3_000)));
+    assert_eq!(short, long, "lines of the longest function");
+
+    let library = inline_model(&scratch, "real x, y;", &model(1_000), &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // Each chain comes to twice the voltage. The guarded one is computed
+    // again at every bias, and not at all where its condition does not hold.
+    for (voltage, expected) in [(1.0, 4.0), (-1.0, -2.0), (3.0, 12.0)] {
+        let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            expected,
+            "the current",
+        );
     }
 }

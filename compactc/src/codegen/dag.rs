@@ -107,13 +107,8 @@ impl Schedule {
 }
 
 /// The arms every path from one of `roots` to each node passes through, and
-/// the order of the statements. `demanded` names the nodes whose demand the
-/// caller reads, besides those the schedule itself needs.
-pub(super) fn schedule(
-    lowered: &Lowered,
-    roots: &[NodeId],
-    demanded: impl Fn(NodeId) -> bool,
-) -> Schedule {
+/// the order of the statements.
+pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
     let count = lowered.nodes().len();
     let mut reached = vec![false; count];
     let mut is_root = vec![false; count];
@@ -221,10 +216,7 @@ pub(super) fn schedule(
         readers: users,
         exact,
     };
-    let starts = reached_nodes(&reached).flat_map(|node| {
-        let demand = (!schedule.exact[node.0] && demanded(node)).then_some(Item::Demand(node));
-        demand.into_iter().chain([Item::Value(node)])
-    });
+    let starts = reached_nodes(&reached).map(Item::Value);
     schedule.groups = ordered(lowered, &schedule, roots, starts);
     schedule
 }
