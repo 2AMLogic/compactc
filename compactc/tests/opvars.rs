@@ -634,6 +634,74 @@ fn only_the_selected_output_arm_requires_its_simulation_parameter() {
     assert_eq!(negative[2], (eval_ret::FATAL, 2.0));
 }
 
+extern "C" {
+    fn feclearexcept(excepts: i32) -> i32;
+    fn fetestexcept(excepts: i32) -> i32;
+}
+
+/// `FE_INVALID` of `<fenv.h>`: bit 0 on both x86-64 and AArch64.
+const FE_INVALID: i32 = 1;
+
+/// The two output values at `bias`, and whether computing them raised the
+/// invalid-operation exception.
+fn outputs_and_invalid(descriptor: Descriptor<'_>, bias: f64) -> ([f64; 2], bool) {
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    // SAFETY: C11 7.6.2 allows both calls; they touch this thread's
+    // floating-point status flags alone.
+    unsafe { feclearexcept(FE_INVALID) };
+    let mut point = device.evaluate(&[bias, 0.0]).unwrap();
+    // SAFETY: as above.
+    let invalid = unsafe { fetestexcept(FE_INVALID) } != 0;
+    let values = [point.opvar("a").unwrap(), point.opvar("b").unwrap()];
+    (values, invalid)
+}
+
+#[test]
+fn a_shared_expression_is_computed_only_where_a_reader_selects_it() {
+    let text = module(
+        r#"(* units="V" *) real a, b;"#,
+        "if (V(p,n) > 0.0) a = sqrt(V(p,n));
+         if (V(p,n) > 1.0) b = sqrt(V(p,n));
+         I(p,n) <+ V(p,n);",
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    for (bias, expected) in [(-1.0, [0.0, 0.0]), (0.25, [0.5, 0.0]), (4.0, [2.0, 2.0])] {
+        assert_eq!(
+            outputs_and_invalid(descriptor, bias),
+            (expected, false),
+            "at {bias}"
+        );
+    }
+}
+
+/// Each square root is read in the condition that selects the other, under
+/// different outer conditions, so neither can be written first in
+/// straight-line code.
+#[test]
+fn shared_expressions_that_select_one_another_are_computed_on_demand() {
+    let text = module(
+        r#"(* units="V" *) real a, b;"#,
+        "if (V(p,n) > 0.0) begin
+             if (V(p,n) < 2.0) if (sqrt(2.0 - V(p,n)) > 0.5) a = sqrt(V(p,n));
+             if (V(p,n) < 1.5) if (sqrt(V(p,n)) > 0.5) b = sqrt(2.0 - V(p,n));
+         end
+         I(p,n) <+ V(p,n);",
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    for bias in [-1.0_f64, 0.04, 1.0, 1.6, 1.9, 3.0] {
+        let (low, high) = (bias.max(0.0).sqrt(), (2.0 - bias).max(0.0).sqrt());
+        let a = if bias < 2.0 && high > 0.5 { low } else { 0.0 };
+        let b = if bias < 1.5 && low > 0.5 { high } else { 0.0 };
+        assert_eq!(
+            outputs_and_invalid(descriptor, bias),
+            ([a, b], false),
+            "at {bias}"
+        );
+    }
+}
+
 #[test]
 fn a_shared_expression_requires_its_parameter_when_either_user_selects_it() {
     let text = module(

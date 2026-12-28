@@ -118,7 +118,7 @@ use crate::sema::{
 use crate::sema::{Format, TaskKind};
 use crate::syntax as ast;
 
-use super::dag::{self, Arm, Schedule};
+use super::dag::{self, Arm, Item, Schedule};
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
@@ -1394,37 +1394,6 @@ impl Used {
     }
 }
 
-/// A run of consecutive nodes of a schedule computed under the same arms.
-struct Run {
-    /// The arms, empty for a run computed unconditionally.
-    arms: Vec<Arm>,
-    /// The nodes, in the order of the schedule.
-    nodes: Vec<NodeId>,
-}
-
-/// The nodes of `roots` that need code, grouped into runs of consecutive
-/// nodes under the same arms.
-fn runs(lowered: &Lowered, schedule: &Schedule, roots: &[NodeId]) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
-    for &node in &schedule.nodes {
-        // A constant or an input is written where it is read, unless a root.
-        let inline = matches!(lowered[node].kind, NodeKind::Const(_) | NodeKind::Input(_))
-            && !roots.contains(&node);
-        if inline {
-            continue;
-        }
-        let arms = schedule.arms(node).to_vec();
-        match runs.last_mut() {
-            Some(run) if run.arms == arms => run.nodes.push(node),
-            _ => runs.push(Run {
-                arms,
-                nodes: vec![node],
-            }),
-        }
-    }
-    runs
-}
-
 /// The OSDI callback containing a block of the DAG.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Callback {
@@ -1476,42 +1445,86 @@ impl<'a> Block<'a> {
         }
         let lowered = self.model.lowered();
         let roots = [roots, checks].concat();
-        let schedule = dag::schedule(lowered, &roots);
+        // Instance setup validates the table for the entire module. Eval
+        // validates only the reads demanded by this call's flags and bias.
+        let (callback, model) = (self.callback, self.model);
+        let required = move |node: NodeId| match lowered[node].kind {
+            NodeKind::Input(Input::SimParam(id))
+                if callback == Callback::Eval && model.source.sim_params[id.0].required =>
+            {
+                Some(id.0)
+            }
+            _ => None,
+        };
+        let schedule = dag::schedule(lowered, &roots, |node| required(node).is_some());
         let mut out = String::new();
-        for run in runs(lowered, &schedule, &roots) {
-            if run.arms.is_empty() {
-                for node in run.nodes {
-                    let expression = self.expression(node)?;
-                    let _ = writeln!(
-                        out,
-                        "{}double {}{} = {};",
-                        self.indent, self.prefix, node.0, expression
-                    );
+        // The arms of the `if` still open, which consecutive values share.
+        let mut open: Vec<Arm> = Vec::new();
+        let mut run: Vec<NodeId> = Vec::new();
+        let mut reads = Vec::new();
+        for group in &schedule.groups {
+            if !group.cyclic {
+                if let Item::Value(node) = group.items[0] {
+                    if let Some(id) = required(node) {
+                        reads.push((id, node));
+                    }
+                    // A constant or an input is written where it is read,
+                    // unless a root.
+                    if self.inline(node) && !roots.contains(&node) {
+                        continue;
+                    }
+                    if schedule.is_exact(node) {
+                        if schedule.arms(node) != open {
+                            self.write_run(&open, &run, &mut out)?;
+                            open = schedule.arms(node).to_vec();
+                            run.clear();
+                        }
+                        run.push(node);
+                        continue;
+                    }
                 }
+            }
+            self.write_run(&open, &run, &mut out)?;
+            open.clear();
+            run.clear();
+            if group.cyclic {
+                for item in &group.items {
+                    if let Item::Value(node) = *item {
+                        if let Some(id) = required(node) {
+                            reads.push((id, node));
+                        }
+                    }
+                }
+                self.write_cycle(&schedule, &group.items, &mut out)?;
                 continue;
             }
-            // The arm may not be chosen, so the variable starts at zero: it
-            // is read only under the arm that computes it.
-            for node in &run.nodes {
-                let _ = writeln!(
-                    out,
-                    "{}double {}{} = 0.0;",
-                    self.indent, self.prefix, node.0
-                );
+            match group.items[0] {
+                Item::Demand(node) => {
+                    let demand = self.readers_demand(&schedule, node, &BTreeSet::new())?;
+                    let _ = writeln!(
+                        out,
+                        "{}const bool read_{} = {demand};",
+                        self.indent,
+                        self.name(node)
+                    );
+                }
+                Item::Value(node) => {
+                    let name = self.name(node);
+                    let expression = self.expression(node)?;
+                    let indent = &self.indent;
+                    let _ = writeln!(out, "{indent}double {name} = 0.0;");
+                    let _ = writeln!(out, "{indent}if (read_{name}) {{");
+                    let _ = writeln!(out, "{indent}    {name} = {expression};");
+                    let _ = writeln!(out, "{indent}}}");
+                }
             }
-            let condition = self.condition(&run.arms)?;
-            let _ = writeln!(out, "{}if ({condition}) {{", self.indent);
-            for node in run.nodes {
-                let expression = self.expression(node)?;
-                let _ = writeln!(
-                    out,
-                    "    {}{}{} = {};",
-                    self.indent, self.prefix, node.0, expression
-                );
-            }
-            let _ = writeln!(out, "{}}}", self.indent);
         }
-        self.write_required_reads(&schedule, &mut out)?;
+        self.write_run(&open, &run, &mut out)?;
+        for (id, node) in reads {
+            self.used.required_sim_params.insert(id);
+            let active = self.demand(&schedule, node, &BTreeSet::new())?;
+            let _ = writeln!(out, "{}need_sim_{id} |= {active};", self.indent);
+        }
         for &check in checks {
             let _ = writeln!(
                 out,
@@ -1523,66 +1536,184 @@ impl<'a> Block<'a> {
         Ok((out, self.used))
     }
 
-    /// Mark parameters reached from the requested roots. A pure value shared
-    /// by different arms may have been computed speculatively. Its parameter
-    /// is required if *any* selected path uses it. Walk from users to operands
-    /// after the values are available, so each selection can use its condition.
-    fn write_required_reads(
+    /// Write values computed under the same arms.
+    fn write_run(
         &mut self,
-        schedule: &Schedule,
+        arms: &[Arm],
+        nodes: &[NodeId],
         out: &mut String,
     ) -> Result<(), Diagnostic> {
-        // Instance setup validates the table for the entire module. Eval
-        // validates only the reads demanded by this call's flags and bias.
-        if self.callback != Callback::Eval || !self.model.requires_sim_params() {
+        if nodes.is_empty() {
             return Ok(());
         }
-        let lowered = self.model.lowered();
-        // Trace just the users that decide whether a parameter is read.
-        let mut paths = BTreeSet::new();
-        for &node in &schedule.nodes {
-            if let NodeKind::Input(Input::SimParam(id)) = lowered[node].kind {
-                if self.model.source.sim_params[id.0].required {
-                    paths.insert(node);
-                }
-            }
-            if paths.contains(&node) {
-                paths.extend(schedule.readers(node).iter().map(|&(user, _)| user));
-            }
-        }
-        let prefix = self.prefix;
-        let demand = |node: NodeId| {
-            if schedule.readers(node).is_empty() {
-                "true".to_owned()
-            } else {
-                format!("read_{prefix}{}", node.0)
-            }
-        };
-        // Every user has a higher DAG index than its operands.
-        for node in paths.into_iter().rev() {
-            let active = demand(node);
-            let mut guards = Vec::new();
-            for &(user, arm) in schedule.readers(node) {
-                let reader = demand(user);
-                guards.push(match arm {
-                    None => reader,
-                    Some(arm) => format!("({reader} && {})", self.condition(&[arm])?),
-                });
-            }
-            if !guards.is_empty() {
+        if arms.is_empty() {
+            for &node in nodes {
+                let expression = self.expression(node)?;
                 let _ = writeln!(
                     out,
-                    "{}const bool {active} = {};",
+                    "{}double {} = {expression};",
                     self.indent,
-                    guards.join(" || ")
+                    self.name(node)
                 );
             }
-            if let NodeKind::Input(Input::SimParam(id)) = lowered[node].kind {
-                self.used.required_sim_params.insert(id.0);
-                let _ = writeln!(out, "{}need_sim_{} |= {active};", self.indent, id.0);
-            }
+            return Ok(());
         }
+        // The arm may not be chosen, so the variable starts at zero: it is
+        // read only under the arm that computes it.
+        for &node in nodes {
+            let _ = writeln!(out, "{}double {} = 0.0;", self.indent, self.name(node));
+        }
+        let condition = self.condition(arms)?;
+        let _ = writeln!(out, "{}if ({condition}) {{", self.indent);
+        for &node in nodes {
+            let expression = self.expression(node)?;
+            let _ = writeln!(
+                out,
+                "    {}{} = {expression};",
+                self.indent,
+                self.name(node)
+            );
+        }
+        let _ = writeln!(out, "{}}}", self.indent);
         Ok(())
+    }
+
+    /// Write items that read one another: repeat them, each once what it
+    /// reads under the arms chosen is there, until none is left to do.
+    fn write_cycle(
+        &mut self,
+        schedule: &Schedule,
+        items: &[Item],
+        out: &mut String,
+    ) -> Result<(), Diagnostic> {
+        let indent = self.indent.clone();
+        let pending: BTreeSet<NodeId> = items
+            .iter()
+            .filter_map(|item| match *item {
+                Item::Value(node) => Some(node),
+                Item::Demand(_) => None,
+            })
+            .collect();
+        for item in items {
+            let _ = match *item {
+                Item::Demand(node) => {
+                    writeln!(out, "{indent}bool read_{} = false;", self.name(node))
+                }
+                Item::Value(node) => {
+                    let name = self.name(node);
+                    writeln!(
+                        out,
+                        "{indent}double {name} = 0.0;\n{indent}bool have_{name} = false;"
+                    )
+                }
+            };
+        }
+        let _ = writeln!(out, "{indent}for (bool progress = true; progress;) {{");
+        let _ = writeln!(out, "{indent}    progress = false;");
+        for item in items {
+            let (done, ready, assign) = match *item {
+                Item::Demand(node) => {
+                    let done = format!("read_{}", self.name(node));
+                    let ready = self.readers_demand(schedule, node, &pending)?;
+                    (done, format!("({ready})"), None)
+                }
+                Item::Value(node) => {
+                    let name = self.name(node);
+                    let mut ready = vec![self.demand(schedule, node, &pending)?];
+                    ready.extend(self.operands_ready(node, &pending)?);
+                    let assign = format!("{name} = {};", self.expression(node)?);
+                    (format!("have_{name}"), ready.join(" && "), Some(assign))
+                }
+            };
+            let _ = writeln!(out, "{indent}    if (!{done} && {ready}) {{");
+            if let Some(assign) = assign {
+                let _ = writeln!(out, "{indent}        {assign}");
+            }
+            let _ = writeln!(out, "{indent}        {done} = true;");
+            let _ = writeln!(out, "{indent}        progress = true;");
+            let _ = writeln!(out, "{indent}    }}");
+        }
+        let _ = writeln!(out, "{indent}}}");
+        Ok(())
+    }
+
+    /// The conditions under which the operands `node` reads are computed,
+    /// for those in `pending`. A selection waits only for the one it chooses.
+    fn operands_ready(
+        &mut self,
+        node: NodeId,
+        pending: &BTreeSet<NodeId>,
+    ) -> Result<Vec<String>, Diagnostic> {
+        let have = |operand: NodeId| {
+            if pending.contains(&operand) {
+                format!("have_{}{}", self.prefix, operand.0)
+            } else {
+                "true".to_owned()
+            }
+        };
+        Ok(match self.model.lowered()[node].kind {
+            NodeKind::Select {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let (computed, then, otherwise) = (have(condition), have(then), have(otherwise));
+                let value = self.value(condition)?;
+                vec![
+                    computed,
+                    format!("(({value} != 0.0) ? {then} : {otherwise})"),
+                ]
+            }
+            ref kind => kind.operands().into_iter().map(have).collect(),
+        })
+    }
+
+    /// Whether any reader selects `node`.
+    fn demand(
+        &mut self,
+        schedule: &Schedule,
+        node: NodeId,
+        pending: &BTreeSet<NodeId>,
+    ) -> Result<String, Diagnostic> {
+        if !schedule.is_exact(node) {
+            return Ok(format!("read_{}", self.name(node)));
+        }
+        let arms = schedule.arms(node);
+        if arms.is_empty() {
+            return Ok("true".to_owned());
+        }
+        let mut parts = Vec::new();
+        for &arm in arms {
+            if pending.contains(&arm.condition) {
+                parts.push(format!("have_{}", self.name(arm.condition)));
+            }
+            parts.push(self.condition(&[arm])?);
+        }
+        Ok(format!("({})", parts.join(" && ")))
+    }
+
+    /// The demand of a node that is not exact, from those of its readers.
+    fn readers_demand(
+        &mut self,
+        schedule: &Schedule,
+        node: NodeId,
+        pending: &BTreeSet<NodeId>,
+    ) -> Result<String, Diagnostic> {
+        let mut guards = Vec::new();
+        for &(user, arm) in schedule.readers(node) {
+            let mut guard = vec![self.demand(schedule, user, pending)?];
+            if let Some(arm) = arm {
+                if pending.contains(&arm.condition) {
+                    guard.push(format!("have_{}", self.name(arm.condition)));
+                }
+                guard.push(self.condition(&[arm])?);
+            }
+            guards.push(match guard.as_slice() {
+                [only] => only.clone(),
+                _ => format!("({})", guard.join(" && ")),
+            });
+        }
+        Ok(guards.join(" || "))
     }
 
     /// The C name of the value of `node`.
