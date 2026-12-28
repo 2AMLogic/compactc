@@ -33,8 +33,14 @@
 //! [`Options::log_noise_density`] is set, as ngspice 42 and 47 pass no array
 //! there (measured, 2026-12-27).
 //!
+//! The callbacks whose bodies read nothing of the module come once per
+//! library, not once per module, and every descriptor that needs one names
+//! it: the limiting right-hand side, as no device has a `$limit` function,
+//! and `load_noise` of a module without a noise source ([`no_ops`]).
+//!
 //! [`crate::ad`]: crate::ad
 //! [`Options::log_noise_density`]: super::Options::log_noise_density
+//! [`no_ops`]: no_ops
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -1087,11 +1093,52 @@ pub(super) fn library(models: &[Model<'_>], source: &str) -> Result<String, Vec<
     );
     let _ = writeln!(out);
     out.push_str(&prelude());
+    no_ops(&mut out, models);
     for (index, model) in models.iter().enumerate() {
         model.write(index, &mut out)?;
     }
     exports(&mut out, models);
     Ok(out)
+}
+
+/// Writes the callbacks whose bodies read neither the model nor the
+/// instance, once for the library rather than once per module. No device
+/// has a `$limit` function (§3.8, §3.9), so both limiting slots of every
+/// descriptor name one no-op. The `load_noise` of a module without a noise
+/// source (§3.5) writes nothing, so the descriptors of those modules name
+/// one no-op, written only when there is such a module. A module with
+/// sources has a `load_noise` of its own, which writes its densities.
+fn no_ops(out: &mut String, models: &[Model<'_>]) {
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/* The limiting right-hand side (§3.8, §3.9): no device has a $limit function. */"
+    );
+    let _ = writeln!(
+        out,
+        "static void compactc_no_limit(void *inst, void *model, double *dst) {{"
+    );
+    let _ = writeln!(out, "    (void)inst;");
+    let _ = writeln!(out, "    (void)model;");
+    let _ = writeln!(out, "    (void)dst;");
+    let _ = writeln!(out, "}}");
+    if models.iter().any(|model| model.noise().is_empty()) {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "/* The load_noise of a module without a noise source (§3.5). */"
+        );
+        let _ = writeln!(
+            out,
+            "static void compactc_no_noise(void *inst, void *model, double freq, double *noise_dens, double *ln_noise_dens) {{"
+        );
+        let _ = writeln!(out, "    (void)inst;");
+        let _ = writeln!(out, "    (void)model;");
+        let _ = writeln!(out, "    (void)freq;");
+        let _ = writeln!(out, "    (void)noise_dens;");
+        let _ = writeln!(out, "    (void)ln_noise_dens;");
+        let _ = writeln!(out, "}}");
+    }
 }
 
 /// Writes the exported symbols: the version, the count and the descriptors
@@ -1135,6 +1182,11 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
             } else {
                 format!("{p}{name}")
             }
+        };
+        let load_noise = if noise == 0 {
+            "compactc_no_noise".to_owned()
+        } else {
+            format!("{p}load_noise")
         };
         let _ = writeln!(out, "    /* {} */", c_comment(model.name()));
         let _ = writeln!(out, "    {{");
@@ -1204,11 +1256,11 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         );
         let _ = writeln!(
             out,
-            "        {p}load_noise, {p}load_residual_resist, {p}load_residual_react, /* §5.1.27-5.1.29 */"
+            "        {load_noise}, {p}load_residual_resist, {p}load_residual_react, /* §5.1.27-5.1.29 */"
         );
         let _ = writeln!(
             out,
-            "        {p}load_limit_rhs_resist, {p}load_limit_rhs_react, /* §5.1.31, §5.1.32 */"
+            "        compactc_no_limit, compactc_no_limit, /* §5.1.31, §5.1.32 */"
         );
         let _ = writeln!(
             out,
@@ -1989,7 +2041,6 @@ impl Model<'_> {
                 .filter(|(_, entry)| self.unknown(entry.row) == Some(index))
                 .collect::<Vec<_>>()
         };
-        let _ = writeln!(out);
         self.write_load_noise(p, out);
         for (name, field, reactive) in [
             ("load_residual_resist", "resist_residual", false),
@@ -2030,18 +2081,6 @@ impl Model<'_> {
                 let _ = writeln!(out, "    (void)model;");
                 let _ = writeln!(out, "    (void)dst;");
             }
-            let _ = writeln!(out, "}}");
-        }
-        // The device has no $limit function (§3.8, §3.9).
-        for name in ["load_limit_rhs_resist", "load_limit_rhs_react"] {
-            let _ = writeln!(out);
-            let _ = writeln!(
-                out,
-                "static void {p}{name}(void *inst, void *model, double *dst) {{"
-            );
-            let _ = writeln!(out, "    (void)inst;");
-            let _ = writeln!(out, "    (void)model;");
-            let _ = writeln!(out, "    (void)dst;");
             let _ = writeln!(out, "}}");
         }
         // The entries with a reactive part, which alone the transient loads
@@ -2202,10 +2241,15 @@ impl Model<'_> {
     /// `freq^exp` (Accellera Verilog-AMS LRM, 4.6.4.2). The natural
     /// logarithm of each density goes to `ln_noise_dens` only when the
     /// compilation asks for it: ngspice 42 and 47 pass no array there
-    /// (measured, 2026-12-27).
+    /// (measured, 2026-12-27). A module without a noise source gets no
+    /// function: its descriptor names the no-op of the library.
     fn write_load_noise(&self, p: &str, out: &mut String) {
         let noise = self.noise();
+        if noise.is_empty() {
+            return;
+        }
         let logarithm = self.log_noise_density;
+        let _ = writeln!(out);
         let _ = writeln!(
             out,
             "/* The noise sources (§3.5): the density of each from the argument eval stored.{} */",
@@ -2219,37 +2263,29 @@ impl Model<'_> {
             out,
             "static void {p}load_noise(void *inst, void *model, double freq, double *noise_dens, double *ln_noise_dens) {{"
         );
-        if noise.is_empty() {
-            let _ = writeln!(out, "    (void)inst;");
-            let _ = writeln!(out, "    (void)model;");
-            let _ = writeln!(out, "    (void)freq;");
-            let _ = writeln!(out, "    (void)noise_dens;");
+        let _ = writeln!(out, "    const {p}Instance *in = inst;");
+        let _ = writeln!(out, "    (void)model;");
+        if !logarithm {
             let _ = writeln!(out, "    (void)ln_noise_dens;");
-        } else {
-            let _ = writeln!(out, "    const {p}Instance *in = inst;");
-            let _ = writeln!(out, "    (void)model;");
-            if !logarithm {
-                let _ = writeln!(out, "    (void)ln_noise_dens;");
+        }
+        for (index, source) in noise.iter().enumerate() {
+            let _ = writeln!(out, "    /* {} (4.6.4) */", source.function.as_str());
+            if source.exponent.is_some() {
+                let _ = writeln!(
+                    out,
+                    "    noise_dens[{index}] = in->noise_argument[{index}] * pow(freq, -in->noise_exponent[{index}]);"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    noise_dens[{index}] = in->noise_argument[{index}];"
+                );
             }
-            for (index, source) in noise.iter().enumerate() {
-                let _ = writeln!(out, "    /* {} (4.6.4) */", source.function.as_str());
-                if source.exponent.is_some() {
-                    let _ = writeln!(
-                        out,
-                        "    noise_dens[{index}] = in->noise_argument[{index}] * pow(freq, -in->noise_exponent[{index}]);"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "    noise_dens[{index}] = in->noise_argument[{index}];"
-                    );
-                }
-                if logarithm {
-                    let _ = writeln!(
-                        out,
-                        "    ln_noise_dens[{index}] = log(noise_dens[{index}]);"
-                    );
-                }
+            if logarithm {
+                let _ = writeln!(
+                    out,
+                    "    ln_noise_dens[{index}] = log(noise_dens[{index}]);"
+                );
             }
         }
         let _ = writeln!(out, "}}");
