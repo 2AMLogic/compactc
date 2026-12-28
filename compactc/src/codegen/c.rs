@@ -16,6 +16,17 @@
 //! mathematical functions are those of libm, which give the values the Rust
 //! evaluation does; `limexp` has a helper of its own.
 //!
+//! The operators over integers of 32 bits (Accellera Verilog-AMS LRM, 3.2,
+//! 4.2) have helpers of their own too, the `compactc_*` functions of the
+//! prelude, which wrap where a result does not fit through unsigned
+//! arithmetic alone. A remainder by zero and a power by a negative exponent
+//! have no value: the node holds `nan`, and the block that writes it sets a
+//! flag where the evaluation of the DAG reaches the node, under the arms of
+//! a path from a root to it ([`dag::Schedule::paths`]). `eval` returns
+//! `OSDI_EVAL_FATAL` with the flag set (§6.6.2); `setup_model` reports the
+//! parameter whose default or bound holds such a node as out of bounds
+//! (§5.8, §6.8.1).
+//!
 //! The residual of a node is the current that leaves it through the branches
 //! of the module, plus the charge whose time derivative leaves it, and the
 //! Jacobian entry `(k, m)` is the derivative of that residual with respect
@@ -39,6 +50,7 @@
 //! and `load_noise` of a module without a noise source ([`no_ops`]).
 //!
 //! [`crate::ad`]: crate::ad
+//! [`dag::Schedule::paths`]: super::dag::Schedule::paths
 //! [`Options::log_noise_density`]: super::Options::log_noise_density
 //! [`no_ops`]: no_ops
 
@@ -689,13 +701,153 @@ static inline double compactc_limexp(double x) {{
 /* A real of the language converted to an integer of 32 bits, which saturates
    where the value has no such integer (Accellera Verilog-AMS LRM, 3.2). */
 static inline int32_t compactc_to_int(double value) {{
+    if (!(value > -2147483648.5)) {{
+        return INT32_MIN;
+    }}
+    if (!(value < 2147483647.5)) {{
+        return INT32_MAX;
+    }}
+    return (int32_t)round(value);
+}}
+
+/* The integers of the language are 32 bits wide and two's complement
+    (Accellera Verilog-AMS LRM, 3.2): a result that does not fit wraps. The
+    helpers below reach that through unsigned arithmetic alone, which C
+    defines, and never through a signed overflow, a conversion C leaves to
+    the implementation, or a shift of a negative value. */
+
+/* The integer whose bits are `bits`. */
+static inline int32_t compactc_bits(uint32_t bits) {{
+    return bits < 0x80000000u ? (int32_t)bits : (int32_t)(bits - 0x80000000u) - 0x7fffffff - 1;
+}}
+
+/* A real that stands for an integer of the language, as 32 bits: truncated
+    toward zero, zero where it is not a number, and saturating where no
+    integer of 32 bits holds it. */
+static inline int32_t compactc_int(double value) {{
+    if (value != value) {{
+        return 0;
+    }}
     if (!(value > -2147483649.0)) {{
         return INT32_MIN;
     }}
     if (!(value < 2147483648.0)) {{
         return INT32_MAX;
     }}
-    return (int32_t)round(value);
+    return (int32_t)value;
+}}
+
+/* The integer operators, over the reals that stand for their operands: the
+    sum, the difference, the product, the negation and the bit-wise
+    complement, which wrap (4.2). */
+static inline double compactc_neg(double a) {{
+    return (double)compactc_bits(0u - (uint32_t)compactc_int(a));
+}}
+
+static inline double compactc_not(double a) {{
+    return (double)compactc_bits(~(uint32_t)compactc_int(a));
+}}
+
+static inline double compactc_add(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) + (uint32_t)compactc_int(b));
+}}
+
+static inline double compactc_sub(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) - (uint32_t)compactc_int(b));
+}}
+
+static inline double compactc_mul(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) * (uint32_t)compactc_int(b));
+}}
+
+/* The integer quotient truncates toward zero (4.2.4). The one quotient that
+    does not fit, -2147483648 / -1, wraps; a quotient by zero, which the
+    language gives no result for, is zero. */
+static inline double compactc_div(double a, double b) {{
+    int32_t x = compactc_int(a);
+    int32_t y = compactc_int(b);
+    if (y == 0) {{
+        return 0.0;
+    }}
+    if (y == -1) {{
+        return (double)compactc_bits(0u - (uint32_t)x);
+    }}
+    return (double)(x / y);
+}}
+
+/* The integer remainder, of the sign of the dividend, with the quotient
+    truncated toward zero (4.2.4); the remainder of -2147483648 by -1 is
+    zero. A remainder by zero is an error (4.2.4): the value is `nan`,
+    which the block that holds the node reports where the evaluation of the
+    DAG reaches it. */
+static inline double compactc_rem(double a, double b) {{
+    int32_t x = compactc_int(a);
+    int32_t y = compactc_int(b);
+    if (y == 0) {{
+        return NAN;
+    }}
+    if (y == -1) {{
+        return 0.0;
+    }}
+    return (double)(x % y);
+}}
+
+/* The integer power a ** b, with b not negative, by squaring: the product
+    wraps as compactc_mul does. A negative exponent has no integer value, an
+    error as a remainder by zero is: the value is `nan`. */
+static inline double compactc_pow(double a, double b) {{
+    uint32_t base = (uint32_t)compactc_int(a);
+    int32_t exponent = compactc_int(b);
+    uint32_t result = 1u;
+    if (exponent < 0) {{
+        return NAN;
+    }}
+    while (exponent != 0) {{
+        if ((exponent & 1) != 0) {{
+            result *= base;
+        }}
+        base *= base;
+        exponent >>= 1;
+    }}
+    return (double)compactc_bits(result);
+}}
+
+/* The logical shifts (4.2.11): the count is unsigned, and a count at or
+    above the width shifts every bit out. */
+static inline double compactc_shl(double a, double b) {{
+    uint32_t count = (uint32_t)compactc_int(b);
+    return count >= 32u ? 0.0 : (double)compactc_bits((uint32_t)compactc_int(a) << count);
+}}
+
+static inline double compactc_shr(double a, double b) {{
+    uint32_t count = (uint32_t)compactc_int(b);
+    return count >= 32u ? 0.0 : (double)compactc_bits((uint32_t)compactc_int(a) >> count);
+}}
+
+static inline double compactc_and(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) & (uint32_t)compactc_int(b));
+}}
+
+static inline double compactc_or(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) | (uint32_t)compactc_int(b));
+}}
+
+static inline double compactc_xor(double a, double b) {{
+    return (double)compactc_bits((uint32_t)compactc_int(a) ^ (uint32_t)compactc_int(b));
+}}
+
+static inline double compactc_xnor(double a, double b) {{
+    return (double)compactc_bits(~((uint32_t)compactc_int(a) ^ (uint32_t)compactc_int(b)));
+}}
+
+/* The case equality over integers, which have no unknown value to tell
+    from a known one: the exact equality (Accellera Verilog-AMS LRM, 4.2.9). */
+static inline double compactc_eq(double a, double b) {{
+    return (double)(compactc_int(a) == compactc_int(b));
+}}
+
+static inline double compactc_ne(double a, double b) {{
+    return (double)(compactc_int(a) != compactc_int(b));
 }}
 "#,
         limit = literal(f64::MAX.ln()),
@@ -710,6 +862,10 @@ struct Used {
     nodes: BTreeSet<usize>,
     /// Whether the block reads the data of the model.
     model: bool,
+    /// Whether the block writes an integer operator that may have no value,
+    /// a remainder or a power: it sets the flag the routine declares, which
+    /// the routine reads to report the error.
+    fails: bool,
 }
 
 /// A run of consecutive nodes of a schedule computed under the same arms.
@@ -758,8 +914,11 @@ struct Block<'a> {
 }
 
 impl<'a> Block<'a> {
-    /// The text of the block and what it read.
-    fn write(mut self, roots: &[NodeId]) -> Result<(String, Used), Diagnostic> {
+    /// The text of the block and what it read. The integer operators that
+    /// may have no value set the flag `flag`, which the routine declares:
+    /// each is reported where the evaluation of the DAG reaches it, a
+    /// remainder by zero or a power by a negative exponent.
+    fn write(mut self, roots: &[NodeId], flag: &str) -> Result<(String, Used), Diagnostic> {
         let lowered = self.model.lowered();
         let schedule = dag::schedule(lowered, roots);
         let mut out = String::new();
@@ -795,6 +954,39 @@ impl<'a> Block<'a> {
                 );
             }
             let _ = writeln!(out, "{}}}", self.indent);
+        }
+        for &node in &schedule.nodes {
+            if !dag::may_have_no_value(&lowered[node].kind) {
+                continue;
+            }
+            self.used.fails = true;
+            let value = self.name(node);
+            let paths = schedule.paths(node);
+            // A node the arms of its `if` do not cover may be computed
+            // where no path reaches it: the flag is set where a path does.
+            let reached = if paths.iter().any(|path| path.is_empty()) {
+                None
+            } else {
+                Some(
+                    paths
+                        .iter()
+                        .map(|path| self.condition(path).map(|held| format!("({held})")))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join(" || "),
+                )
+            };
+            let indent = &self.indent;
+            match reached {
+                None => {
+                    let _ = writeln!(out, "{indent}{flag} = {flag} || isnan({value});");
+                }
+                Some(reached) => {
+                    let _ = writeln!(
+                        out,
+                        "{indent}{flag} = {flag} || (isnan({value}) && ({reached}));"
+                    );
+                }
+            }
         }
         Ok((out, self.used))
     }
@@ -932,6 +1124,48 @@ impl<'a> Block<'a> {
                     unary_word(*op)
                 )),
             },
+            NodeKind::IntUnary { op, operand } => {
+                let function = match op {
+                    UnaryOp::Minus => "compactc_neg",
+                    UnaryOp::BitNot => "compactc_not",
+                    _ => {
+                        return unsupported(format!(
+                            "the unary `{}` operator is not written to C",
+                            unary_word(*op)
+                        ))
+                    }
+                };
+                Ok(format!("{function}({})", self.value(*operand)?))
+            }
+            NodeKind::IntBinary { op, lhs, rhs } => {
+                let function = match op {
+                    BinaryOp::Add => "compactc_add",
+                    BinaryOp::Sub => "compactc_sub",
+                    BinaryOp::Mul => "compactc_mul",
+                    BinaryOp::Div => "compactc_div",
+                    // The remainder and the power may have no value, which
+                    // is `nan`: a pure value, which [`Block::write`] reports
+                    // where the evaluation reaches the node.
+                    BinaryOp::Rem => "compactc_rem",
+                    BinaryOp::Pow => "compactc_pow",
+                    BinaryOp::Shl => "compactc_shl",
+                    BinaryOp::Shr => "compactc_shr",
+                    BinaryOp::CaseEq => "compactc_eq",
+                    BinaryOp::CaseNe => "compactc_ne",
+                    BinaryOp::BitAnd => "compactc_and",
+                    BinaryOp::BitOr => "compactc_or",
+                    BinaryOp::BitXor => "compactc_xor",
+                    BinaryOp::BitXnor => "compactc_xnor",
+                    _ => {
+                        return unsupported(format!(
+                            "the binary `{}` operator is not written to C",
+                            binary_word(*op)
+                        ))
+                    }
+                };
+                let (lhs, rhs) = (self.value(*lhs)?, self.value(*rhs)?);
+                Ok(format!("{function}({lhs}, {rhs})"))
+            }
             NodeKind::Binary { op, lhs, rhs } => {
                 let (lhs, rhs) = (self.value(*lhs)?, self.value(*rhs)?);
                 let word = match op {
@@ -991,7 +1225,6 @@ impl<'a> Block<'a> {
                 ))
             }
             NodeKind::Round(operand) => Ok(format!("round({})", self.value(*operand)?)),
-            NodeKind::Trunc(operand) => Ok(format!("trunc({})", self.value(*operand)?)),
         }
     }
 }
@@ -1654,7 +1887,18 @@ impl Model<'_> {
             indent: format!("{indent}    "),
             used: Used::default(),
         };
-        let (text, _) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        let (text, used) = block
+            .write(&roots, "bound_failed")
+            .map_err(|diagnostic| vec![diagnostic])?;
+        // A bound an integer operator of the block has no value for, a
+        // remainder by zero, tells nothing of the value: the value is then
+        // out of range. The flag is declared before the block reads it.
+        let failed = if used.fails {
+            let _ = writeln!(out, "{indent}    int bound_failed = 0;");
+            " || bound_failed"
+        } else {
+            ""
+        };
         out.push_str(&text);
         let value = self.value_of(param.id, scope);
         let from = param
@@ -1712,7 +1956,7 @@ impl Model<'_> {
                 }
             }
         }
-        let _ = writeln!(out, "{indent}    if (!in_range || excluded) {{");
+        let _ = writeln!(out, "{indent}    if (!in_range || excluded{failed}) {{");
         let _ = writeln!(
             out,
             "{indent}        errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
@@ -1745,14 +1989,13 @@ impl Model<'_> {
             let _ = writeln!(out, "}}");
             return Ok(());
         }
-        let _ = writeln!(out, "    OsdiInitError errors[{}];", self.params.len());
-        let _ = writeln!(out, "    uint32_t count = 0u;");
-        let _ = writeln!(
-            out,
-            "    /* The defaults, in the order the parameters are declared: a default may name the parameters before it (3.4). */"
-        );
+        // The defaults are written apart first, so that the routine declares
+        // the flag of the integer operators that may have no value only when
+        // a default holds one, and sizes the errors to what a default and a
+        // range may each report of a parameter.
+        let mut body = String::new();
+        let mut fails = false;
         for param in &self.params {
-            let _ = writeln!(out, "    if (!m->given_{}) {{", param.c_name);
             let block = Block {
                 model: self,
                 scope: Scope::Model,
@@ -1760,24 +2003,64 @@ impl Model<'_> {
                 indent: "        ".to_owned(),
                 used: Used::default(),
             };
-            let (text, _) = block
-                .write(&[param.default])
+            let (mut text, used) = block
+                .write(&[param.default], "failed")
                 .map_err(|diagnostic| vec![diagnostic])?;
-            out.push_str(&text);
+            // The flag is cleared before the default is written: the
+            // default alone says whether it failed.
+            if used.fails {
+                fails = true;
+                text.insert_str(0, "        failed = 0;\n");
+            }
+            let _ = writeln!(body, "    if (!m->given_{}) {{", param.c_name);
+            body.push_str(&text);
             match param.ty {
                 Type::Integer => {
                     let _ = writeln!(
-                        out,
+                        body,
                         "        m->p_{} = compactc_to_int(d{});",
                         param.c_name, param.default.0
                     );
                 }
                 Type::Real => {
-                    let _ = writeln!(out, "        m->p_{} = d{};", param.c_name, param.default.0);
+                    let _ = writeln!(
+                        body,
+                        "        m->p_{} = d{};",
+                        param.c_name, param.default.0
+                    );
                 }
             }
-            let _ = writeln!(out, "    }}");
+            if used.fails {
+                // A default an integer operator has no value for, a
+                // remainder by zero, leaves the parameter without a value
+                // the language gives: it is reported as outside its ranges,
+                // the error the interface has for a parameter (§5.8, §6.8).
+                let _ = writeln!(body, "        if (failed) {{");
+                let _ = writeln!(
+                    body,
+                    "            errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
+                );
+                let _ = writeln!(
+                    body,
+                    "            errors[count].payload.parameter_id = {}u;",
+                    self.table_id(param.id)
+                );
+                let _ = writeln!(body, "            count++;");
+                let _ = writeln!(body, "        }}");
+            }
+            let _ = writeln!(body, "    }}");
         }
+        let errors = self.params.len() + usize::from(fails) * self.params.len();
+        let _ = writeln!(out, "    OsdiInitError errors[{errors}];");
+        let _ = writeln!(out, "    uint32_t count = 0u;");
+        if fails {
+            let _ = writeln!(out, "    int failed = 0;");
+        }
+        let _ = writeln!(
+            out,
+            "    /* The defaults, in the order the parameters are declared: a default may name the parameters before it (3.4). */"
+        );
+        out.push_str(&body);
         let _ = writeln!(
             out,
             "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
@@ -1886,7 +2169,9 @@ impl Model<'_> {
             indent: "    ".to_owned(),
             used: Used::default(),
         };
-        let (text, mut used) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        let (text, mut used) = block
+            .write(&roots, "failed")
+            .map_err(|diagnostic| vec![diagnostic])?;
         // The arguments of the noise sources are computed under their flag
         // alone, in a block of their own: a noise analysis alone reads them.
         let noise = self.noise();
@@ -1909,10 +2194,11 @@ impl Model<'_> {
                 used: Used::default(),
             };
             let (text, noise_used) = block
-                .write(&noise_roots)
+                .write(&noise_roots, "failed")
                 .map_err(|diagnostic| vec![diagnostic])?;
             used.nodes.extend(noise_used.nodes);
             used.model |= noise_used.model;
+            used.fails |= noise_used.fails;
             text
         };
         let _ = writeln!(out);
@@ -1927,6 +2213,13 @@ impl Model<'_> {
             let _ = writeln!(out, "    (void)model;");
         }
         let _ = writeln!(out, "    (void)handle;");
+        if used.fails {
+            // What an integer operator that has no value says: a remainder
+            // by zero, or a power by a negative exponent. The error is
+            // fatal, as the interface has no other to report from `eval`
+            // (§6.6.2).
+            let _ = writeln!(out, "    int failed = 0;");
+        }
         if used.nodes.is_empty() {
             let _ = writeln!(out, "    (void)info;");
         } else {
@@ -2019,7 +2312,11 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "    }}");
         }
-        let _ = writeln!(out, "    return 0u;");
+        if used.fails {
+            let _ = writeln!(out, "    return failed != 0 ? OSDI_EVAL_FATAL : 0u;");
+        } else {
+            let _ = writeln!(out, "    return 0u;");
+        }
         let _ = writeln!(out, "}}");
         Ok(())
     }
@@ -2118,6 +2415,10 @@ impl Model<'_> {
                 let _ = writeln!(out, "    (void)model;");
                 if transient && reactive.is_empty() {
                     let _ = writeln!(out, "    (void)alpha;");
+                }
+                if entries.is_empty() {
+                    // No entry reads the solution: the residual alone.
+                    let _ = writeln!(out, "    (void)prev_solve;");
                 }
                 let _ = writeln!(
                     out,

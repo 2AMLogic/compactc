@@ -3302,6 +3302,42 @@ fn folded_values_have_the_type_and_the_arithmetic_of_the_language() {
         ("parameter integer q = -2 >>> 1;", Number::Int(-1)),
         ("parameter integer q = 0 && (1 / 0);", Number::Int(0)),
         ("parameter integer q = 1 || (1 / 0);", Number::Int(1)),
+        // The integer arithmetic wraps where the result does not fit, with
+        // the quotient and the remainder truncating toward zero; a quotient
+        // by zero is zero, and a remainder by zero under a logical operator
+        // that settles without it is never taken.
+        (
+            "parameter integer q = 2147483647 + 1;",
+            Number::Int(-2147483648),
+        ),
+        (
+            "parameter integer q = -2147483648 - 1;",
+            Number::Int(2147483647),
+        ),
+        (
+            "parameter integer q = 2147483647 * 2147483647;",
+            Number::Int(1),
+        ),
+        ("parameter integer q = -7 / 3;", Number::Int(-2)),
+        ("parameter integer q = -7 % 3;", Number::Int(-1)),
+        ("parameter integer q = 1 / 0;", Number::Int(0)),
+        (
+            "parameter integer q = -2147483648 / -1;",
+            Number::Int(-2147483648),
+        ),
+        ("parameter integer q = -2147483648 % -1;", Number::Int(0)),
+        ("parameter integer q = 2 ** 31;", Number::Int(-2147483648)),
+        ("parameter integer q = 2 ** 32;", Number::Int(0)),
+        (
+            "parameter integer q = -(-2147483648);",
+            Number::Int(-2147483648),
+        ),
+        ("parameter integer q = 1 << 31;", Number::Int(-2147483648)),
+        ("parameter integer q = 0 && (1 % 0);", Number::Int(0)),
+        ("parameter integer q = 1 || (1 % 0);", Number::Int(1)),
+        ("parameter integer q = 5 === 5;", Number::Int(1)),
+        ("parameter integer q = 5 !== 5;", Number::Int(0)),
+        ("parameter integer q = ~5 & 15;", Number::Int(10)),
         (
             "parameter real q = 5 from [0:1] from [4:6];",
             Number::Real(5.0),
@@ -3318,10 +3354,8 @@ fn folded_values_have_the_type_and_the_arithmetic_of_the_language() {
 #[test]
 fn what_is_no_constant_or_no_range_is_reported() {
     for (declaration, kind) in [
-        (
-            "parameter integer q = 2147483647 + 1;",
-            Kind::InvalidParameter,
-        ),
+        ("parameter integer q = 1 % 0;", Kind::InvalidParameter),
+        ("parameter integer q = 1 % (2 - 2);", Kind::InvalidParameter),
         ("parameter real q = 1 ? 2.0 : V(a);", Kind::InvalidParameter),
         (
             "parameter real q = 1 from [0:V(a)];",
@@ -3337,6 +3371,38 @@ fn what_is_no_constant_or_no_range_is_reported() {
         let (found, _, message) = one_diagnostic(&text);
         assert_eq!(found, kind, "{declaration}: {message}");
     }
+}
+
+#[test]
+fn a_remainder_by_zero_is_an_error_where_it_stands() {
+    // Accellera Verilog-AMS LRM, 4.2.4: a remainder by zero is an error,
+    // reported where the remainder stands, in a default, in a bound and in
+    // an exclusion, whether the divisor is a literal or a parameter.
+    for (declaration, needle) in [
+        ("parameter integer q = 1 % 0;\n", "1 % 0"),
+        ("parameter integer q = 7 % (3 - 3);\n", "7 % (3 - 3)"),
+        (
+            "parameter integer w = 0;\n  parameter integer q = 5 % w;\n",
+            "5 % w",
+        ),
+        ("parameter real q = 1 from [1 % 0:2];\n", "1 % 0"),
+        ("parameter real q = 1 exclude 1 % 0;\n", "1 % 0"),
+    ] {
+        let text = with_parameters(&format!("  {declaration}"));
+        let (kind, at, message) = one_diagnostic(&text);
+        assert_eq!(kind, Kind::InvalidParameter, "{declaration}");
+        assert_eq!(
+            message, "an integer remainder is taken by zero",
+            "{declaration}"
+        );
+        assert_eq!(at, place(&text, needle), "{declaration}");
+    }
+    // A quotient by zero is no error: the language gives it no result, and
+    // compactc gives zero.
+    let text = with_parameters("  parameter integer q = 1 / 0;\n");
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    assert_eq!(param_value(model(&analyzed), "q").1, Some(Number::Int(0)));
 }
 
 #[test]

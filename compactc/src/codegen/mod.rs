@@ -60,6 +60,13 @@
 //! the default and the bounds are constant expressions of the parameters
 //! declared before them, evaluated as the model is set up.
 //!
+//! The operators over integers of 32 bits (Accellera Verilog-AMS LRM, 3.2,
+//! 4.2) wrap where a result does not fit, and a quotient by zero is zero. A
+//! remainder by zero and a power by a negative exponent have no value: in a
+//! constant default or bound they are reported and fail the compilation,
+//! and elsewhere `eval` returns `OSDI_EVAL_FATAL` where the evaluation
+//! reaches them (§6.6.2), as `compactc/README.md` records.
+//!
 //! A parameter is a model parameter unless the attribute `type` says
 //! `instance` (§6.2.6-6.2.7): `(* type = "instance" *) parameter real w =
 //! 1;`. The `desc` and `units` attributes give the description and the units

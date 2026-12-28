@@ -33,9 +33,33 @@
 //! selection that reads it is. The schedule therefore orders each node after
 //! its operands and after the conditions of its arms.
 //!
+//! An integer remainder by zero, or a power by a negative exponent, has no
+//! value, and the evaluation of the DAG reports it where it reaches the
+//! node ([`Evaluated::failed`]). Its value alone, `nan`, is pure, so the C
+//! computes it as it computes any node, under the arms of its `if` or
+//! nowhere; what it reports is the node holding `nan` *and* the evaluation
+//! of the DAG reaching it, which is under the arms of any path from a root
+//! to it. [`Schedule::paths`] gives those: for each node, the sets of arms
+//! its paths pass through, as a disjunction.
+//!
 //! [`Lowered::evaluate`]: crate::ad::Lowered::evaluate
+//! [`Evaluated::failed`]: crate::ad::Evaluated::failed
 
 use crate::ad::{Lowered, NodeId, NodeKind};
+use crate::sema::BinaryOp;
+
+/// Whether a node of the kind `kind` is an integer operator that may have
+/// no value at an evaluation: a remainder, whose divisor may be zero, or a
+/// power, whose exponent may be negative (Accellera Verilog-AMS LRM, 4.2).
+pub(super) fn may_have_no_value(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::IntBinary {
+            op: BinaryOp::Rem | BinaryOp::Pow,
+            ..
+        }
+    )
+}
 
 /// A condition, and whether every path to a node finds it not zero or zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,12 +82,26 @@ pub(super) struct Schedule {
     /// For each node of the DAG, indexed by its id, the arms of its `if`;
     /// empty for a node computed unconditionally, and for one not reached.
     pub arms: Vec<Vec<Arm>>,
+    /// For each node of the DAG, indexed by its id, every set of arms a
+    /// path from a root to it passes through: the evaluation of the DAG
+    /// reaches the node exactly where one of them holds. A root has the
+    /// empty set alone. A node not reached has none, and so has one that
+    /// reads no integer operator without a value: theirs are the paths
+    /// asked for, and the only ones computed.
+    pub paths: Vec<Vec<Vec<Arm>>>,
 }
 
 impl Schedule {
     /// The arms of the `if` of `node`, in the order of the conditions.
     pub fn arms(&self, node: NodeId) -> &[Arm] {
         &self.arms[node.0]
+    }
+
+    /// The sets of arms the paths from the roots to `node` pass through:
+    /// the evaluation reaches `node` where one of them holds. Asked of a
+    /// node that reads an integer operator without a value.
+    pub fn paths(&self, node: NodeId) -> &[Vec<Arm>] {
+        &self.paths[node.0]
     }
 }
 
@@ -87,6 +125,20 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
         // A selection reaches all three of its operands: the condition, and
         // each arm as the `if` of the nodes under it names it.
         stack.extend(lowered[node].kind.operands());
+    }
+
+    // The nodes that read, through whatever nodes, an integer operator that
+    // may have no value: a remainder or a power. The nodes come in order, so
+    // the nodes one reads are done.
+    let mut reads_no_value = vec![false; count];
+    for (index, node) in lowered.nodes().iter().enumerate() {
+        reads_no_value[index] = reached[index]
+            && (may_have_no_value(&node.kind)
+                || node
+                    .kind
+                    .operands()
+                    .iter()
+                    .any(|operand| reads_no_value[operand.0]));
     }
 
     // The users of a node, and the arm of a selection an edge to it enters.
@@ -140,6 +192,33 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
         );
         arms[index] = context.unwrap_or_default();
     }
+    // The paths from the roots to the nodes that read an integer operator
+    // without a value, which alone are asked for: a root is reached
+    // unconditionally, and any other node where a node that reads it is
+    // reached, under the arm the edge to it enters when a selection reads
+    // it. The sets are kept free of one another: a set that holds wherever
+    // another holds is left out.
+    let mut paths: Vec<Vec<Vec<Arm>>> = vec![Vec::new(); count];
+    for index in (0..count).rev() {
+        if !reached[index] || !reads_no_value[index] {
+            continue;
+        }
+        if is_root[index] {
+            paths[index] = vec![Vec::new()];
+            continue;
+        }
+        let mut needs: Vec<Vec<Arm>> = Vec::new();
+        for (user, arm) in &users[index] {
+            for path in &paths[user.0] {
+                let mut path = path.clone();
+                if let Some(arm) = arm {
+                    insert(&mut path, *arm);
+                }
+                absorb(&mut needs, path);
+            }
+        }
+        paths[index] = needs;
+    }
     // A node reads an operand where the arms of the operand hold: they are
     // its own, apart from the arm of a selection that reads it.
     for node in reached_nodes(&reached) {
@@ -172,6 +251,7 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
     Schedule {
         nodes: ordered(lowered, &reached, &arms),
         arms,
+        paths,
     }
 }
 
@@ -229,4 +309,15 @@ fn insert(arms: &mut Vec<Arm>, arm: Arm) {
         Ok(_) => {}
         Err(at) => arms.insert(at, arm),
     }
+}
+
+/// Adds the set of arms `path` to the disjunction `needs`, which stays free
+/// of a set that holds wherever another of them holds.
+fn absorb(needs: &mut Vec<Vec<Arm>>, path: Vec<Arm>) {
+    let holds_where = |one: &[Arm], other: &[Arm]| one.iter().all(|arm| other.contains(arm));
+    if needs.iter().any(|found| holds_where(found, &path)) {
+        return;
+    }
+    needs.retain(|found| !holds_where(&path, found));
+    needs.push(path);
 }
