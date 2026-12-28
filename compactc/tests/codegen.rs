@@ -31,6 +31,7 @@ const DIODE: &str = include_str!("fixtures/osdi/diode.va");
 const NOISY_RESISTOR: &str = include_str!("fixtures/osdi/noisy_resistor.va");
 const NOISY_DIODE: &str = include_str!("fixtures/osdi/noisy_diode.va");
 const MIXED_NOISE: &str = include_str!("fixtures/osdi/mixed_noise.va");
+const TABLE_RESISTOR: &str = include_str!("fixtures/osdi/table_resistor.va");
 const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
 const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
 
@@ -1156,6 +1157,337 @@ fn the_logarithm_of_the_noise_density_is_written_only_when_asked_for() {
     }
     // The flicker source divides by the frequency through its exponent.
     assert!(c.contains("pow(freq, -in->noise_exponent[1])"), "{c}");
+}
+
+/// The points of the two tables of `table_resistor.va`, each as
+/// `(frequency, power)`, sorted by frequency.
+const TABLES: [[(f64, f64); 3]; 2] = [
+    [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)],
+    [(1.0, 1e-19), (10.0, 1e-20), (100.0, 1e-22)],
+];
+
+/// The power a table of three points gives at `freq` (Accellera Verilog-AMS
+/// LRM, 4.6.4.3, 4.6.4.4), as the test computes it on its own: the power of
+/// an end outside the table, and between two neighbours a line in the
+/// frequency, or in the base-10 logarithm of both when `logarithmic`.
+fn table_power(freq: f64, points: &[(f64, f64); 3], logarithmic: bool) -> f64 {
+    if freq <= points[0].0 {
+        return points[0].1;
+    }
+    if freq >= points[2].0 {
+        return points[2].1;
+    }
+    let next = usize::from(freq > points[1].0);
+    let ((f1, p1), (f2, p2)) = (points[next], points[next + 1]);
+    if logarithmic {
+        let share = (freq.log10() - f1.log10()) / (f2.log10() - f1.log10());
+        return 10f64.powf(p1.log10() + (p2.log10() - p1.log10()) * share);
+    }
+    p1 + (p2 - p1) * (freq - f1) / (f2 - f1)
+}
+
+/// The library of `table_resistor.va`, compiled once for the tests of the
+/// noise tables: the scratch directory, and the library.
+fn table_library() -> &'static (Scratch, PathBuf) {
+    static LIBRARY: OnceLock<(Scratch, PathBuf)> = OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        let scratch = Scratch::new("codegen-noise-table");
+        let output = scratch.path().join("table_resistor.osdi");
+        let compiled = codegen::compile_source(
+            "table_resistor.va",
+            TABLE_RESISTOR,
+            &output,
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(compiled.modules, ["table_resistor", "shuffled_resistor"]);
+        (scratch, output)
+    })
+}
+
+#[test]
+fn the_noise_tables_of_the_fixture_give_their_densities_and_leave_the_stamp_alone() {
+    let library = Library::open(&table_library().1).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(descriptor.name(), Some("table_resistor"));
+    let sources: Vec<_> = descriptor.noise_sources().collect();
+    let pair = |node_1, node_2| OsdiNodePair { node_1, node_2 };
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| (source.name(), source.nodes()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("linear"), pair(0, 1)),
+            (Some("logarithmic"), pair(0, 1))
+        ]
+    );
+    let quiet = Library::open(&libraries().resistor).unwrap();
+    let quiet = quiet.descriptor(0).unwrap();
+    // The frequencies the densities are checked at: the three points of
+    // the tables, between each two of them, below the lowest and above the
+    // highest.
+    let frequencies = [
+        0.1,
+        0.5,
+        1.0,
+        10f64.sqrt(),
+        10.0,
+        10f64.sqrt() * 10.0,
+        100.0,
+        1.0e4,
+    ];
+    // A factor scales the density by its square, and the multiplier of the
+    // instance scales every noise power (6.3.6).
+    for ((a, b), m) in [
+        ((1.0, 1.0), None),
+        ((2.0, 0.0), None),
+        ((0.0, 3.0), None),
+        ((0.5, 2.0), Some(3.0)),
+    ] {
+        let instance: Vec<(&str, f64)> = m.into_iter().map(|m| ("m", m)).collect();
+        let mut device = Device::setup(
+            descriptor,
+            300.15,
+            &[("r", 1.0e3), ("a", a), ("b", b)],
+            &instance,
+        )
+        .unwrap();
+        let mut reference = Device::setup(quiet, 300.15, &[("r", 1.0e3)], &instance).unwrap();
+        for bias in [[0.0, 0.0], [0.25, -0.25], [2.0, 0.0]] {
+            let mut point = device.evaluate(&bias).unwrap();
+            let mut still = reference.evaluate(&bias).unwrap();
+            // The noise adds nothing to the current or to the Jacobian,
+            // which the multiplier scales as it does for the quiet resistor.
+            let residual = point.residuals().unwrap();
+            let expected = still.residuals().unwrap();
+            for node in 0..2 {
+                near(
+                    residual[node].resistive,
+                    expected[node].resistive,
+                    "the current",
+                );
+            }
+            assert_eq!(point.jacobian().unwrap(), still.jacobian().unwrap());
+            for freq in frequencies {
+                let densities = point.noise_densities(freq).unwrap();
+                assert_eq!(densities.len(), 2);
+                for (index, table) in TABLES.iter().enumerate() {
+                    let scale = [a, b][index];
+                    near(
+                        densities[index],
+                        m.unwrap_or(1.0) * scale * scale * table_power(freq, table, index == 1),
+                        "at {freq} Hz, a = {a}, b = {b}, m = {m:?}",
+                    );
+                }
+            }
+        }
+    }
+    // At the points of the tables the density is the power written there,
+    // and outside them the power of the nearest end.
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    for (index, table) in TABLES.iter().enumerate() {
+        for &(freq, power) in table {
+            near(
+                point.noise_densities(freq).unwrap()[index],
+                power,
+                "the power written at {freq} Hz",
+            );
+        }
+        near(
+            point.noise_densities(1e-3).unwrap()[index],
+            table[0].1,
+            "below the table",
+        );
+        near(
+            point.noise_densities(1e9).unwrap()[index],
+            table[2].1,
+            "above the table",
+        );
+    }
+    // A frequency that is no number is refused.
+    assert_eq!(
+        point.noise_densities(f64::NAN).err(),
+        Some(EvalError::InvalidFrequency)
+    );
+}
+
+#[test]
+fn the_same_table_written_out_of_order_gives_the_same_densities() {
+    // The simulator sorts the pairs (Accellera Verilog-AMS LRM, 4.6.4.3):
+    // the second module of the fixture writes them shuffled, without
+    // names and with the factors after the calls.
+    let library = Library::open(&table_library().1).unwrap();
+    let sorted = library.descriptor(0).unwrap();
+    let shuffled = library.descriptor(1).unwrap();
+    assert_eq!(shuffled.name(), Some("shuffled_resistor"));
+    let names: Vec<Option<String>> = shuffled
+        .noise_sources()
+        .map(|source| source.name().map(str::to_owned))
+        .collect();
+    assert_eq!(names, [None, None]);
+    let mut sorted = Device::setup(sorted, 300.15, &[("a", 2.0), ("b", 0.5)], &[]).unwrap();
+    let mut shuffled = Device::setup(shuffled, 300.15, &[("a", 2.0), ("b", 0.5)], &[]).unwrap();
+    for freq in [0.1, 1.0, 3.0, 10.0, 31.0, 100.0, 1e4] {
+        let one = sorted
+            .evaluate(&[0.0, 0.0])
+            .unwrap()
+            .noise_densities(freq)
+            .unwrap();
+        let other = shuffled
+            .evaluate(&[0.0, 0.0])
+            .unwrap()
+            .noise_densities(freq)
+            .unwrap();
+        for (one, other) in one.iter().zip(&other) {
+            near(*other, *one, "at {freq} Hz: the shuffled table");
+        }
+    }
+}
+
+#[test]
+fn the_in_process_density_of_a_table_agrees_with_the_compiled_load_noise() {
+    // The lowering of the fixture evaluated in-process, and the library it
+    // compiles to: the same densities at every frequency, from the argument
+    // `eval` computes from the factors alone.
+    use compactc::ad::{self, Input, Inputs};
+    use compactc::preproc::{preprocess_source, Options as SourceOptions};
+    use compactc::sema::{self, Side, Terminal};
+    use compactc::syntax;
+    let out = preprocess_source(
+        "table_resistor.va",
+        TABLE_RESISTOR,
+        &SourceOptions::default(),
+    )
+    .unwrap();
+    let parsed = syntax::parse(&out, &syntax::Options::default());
+    let analyzed = sema::analyze(parsed.items(), &sema::Options::default());
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = &analyzed.modules()[0];
+    let lowered = ad::lower(module, &ad::Options::default());
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let sources = lowered.noise_sources();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| source.table.len())
+            .collect::<Vec<_>>(),
+        [3, 3]
+    );
+    let (a, b) = (1.5, 0.25);
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Param(module.param("r").expect("r")), 2.0e3);
+    inputs.set(Input::Param(module.param("a").expect("a")), a);
+    inputs.set(Input::Param(module.param("b").expect("b")), b);
+    // The potential the contribution reads; the noise reads none of it,
+    // so any bias will do for both.
+    let (p, n) = (module.node("p").unwrap(), module.node("n").unwrap());
+    let branch = module
+        .branches
+        .iter()
+        .position(|branch| (branch.from, branch.to) == (Terminal::Node(p), Terminal::Node(n)))
+        .expect("the branch from p to n");
+    inputs.set(
+        Input::Probe {
+            branch: sema::BranchId(branch),
+            side: Side::Potential,
+        },
+        0.0,
+    );
+    let library = Library::open(&table_library().1).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device =
+        Device::setup(descriptor, 300.15, &[("r", 2.0e3), ("a", a), ("b", b)], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    let evaluated = lowered.evaluate(&inputs);
+    for freq in [0.1, 1.0, 2.5, 10.0, 40.0, 100.0, 1e5] {
+        let written = point.noise_densities(freq).unwrap();
+        for (index, written) in written.iter().enumerate() {
+            let in_process = evaluated
+                .noise_density(&lowered, index, freq)
+                .expect("a density");
+            near(*written, in_process, "at {freq} Hz, source {index}");
+        }
+    }
+}
+
+#[test]
+fn the_noise_tables_are_written_as_constant_arrays_and_read_by_one_helper() {
+    let options = Options::default();
+    let c = codegen::c_source_text("tables.va", TABLE_RESISTOR, &options).unwrap();
+    // The helper is written once, in the prelude, with the two
+    // interpolations, and called once per source.
+    assert_eq!(occurrences(&c, "compactc_noise_table("), 1 + 4, "{c}");
+    assert!(
+        c.contains("return pow(10.0, q1 + (q2 - q1) * (lg - l1) / (l2 - l1));"),
+        "{c}"
+    );
+    assert!(
+        c.contains("return p1 + (p2 - p1) * (freq - f1) / (f2 - f1);"),
+        "{c}"
+    );
+    // The tables as the semantic stage sorted them: a frequency and a
+    // power per line, and the shuffled module's the same array.
+    let table = |module: usize, source: usize, powers: [&str; 3]| {
+        format!(
+            "static const double m{module}_noise_table_{source}[6] = {{\n    1.0, {},\n    10.0, {},\n    100.0, {},\n}};",
+            powers[0], powers[1], powers[2]
+        )
+    };
+    for module in 0..2 {
+        assert!(
+            c.contains(&table(module, 0, ["1e-20", "1e-21", "1e-22"])),
+            "{c}"
+        );
+        assert!(
+            c.contains(&table(module, 1, ["1e-19", "1e-20", "1e-22"])),
+            "{c}"
+        );
+    }
+    // load_noise: the argument eval stored, times the table at the
+    // frequency: linear for the first source, logarithmic for the second.
+    for module in 0..2 {
+        for (index, logarithmic) in [(0, 0), (1, 1)] {
+            let line = format!(
+                "    noise_dens[{index}] = in->noise_argument[{index}] * compactc_noise_table(m{module}_noise_table_{index}, 3u, freq, {logarithmic}u);"
+            );
+            assert!(c.contains(&line), "{line:?} is not in the C:\n{c}");
+        }
+    }
+    assert!(!c.contains("ln_noise_dens[0] ="), "{c}");
+    let options = Options {
+        log_noise_density: true,
+        ..Options::default()
+    };
+    let c = codegen::c_source_text("tables.va", TABLE_RESISTOR, &options).unwrap();
+    for index in 0..2 {
+        let line = format!("ln_noise_dens[{index}] = log(noise_dens[{index}]);");
+        assert_eq!(occurrences(&c, &line), 2, "{line:?} in\n{c}");
+    }
+    // A library without a table defines the helper and never calls it.
+    let c = codegen::c_source_text("noisy.va", NOISY_RESISTOR, &Options::default()).unwrap();
+    assert_eq!(occurrences(&c, "compactc_noise_table("), 1, "{c}");
+    assert!(!c.contains("_noise_table_"), "{c}");
+    // The C of the tables stands the strict flags of the host compiler.
+    let scratch = Scratch::new("codegen-noise-table-strict");
+    let output = scratch.path().join("table_resistor.osdi");
+    codegen::compile_source(
+        "table_resistor.va",
+        TABLE_RESISTOR,
+        &output,
+        &strict_c_options(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    assert_eq!(library.len(), 2);
+    codegen::compile_source(
+        "noisy.va",
+        NOISY_RESISTOR,
+        &scratch.path().join("noisy_resistor.osdi"),
+        &strict_c_options(),
+    )
+    .unwrap();
 }
 
 #[test]

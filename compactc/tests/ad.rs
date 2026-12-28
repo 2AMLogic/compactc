@@ -21,7 +21,8 @@ use compactc::preproc::{preprocess_source, BytePos, Options as SourceOptions, Pr
 use compactc::sema::{
     self, Analog, AnalogOperator, BinaryOp, Branch, BranchId, BranchKind, Direction, Expr,
     ExprKind, Function, Ident, IfArm, Kind, MathFunction, Module, NatureId, Node, NoiseFunction,
-    Number, Orientation, Param, Probe, Side, Stmt, StmtKind, Terminal, Type, UnaryOp, Var,
+    NoisePoint, Number, Orientation, Param, Probe, Side, Stmt, StmtKind, Terminal, Type, UnaryOp,
+    Var,
 };
 use compactc::syntax;
 
@@ -4980,8 +4981,9 @@ fn contributes_noise(power: Expr) -> Stmt {
             noise: vec![sema::NoiseSource {
                 function: NoiseFunction::White,
                 name: None,
-                power,
+                power: Some(power),
                 exponent: None,
+                table: Vec::new(),
                 factor: None,
                 span: at_origin(),
             }],
@@ -5394,8 +5396,9 @@ fn a_noise_source_takes_the_flow_of_a_branch_and_factors_that_hold_no_ddt() {
     let mut source = sema::NoiseSource {
         function: NoiseFunction::White,
         name: None,
-        power: the_parameter(),
+        power: Some(the_parameter()),
         exponent: None,
+        table: Vec::new(),
         factor: None,
         span: at_origin(),
     };
@@ -5430,8 +5433,9 @@ fn a_noise_source_takes_the_flow_of_a_branch_and_factors_that_hold_no_ddt() {
     let source = sema::NoiseSource {
         function: NoiseFunction::Flicker,
         name: Some("flicker".to_owned()),
-        power: the_parameter(),
+        power: Some(the_parameter()),
         exponent: Some(real(1.0)),
+        table: Vec::new(),
         factor: Some(ddt(vec![voltage()])),
         span: at_origin(),
     };
@@ -5455,6 +5459,191 @@ fn a_noise_source_takes_the_flow_of_a_branch_and_factors_that_hold_no_ddt() {
         "{}",
         diagnostic.message
     );
+}
+
+/// The closed forms of the two tables of the fixture below, as Accellera
+/// Verilog-AMS LRM 4.6.4.3 and 4.6.4.4 give them, over the points `(1.0,
+/// 1e-20), (10.0, 1e-21), (100.0, 1e-22)` sorted by frequency.
+fn table_powers(freq: f64) -> (f64, f64) {
+    let points = [(1.0f64, 1e-20f64), (10.0, 1e-21), (100.0, 1e-22)];
+    // Below the lowest frequency and above the highest, the power of the end.
+    if freq <= 1.0 {
+        return (1e-20, 1e-20);
+    }
+    if freq >= 100.0 {
+        return (1e-22, 1e-22);
+    }
+    let (f1, p1, f2, p2) = if freq < 10.0 {
+        (points[0].0, points[0].1, points[1].0, points[1].1)
+    } else {
+        (points[1].0, points[1].1, points[2].0, points[2].1)
+    };
+    // The share of the way from one neighbour to the other: in the
+    // frequency for one table, in its base-10 logarithm for the other.
+    let t = (freq - f1) / (f2 - f1);
+    let tl = (freq.log10() - f1.log10()) / (f2.log10() - f1.log10());
+    (
+        p1 + (p2 - p1) * t,
+        10f64.powf(p1.log10() + (p2.log10() - p1.log10()) * tl),
+    )
+}
+
+#[test]
+fn noise_table_sources_lower_to_the_square_of_their_factor_over_their_table() {
+    // The pairs of the first table are written out of order: the semantic
+    // stage sorts them, and the lowering keeps the sorted table. A factor
+    // before and one after the call scale a source by their product's
+    // square; a source under an `if` contributes where the arm runs.
+    let declarations = concat!("  parameter real r = 2.0;\n", "  parameter real k = 3.0;\n",);
+    let text = framed(
+        declarations,
+        concat!(
+            "    I(a, b) <+ V(a, b) / r\n",
+            "      + noise_table('{10, 1e-21, 1.0, 1e-20, 100.0, 1e-22}, \"linear\")\n",
+            "      + k * noise_table_log('{1.0, 1e-20, 10.0, 1e-21, 100, 1e-22}) * 2.0;\n",
+            "    if (V(a, b) > 0.5) I(a, b) <+ k * noise_table('{1.0, 1e-20, 10.0, 1e-21, 100.0, 1e-22});\n",
+        ),
+    );
+    let (out, analyzed, lowered) = lower("tables.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let branch = between(module, "a", "b");
+    let sources = lowered.noise_sources();
+    assert_eq!(sources.len(), 3);
+    let point = |frequency, power| NoisePoint { frequency, power };
+    let sorted = [point(1.0, 1e-20), point(10.0, 1e-21), point(100.0, 1e-22)];
+    for (source, (function, name)) in sources.iter().zip([
+        (NoiseFunction::Table, Some("linear")),
+        (NoiseFunction::TableLog, None),
+        (NoiseFunction::Table, None),
+    ]) {
+        assert_eq!(
+            (source.function, source.name.as_deref(), source.branch),
+            (function, name, branch)
+        );
+        assert_eq!(source.table, sorted);
+        assert_eq!(source.exponent, None);
+        assert!(
+            out.source_map().snippet(source.span).is_some(),
+            "the call is written in the model"
+        );
+    }
+    // Without a factor the argument is the constant one, and nothing of
+    // the source reaches the inputs of the DAG.
+    assert_eq!(kind(&lowered, sources[0].argument), &NodeKind::Const(1.0));
+    let inputs = |volts: f64| {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(branch), volts);
+        inputs.set(parameter(module, "r"), 2.0);
+        inputs.set(parameter(module, "k"), 3.0);
+        inputs
+    };
+    // The argument of a source with factors is their product's square,
+    // under the conditions that lead to it.
+    let evaluated = lowered.evaluate(&inputs(0.25));
+    close(evaluated.value(sources[1].argument), 36.0);
+    let (_, then, otherwise) = selection(&lowered, sources[2].argument);
+    assert!(matches!(kind(&lowered, otherwise), NodeKind::Const(0.0)));
+    // The arm does not run at a quarter of a volt.
+    close(evaluated.value(sources[2].argument), 0.0);
+    // The density is the table at the frequency times the argument: at the
+    // points of the table, between them, below the lowest and above the
+    // highest.
+    let frequencies = [0.1, 1.0, 10f64.sqrt(), 10.0, 50.0, 100.0, 1.0e4];
+    for freq in frequencies {
+        let (linear, logarithmic) = table_powers(freq);
+        close(evaluated.noise_density(&lowered, 0, freq), linear);
+        close(
+            evaluated.noise_density(&lowered, 1, freq),
+            36.0 * logarithmic,
+        );
+        close(evaluated.noise_density(&lowered, 2, freq), 0.0);
+    }
+    for (freq, power) in [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)] {
+        close(evaluated.noise_density(&lowered, 0, freq), power);
+        close(evaluated.noise_density(&lowered, 1, freq), 36.0 * power);
+    }
+    // Where the arm runs, the argument is the square of the factor.
+    let evaluated = lowered.evaluate(&inputs(1.0));
+    close(evaluated.value(then), 9.0);
+    close(evaluated.value(sources[2].argument), 9.0);
+    for freq in frequencies {
+        let (linear, _) = table_powers(freq);
+        close(evaluated.noise_density(&lowered, 2, freq), 9.0 * linear);
+    }
+    assert_eq!(evaluated.noise_density(&lowered, 3, 1.0), None);
+
+    // The interpolation on its own: the power written at a point of the
+    // table, exactly; the ends held outside; a frequency that is no number
+    // gives none; a table of one pair is one power; and no pair gives none.
+    let table = [point(1.0, 1e-20), point(10.0, 1e-21), point(100.0, 1e-22)];
+    for (freq, power) in [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)] {
+        for logarithmic in [false, true] {
+            assert_eq!(
+                ad::noise_table_density(&table, freq, logarithmic),
+                Some(power)
+            );
+        }
+    }
+    assert_eq!(ad::noise_table_density(&table, 1e-3, false), Some(1e-20));
+    assert_eq!(ad::noise_table_density(&table, 1e9, true), Some(1e-22));
+    // A decade per point: the logarithmic table gives the mean power of
+    // its neighbours at the geometric mean of their frequencies, and the
+    // linear one the mean power at the arithmetic mean.
+    let geometric = 10f64.sqrt();
+    assert!(matches!(
+        ad::noise_table_density(&table, geometric, true),
+        Some(power) if (power - 10f64.powf(-20.5)).abs() < 1e-4 * power
+    ));
+    assert_eq!(
+        ad::noise_table_density(&table, 5.5, false),
+        Some(1e-20 + (1e-21 - 1e-20) * 0.5)
+    );
+    // A frequency that is no number gives none; zero is below the lowest
+    // frequency of this table, so the logarithm is never taken of it.
+    assert!(ad::noise_table_density(&table, f64::NAN, false)
+        .unwrap()
+        .is_nan());
+    assert_eq!(ad::noise_table_density(&table, 0.0, true), Some(1e-20));
+    assert_eq!(
+        ad::noise_table_density(&[point(1.0, 1e-20)], 1e9, false),
+        Some(1e-20)
+    );
+    assert_eq!(ad::noise_table_density(&[], 1.0, false), None);
+}
+
+#[test]
+fn a_table_source_built_by_hand_is_lowered_without_a_panic() {
+    // A table function whose table is empty, which no source of an accepted
+    // module holds, gives no density rather than a panic.
+    let source = sema::NoiseSource {
+        function: NoiseFunction::TableLog,
+        name: None,
+        power: None,
+        exponent: None,
+        table: Vec::new(),
+        factor: Some(the_parameter()),
+        span: at_origin(),
+    };
+    let statement = Stmt {
+        kind: StmtKind::Contribution {
+            target: current(),
+            value: None,
+            noise: vec![source],
+        },
+        span: at_origin(),
+    };
+    let lowered = ad::lower(&hand_made(vec![statement]), &ad::Options::default());
+    assert!(!lowered.has_errors());
+    let [source] = lowered.noise_sources() else {
+        panic!("one noise source")
+    };
+    assert!(source.table.is_empty());
+    let mut inputs = Inputs::new();
+    inputs.set(Input::Param(sema::ParamId(0)), 1.0);
+    let evaluated = lowered.evaluate(&inputs);
+    close(evaluated.value(source.argument), 1.0);
+    assert_eq!(evaluated.noise_density(&lowered, 0, 1.0), None);
 }
 
 #[test]

@@ -43,8 +43,10 @@ same declarations with `rustc` and a C linker, evaluate it in-process
 and compare operating point, AC and transient results with closed forms
 (`tests/ngspice_layout.rs`). `tests/ngspice_noise.rs` compiles a resistor
 with its thermal noise and compares the `onoise_spectrum` ngspice gives it
-with the one it gives its built-in resistor. The SPICE right-hand side alone
-cannot establish the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
+with the one it gives its built-in resistor, and compiles a resistor whose
+noise is written in a `noise_table` and a `noise_table_log` and compares the
+spectrum with the one the test interpolates by hand. The SPICE right-hand
+side alone cannot establish the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
 `cargo test -p compactc --test osdi_loader an_external_v03 -- --nocapture`
 to check the stored current and charge, their positive voltage derivatives
 (OSDI §2.4), and the finite differences on an independent nonlinear RC.
@@ -70,8 +72,11 @@ a net and the ground, or from one net to another. The expressions they hold
 take the operators, the mathematical functions, the analog operators such as
 `ddt` and `limexp`, the system functions such as `$vt` and `$param_given`,
 and the system task enables `$strobe("x is %g", x);` and `$finish;`, with
-their arguments. Which name stands for a parameter, a variable, a branch or
-an access function is not decided at this stage. Loops, event controls,
+their arguments. An assignment pattern `'{a, b, ...}` is read as an
+expression that holds its entries as a list: the inline table `noise_table`
+and `noise_table_log` read (4.6.4.3). Which name stands for a parameter, a
+variable, a branch or an access function, and where a pattern may stand, is
+not decided at this stage. Loops, event controls,
 indirect contributions, arrays and `analog function` declarations are
 reported as unsupported and kept in the tree. Both stages are written from
 the published Accellera Verilog-AMS Language Reference Manual and cite its
@@ -102,13 +107,23 @@ explicit node for each conversion it inserts, and checks the assignments, the
 contributions, the case statements and the calls of the mathematical
 functions, the analog operators `ddt`, `idt`, `limexp`, `absdelay`,
 `transition`, `slew`, `ddx` and `last_crossing`, and the system functions
-`$vt`, `$param_given`, `$simparam` and `$mfactor`, and the noise functions `white_noise` and
-`flicker_noise` where they may stand: as a term of the value of a
-contribution to a flow, alone or multiplied by factors (4.6.4). Each such
-term is one `sema::NoiseSource` of the contribution, with its power, its
-exponent and its factor; the value of the contribution is what the other
-terms add. A noise function anywhere else, in an assignment, in another
-function, multiplied by another noise function, subtracted, negated, divided
+`$vt`, `$param_given`, `$simparam` and `$mfactor`, and the noise functions `white_noise`,
+`flicker_noise`, `noise_table` and `noise_table_log` where they may stand:
+as a term of the value of a contribution to a flow, alone or multiplied by
+factors (4.6.4). Each such term is one `sema::NoiseSource` of the
+contribution, with its power, its exponent, its table and its factor; the
+value of the contribution is what the other terms add. The input of a table
+function is an assignment pattern `'{f1, p1, f2, p2, ...}` of frequencies
+in hertz and the powers at them, written inline; the HIR holds the points
+sorted by frequency, as `sema::NoisePoint`s, whatever the order they are
+written in (4.6.4.3). Each entry is evaluated when the model is compiled and
+shall read no parameter, so that no value an instance gives can leave the
+table stale; an entry the compiler cannot evaluate, an empty pattern, an odd
+number of entries, a frequency given twice, a negative entry and a zero one
+where `noise_table_log` takes its logarithm are reported where they stand,
+and a file name or an array as the input is reported as not supported.
+A noise function anywhere else, in an assignment, in another function,
+multiplied by another noise function, subtracted, negated, divided
 by or contributed to a potential, is reported where the call stands. It then
 lowers each module to a typed HIR. An access
 function applied to a net names the branch from that net to the ground, and
@@ -216,8 +231,14 @@ The noise sources of a module are nodes of the same DAG, apart from its
 contributions: `Lowered::noise_sources` gives each with the branch it is
 contributed to, its argument (the power times the square of its factor) and
 the exponent of a flicker source, and `Evaluated::noise_density` evaluates
-the density at a frequency. A contribution under a condition that depends on
-the bias adds its noise where the arm runs and nothing elsewhere. Nothing of
+the density at a frequency. A source whose power a table gives keeps its
+table as the semantic stage sorted it and has the square of its factor alone
+for argument; its density is the table at the frequency times that argument,
+which `ad::noise_table_density` interpolates: linearly in the frequency for
+`noise_table`, and in the base-10 logarithms of both for `noise_table_log`
+(4.6.4.3, 4.6.4.4), holding the power of an end outside the table.
+A contribution under a condition that depends on the bias adds its noise
+where the arm runs and nothing elsewhere. Nothing of
 the noise reaches the residuals or the Jacobian.
 
 The tasks that report a message or end the simulation are `Lowered::messages`:
@@ -377,8 +398,12 @@ argument of each source when its flags include `CALC_NOISE` (§6.5.5): the
 power times the square of the factor, zero where a conditional statement
 leaves the contribution out; and `load_noise` writes the density of each
 source at the frequency it is given into `noise_dens` (§3.5): the argument
-for a white source, and the argument over `freq^exp` for a flicker one. The
-natural logarithm that §3.5 asks for in `ln_noise_dens` is written only
+for a white source, the argument over `freq^exp` for a flicker one, and the
+argument times the table at the frequency for a source whose power a table
+gives (4.6.4.3, 4.6.4.4). Each such table is a constant array of the
+library, its pairs sorted by frequency, which `compactc_noise_table`, a
+helper of the prelude, interpolates. The natural logarithm that §3.5 asks
+for in `ln_noise_dens` is written only
 when `Options::log_noise_density` is set: ngspice 42 and 47 pass no array
 of doubles for it (measured, 2026-12-27, below), and a library that writes
 through that pointer crashes ngspice 47 and hangs 42.
@@ -392,8 +417,9 @@ and moved into place once it exists.
 
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
 `tests/fixtures/osdi/initialized_resistor.va`, the capacitor under
-`tests/fixtures/analog`, `tests/fixtures/osdi/diode.va` and the two fixtures
-with noise, `noisy_resistor.va` and `noisy_diode.va`, with the host compiler.
+`tests/fixtures/analog`, `tests/fixtures/osdi/diode.va` and the three fixtures
+with noise, `noisy_resistor.va`, `noisy_diode.va` and `table_resistor.va`,
+with the host compiler.
 That diode has the junction of `diode.va` behind a series resistance that is
 an instance parameter, at an internal node which is a row and a column of the
 Jacobian. The tests open each library with `Library` and check the names,
@@ -472,8 +498,15 @@ ef = 1.3, a factor that scales the density by its square, a negative one and
 one that depends on the bias, a source under an `if` that contributes nothing
 where the arm does not run, and the shot noise 2 q id of the diode on the
 nodes of its junction; and the residuals and the Jacobian are those of the
-fixtures without the noise. A noise function where no noise source stands
-fails the compilation with the file, line and column of the call.
+fixtures without the noise. The two tables of `table_resistor.va` are
+checked at their points, between them and outside them against a line in the
+frequency and one in the base-10 logarithm of both, as each factor and the
+multiplier `m` scale them; the module that writes the same pairs out of
+order gives the same densities; the densities are those of
+`Evaluated::noise_density` over the lowering of the same fixture; and the C
+holds each table as one constant array, read through the one helper.
+A noise function where no noise source stands fails the compilation with
+the file, line and column of the call.
 
 Measured on 2026-12-27 with `ngspice-47` run strictly as a black box, on an
 Intel Xeon Platinum 8488C under Ubuntu 24.04 with `cc` 13.3.0 building the
@@ -549,6 +582,20 @@ library:
   printf 'osdi noise\n.control\npre_osdi %s/noisy_resistor.osdi\nset filetype=ascii\n.endc\nV1 in 0 DC 0 AC 1\nN1 in out r\n.model r noisy_resistor r=1k\n.noise v(out) V1 dec 2 1 100\n.save onoise_spectrum\n.end\n' "$PWD" > noise.cir
   ngspice -n -b -r noise.raw noise.cir    # onoise_spectrum = 4.071372237219290e-09 V/sqrt(Hz)
   ```
+
+- Measured on 2026-12-28 on the same host with the same tools: a resistor
+  whose noise is a `noise_table` and a `noise_table_log` (Accellera
+  Verilog-AMS LRM, 4.6.4.3, 4.6.4.4), the fixture `table_resistor.va` with
+  both sources (`a=2 b=0.5`) and with either alone, gives at every point of
+  a sweep from 0.1 Hz to 1 kHz with two points per decade the
+  `onoise_spectrum` the test interpolates by hand, to within 1e-13
+  relative: at the three points of the tables, at one frequency between
+  each two of them, and at two below and two above them. The module that
+  writes the same pairs out of order gives the same spectrum. The
+  comparison is reproduced by
+  `cargo test -p compactc --test ngspice_noise -- --nocapture`, whose
+  `table check at ... Hz` lines give, for each frequency, the spectrum
+  ngspice gave and the one computed by hand.
 
 - A resistor compiled from `I(p, n) <+ V(p, n) / r + white_noise(4.0 * P_K * $temperature / r, "thermal")`
   with `P_K` of `constants.vams` and r = 1 kΩ, between an input node at

@@ -167,17 +167,28 @@
 //! under a condition that is not constant (4.5.15, 5.8). `abs`, `min` and
 //! `max` of integers give an integer (4.3.1).
 //!
-//! The noise functions `white_noise(pwr [, name])` and `flicker_noise(pwr,
-//! exp [, name])` (4.6.4) add a noise source to the flow of the branch a
-//! contribution writes, and to nothing else: in every other analysis the
-//! contribution adds its value alone. The value of a contribution is a sum
-//! of terms, and a term is either an expression that holds no noise
-//! function, or one noise function multiplied by factors alone, before it
-//! or after it; its source is the power times the square of the factors. A
-//! noise function anywhere else, in an assignment, in another function,
-//! multiplied by another noise function, subtracted, negated, divided by or
-//! contributed to a potential, is reported where the call stands.
-//! `noise_table` and `noise_table_log` are not lowered.
+//! The noise functions `white_noise(pwr [, name])`, `flicker_noise(pwr,
+//! exp [, name])`, `noise_table(input [, name])` and
+//! `noise_table_log(input [, name])` (4.6.4) add a noise source to the flow
+//! of the branch a contribution writes, and to nothing else: in every other
+//! analysis the contribution adds its value alone. The value of a
+//! contribution is a sum of terms, and a term is either an expression that
+//! holds no noise function, or one noise function multiplied by factors
+//! alone, before it or after it; its source is the power times the square
+//! of the factors. A noise function anywhere else, in an assignment, in
+//! another function, multiplied by another noise function, subtracted,
+//! negated, divided by or contributed to a potential, is reported where the
+//! call stands.
+//! The input of a table function (4.6.4.3, 4.6.4.4) is an assignment
+//! pattern `'{f1, p1, f2, p2, ...}` of frequencies in hertz and the powers
+//! at them, written inline: each entry is a number, or an expression of
+//! numbers alone, evaluated when the model is compiled, so that no value an
+//! instance gives can leave the table stale. The pairs are sorted by
+//! frequency; an empty pattern, an odd number of entries, a frequency given
+//! twice, a negative entry, and a zero one where `noise_table_log` takes its
+//! logarithm, are reported where they stand. A file name or an array as the
+//! input is reported as not supported. An assignment pattern anywhere else
+//! is reported where it stands.
 //!
 //! An access function gives a real. It applies to a branch whose discipline
 //! binds its nature, as potential or as flow (5.5.1); an access function of
@@ -1115,6 +1126,13 @@ pub enum NoiseFunction {
     /// `flicker_noise`: the power given at 1 Hz, varying in proportion to
     /// `1/f^exp` (4.6.4.2).
     Flicker,
+    /// `noise_table`: the power interpolated linearly in the frequency
+    /// between the points of a table (4.6.4.3).
+    Table,
+    /// `noise_table_log`: the power interpolated linearly in the base-10
+    /// logarithms of the power and of the frequency between the points of
+    /// a table (4.6.4.4).
+    TableLog,
 }
 
 impl NoiseFunction {
@@ -1122,6 +1140,8 @@ impl NoiseFunction {
         match keyword {
             Keyword::WhiteNoise => Some(Self::White),
             Keyword::FlickerNoise => Some(Self::Flicker),
+            Keyword::NoiseTable => Some(Self::Table),
+            Keyword::NoiseTableLog => Some(Self::TableLog),
             _ => None,
         }
     }
@@ -1131,6 +1151,8 @@ impl NoiseFunction {
         match self {
             Self::White => "white_noise",
             Self::Flicker => "flicker_noise",
+            Self::Table => "noise_table",
+            Self::TableLog => "noise_table_log",
         }
     }
 
@@ -1140,8 +1162,24 @@ impl NoiseFunction {
         match self {
             Self::White => (1, 2),
             Self::Flicker => (2, 3),
+            Self::Table | Self::TableLog => (1, 2),
         }
     }
+
+    /// Whether the function reads its power from a table.
+    pub fn is_table(self) -> bool {
+        matches!(self, Self::Table | Self::TableLog)
+    }
+}
+
+/// One point of a noise table (Accellera Verilog-AMS LRM, 4.6.4.3): the
+/// power at a frequency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoisePoint {
+    /// The frequency, in hertz.
+    pub frequency: f64,
+    /// The power spectral density at the frequency.
+    pub power: f64,
 }
 
 /// A noise source a contribution adds to the flow of its branch (Accellera
@@ -1155,11 +1193,16 @@ pub struct NoiseSource {
     /// summary (4.6.4.1), when one was given.
     pub name: Option<String>,
     /// The power: the power spectral density of a white source, and the one
-    /// at 1 Hz of a flicker source.
-    pub power: Expr,
+    /// at 1 Hz of a flicker source. `None` for a source whose power a table
+    /// gives.
+    pub power: Option<Expr>,
     /// The exponent `exp` a flicker source varies in proportion to
     /// `1/f^exp` with (4.6.4.2).
     pub exponent: Option<Expr>,
+    /// The table of a `noise_table` or `noise_table_log` source
+    /// (4.6.4.3, 4.6.4.4), its points sorted by frequency; empty for any
+    /// other source.
+    pub table: Vec<NoisePoint>,
     /// The factor the source is multiplied by, converted to a real, when
     /// one is written: the density of the source is its power times the
     /// square of the factor.
@@ -3343,14 +3386,24 @@ impl Analyzer {
         } else {
             (args, None)
         };
-        let mut checked = Vec::with_capacity(operands.len());
-        for operand in operands {
-            let operand = convert(Type::Real, self.expr(operand));
-            if operand.is_invalid() {
-                return None;
+        let (power, exponent, table) = if function.is_table() {
+            // A table gives the power; there is none of its own.
+            (None, None, self.noise_table(function, &operands[0])?)
+        } else {
+            let mut checked = Vec::with_capacity(operands.len());
+            for operand in operands {
+                let operand = convert(Type::Real, self.expr(operand));
+                if operand.is_invalid() {
+                    return None;
+                }
+                checked.push(operand);
             }
-            checked.push(operand);
-        }
+            let mut checked = checked.into_iter();
+            let power = checked.next().expect("the arity gives a power");
+            let exponent = checked.next();
+            debug_assert!(checked.next().is_none());
+            (Some(power), exponent, Vec::new())
+        };
         let mut factor = None;
         for operand in factors {
             let operand = convert(Type::Real, self.expr(operand));
@@ -3362,18 +3415,172 @@ impl Analyzer {
                 Some(lhs) => self.joined(BinaryOp::Mul, lhs, operand, span),
             });
         }
-        let mut checked = checked.into_iter();
-        let power = checked.next().expect("the arity gives a power");
-        let exponent = checked.next();
-        debug_assert!(checked.next().is_none());
         Some(NoiseSource {
             function,
             name: given,
             power,
             exponent,
+            table,
             factor,
             span,
         })
+    }
+
+    /// The table a `noise_table` or `noise_table_log` call reads (Accellera
+    /// Verilog-AMS LRM, 4.6.4.3, 4.6.4.4): the assignment pattern written
+    /// inline, `'{f1, p1, f2, p2, ...}`, as its points sorted by frequency.
+    /// `None`, reported where it stands, for any other input, for a pattern
+    /// that is empty or holds an odd number of entries, and for one with a
+    /// point the compiler refuses. Each entry is evaluated here, so it shall
+    /// read no parameter: a table fixed at a default would stay stale under
+    /// an override.
+    fn noise_table(
+        &mut self,
+        function: NoiseFunction,
+        input: &ast::Expr,
+    ) -> Option<Vec<NoisePoint>> {
+        let name = function.as_str();
+        let ast::ExprKind::List(entries) = &input.kind else {
+            if !input.is_missing() {
+                let unsupported = if matches!(input.kind, ast::ExprKind::Str(_)) {
+                    "a file"
+                } else {
+                    "an array or another expression"
+                };
+                self.error(
+                    Kind::Unsupported,
+                    input.span,
+                    format!(
+                        "the input of `{name}` shall be a table of frequencies and powers written inline, as in `{name}('{{1.0, 1e-20, 1e3, 1e-22}})` (Accellera Verilog-AMS LRM, 4.6.4.3): the compiler does not support {unsupported} as the input"
+                    ),
+                );
+            }
+            return None;
+        };
+        if entries.is_empty() {
+            self.error(
+                Kind::InvalidCall,
+                input.span,
+                format!(
+                    "the table of `{name}` is empty: it shall hold a frequency and the power at it, at the least"
+                ),
+            );
+            return None;
+        }
+        if entries.len() % 2 != 0 {
+            self.error(
+                Kind::InvalidCall,
+                input.span,
+                format!(
+                    "the table of `{name}` holds {} entries, an odd number: each frequency is followed by the power at it",
+                    entries.len()
+                ),
+            );
+            return None;
+        }
+        let mut points: Vec<(NoisePoint, Span)> = Vec::with_capacity(entries.len() / 2);
+        let mut complete = true;
+        for pair in entries.chunks(2) {
+            let frequency = self.table_entry(function, &pair[0], "frequency");
+            let power = self.table_entry(function, &pair[1], "power");
+            match (frequency, power) {
+                (Some(frequency), Some(power)) => {
+                    points.push((NoisePoint { frequency, power }, pair[0].span))
+                }
+                _ => complete = false,
+            }
+        }
+        if !complete {
+            return None;
+        }
+        // The pairs need not be written in order (4.6.4.3). The sort is
+        // stable, so of two equal frequencies the one written later is
+        // reported.
+        points.sort_by(|a, b| a.0.frequency.total_cmp(&b.0.frequency));
+        for neighbours in points.windows(2) {
+            if neighbours[0].0.frequency == neighbours[1].0.frequency {
+                self.error(
+                    Kind::InvalidCall,
+                    neighbours[1].1,
+                    format!(
+                        "the table of `{name}` gives the frequency {:?} twice: each frequency shall be given once",
+                        neighbours[1].0.frequency
+                    ),
+                );
+                return None;
+            }
+        }
+        Some(points.into_iter().map(|(point, _)| point).collect())
+    }
+
+    /// The value of one entry of a noise table (Accellera Verilog-AMS LRM,
+    /// 4.6.4.3): a number, or an expression of numbers alone, which the
+    /// compiler evaluates when it compiles the model. `None`, reported at
+    /// the entry, when it cannot be evaluated then, when it is not finite
+    /// or is negative, or when it is zero and `function` interpolates in
+    /// its logarithm.
+    fn table_entry(
+        &mut self,
+        function: NoiseFunction,
+        entry: &ast::Expr,
+        what: &str,
+    ) -> Option<f64> {
+        let typed = self.expr(entry);
+        if typed.is_invalid() {
+            return None;
+        }
+        let name = function.as_str();
+        let value = match evaluate(&[], &typed) {
+            Ok(number) => as_real(number),
+            Err(reason) => {
+                let (span, why) = match reason {
+                    Some(outside) => (outside.span, outside.message),
+                    None => (
+                        entry.span,
+                        "reads a parameter, a variable or a signal, whose value an instance or a solution gives",
+                    ),
+                };
+                self.error(
+                    Kind::Unsupported,
+                    span,
+                    format!(
+                        "an entry of the table of `{name}` shall be a number, or an expression of numbers alone, as the compiler evaluates the table when it compiles the model (Accellera Verilog-AMS LRM, 4.6.4.3): this one {why}"
+                    ),
+                );
+                return None;
+            }
+        };
+        if !value.is_finite() {
+            self.error(
+                Kind::InvalidCall,
+                entry.span,
+                format!(
+                    "the {what} {value:?} of the table of `{name}` is not a finite number (Accellera Verilog-AMS LRM, 4.6.4.3)"
+                ),
+            );
+            return None;
+        }
+        if value < 0.0 {
+            self.error(
+                Kind::InvalidCall,
+                entry.span,
+                format!(
+                    "the {what} {value:?} of the table of `{name}` is negative: a frequency and a power shall not be (Accellera Verilog-AMS LRM, 4.6.4.3)"
+                ),
+            );
+            return None;
+        }
+        if value == 0.0 && function == NoiseFunction::TableLog {
+            self.error(
+                Kind::InvalidCall,
+                entry.span,
+                format!(
+                    "the {what} {value:?} of the table of `noise_table_log` is zero: the logarithm the table interpolates in is undefined there (Accellera Verilog-AMS LRM, 4.6.4.4)"
+                ),
+            );
+            return None;
+        }
+        Some(value)
     }
 
     fn conditional_statement(&mut self, conditional: &ast::IfStmt) -> StmtKind {
@@ -3539,6 +3746,14 @@ impl Analyzer {
             } => self.conditional(condition, then, otherwise, span),
             ast::ExprKind::Call { callee, args } => self.call(callee, args, span),
             ast::ExprKind::PortAccess(access) => self.port_access(access),
+            ast::ExprKind::List(_) => {
+                self.error(
+                    Kind::Unsupported,
+                    span,
+                    "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)",
+                );
+                Expr::invalid(span)
+            }
             ast::ExprKind::Missing => Expr::invalid(span),
         }
     }
@@ -5054,8 +5269,8 @@ fn unsupported_name(what: ast::Unsupported) -> &'static str {
 }
 
 /// Whether the keyword names an analog operator the stage does not type:
-/// one that takes arrays of coefficients, a noise table, an analysis
-/// function, or the generic `potential` and `flow`.
+/// one that takes arrays of coefficients, an analysis function, or the
+/// generic `potential` and `flow`.
 fn unread_callee(keyword: Keyword) -> bool {
     use Keyword::*;
     matches!(
@@ -5071,8 +5286,6 @@ fn unread_callee(keyword: Keyword) -> bool {
             | ZiZp
             | Analysis
             | AcStim
-            | NoiseTable
-            | NoiseTableLog
             | Potential
             | Flow
     )
