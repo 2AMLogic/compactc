@@ -4260,7 +4260,10 @@ fn the_function_and_loop_fixtures_lower_to_the_hir_with_no_diagnostic() {
         .iter()
         .position(|statement| matches!(statement.kind, StmtKind::If { .. }))
         .expect("the if of the body");
-    assert_eq!(index, 4, "{assigned:?}");
+    assert!(
+        index > zero,
+        "the output argument is initialized before the body"
+    );
     assert!(
         matches!(&block[index].kind, StmtKind::If { arms, otherwise: Some(_) } if arms.len() == 2),
         "{:?}",
@@ -4329,9 +4332,9 @@ fn the_function_and_loop_fixtures_lower_to_the_hir_with_no_diagnostic() {
         .iter()
         .filter(|(name, _)| *name == "softplus")
         .count();
-    // Each call of step copies its one assignment, and each of those
-    // holds two calls of softplus.
-    assert_eq!((steps, softpluses), (2, 4), "{assigned:?}");
+    // Both calls of step contain two calls of softplus. Each initializes
+    // its return variable and then writes the return value.
+    assert_eq!((steps, softpluses), (4, 8), "{assigned:?}");
     assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
 
     // The loops, as the stage typed them.
@@ -4430,88 +4433,59 @@ fn a_call_is_inlined_with_its_own_copy_of_the_arguments_the_locals_and_the_resul
         vec!["t"]
     );
     // The analog block, as inlined: two copies of f, one of g.
-    let StmtKind::Block(block) = &module.analog[0].statement.kind else {
-        panic!("a block")
-    };
-    let assigned = assigned_names(module, &module.analog[0].statement);
-    assert_eq!(
-        assigned,
-        vec![
-            ("x", None),
-            ("t", None),
-            ("f", None),
-            ("x", None),
-            ("t", None),
-            ("f", None),
-            ("y", None),
-            ("x", None),
-            ("g", None),
-            ("z", None),
-        ],
-        "{assigned:?}"
-    );
-    // The first copy of f takes r, the second 2.0 * r; each keeps its own
-    // variables, apart from the variables of the function and from one another.
-    let copies: Vec<sema::VarId> = assigned
-        .iter()
-        .map(|(name, _)| *name)
-        .filter_map(|_| None)
-        .collect();
-    let _ = copies;
-    let target = |index: usize| match &block[index].kind {
-        StmtKind::Assignment { target, .. } => *target,
-        _ => panic!("an assignment"),
-    };
-    let (x1, t1, f1) = (target(0), target(1), target(2));
-    let (x2, t2, f2) = (target(3), target(4), target(5));
-    assert_ne!((x1, t1, f1), (x2, t2, f2));
-    for copy in [x1, t1, f1, x2, t2, f2] {
-        // Declared where the call stands: inside the block of the analog block.
-        assert_eq!(module[copy].depth, 1);
-        assert!(out.source_map().lookup(module[copy].span.lo).is_some());
-    }
-    let reads = |index: usize| match &block[index].kind {
-        StmtKind::Assignment { value, .. } => match &value.kind {
-            ExprKind::Param(id) => format!("param {}", module[*id].name.name),
-            ExprKind::Var(id) => format!("var {}", module[*id].name.name),
-            ExprKind::Const(number) => format!("const {number:?}"),
-            ExprKind::Convert { operand, .. } => format!("convert {:?}", operand.kind),
-            kind => format!("{kind:?}"),
-        },
-        _ => panic!("an assignment"),
-    };
-    assert_eq!(reads(0), "param r", "the first copy takes r");
-    assert!(
-        reads(3).starts_with("Binary"),
-        "the second copy takes 2.0 * r"
-    );
-    assert_eq!(
-        reads(7),
-        "convert Const(Real(2.6))",
-        "an integer argument is rounded"
-    );
-    // The call of g is the variable the function returns through.
-    let g_result = target(8);
-    assert!(
-        all_expressions(module)
+    let writes = assignments(module);
+    let writes_to = |name: &str| {
+        writes
             .iter()
-            .any(|expr| matches!(expr.kind, ExprKind::Var(id) if id == g_result)),
-        "{:?}",
-        block[9]
-    );
-    // The values of the calls are the two copies of the result, apart.
-    let contribution = contributions(module);
-    let [(_, value)] = &contribution[..] else {
-        panic!("one contribution")
+            .copied()
+            .filter(|(id, _)| module[*id].name.name == name)
+            .collect::<Vec<_>>()
     };
+    let args = writes_to("x");
+    let [(x1, first), (x2, second), (_, integer_arg)] = args.as_slice() else {
+        panic!("three input arguments: {args:?}")
+    };
+    assert_ne!(x1, x2);
+    assert!(matches!(first.kind, ExprKind::Param(id) if module[id].name.name == "r"));
+    assert!(matches!(
+        second.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Mul,
+            ..
+        }
+    ));
+    assert!(
+        matches!(&integer_arg.kind, ExprKind::Convert { to: Type::Integer, operand } if operand.kind == ExprKind::Const(Number::Real(2.6)))
+    );
+
+    let locals = writes_to("t");
+    let [(t1, _), (t2, _)] = locals.as_slice() else {
+        panic!("two local variables: {locals:?}")
+    };
+    assert_ne!(t1, t2);
+    let returns = writes_to("f");
+    let [(f1, zero1), (ret1, _), (f2, zero2), (ret2, _)] = returns.as_slice() else {
+        panic!("two return variables: {returns:?}")
+    };
+    assert_eq!((f1, f2), (ret1, ret2));
+    assert_ne!(f1, f2);
+    for value in [zero1, zero2] {
+        assert_eq!(value.kind, ExprKind::Const(Number::Real(0.0)));
+    }
+    for copy in [x1, t1, f1, x2, t2, f2] {
+        assert_eq!(module[*copy].depth, 1);
+        assert!(out.source_map().lookup(module[*copy].span.lo).is_some());
+    }
+    let integer_returns = writes_to("g");
+    let [(g, zero), (returned, _)] = integer_returns.as_slice() else {
+        panic!("one integer return variable")
+    };
+    assert_eq!(g, returned);
+    assert_eq!(zero.kind, ExprKind::Const(Number::Int(0)));
     let all = all_expressions(module);
-    assert!(all
-        .iter()
-        .any(|expr| matches!(expr.kind, ExprKind::Var(id) if id == f1)));
-    assert!(all
-        .iter()
-        .any(|expr| matches!(expr.kind, ExprKind::Var(id) if id == f2)));
-    let _ = value;
+    for result in [f1, f2, g] {
+        assert!(all.iter().any(|expr| expr.kind == ExprKind::Var(*result)));
+    }
 }
 
 #[test]
@@ -4981,6 +4955,30 @@ fn a_loop_shall_hold_no_contribution_and_no_analog_operator() {
             "the analog operator `ddx` shall not be used in a loop",
         ),
         (
+            "for (i = limexp(0.0); i < 2; i = i + 1) x = i;\n",
+            "limexp(0.0)",
+            Kind::InvalidContext,
+            "the analog operator `limexp` shall not be used in a loop",
+        ),
+        (
+            "while (limexp(0.0)) x = i;\n",
+            "limexp(0.0)",
+            Kind::InvalidContext,
+            "the analog operator `limexp` shall not be used in a loop",
+        ),
+        (
+            "for (i = 0; i < 2; i = i + limexp(0.0)) x = i;\n",
+            "limexp(0.0)",
+            Kind::InvalidContext,
+            "the analog operator `limexp` shall not be used in a loop",
+        ),
+        (
+            "repeat (limexp(0.0)) x = i;\n",
+            "limexp(0.0)",
+            Kind::InvalidContext,
+            "the analog operator `limexp` shall not be used in a loop",
+        ),
+        (
             "while (i > 0) x = limexp(x);\n",
             "limexp(x)",
             Kind::InvalidContext,
@@ -5085,7 +5083,24 @@ fn a_call_in_the_condition_or_the_step_of_a_loop_is_read_at_every_iteration() {
     }
     let names = assigned_names(module, &module.analog[0].statement);
     let copies = names.iter().filter(|(name, _)| *name == "f").count();
-    assert_eq!(copies, 5, "{names:?}");
+    // Six executions in the HIR (including the repeat count), two writes each.
+    assert_eq!(copies, 12, "{names:?}");
     let again = names.iter().filter(|(name, _)| *name == "again").count();
     assert_eq!(again, 4, "{names:?}");
+}
+
+#[test]
+fn a_second_function_definition_is_reported_at_its_name() {
+    let text = with_functions(
+        "  analog function real twice; input x; real x; begin twice = 2*x; end endfunction\n\
+           analog function integer twice; input x; integer x; begin twice = 9*x; end endfunction\n",
+        "    y = twice(1);\n",
+    );
+    let (kind, at, message) = one_diagnostic(&text);
+    assert_eq!(kind, Kind::Redeclared);
+    assert_eq!(at, place_after(&text, "integer twice;", "integer ".len()));
+    assert_eq!(
+        message,
+        "`twice` is declared a second time in the same scope"
+    );
 }

@@ -175,10 +175,11 @@
 //! The value of the call is the variable the function returns through
 //! (4.7.2.1), which the body assigns to and which starts at zero. What a
 //! call needs is written before the statement it stands in, except where
-//! that place is read only sometimes: in an `else if` condition, in an
-//! alternative of `? :` or in the condition of a `while` or `for` loop, it
-//! is written where the place is read, the rest of the chain becoming the
-//! statement of the `else`. A module may have at most 1024 bodies inlined
+//! that place is read only sometimes. A call in an `else if` condition,
+//! a `case` label, a conditional alternative or a short-circuited operand
+//! executes only on the path that reads it (4.2.3, 5.8.3). Calls in a
+//! `repeat` count execute once, and calls in a `while` or `for` condition
+//! execute at each test (5.9). A module may have at most 1024 bodies inlined
 //! in all, with calls nested at most 32 deep; past either, a call is
 //! reported where it stands and left out.
 //!
@@ -1506,6 +1507,45 @@ enum Term<'a> {
 }
 
 impl Expr {
+    fn number(number: Number, span: Span) -> Self {
+        Self {
+            kind: ExprKind::Const(number),
+            ty: number_type(number),
+            span,
+        }
+    }
+
+    fn zero(ty: Type, span: Span) -> Self {
+        Self::number(
+            match ty {
+                Type::Integer => Number::Int(0),
+                Type::Real => Number::Real(0.0),
+            },
+            span,
+        )
+    }
+
+    fn variable(id: VarId, ty: Type, span: Span) -> Self {
+        Self {
+            kind: ExprKind::Var(id),
+            ty,
+            span,
+        }
+    }
+
+    fn comparison(op: BinaryOp, lhs: Self, rhs: Self) -> Self {
+        let span = lhs.span;
+        Self {
+            kind: ExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            ty: Type::Integer,
+            span,
+        }
+    }
+
     fn invalid(span: Span) -> Self {
         Self {
             kind: ExprKind::Invalid,
@@ -2729,11 +2769,15 @@ impl Analyzer {
                 ),
             );
         }
-        if !decl.name.name.is_empty() && !self.taken(&decl.name.name) {
-            self.bindings
-                .last_mut()
-                .expect("a scope")
-                .insert(decl.name.name.clone(), Binding::Function(id));
+        if !decl.name.name.is_empty() {
+            if self.taken(&decl.name.name) {
+                self.redeclared(&decl.name);
+            } else {
+                self.bindings
+                    .last_mut()
+                    .expect("a scope")
+                    .insert(decl.name.name.clone(), Binding::Function(id));
+            }
         }
         self.signatures.push(Signature {
             name: decl.name.clone(),
@@ -3135,6 +3179,7 @@ impl Analyzer {
             ast::StmtKind::If(conditional) => self.conditional_statement(conditional),
             ast::StmtKind::Case(case) => self.case_statement(case),
             ast::StmtKind::Loop(loop_stmt) => {
+                self.loops += 1;
                 let initial = loop_stmt
                     .initial
                     .as_ref()
@@ -3144,7 +3189,6 @@ impl Analyzer {
                     .step
                     .as_ref()
                     .map(|assignment| self.header_assignment(assignment));
-                self.loops += 1;
                 let body = self.statement(&loop_stmt.body);
                 self.loops -= 1;
                 StmtKind::Loop(LoopStmt {
@@ -3614,11 +3658,7 @@ impl Analyzer {
     fn expr(&mut self, expr: &ast::Expr) -> Expr {
         let span = expr.span;
         match &expr.kind {
-            ast::ExprKind::Number(number) => Expr {
-                kind: ExprKind::Const(*number),
-                ty: number_type(*number),
-                span,
-            },
+            ast::ExprKind::Number(number) => Expr::number(*number, span),
             ast::ExprKind::Inf => {
                 self.error(
                     Kind::InvalidContext,
@@ -4719,9 +4759,8 @@ impl<'a> Inliner<'a> {
         id
     }
 
-    /// A real variable of the module, named `name`, that holds a value
-    /// where the source names none.
-    fn temp(&mut self, name: &str, span: Span, depth: usize) -> VarId {
+    /// Storage for an intermediate value of the given type.
+    fn temp(&mut self, name: &str, ty: Type, span: Span, depth: usize) -> VarId {
         let id = VarId(self.module.vars.len());
         self.module.vars.push(Var {
             name: Ident {
@@ -4729,13 +4768,20 @@ impl<'a> Inliner<'a> {
                 span,
             },
             span,
-            ty: Type::Real,
+            ty,
             depth,
         });
         id
     }
 
-    fn assignment(&mut self, target: VarId, value: Expr, span: Span) -> Stmt {
+    fn capture(&mut self, name: &str, value: Expr, depth: usize, out: &mut Vec<Stmt>) -> Expr {
+        let (ty, span) = (value.ty, value.span);
+        let id = self.temp(name, ty, span, depth);
+        out.push(Self::assignment(id, value, span));
+        Expr::variable(id, ty, span)
+    }
+
+    fn assignment(target: VarId, value: Expr, span: Span) -> Stmt {
         Stmt {
             kind: StmtKind::Assignment { target, value },
             span,
@@ -4778,7 +4824,7 @@ impl<'a> Inliner<'a> {
             }),
             StmtKind::Assignment { target, value } => {
                 let value = self.expression(value, copies, depth, out);
-                out.push(self.assignment(copied(copies, *target), value, span));
+                out.push(Self::assignment(copied(copies, *target), value, span));
             }
             StmtKind::Contribution {
                 target,
@@ -4827,34 +4873,104 @@ impl<'a> Inliner<'a> {
                 selector,
                 items,
             } => {
-                // The selector and every label are read where the statement
-                // stands, and so are the calls in them.
-                let selector = self.expression(selector, copies, depth, out);
-                let items = items
-                    .iter()
-                    .map(|item| match item {
-                        CaseItem::Labels { labels, statement } => CaseItem::Labels {
-                            labels: labels
-                                .iter()
-                                .map(|label| self.expression(label, copies, depth, out))
-                                .collect(),
-                            statement: self.one(statement, copies, depth),
-                        },
-                        CaseItem::Default(statement) => {
-                            CaseItem::Default(self.one(statement, copies, depth))
-                        }
-                    })
-                    .collect();
-                out.push(Stmt {
+                let kind = self.case(*kind, selector, items, copies, depth, out);
+                out.push(Stmt { kind, span });
+            }
+            StmtKind::Loop(loop_stmt) => self.loop_statement(loop_stmt, copies, depth, span, out),
+        }
+    }
+
+    /// Evaluate labels in source order until one matches (5.8.3). Record
+    /// its item number, then dispatch to the original statements. Using an
+    /// item number keeps a comma-separated list from duplicating its body.
+    fn case(
+        &mut self,
+        kind: CaseKind,
+        selector: &Expr,
+        items: &[CaseItem],
+        copies: &Copies,
+        depth: usize,
+        out: &mut Vec<Stmt>,
+    ) -> StmtKind {
+        let selector = self.expression(selector, copies, depth, out);
+        let mut before_labels = Vec::new();
+        let mut items: Vec<_> = items
+            .iter()
+            .map(|item| match item {
+                CaseItem::Labels { labels, statement } => CaseItem::Labels {
+                    labels: labels
+                        .iter()
+                        .map(|label| {
+                            let (steps, label) = self.operand(label, copies, depth);
+                            before_labels.push(steps);
+                            label
+                        })
+                        .collect(),
+                    statement: self.one(statement, copies, depth),
+                },
+                CaseItem::Default(statement) => {
+                    CaseItem::Default(self.one(statement, copies, depth))
+                }
+            })
+            .collect();
+        if before_labels.iter().all(Vec::is_empty) {
+            return StmtKind::Case {
+                kind,
+                selector,
+                items,
+            };
+        }
+        let span = selector.span;
+        let selector = self.capture("selector", selector, depth, out);
+        let matched = self.temp("matched_item", Type::Integer, span, depth);
+        let read_match = Expr::variable(matched, Type::Integer, span);
+        let zero = Expr::zero(Type::Integer, span);
+        out.push(Self::assignment(matched, zero.clone(), span));
+        let mut before_labels = before_labels.into_iter();
+        for (index, item) in items.iter_mut().enumerate() {
+            let CaseItem::Labels { labels, .. } = item else {
+                continue;
+            };
+            let number = Expr::number(Number::Int(index as i64 + 1), span);
+            for label in mem::replace(labels, vec![number.clone()]) {
+                let span = label.span;
+                let mut steps = before_labels.next().expect("one prelude per label");
+                steps.push(Stmt {
                     kind: StmtKind::Case {
-                        kind: *kind,
-                        selector,
-                        items,
+                        kind,
+                        selector: selector.clone(),
+                        items: vec![CaseItem::Labels {
+                            labels: vec![label],
+                            statement: Self::assignment(matched, number.clone(), span),
+                        }],
                     },
                     span,
                 });
+                let pending = Expr::comparison(BinaryOp::Eq, read_match.clone(), zero.clone());
+                out.push(Self::branch(pending, steps, None, span));
             }
-            StmtKind::Loop(loop_stmt) => self.loop_statement(loop_stmt, copies, depth, span, out),
+        }
+        StmtKind::Case {
+            kind: CaseKind::Case,
+            selector: read_match,
+            items,
+        }
+    }
+
+    fn branch(condition: Expr, taken: Vec<Stmt>, otherwise: Option<Vec<Stmt>>, span: Span) -> Stmt {
+        let block = |statements| Stmt {
+            kind: StmtKind::Block(statements),
+            span,
+        };
+        Stmt {
+            kind: StmtKind::If {
+                arms: vec![IfArm {
+                    condition,
+                    statement: block(taken),
+                }],
+                otherwise: otherwise.map(|steps| Box::new(block(steps))),
+            },
+            span,
         }
     }
 
@@ -4884,8 +5000,7 @@ impl<'a> Inliner<'a> {
         let mut tail = Vec::new();
         let mut fallback = otherwise.map(|stmt| Box::new(self.one(stmt, copies, depth)));
         for arm in rest.iter().rev() {
-            let mut head = Vec::new();
-            let condition = self.expression(&arm.condition, copies, depth, &mut head);
+            let (mut head, condition) = self.operand(&arm.condition, copies, depth);
             let statement = self.one(&arm.statement, copies, depth);
             let mut arms = vec![IfArm {
                 condition,
@@ -4948,8 +5063,7 @@ impl<'a> Inliner<'a> {
         let initial = initial
             .as_ref()
             .map(|initial| Box::new(self.one(initial, copies, depth)));
-        let mut head = Vec::new();
-        let condition = self.expression(condition, copies, depth, &mut head);
+        let (head, condition) = self.operand(condition, copies, depth);
         let step = step
             .as_ref()
             .map(|step| Box::new(self.one(step, copies, depth)));
@@ -4959,21 +5073,18 @@ impl<'a> Inliner<'a> {
             // than at the end of each one (5.9.2).
             out.extend(initial.map(|stmt| *stmt));
             out.extend(head.iter().cloned());
-            let again = self.temp("again", span, depth);
-            out.push(self.assignment(again, condition.clone(), span));
+            let again = self.temp("again", condition.ty, span, depth);
+            let read_again = Expr::variable(again, condition.ty, span);
+            out.push(Self::assignment(again, condition.clone(), span));
             let mut iteration = vec![*body];
             iteration.extend(step.map(|stmt| *stmt));
             iteration.extend(head);
-            iteration.push(self.assignment(again, condition, span));
+            iteration.push(Self::assignment(again, condition, span));
             out.push(Stmt {
                 kind: StmtKind::Loop(LoopStmt {
                     kind: LoopKind::While,
                     initial: None,
-                    condition: Expr {
-                        kind: ExprKind::Var(again),
-                        ty: Type::Real,
-                        span,
-                    },
+                    condition: read_again,
                     step: None,
                     body: Box::new(Stmt {
                         kind: StmtKind::Block(iteration),
@@ -4984,6 +5095,7 @@ impl<'a> Inliner<'a> {
             });
             return;
         }
+        out.extend(head);
         out.push(Stmt {
             kind: StmtKind::Loop(LoopStmt {
                 kind: *kind,
@@ -4994,6 +5106,14 @@ impl<'a> Inliner<'a> {
             }),
             span,
         });
+    }
+
+    /// Keep the statements for an operand with its value until the caller
+    /// places them on the control-flow path where that operand is read.
+    fn operand(&mut self, expr: &Expr, copies: &Copies, depth: usize) -> (Vec<Stmt>, Expr) {
+        let mut steps = Vec::new();
+        let value = self.expression(expr, copies, depth, &mut steps);
+        (steps, value)
     }
 
     /// `expr` with every call inlined, after the statements the calls in
@@ -5021,12 +5141,44 @@ impl<'a> Inliner<'a> {
                 to: *to,
                 operand: Box::new(self.expression(operand, copies, depth, out)),
             },
-            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
-                op: *op,
-                lhs: Box::new(self.expression(lhs, copies, depth, out)),
-                rhs: Box::new(self.expression(rhs, copies, depth, out)),
-            },
-            ExprKind::Conditional { .. } => return self.chosen(expr, copies, depth, out),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let mut lhs = self.expression(lhs, copies, depth, out);
+                let (steps, rhs) = self.operand(rhs, copies, depth);
+                if !steps.is_empty() {
+                    // Only the operand needed for the result may run (4.2.3).
+                    if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
+                        let zero = Expr::zero(rhs.ty, rhs.span);
+                        let rhs = (steps, Expr::comparison(BinaryOp::Ne, rhs, zero));
+                        let short = (
+                            Vec::new(),
+                            Expr::number(Number::Int(i64::from(*op == BinaryOp::LogOr)), span),
+                        );
+                        let (taken, skipped) = if *op == BinaryOp::LogAnd {
+                            (rhs, short)
+                        } else {
+                            (short, rhs)
+                        };
+                        return self.select_value(lhs, taken, skipped, depth, span, out);
+                    }
+                    lhs = self.capture("lhs", lhs, depth, out);
+                    out.extend(steps);
+                }
+                ExprKind::Binary {
+                    op: *op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                }
+            }
+            ExprKind::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let condition = self.expression(condition, copies, depth, out);
+                let taken = self.operand(then, copies, depth);
+                let skipped = self.operand(otherwise, copies, depth);
+                return self.select_value(condition, taken, skipped, depth, span, out);
+            }
             ExprKind::Call {
                 function: Function::User(id),
                 ..
@@ -5046,25 +5198,19 @@ impl<'a> Inliner<'a> {
         }
     }
 
-    /// The conditional operator `? :` (4.2) with every call inlined. An
-    /// alternative is read where it is chosen, and so are the calls in
-    /// it: where it holds a call, what the call needs is written under the
-    /// condition, and the value of each alternative is kept in a variable.
-    fn chosen(&mut self, expr: &Expr, copies: &Copies, depth: usize, out: &mut Vec<Stmt>) -> Expr {
-        let (span, ty) = (expr.span, expr.ty);
-        let ExprKind::Conditional {
-            condition,
-            then,
-            otherwise,
-        } = &expr.kind
-        else {
-            unreachable!("a conditional expression: {expr:?}")
-        };
-        let condition = self.expression(condition, copies, depth, out);
-        let mut taken = Vec::new();
-        let then = self.expression(then, copies, depth, &mut taken);
-        let mut skipped = Vec::new();
-        let otherwise = self.expression(otherwise, copies, depth, &mut skipped);
+    /// Test the condition once, before either alternative can change it.
+    /// Pure alternatives stay expressions. Otherwise the selected branch
+    /// executes its calls and assigns the common result (4.2.3).
+    fn select_value(
+        &mut self,
+        condition: Expr,
+        (mut taken, then): (Vec<Stmt>, Expr),
+        (mut skipped, otherwise): (Vec<Stmt>, Expr),
+        depth: usize,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) -> Expr {
+        let ty = then.ty;
         if taken.is_empty() && skipped.is_empty() {
             return Expr {
                 kind: ExprKind::Conditional {
@@ -5076,40 +5222,11 @@ impl<'a> Inliner<'a> {
                 span,
             };
         }
-        let then_variable = self.temp("then", then.span, depth);
-        taken.push(self.assignment(then_variable, then, span));
-        let otherwise_variable = self.temp("otherwise", otherwise.span, depth);
-        skipped.push(self.assignment(otherwise_variable, otherwise, span));
-        out.push(Stmt {
-            kind: StmtKind::If {
-                arms: vec![IfArm {
-                    condition: condition.clone(),
-                    statement: Stmt {
-                        kind: StmtKind::Block(taken),
-                        span,
-                    },
-                }],
-                otherwise: Some(Box::new(Stmt {
-                    kind: StmtKind::Block(skipped),
-                    span,
-                })),
-            },
-            span,
-        });
-        let variable = |id| Expr {
-            kind: ExprKind::Var(id),
-            ty,
-            span,
-        };
-        Expr {
-            kind: ExprKind::Conditional {
-                condition: Box::new(condition),
-                then: Box::new(variable(then_variable)),
-                otherwise: Box::new(variable(otherwise_variable)),
-            },
-            ty,
-            span,
-        }
+        let result = self.temp("selected", ty, span, depth);
+        taken.push(Self::assignment(result, then, span));
+        skipped.push(Self::assignment(result, otherwise, span));
+        out.push(Self::branch(condition, taken, Some(skipped), span));
+        Expr::variable(result, ty, span)
     }
 
     /// The call of the analog function `id` with the arguments `args`
@@ -5156,6 +5273,9 @@ impl<'a> Inliner<'a> {
         let mut inner: Copies = HashMap::new();
         let result = self.copy(function.result, span, depth);
         inner.insert(function.result, result);
+        // A loop can execute this site repeatedly. The implicit return
+        // variable starts at zero on every invocation (4.7.2.1).
+        out.push(Self::assignment(result, Expr::zero(ty, span), span));
         for local in &function.locals {
             let copy = self.copy(*local, span, depth);
             inner.insert(*local, copy);
@@ -5167,30 +5287,17 @@ impl<'a> Inliner<'a> {
             let at = self.module[argument.variable].ty;
             let variable = match &actual.kind {
                 ExprKind::Var(variable) if argument.direction != Direction::Input => {
-                    Some(*variable)
+                    Some(copied(copies, *variable))
                 }
                 _ => None,
             };
             let value = match argument.direction {
-                Direction::Input => convert(at, self.expression(actual, copies, depth, out)),
-                Direction::Output => Expr {
-                    kind: ExprKind::Const(match at {
-                        Type::Integer => Number::Int(0),
-                        Type::Real => Number::Real(0.0),
-                    }),
-                    ty: at,
-                    span,
-                },
-                Direction::Inout => convert(
-                    at,
-                    Expr {
-                        kind: actual.kind.clone(),
-                        ty: actual.ty,
-                        span,
-                    },
-                ),
+                Direction::Input | Direction::Inout => {
+                    convert(at, self.expression(actual, copies, depth, out))
+                }
+                Direction::Output => Expr::zero(at, span),
             };
-            out.push(self.assignment(formal, value, span));
+            out.push(Self::assignment(formal, value, span));
             if let Some(variable) = variable {
                 back.push((variable, formal));
             }
@@ -5202,25 +5309,14 @@ impl<'a> Inliner<'a> {
         }
         for (variable, formal) in back {
             let (at, of_formal) = (self.module[variable].ty, self.module[formal].ty);
-            out.push(self.assignment(
+            out.push(Self::assignment(
                 variable,
-                convert(
-                    at,
-                    Expr {
-                        kind: ExprKind::Var(formal),
-                        ty: of_formal,
-                        span,
-                    },
-                ),
+                convert(at, Expr::variable(formal, of_formal, span)),
                 span,
             ));
         }
         self.calls -= 1;
-        Expr {
-            kind: ExprKind::Var(result),
-            ty,
-            span,
-        }
+        Expr::variable(result, ty, span)
     }
 }
 /// Named blocks introduce identifiers in their enclosing scope. Within a

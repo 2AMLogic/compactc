@@ -5023,6 +5023,11 @@ fn nested_loops_over_a_call_are_unrolled_as_the_module_is_compiled() {
 fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
     for (body, needle, message) in [
         (
+            "repeat (twice(V(a, b))) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+        ),
+        (
             "repeat (r) x = x + 1.0;\n",
             "repeat",
             "the `repeat` loop depends on the parameter `r`, whose value an instance gives, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
@@ -5059,7 +5064,7 @@ fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
         ),
     ] {
         let text = framed(
-            "  parameter real r = 1.0;\n  real x;\n  integer i, j;\n",
+            "  parameter real r = 1.0;\n  real x;\n  integer i, j;\n  analog function real twice; input u; real u; begin twice = 2*u; end endfunction\n",
             &format!("    {body}"),
         );
         let (out, analyzed, lowered) = lower_any("m.va", &text, &ad::Options::default());

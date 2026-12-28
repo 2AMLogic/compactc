@@ -192,10 +192,9 @@ argument holds `ddt`, are reported where they stand.
 loop is lowered once for each time the loop runs it, as often as the loop
 counts when the module is compiled. A loop counts then only where its count
 and its condition depend on nothing but constants and on variables the analog
-block assigns from them. One that reads a branch signal depends on the bias,
-and one that reads a parameter depends on the instance, which may override
-the default of the parameter: both are reported where they stand, naming what
-the loop reads, and not unrolled. The loops of a module may run 1024
+block assigns from them. When the count depends on a branch signal or an
+overridable module parameter, the compiler reports the loop at its source and
+names what the count depends on. The loops of a module may run 1024
 iterations in all, a nested loop counting each of its own with those of the
 loops it is nested in; past that a loop is reported and left out. An analog
 operator stands in no loop (4.5.15) and a contribution in none (5.9), which
@@ -257,12 +256,15 @@ branches to; a net declared as ground is no unknown. The residual of an
 unknown is the current the contributed flows leave it with, plus the charge
 whose time derivative does, and each Jacobian entry is the derivative of that
 with respect to an unknown's voltage (OSDI v0.3 §2.4), as `ad::Jacobian`
-stamps it. `setup_model` and `setup_instance` fill in the default of every
-parameter that was not given and report a value outside the ranges of its
-parameter by its index in the table (§5.8, §6.8.1). A default and a bound
+stamps it. `setup_model` and `setup_instance` fill in defaults for public
+parameters and report an out-of-range value by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
-A parameter is a model parameter unless the attribute `type` marks it an
+Only module-scope parameters appear in the OSDI parameter table. A function or
+block parameter takes its value from its initializer, including any overrides
+of module parameters it reads (LRM 4.7.1, 5.3.2). A local range violation
+sets the fatal flag during instance setup because the local has no table index.
+A module parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
 (§6.2.7), and `$param_given` says whether the model line or the instance
 line gave it. The `desc` and `units` attributes give the description and the

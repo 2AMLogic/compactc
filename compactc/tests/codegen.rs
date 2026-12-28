@@ -15,8 +15,8 @@ use std::sync::OnceLock;
 use common::Scratch;
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
-    init_error, jacobian_entry, param, Descriptor, Device, EvalError, Library, OsdiNodePair,
-    SetupError, Tolerance, Version, NO_OFFSET,
+    eval_ret, init_error, jacobian_entry, param, Descriptor, Device, EvalError, Library,
+    OsdiNodePair, SetupError, Tolerance, Version, NO_OFFSET,
 };
 
 const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
@@ -2286,5 +2286,167 @@ fn the_function_and_loop_fixtures_compile_and_their_stamps_pass_the_finite_diffe
             assert!(report.passed(), "{name} at {v}: {report:?}");
             assert_eq!(report.checked, 8, "{name}");
         }
+    }
+}
+
+/// Compile a two-terminal model and check both the branch current and its
+/// voltage derivative in the loaded library.
+fn check_call(name: &str, declarations: &str, body: &str, points: &[(f64, f64, f64)]) {
+    let text = format!(
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         real v, y; integer flag, i;
+         {declarations}
+         analog begin v = V(p,n); {body} I(p,n) <+ y; end
+         endmodule"
+    );
+    let (_scratch, library) = compiled(name, &text);
+    let descriptor = library.descriptor(0).unwrap();
+    assert!(param_names(descriptor).is_empty());
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for &(v, current, slope) in points {
+        let mut point = device.evaluate(&[v, 0.0]).unwrap();
+        near(point.residuals().unwrap()[0].resistive, current, name);
+        near(
+            point.jacobian_entries(1.0).unwrap()[0].resistive,
+            slope,
+            name,
+        );
+    }
+}
+
+#[test]
+fn repeat_evaluates_a_call_in_its_count_once() {
+    check_call(
+        "repeat_count",
+        "analog function integer twice;
+           inout count; integer count; parameter integer factor = 2 from [1:4];
+           begin count = count + 1; twice = factor * count; end
+         endfunction",
+        "i = 1; y = 0; repeat (twice(i)) y = y + v; y = y + i;",
+        &[(-2.0, -6.0, 4.0), (2.0, 10.0, 4.0)],
+    );
+}
+
+#[test]
+fn nested_calls_copy_outputs_to_the_current_invocation() {
+    check_call(
+        "nested_outputs",
+        "analog function real bump;
+           input x; inout t; output q; real x,t,q;
+           begin t = t + x; q = 2*x; bump = t; end
+         endfunction
+         analog function real outer;
+           input x; real x,t,q,r;
+           begin t = 2*x; r = bump(x,t,q); outer = t + 2*r + 4*q; end
+         endfunction",
+        "y = outer(v);",
+        &[(-2.0, -34.0, 17.0), (2.0, 34.0, 17.0)],
+    );
+}
+
+#[test]
+fn each_execution_of_a_call_starts_with_a_zero_result() {
+    check_call(
+        "return_value",
+        "analog function real only_pos; input x; real x;
+           begin if (x > 0) only_pos = x; end endfunction",
+        "y = 0; repeat (2) begin y = y + only_pos(v); v = -v; end",
+        &[(-2.0, 2.0, -1.0), (2.0, 2.0, 1.0)],
+    );
+}
+
+const CLEAR_FLAG: &str = "analog function integer clear_flag;
+    input x; output f; integer x,f; begin f = 0; clear_flag = x; end endfunction";
+
+#[test]
+fn a_conditional_tests_its_condition_once() {
+    check_call(
+        "conditional_output",
+        CLEAR_FLAG,
+        "flag = v > 0; y = flag ? clear_flag(3,flag) * v : 9*v; y = y + flag;",
+        &[(-2.0, -18.0, 9.0), (2.0, 6.0, 3.0)],
+    );
+}
+
+#[test]
+fn logical_operands_short_circuit_calls_and_normalize_their_result() {
+    for (name, operator, points) in [
+        ("logical_and", "&&", [(-2.0, -2.0, 1.0), (2.0, 4.0, 2.0)]),
+        ("logical_or", "||", [(-2.0, -4.0, 2.0), (2.0, 6.0, 3.0)]),
+    ] {
+        check_call(
+            name,
+            CLEAR_FLAG,
+            &format!("flag = 1; i = (v > 0) {operator} clear_flag(7,flag); y = (2*i + flag)*v;"),
+            &points,
+        );
+    }
+}
+
+#[test]
+fn case_reads_the_selector_once_and_stops_at_the_first_matching_label() {
+    check_call(
+        "case_labels",
+        CLEAR_FLAG,
+        "flag = v; case (flag)
+            default: y = 5*v;
+            1, clear_flag(2,flag): y = 3*v;
+            clear_flag(3,flag): y = 4*v;
+         endcase
+         y = y + flag;",
+        &[
+            (1.0, 4.0, 3.0),
+            (2.0, 6.0, 3.0),
+            (3.0, 12.0, 4.0),
+            (4.0, 20.0, 5.0),
+        ],
+    );
+}
+
+#[test]
+fn local_parameters_shadow_model_parameters_in_the_loaded_device() {
+    let (_scratch, library) = compiled(
+        "local_parameters",
+        "`include \"disciplines.vams\"\nmodule m(p,n); inout p,n; electrical p,n;
+         parameter real k = 3;
+         (* type = \"instance\" *) parameter real w = 1;
+         analog function real scale; input x; real x;
+           parameter real k = 2*w from (0:inf), t = k + 1;
+           begin scale = (t + $param_given(k))*x; end
+         endfunction
+         analog begin : evaluate
+           parameter real t = k;
+           I(p,n) <+ t*V(p,n) + scale(V(p,n));
+         end
+         endmodule",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(param_names(descriptor), ["w", "k"]);
+    // The local bound follows the instance override but has no parameter
+    // ID in OSDI's public table.
+    assert_eq!(
+        Device::setup(descriptor, 300.15, &[], &[("w", -1.0)]).err(),
+        Some(EvalError::Setup {
+            stage: "setup_instance",
+            flags: eval_ret::FATAL,
+            errors: vec![]
+        })
+    );
+    for (model, instance, slope) in [
+        (vec![], vec![], 6.0),
+        (vec![("k", 5.0)], vec![("w", 3.0)], 12.0),
+    ] {
+        let mut device = Device::setup(descriptor, 300.15, &model, &instance).unwrap();
+        let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            2.0 * slope,
+            "current",
+        );
+        near(
+            point.jacobian_entries(1.0).unwrap()[0].resistive,
+            slope,
+            "slope",
+        );
     }
 }

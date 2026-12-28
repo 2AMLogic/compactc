@@ -104,6 +104,13 @@ enum Bound {
     },
 }
 
+/// The value and constraints of a parameter, lowered into the model DAG.
+#[derive(Debug)]
+struct ParameterDefault {
+    node: NodeId,
+    bounds: Vec<Bound>,
+}
+
 /// A parameter of a module, as the library needs it.
 #[derive(Debug)]
 struct Parameter {
@@ -116,10 +123,8 @@ struct Parameter {
     c_name: String,
     /// Whether it is set on a model line or on an instance line.
     scope: Scope,
-    /// Its default, as a node of the DAG.
-    default: NodeId,
-    /// Its ranges and exclusions, in the order they are written.
-    bounds: Vec<Bound>,
+    /// Its initializer and the bounds checked during setup.
+    default: ParameterDefault,
     /// The `desc` attribute, when it has one.
     description: Option<String>,
     /// The `units` attribute, when it has one.
@@ -133,8 +138,10 @@ pub(super) struct Model<'a> {
     source: &'a Module,
     /// Its DAG with the derivatives, the defaults and the bounds.
     dag: Differentiated,
-    /// Its parameters, in the order they are declared.
+    /// Module-scope parameters, in declaration order for defaults.
     params: Vec<Parameter>,
+    /// Local parameters with bounds to check after instance overrides.
+    local_bounds: Vec<ParameterDefault>,
     /// Its parameters in the order of the descriptor's table: the instance
     /// parameters, then the model parameters (OSDI v0.3 §5.1.15).
     table: Vec<ParamId>,
@@ -265,19 +272,15 @@ impl<'a> Model<'a> {
             }
         }
 
-        // The default of every parameter, then the bound of every one of its
-        // ranges: a default or a bound may name the parameters declared
-        // before it, which the setup evaluates first.
+        // Setup needs the public defaults and all range checks. An unbounded
+        // local already has its initializer in the evaluation DAG.
         let mut expressions = Vec::new();
-        let mut scopes = Vec::new();
-        for param in &source.params {
-            scopes.push(match scope(param) {
-                Ok(scope) => scope,
-                Err(diagnostic) => {
-                    reported.push(diagnostic);
-                    Scope::Model
-                }
-            });
+        let setup_params = source
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, param)| param.depth == 0 || !param.ranges.is_empty());
+        for (_, param) in setup_params.clone() {
             expressions.push(&param.default);
             for range in &param.ranges {
                 match range {
@@ -304,48 +307,51 @@ impl<'a> Model<'a> {
 
         // Take the node of each expression back, in the order they were given.
         let mut nodes = nodes.into_iter();
-        let params: Vec<Parameter> = source
-            .params
-            .iter()
-            .zip(scopes)
-            .enumerate()
-            .map(|(index, (param, scope))| {
-                let (description, units) = attributes(param, &mut reported);
-                let mut next = || nodes.next().expect("the node of the expression");
-                // The default came first, then the bounds: take them back in
-                // that order.
-                let default = next();
-                let bounds = param
-                    .ranges
-                    .iter()
-                    .map(|range| match range {
-                        ValueRange::From(range) => Bound::From {
-                            lo: next(),
-                            lo_inclusive: range.lo.inclusive,
-                            hi: next(),
-                            hi_inclusive: range.hi.inclusive,
-                        },
-                        ValueRange::Exclude(Exclusion::Value(_)) => Bound::Value(next()),
-                        ValueRange::Exclude(Exclusion::Range(range)) => Bound::Range {
-                            lo: next(),
-                            lo_inclusive: range.lo.inclusive,
-                            hi: next(),
-                            hi_inclusive: range.hi.inclusive,
-                        },
-                    })
-                    .collect();
-                Parameter {
+        let mut params = Vec::new();
+        let mut local_bounds = Vec::new();
+        for (index, param) in setup_params {
+            let mut next = || nodes.next().expect("the node of the expression");
+            // The default came first, then the bounds: take them back in
+            // that order.
+            let node = next();
+            let bounds = param
+                .ranges
+                .iter()
+                .map(|range| match range {
+                    ValueRange::From(range) => Bound::From {
+                        lo: next(),
+                        lo_inclusive: range.lo.inclusive,
+                        hi: next(),
+                        hi_inclusive: range.hi.inclusive,
+                    },
+                    ValueRange::Exclude(Exclusion::Value(_)) => Bound::Value(next()),
+                    ValueRange::Exclude(Exclusion::Range(range)) => Bound::Range {
+                        lo: next(),
+                        lo_inclusive: range.lo.inclusive,
+                        hi: next(),
+                        hi_inclusive: range.hi.inclusive,
+                    },
+                })
+                .collect();
+            let default = ParameterDefault { node, bounds };
+            if param.depth != 0 {
+                local_bounds.push(default);
+                continue;
+            }
+            let (description, units) = attributes(param, &mut reported);
+            match scope(param) {
+                Ok(scope) => params.push(Parameter {
                     id: ParamId(index),
                     ty: param.ty,
                     c_name: c_name(param),
                     scope,
                     default,
-                    bounds,
                     description,
                     units,
-                }
-            })
-            .collect();
+                }),
+                Err(diagnostic) => reported.push(diagnostic),
+            }
+        }
         if !reported.is_empty() {
             return Err(reported);
         }
@@ -372,6 +378,7 @@ impl<'a> Model<'a> {
             source,
             dag,
             params,
+            local_bounds,
             table,
             nodes,
             log_noise_density,
@@ -385,7 +392,11 @@ impl<'a> Model<'a> {
 
     /// The parameter of the module.
     fn param(&self, id: ParamId) -> &Parameter {
-        &self.params[id.0]
+        let index = self
+            .params
+            .binary_search_by_key(&id.0, |param| param.id.0)
+            .expect("a module-scope parameter");
+        &self.params[index]
     }
 
     /// The index of the parameter in the descriptor's table (§5.1.15).
@@ -1625,20 +1636,20 @@ impl Model<'_> {
         }
     }
 
-    /// Writes the check of the ranges of `param` against `value`, adding an
-    /// out-of-bounds error for the parameter when it is outside (§5.8, §6.8.1).
+    /// Check the supplied parameter or, for a local, its initializer. Only
+    /// a public parameter has an OSDI ID for an out-of-bounds error (§6.8.1).
     fn write_range(
         &self,
-        param: &Parameter,
+        default: &ParameterDefault,
+        id: Option<ParamId>,
         scope: Scope,
-        prefix: &'static str,
-        indent: &str,
         out: &mut String,
     ) -> Result<(), Vec<Diagnostic>> {
-        if param.bounds.is_empty() {
+        if default.bounds.is_empty() {
             return Ok(());
         }
-        let roots = param
+        let (prefix, indent) = ("b", "    ");
+        let mut roots = default
             .bounds
             .iter()
             .flat_map(|bound| match bound {
@@ -1646,6 +1657,13 @@ impl Model<'_> {
                 Bound::Value(value) => vec![*value],
             })
             .collect::<Vec<_>>();
+        let value = match id {
+            Some(id) => self.value_of(id, scope),
+            None => {
+                roots.push(default.node);
+                format!("{prefix}{}", default.node.0)
+            }
+        };
         let _ = writeln!(out, "{indent}{{");
         let block = Block {
             model: self,
@@ -1656,8 +1674,7 @@ impl Model<'_> {
         };
         let (text, _) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
         out.push_str(&text);
-        let value = self.value_of(param.id, scope);
-        let from = param
+        let from = default
             .bounds
             .iter()
             .any(|bound| matches!(bound, Bound::From { .. }));
@@ -1671,7 +1688,7 @@ impl Model<'_> {
             (true, false) => "<=",
             (false, false) => "<",
         };
-        for bound in &param.bounds {
+        for bound in &default.bounds {
             match bound {
                 Bound::From {
                     lo,
@@ -1713,16 +1730,23 @@ impl Model<'_> {
             }
         }
         let _ = writeln!(out, "{indent}    if (!in_range || excluded) {{");
-        let _ = writeln!(
-            out,
-            "{indent}        errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
-        );
-        let _ = writeln!(
-            out,
-            "{indent}        errors[count].payload.parameter_id = {}u;",
-            self.table_id(param.id)
-        );
-        let _ = writeln!(out, "{indent}        count++;");
+        if let Some(id) = id {
+            let id = self.table_id(id);
+            let _ = writeln!(
+                out,
+                "{indent}        errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}        errors[count].payload.parameter_id = {id}u;"
+            );
+            let _ = writeln!(out, "{indent}        count++;");
+        } else {
+            // A local parameter has no OSDI parameter ID to report.
+            let _ = writeln!(out, "{indent}        compactc_report(res, errors, count);");
+            let _ = writeln!(out, "{indent}        res->flags |= OSDI_EVAL_FATAL;");
+            let _ = writeln!(out, "{indent}        return;");
+        }
         let _ = writeln!(out, "{indent}    }}");
         let _ = writeln!(out, "{indent}}}");
         Ok(())
@@ -1761,7 +1785,7 @@ impl Model<'_> {
                 used: Used::default(),
             };
             let (text, _) = block
-                .write(&[param.default])
+                .write(&[param.default.node])
                 .map_err(|diagnostic| vec![diagnostic])?;
             out.push_str(&text);
             match param.ty {
@@ -1769,11 +1793,15 @@ impl Model<'_> {
                     let _ = writeln!(
                         out,
                         "        m->p_{} = compactc_to_int(d{});",
-                        param.c_name, param.default.0
+                        param.c_name, param.default.node.0
                     );
                 }
                 Type::Real => {
-                    let _ = writeln!(out, "        m->p_{} = d{};", param.c_name, param.default.0);
+                    let _ = writeln!(
+                        out,
+                        "        m->p_{} = d{};",
+                        param.c_name, param.default.node.0
+                    );
                 }
             }
             let _ = writeln!(out, "    }}");
@@ -1783,7 +1811,7 @@ impl Model<'_> {
             "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
         );
         for param in &self.params {
-            self.write_range(param, Scope::Model, "b", "    ", out)?;
+            self.write_range(&param.default, Some(param.id), Scope::Model, out)?;
         }
         let _ = writeln!(out, "    compactc_report(res, errors, count);");
         let _ = writeln!(out, "}}");
@@ -1816,7 +1844,9 @@ impl Model<'_> {
                 let _ = writeln!(out, "    in->noise_exponent[{index}] = 0.0;");
             }
         }
-        if instances.is_empty() {
+        // Local bounds can depend on instance overrides. Check them after
+        // the instance has received its parameters, including model defaults.
+        if instances.is_empty() && self.local_bounds.is_empty() {
             let _ = writeln!(out, "    (void)model;");
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
             let _ = writeln!(out, "}}");
@@ -1841,14 +1871,17 @@ impl Model<'_> {
                 param.c_name, param.c_name, param.c_name
             );
         }
-        let _ = writeln!(out, "    OsdiInitError errors[{}];", instances.len());
+        let _ = writeln!(out, "    OsdiInitError errors[{}];", instances.len().max(1));
         let _ = writeln!(out, "    uint32_t count = 0u;");
         let _ = writeln!(
             out,
             "    /* The ranges of the instance parameters as the instance sets them (3.4.2). */"
         );
-        for param in &instances {
-            self.write_range(param, Scope::Instance, "b", "    ", out)?;
+        for param in instances {
+            self.write_range(&param.default, Some(param.id), Scope::Instance, out)?;
+        }
+        for local in &self.local_bounds {
+            self.write_range(local, None, Scope::Instance, out)?;
         }
         let _ = writeln!(out, "    compactc_report(res, errors, count);");
         let _ = writeln!(out, "}}");

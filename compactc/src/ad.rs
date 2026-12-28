@@ -109,9 +109,10 @@
 //! block assigns from them, with the operators, the mathematical functions
 //! and the selections of the DAG over constants evaluated as the DAG
 //! evaluates them. One that reads a branch signal depends on the bias, and
-//! one that reads a parameter depends on the instance, which gives the
-//! parameter its value in place of its default (3.4): both are reported
-//! where they stand, naming what the loop reads, and not unrolled. The loops
+//! one that reads a module parameter depends on the instance, which can
+//! override its default (3.4). Local parameters take their values from
+//! their initializers (4.7.1, 5.3.2). The lowering reports a bias- or
+//! instance-dependent loop at its source and names what it reads. The loops
 //! of a module may run [`MAX_ITERATIONS`] iterations in all, a loop nested
 //! in another counting each of its own with those of the one around it; past
 //! that, a loop is reported and left out. The semantic stage reports a
@@ -813,6 +814,7 @@ impl Differentiated {
         let mut roots = roots.clone();
         let mut builder = Builder::over(module, self.lowered);
         let env = vec![None; module.vars.len()];
+        builder.bind_local_params(&env);
         let nodes = expressions
             .iter()
             .map(|expr| {
@@ -1061,6 +1063,9 @@ struct Builder<'a> {
     noise: Vec<NoiseSource>,
     probed: HashMap<(BranchId, Side), Span>,
     guards: Vec<Guard>,
+    /// Defaults of scoped parameters, indexed by their lexical binding.
+    /// Only module parameters are independent inputs to the device.
+    local_params: HashMap<ParamId, Form>,
     /// The iterations of loops unrolled so far.
     unrolled: usize,
     /// Set once a loop has been reported for running past [`MAX_ITERATIONS`],
@@ -1095,6 +1100,7 @@ impl<'a> Builder<'a> {
             noise: Vec::new(),
             probed: HashMap::new(),
             guards: Vec::new(),
+            local_params: HashMap::new(),
             unrolled: 0,
             exhausted: false,
             constants: HashMap::new(),
@@ -1118,6 +1124,7 @@ impl<'a> Builder<'a> {
             }
         }
         let mut env: Env = vec![None; self.module.vars.len()];
+        self.bind_local_params(&env);
         for block in self.module.analog() {
             self.statement(&block.statement, &mut env);
         }
@@ -1188,6 +1195,7 @@ impl<'a> Builder<'a> {
             noise,
             probed: HashMap::new(),
             guards: Vec::new(),
+            local_params: HashMap::new(),
             unrolled: 0,
             exhausted: false,
             constants: HashMap::new(),
@@ -1864,11 +1872,27 @@ impl<'a> Builder<'a> {
         )
     }
 
+    /// A local parameter reads its initializer, including any overridden
+    /// module parameters. Bind in declaration order so a default can refer
+    /// to earlier locals without recursively expanding their expressions.
+    fn bind_local_params(&mut self, env: &Env) {
+        for (index, param) in self.module.params.iter().enumerate() {
+            if param.depth != 0 {
+                let value = self.expr(&param.default, env);
+                self.local_params.insert(ParamId(index), value);
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &Expr, env: &Env) -> Form {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Const(number) => Form::of(self.constant(number, span)),
-            ExprKind::Param(id) => Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span)),
+            ExprKind::Param(id) => {
+                self.local_params.get(id).copied().unwrap_or_else(|| {
+                    Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span))
+                })
+            }
             ExprKind::Var(id) => match env.get(id.0).copied().flatten() {
                 Some(form) => form,
                 None => Form::of(self.zero),
@@ -2217,6 +2241,7 @@ impl<'a> Builder<'a> {
             Function::Temperature => {
                 Form::of(self.intern(NodeKind::Input(Input::Temperature), span))
             }
+            Function::ParamGiven(id) if self.local_params.contains_key(&id) => Form::of(self.zero),
             Function::ParamGiven(id) => {
                 Form::of(self.intern(NodeKind::Input(Input::Given(id)), span))
             }
