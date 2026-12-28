@@ -86,9 +86,10 @@
 //! - **Parameters** (3.4), with their defaults evaluated and checked against
 //!   their ranges and exclusions (3.4.2), the attributes written before them
 //!   kept as they are written (2.9), and **variables** (3.2) of the module and
-//!   of its named blocks (5.3.2). A name resolves to the nearest
-//!   declaration that precedes it. Accessor imports use the complete module
-//!   namespace (3.13.2).
+//!   of its named blocks (5.3.2), with the initial value a declaration gives
+//!   typed and converted as an assignment converts it (5.7). A name resolves
+//!   to the nearest declaration that precedes it. Accessor imports use the
+//!   complete module namespace (3.13.2).
 //!
 //! # What is typed
 //!
@@ -128,7 +129,13 @@
 //! holds no contribution, no access function and no analog operator (5.2.1):
 //! it runs once, before the circuit has a solution, and the assignments it
 //! holds are kept for the stages after this one, which compute them from the
-//! parameters and the temperature when an instance is set up.
+//! parameters and the temperature when an instance is set up. The initial
+//! value of a variable declaration is in place before those blocks run, so
+//! it takes what an assignment of those blocks takes, but no variable, no
+//! access function and no analog operator either; each is reported where it
+//! stands and the variable keeps no initial value. An initial value in the
+//! declaration of a net is reported there as well: the interface gives an
+//! unknown no starting value.
 //!
 //! The system task enables are lowered as [`StmtKind::Task`] (9.4, 9.7): the
 //! display tasks `$strobe`, `$display` and `$write`, the severity tasks
@@ -441,6 +448,10 @@ pub struct Var {
     pub ty: Type,
     /// How many blocks the variable is declared in: 0 in the module itself.
     pub depth: usize,
+    /// The value the declaration gives it, typed and converted to its type
+    /// (3.2): in place before any `analog initial` block runs, which reads
+    /// it and replaces it as it assigns the variable.
+    pub initial: Option<Expr>,
 }
 
 /// An analog block of a module (Accellera Verilog-AMS LRM, 5.2).
@@ -1424,6 +1435,7 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         module: Module::vacant(),
         bindings: vec![HashMap::new()],
         in_initial: false,
+        in_declaration: false,
         conditional: false,
         in_analog: false,
         module_names: HashMap::new(),
@@ -1563,6 +1575,10 @@ struct Analyzer {
     /// The scopes inside one another, the module's first.
     bindings: Vec<HashMap<String, Binding>>,
     in_initial: bool,
+    /// Whether the expression being typed is the initial value of a variable
+    /// declaration, which is in place before any `analog initial` block
+    /// runs and shall read no variable.
+    in_declaration: bool,
     /// Whether what is being lowered runs under a condition that is not
     /// constant.
     conditional: bool,
@@ -2094,6 +2110,20 @@ impl Analyzer {
         );
     }
 
+    /// Where an expression computed when an instance is set up stands, when
+    /// it shall read nothing the solution of the circuit gives: an `analog
+    /// initial` block (5.2.1), or the initial value of a variable
+    /// declaration (3.2), which is in place before those blocks run.
+    fn setup_context(&self) -> Option<&'static str> {
+        if self.in_initial {
+            Some("in an `analog initial` block")
+        } else if self.in_declaration {
+            Some("in the initial value of a variable declaration")
+        } else {
+            None
+        }
+    }
+
     fn module(&mut self, decl: &ast::ModuleDecl) {
         self.module = Module {
             name: decl.name.clone(),
@@ -2107,6 +2137,7 @@ impl Analyzer {
         };
         self.bindings = vec![HashMap::new()];
         self.in_initial = false;
+        self.in_declaration = false;
         self.conditional = false;
         self.without_discipline.clear();
         self.in_analog = false;
@@ -2303,7 +2334,7 @@ impl Analyzer {
                 self.error(
                     Kind::Unsupported,
                     initial.span,
-                    "the semantic stage does not lower an initial value in the declaration of a net yet",
+                    "the semantic stage does not lower an initial value in the declaration of a net: the interface gives an unknown no starting value, so the solver would never read it",
                 );
             }
         }
@@ -2384,24 +2415,39 @@ impl Analyzer {
                 continue;
             }
             let id = VarId(self.module.vars.len());
+            // The variable is bound after its initial value is typed, as a
+            // parameter is after its default: the value cannot name the
+            // variable it belongs to.
+            let initial = var
+                .initial
+                .as_ref()
+                .and_then(|value| self.initial_value(value, decl.ty));
             self.module.vars.push(Var {
                 name: var.name.clone(),
                 span: var.span,
                 ty: decl.ty,
                 depth,
+                initial,
             });
             self.bindings
                 .last_mut()
                 .expect("a scope")
                 .insert(var.name.name.clone(), Binding::Var(id));
-            if let Some(initial) = &var.initial {
-                self.error(
-                    Kind::Unsupported,
-                    initial.span,
-                    "the semantic stage does not lower an initial value in the declaration of a variable yet",
-                );
-            }
         }
+    }
+
+    /// The initial value of a variable declaration (Accellera Verilog-AMS
+    /// LRM, 3.2), typed and converted to the type of the variable as an
+    /// assignment converts it (5.7). It is in place before any `analog
+    /// initial` block runs and is computed with one when an instance is set
+    /// up, so it takes what an assignment of those blocks takes, but no
+    /// variable: no access function, no analog operator (5.2.1). `None`
+    /// when it was reported.
+    fn initial_value(&mut self, value: &ast::Expr, ty: Type) -> Option<Expr> {
+        self.in_declaration = true;
+        let value = convert(ty, self.expr(value));
+        self.in_declaration = false;
+        (!value.is_invalid()).then_some(value)
     }
 
     /// Declares the parameters of one declaration, types their defaults and
@@ -3511,11 +3557,24 @@ impl Analyzer {
                 ty: self.module.params[id.0].ty,
                 span,
             },
-            Some(Binding::Var(id)) => Expr {
-                kind: ExprKind::Var(id),
-                ty: self.module.vars[id.0].ty,
-                span,
-            },
+            Some(Binding::Var(id)) => {
+                if self.in_declaration {
+                    self.error(
+                        Kind::InvalidContext,
+                        span,
+                        format!(
+                            "`{}` is a variable and shall not be read in the initial value of a variable declaration: the value is in place before any assignment runs, so it shall be a constant or parameter expression",
+                            name.name
+                        ),
+                    );
+                    return Expr::invalid(span);
+                }
+                Expr {
+                    kind: ExprKind::Var(id),
+                    ty: self.module.vars[id.0].ty,
+                    span,
+                }
+            }
             Some(Binding::Node(_)) => {
                 self.error(
                     Kind::TypeMismatch,
@@ -3940,12 +3999,12 @@ impl Analyzer {
             checked.push(arg);
         }
         if let Function::Operator(operator) = function {
-            let context = if self.in_initial {
-                Some("in an `analog initial` block")
-            } else if self.conditional && operator != AnalogOperator::Ddx {
-                Some("under a condition that is not constant")
-            } else {
-                None
+            let context = match self.setup_context() {
+                Some(context) => Some(context),
+                None if self.conditional && operator != AnalogOperator::Ddx => {
+                    Some("under a condition that is not constant")
+                }
+                None => None,
             };
             if let Some(context) = context {
                 self.error(
@@ -4173,11 +4232,11 @@ impl Analyzer {
         branch: &ast::AccessBranch,
         span: Span,
     ) -> Option<Probe> {
-        if self.in_initial {
+        if let Some(context) = self.setup_context() {
             self.error(
                 Kind::InvalidContext,
                 span,
-                "an access function shall not be used in an `analog initial` block",
+                format!("an access function shall not be used {context}"),
             );
             return None;
         }

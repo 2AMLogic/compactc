@@ -1,9 +1,9 @@
 //! Compiles models to OSDI v0.3 libraries with the host C toolchain, loads
 //! them with `Library`, and checks what they do through `Device`: the
 //! metadata of their descriptors, their parameters as the setup routines
-//! apply them, the values their `analog initial` blocks give each instance
-//! once at setup, and their residuals and Jacobians against closed forms the
-//! test computes on its own.
+//! apply them, the values their declarations and `analog initial` blocks give
+//! each instance once at setup, and their residuals and Jacobians against
+//! closed forms the test computes on its own.
 
 mod common;
 
@@ -23,6 +23,7 @@ use compactc::osdi::{
 
 const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
 const INITIALIZED_RESISTOR: &str = include_str!("fixtures/osdi/initialized_resistor.va");
+const DECLARED_RESISTOR: &str = include_str!("fixtures/osdi/declared_resistor.va");
 const GMIN_RESISTOR: &str = include_str!("fixtures/osdi/gmin_resistor.va");
 const REPORTER: &str = include_str!("fixtures/osdi/reporter.va");
 const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
@@ -62,6 +63,7 @@ struct Libraries {
     _scratch: Scratch,
     resistor: PathBuf,
     initialized_resistor: PathBuf,
+    declared_resistor: PathBuf,
     capacitor: PathBuf,
     diode: PathBuf,
     noisy_resistor: PathBuf,
@@ -90,6 +92,7 @@ fn libraries() -> &'static Libraries {
         Libraries {
             resistor: compile("resistor", RESISTOR),
             initialized_resistor: compile("initialized_resistor", INITIALIZED_RESISTOR),
+            declared_resistor: compile("declared_resistor", DECLARED_RESISTOR),
             capacitor: compile("capacitor", CAPACITOR),
             diode: compile("diode", DIODE),
             noisy_resistor: compile("noisy_resistor", NOISY_RESISTOR),
@@ -1578,7 +1581,7 @@ fn the_initial_blocks_of_a_fixture_give_each_instance_its_own_conductance_at_set
         "stored by setup_instance:\n{c}"
     );
     assert!(c.contains(
-        "double s_g; /* the value `g` holds after the `analog initial` blocks (5.2.1) */"
+        "double s_g; /* the value `g` holds after its declaration and the `analog initial` blocks (3.2, 5.2.1) */"
     ));
     let body = &c[eval..];
     assert!(
@@ -1628,9 +1631,13 @@ endmodule
     assert_eq!((residuals[0].reactive, residuals[1].reactive), (3.0, -3.0));
 }
 
-#[test]
-fn initialized_instances_share_one_model_and_keep_their_own_conductances() {
-    let library = Library::open(&libraries().initialized_resistor).unwrap();
+/// Two instances of the model of `library`, on one model set up with two
+/// settings of its instance parameter `p` and two temperatures, evaluated
+/// in turn: each keeps the conductance `conductance(p, T)` it set up, for
+/// the fixture whose `analog initial` blocks assign it and the fixture that
+/// declares the value its initial block reads.
+fn instances_keep_their_own_conductances(library: &Path) {
+    let library = Library::open(library).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     let raw = descriptor.raw();
     assert_eq!(node_names(descriptor), ["a", "b"]);
@@ -1711,6 +1718,108 @@ fn initialized_instances_share_one_model_and_keep_their_own_conductances() {
         near(current[0], expected, "current at a");
         near(current[1], -expected, "current at b");
     }
+}
+
+#[test]
+fn initialized_instances_share_one_model_and_keep_their_own_conductances() {
+    let libraries = libraries();
+    instances_keep_their_own_conductances(&libraries.initialized_resistor);
+    instances_keep_their_own_conductances(&libraries.declared_resistor);
+}
+
+#[test]
+fn a_fixture_declaring_its_values_is_the_fixture_whose_initial_blocks_assign_them() {
+    // `declared_resistor.va` gives `x` its value in the declaration and
+    // lets one initial block read it to replace the value `g` was declared
+    // with; `initialized_resistor.va` assigns both in initial blocks. The
+    // loaded devices agree on every residual and every Jacobian entry, at
+    // three biases, with the parameter at its default, on the model line
+    // and on the instance line.
+    let libraries = libraries();
+    let [declared, initialized] = [
+        (&libraries.declared_resistor),
+        (&libraries.initialized_resistor),
+    ]
+    .map(|path| Library::open(path).unwrap());
+    let descriptors = [
+        declared.descriptor(0).unwrap(),
+        initialized.descriptor(0).unwrap(),
+    ];
+    assert_eq!(
+        descriptors.map(|descriptor| descriptor.name()),
+        [Some("declared_resistor"), Some("initialized_resistor")]
+    );
+    assert_eq!(descriptors.map(param_names), [["p", "m"], ["p", "m"]]);
+    for (model, instance, temperature, p) in [
+        (&[][..], &[][..], 300.15, 1e-3),
+        (&[("p", 4e-3)][..], &[][..], 350.0, 4e-3),
+        (&[("p", 4e-3)][..], &[("p", 1e-3)][..], 273.15, 1e-3),
+    ] {
+        let mut devices = descriptors
+            .map(|descriptor| Device::setup(descriptor, temperature, model, instance).unwrap());
+        let g = conductance(p, temperature);
+        for bias in [[1.0, 0.0], [-0.3, 0.9], [1.0, 0.0]] {
+            let mut points = devices
+                .each_mut()
+                .map(|device| device.evaluate(&bias).unwrap());
+            let residuals = points.each_mut().map(|point| point.residuals().unwrap());
+            let jacobians = points.each_mut().map(|point| point.jacobian().unwrap());
+            let v = bias[0] - bias[1];
+            for (row, sign) in [(0, 1.0), (1, -1.0)] {
+                let found = residuals.each_ref().map(|residual| residual[row]);
+                assert_eq!(found[0], found[1], "the residual of row {row} at {bias:?}");
+                near(
+                    found[0].resistive,
+                    sign * g * v,
+                    "the residual of row {row}",
+                );
+                near(found[0].reactive, 0.0, "no charge");
+            }
+            for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let found = jacobians.each_ref().map(|jacobian| jacobian[&(row, col)]);
+                assert_eq!(found[0], found[1], "the entry ({row}, {col}) at {bias:?}");
+                near(
+                    found[0].resistive,
+                    if row == col { g } else { -g },
+                    "the entry ({row}, {col})",
+                );
+                near(found[0].reactive, 0.0, "no capacitance");
+            }
+            for device in devices.iter_mut() {
+                let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+                assert!(report.passed(), "{report:?}");
+            }
+        }
+    }
+
+    // The C computes the value once, in setup_instance, over the parameter
+    // and the temperature the declaration names, and eval reads it stored.
+    let c = codegen::c_source_text(
+        "declared_resistor.va",
+        DECLARED_RESISTOR,
+        &Options::default(),
+    )
+    .unwrap();
+    let setup = c.find("static void m0_setup_instance(").unwrap();
+    let eval = c.find("static uint32_t m0_eval(").unwrap();
+    let stored = c.find("in->s_g = ").expect("the conductance is stored");
+    assert!(
+        setup < stored && stored < eval,
+        "stored by setup_instance:\n{c}"
+    );
+    // The declared value of x is read by the initial block within the setup
+    // block, so x alone needs no instance storage.
+    assert!(c.contains("double s_g;"));
+    assert!(!c.contains("double s_x;"));
+    let body = &c[eval..];
+    assert!(
+        body.contains("in->s_g"),
+        "eval reads the stored value:\n{body}"
+    );
+    assert!(
+        !body.contains("in->p_p") && !body.contains("in->temperature"),
+        "and names neither again:\n{body}"
+    );
 }
 
 #[test]
@@ -2269,6 +2378,30 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
             "I(p, n) <+ 1.0;",
             "a contribution shall not stand in an `analog initial` block",
         ),
+        (
+            "declared-access.va",
+            "real y = V(p, n);",
+            "V(p, n)",
+            "an access function shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "declared-operator.va",
+            "real y = ddt(1.0);",
+            "ddt(1.0)",
+            "the analog operator `ddt` shall not be used in the initial value of a variable declaration",
+        ),
+        (
+            "declared-variable.va",
+            "real y = x + 1.0;",
+            "x + 1.0",
+            "`x` is a variable and shall not be read in the initial value of a variable declaration: the value is in place before any assignment runs, so it shall be a constant or parameter expression",
+        ),
+        (
+            "declared-net.va",
+            "electrical c = 0;",
+            "0",
+            "the semantic stage does not lower an initial value in the declaration of a net: the interface gives an unknown no starting value, so the solver would never read it",
+        ),
     ] {
         let text = format!(
             "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  real x;\n  {body}\n  analog I(p, n) <+ 1.0;\nendmodule\n"
@@ -2415,6 +2548,7 @@ fn the_libraries_depend_only_on_the_c_runtime_and_libm() {
     for (name, path) in [
         ("resistor", &libraries.resistor),
         ("initialized_resistor", &libraries.initialized_resistor),
+        ("declared_resistor", &libraries.declared_resistor),
         ("capacitor", &libraries.capacitor),
         ("diode", &libraries.diode),
     ] {
@@ -3694,6 +3828,58 @@ endmodule"#;
                 device.unwrap().evaluate(&[0.0, 0.0]).err(),
                 (divisor == 0.0).then_some(EvalError::Evaluation(eval_ret::FATAL))
             );
+        }
+    }
+}
+
+#[test]
+fn an_integer_error_in_a_declared_value_fails_the_setup_of_the_instance() {
+    use compactc::{ad, preproc, sema, syntax};
+
+    // A declared value is computed in the setup phase, before the initial
+    // blocks: a remainder by zero there has no value and fails the setup
+    // with the fatal flag, as an initial block does.
+    let source = r#"`include "disciplines.vams"
+module declared(p,n);
+    inout electrical p,n;
+    (* type="instance" *) parameter integer d=2;
+    integer q = 7 % d;
+    analog I(p,n) <+ q;
+endmodule"#;
+    let out = preproc::preprocess_source("declared.va", source, &Default::default()).unwrap();
+    let parsed = syntax::parse(&out, &Default::default());
+    let analyzed = sema::analyze(parsed.items(), &Default::default());
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = &analyzed.modules()[0];
+    let lowered = ad::lower(module, &Default::default());
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+
+    let (_scratch, library) = compiled("declared", source);
+    let descriptor = library.descriptor(0).unwrap();
+    for divisor in [0.0, 2.0] {
+        let mut inputs = ad::Inputs::new();
+        inputs.set(ad::Input::Param(module.param("d").unwrap()), divisor);
+        assert_eq!(lowered.evaluate(&inputs).failed(), divisor == 0.0);
+
+        let device = Device::setup(descriptor, 300.15, &[("d", divisor)], &[]);
+        if divisor == 0.0 {
+            assert_eq!(
+                device.err(),
+                Some(EvalError::Setup {
+                    stage: "setup_instance",
+                    flags: eval_ret::FATAL,
+                    errors: vec![],
+                    messages: Vec::new(),
+                })
+            );
+        } else {
+            // 7 % 2 is 1: a current source of 1 A from p to n.
+            let mut device = device.unwrap();
+            let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+            let residuals = point.residuals().unwrap();
+            near(residuals[0].resistive, 1.0, "the current leaves p");
+            near(residuals[1].resistive, -1.0, "the current enters n");
+            near(residuals[0].reactive, 0.0, "no charge");
         }
     }
 }
