@@ -1230,6 +1230,8 @@ COMPACTC_INLINE double compactc_sim_param(const OsdiSimParas *params, const char
 /// What a block of the DAG read while it was written.
 #[derive(Debug, Default)]
 struct Used {
+    /// A task argument reads the fatal latch as it stood at entry to eval.
+    before_fatal: bool,
     /// The local voltages and branch currents the block reads.
     nodes: BTreeSet<usize>,
     /// The simulation parameters the block reads through `$simparam`, by id.
@@ -1244,6 +1246,7 @@ impl Used {
         self.nodes.extend(other.nodes);
         self.sim_params.extend(other.sim_params);
         self.model |= other.model;
+        self.before_fatal |= other.before_fatal;
     }
 }
 
@@ -1409,6 +1412,14 @@ impl<'a> Block<'a> {
     /// The value of an input of the DAG, as C.
     fn input(&mut self, input: &Input, span: Span) -> Result<String, Diagnostic> {
         match input {
+            Input::TaskPhase(phase) => Ok(match phase {
+                ad::TaskPhase::FirstRepeat => "first_repeat",
+                ad::TaskPhase::Transient => "((info->flags & OSDI_ANALYSIS_TRAN) != 0u)",
+                ad::TaskPhase::BeforeFatal => {
+                    self.used.before_fatal = true;
+                    "before_fatal"
+                }
+            }.to_owned()),
             Input::Probe { branch, side } => {
                 if self.scope == Scope::Model {
                     return Err(Diagnostic::error(
@@ -2935,12 +2946,13 @@ impl Model<'_> {
         let (noise_text, noise_used) =
             self.eval_block(&noise_roots, &checks.noise, "z", "        ")?;
         used.extend(noise_used);
-        let mut task_text = String::new();
+        let mut repeat_check = String::new();
         if self.checks_repeat() {
             let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
-            self.write_repeat_check(&unknowns, &mut task_text);
+            self.write_repeat_check(&unknowns, &mut repeat_check);
             used.nodes.extend(unknowns);
         }
+        let mut task_text = String::new();
         for message in messages {
             used.extend(self.write_task(message, &mut task_text)?);
         }
@@ -2995,6 +3007,10 @@ impl Model<'_> {
                     "    const double n{index} = solve[in->node_mapping[{index}]];"
                 );
             }
+        }
+        out.push_str(&repeat_check);
+        if used.before_fatal {
+            let _ = writeln!(out, "    const bool before_fatal = !in->fatal_reported;");
         }
         out.push_str(&text);
         // What a residual or an entry holds, multiplied by the multiplier: m
@@ -3213,11 +3229,11 @@ impl Model<'_> {
             // Lowered to nothing: the interface carries no discontinuity.
             TaskKind::Discontinuity | TaskKind::Finish | TaskKind::Stop => None,
         };
+        let roots: Vec<_> = message.arguments().collect();
+        let (text, read) = self.eval_block(&roots, &message.checks, "a", "        ")?;
+        used.extend(read);
+        out.push_str(&text);
         if let Some(level) = level {
-            let roots: Vec<_> = message.arguments().collect();
-            let (text, read) = self.eval_block(&roots, &message.checks, "a", "        ")?;
-            used.extend(read);
-            out.push_str(&text);
             write_task_text(message, level, "        ", out);
         }
         match message.kind {

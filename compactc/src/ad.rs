@@ -431,9 +431,9 @@ use std::ops::Index;
 pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 use crate::sema::NodeId as CircuitNode;
 use crate::sema::{
-    AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, LoopKind,
-    LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt,
-    StmtKind, Task, Terminal, Type, UnaryOp, VarId,
+    AnalogOperator, ArgumentSteps, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind,
+    Function, LoopKind, LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Part, Probe,
+    Side, Stmt, StmtKind, Task, Terminal, Type, UnaryOp, VarId,
 };
 pub use crate::sema::{Format, NoiseFunction, NoisePoint, SimParamId, TaskKind};
 
@@ -475,9 +475,32 @@ impl Default for Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub usize);
 
+/// The simulator conditions under which a system task evaluates its arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskPhase {
+    /// A time-domain evaluation, in which `$bound_step` can set a bound.
+    Transient,
+    /// The first repeated time and bias, when ordinary message tasks run.
+    FirstRepeat,
+    /// No fatal message had been reported at the start of this evaluation.
+    BeforeFatal,
+}
+
+impl TaskPhase {
+    fn for_message(kind: TaskKind) -> Self {
+        if kind == TaskKind::Fatal {
+            Self::BeforeFatal
+        } else {
+            Self::FirstRepeat
+        }
+    }
+}
+
 /// An input of the DAG: a value the circuit or the instance supplies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Input {
+    /// Whether a system task can run in this evaluation.
+    TaskPhase(TaskPhase),
     /// The potential or the flow of a branch, in the orientation the branch
     /// is declared in (Accellera Verilog-AMS LRM, 5.4.1).
     Probe { branch: BranchId, side: Side },
@@ -946,9 +969,9 @@ impl Lowered {
     /// selection passes it over, has no
     /// value.
     /// Checks from executed statements run even if their assigned values have no users.
-    /// A task's arguments and their checks are evaluated when its conditions hold,
-    /// and a `$bound_step` argument when its conditions hold, which
-    /// [`Evaluated::bound_step`] then gathers.
+    /// Tasks evaluate their arguments and checks when their conditions hold
+    /// in their [`TaskPhase`]. [`Evaluated::bound_step`] gathers the bounds
+    /// from the calls that run.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
         self.reach(
@@ -966,12 +989,19 @@ impl Lowered {
             .copied()
             .chain(self.checks.output_checks())
             .any(|node| values[node.0].is_some_and(f64::is_nan));
+        let mut fatal_reported = false;
         for message in &self.messages {
+            if (message.kind == TaskKind::Fatal && fatal_reported)
+                || inputs.get(Input::TaskPhase(TaskPhase::for_message(message.kind))) == 0.0
+            {
+                continue;
+            }
             let enabled = message.conditions.iter().all(|&(condition, when_true)| {
                 self.reach(std::iter::once(condition), inputs, &mut values);
                 (values[condition.0] != Some(0.0)) == when_true
             });
             if enabled {
+                fatal_reported |= message.kind == TaskKind::Fatal;
                 self.reach(
                     message.arguments().chain(message.checks.iter().copied()),
                     inputs,
@@ -988,6 +1018,8 @@ impl Lowered {
         // reads the slot after every evaluation.
         let bound_step = if self.bounds.is_empty() {
             None
+        } else if inputs.get(Input::TaskPhase(TaskPhase::Transient)) == 0.0 {
+            Some(f64::INFINITY)
         } else {
             Some(self.bounds.iter().fold(f64::INFINITY, |bound, step| {
                 let enabled = step.conditions.iter().all(|&(condition, when_true)| {
@@ -1413,10 +1445,13 @@ impl Inputs {
         self.values.insert(input, value);
     }
 
-    /// The value of `input`: `nan` when nothing has set it, so that it shows
-    /// in every output that reads it.
+    /// Task phases default to enabled for stand-alone DAG evaluation. An
+    /// unset circuit or instance input has value `nan`.
     pub fn get(&self, input: Input) -> f64 {
-        self.values.get(&input).copied().unwrap_or(f64::NAN)
+        self.values.get(&input).copied().unwrap_or(match input {
+            Input::TaskPhase(_) => 1.0,
+            _ => f64::NAN,
+        })
     }
 }
 
@@ -1623,6 +1658,8 @@ struct Builder<'a> {
     messages: Vec<Message>,
     bounds: Vec<BoundStep>,
     guards: Vec<Guard>,
+    /// Whether a preceding `$fatal` has already run on this evaluation path.
+    fatal_reached: Option<NodeId>,
     /// Defaults of scoped parameters, indexed by their lexical binding.
     /// Only module parameters are independent inputs to the device.
     local_params: HashMap<ParamId, Form>,
@@ -1670,6 +1707,7 @@ impl<'a> Builder<'a> {
             messages: Vec::new(),
             bounds: Vec::new(),
             guards: Vec::new(),
+            fatal_reached: None,
             local_params: HashMap::new(),
             unrolled: 0,
             exhausted: false,
@@ -1794,6 +1832,7 @@ impl<'a> Builder<'a> {
             messages,
             bounds,
             guards: Vec::new(),
+            fatal_reached: None,
             local_params: HashMap::new(),
             unrolled: 0,
             exhausted: false,
@@ -1831,7 +1870,7 @@ impl<'a> Builder<'a> {
         }
         let time_invariant = match &kind {
             NodeKind::Const(_) | NodeKind::SimParamGiven(_) => true,
-            NodeKind::Input(Input::Probe { .. }) => false,
+            NodeKind::Input(Input::Probe { .. } | Input::TaskPhase(_)) => false,
             NodeKind::Input(_) => true,
             NodeKind::Unary { operand, .. }
             | NodeKind::Limexp(operand)
@@ -2104,14 +2143,29 @@ impl<'a> Builder<'a> {
             }
             // OSDI v0.3 carries no discontinuity: the task lowers to nothing.
             StmtKind::Task(task) if task.kind == TaskKind::Discontinuity => {}
-            StmtKind::Task(task) => self.task(task, env),
-            StmtKind::BoundStep(value) if self.initial => {
+            StmtKind::Task(task) => self.with_task_arguments(
+                &task.argument_steps,
+                TaskPhase::for_message(task.kind),
+                stmt.span,
+                env,
+                |builder, args, start| builder.task(task, args, start),
+            ),
+            StmtKind::BoundStep { .. } if self.initial => {
                 self.unsupported(
                     stmt.span,
                     "the lowering does not support `$bound_step` in an `analog initial` block yet",
                 );
             }
-            StmtKind::BoundStep(value) => self.bound_step(value, stmt.span, env),
+            StmtKind::BoundStep {
+                argument_steps,
+                value,
+            } => self.with_task_arguments(
+                argument_steps,
+                TaskPhase::Transient,
+                stmt.span,
+                env,
+                |builder, args, start| builder.bound_step(value, stmt.span, args, start),
+            ),
             StmtKind::Invalid => {
                 self.unsupported(
                     stmt.span,
@@ -2358,12 +2412,52 @@ impl<'a> Builder<'a> {
         self.constants.get(&root).copied().flatten()
     }
 
+    /// Lower the calls in the arguments with the task's checks. A nested task
+    /// inherits the phase guard, and a later statement sees a copy-back only
+    /// on the path where the call ran.
+    fn with_task_arguments(
+        &mut self,
+        steps: &ArgumentSteps,
+        phase: TaskPhase,
+        span: Span,
+        env: &mut Env,
+        lower_task: impl FnOnce(&mut Self, &Env, usize),
+    ) {
+        let start = self.checks.analog.len();
+        if steps.statements.is_empty() {
+            lower_task(self, env, start);
+            return;
+        }
+        let mut enabled = self.intern(NodeKind::Input(Input::TaskPhase(phase)), span);
+        if phase == TaskPhase::BeforeFatal {
+            if let Some(earlier) = self.fatal_reached {
+                enabled = self.select(earlier, self.zero, enabled, span);
+            }
+        }
+        self.guards.push(Guard {
+            condition: enabled,
+            when_true: true,
+        });
+        let mut taken = env.clone();
+        for step in &steps.statements {
+            self.statement(step, &mut taken);
+        }
+        self.guards.pop();
+        lower_task(self, &taken, start);
+        // A formal can hold a charge without the task reading it. Only
+        // copy-backs into the caller survive the task's execution phase.
+        taken.truncate(steps.caller_variables);
+        self.merge(enabled, taken, env, span);
+    }
+
     /// A system task that reports or ends the simulation (Accellera
     /// Verilog-AMS LRM, 9.4, 9.7): its arguments are nodes of the DAG, and
     /// it reports where the conditions that lead to it hold. What it does
     /// with its message is for the stage that evaluates the DAG.
-    fn task(&mut self, task: &Task, env: &Env) {
-        let start = self.checks.analog.len();
+    fn task(&mut self, task: &Task, env: &Env, start: usize) {
+        if let Some(number) = &task.finish_number {
+            self.expr(number, env);
+        }
         let mut parts = Vec::with_capacity(task.parts.len());
         for part in &task.parts {
             match part {
@@ -2388,6 +2482,13 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|guard| (guard.condition, guard.when_true))
             .collect();
+        if task.kind == TaskKind::Fatal {
+            let reached = self.guarded(self.one, task.span);
+            self.fatal_reached = Some(match self.fatal_reached {
+                None => reached,
+                Some(earlier) => self.select(earlier, self.one, reached, task.span),
+            });
+        }
         self.messages.push(Message {
             kind: task.kind,
             parts,
@@ -2402,8 +2503,7 @@ impl<'a> Builder<'a> {
     /// it allows is a node of the DAG, and the call runs where the
     /// conditions that lead to it hold. What becomes of the step is for the
     /// stage that evaluates the DAG.
-    fn bound_step(&mut self, value: &Expr, span: Span, env: &Env) {
-        let start = self.checks.analog.len();
+    fn bound_step(&mut self, value: &Expr, span: Span, env: &Env, start: usize) {
         let form = self.expr(value, env);
         let Some(bound) = self.plain(form, "is an argument of `$bound_step`", value.span) else {
             return;
@@ -2801,6 +2901,9 @@ impl<'a> Builder<'a> {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Const(number) => Form::of(self.constant(number, span)),
+            ExprKind::SimParamGiven(id) => {
+                Form::of(self.intern(NodeKind::SimParamGiven(*id), span))
+            }
             ExprKind::Param(id) => {
                 self.local_params.get(id).copied().unwrap_or_else(|| {
                     Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span))

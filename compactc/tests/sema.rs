@@ -106,7 +106,13 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
             }
             statements(&loop_stmt.body, out);
         }
-        StmtKind::Null | StmtKind::Invalid | StmtKind::Task(_) | StmtKind::BoundStep(_) => {}
+        StmtKind::Task(Task { argument_steps, .. })
+        | StmtKind::BoundStep { argument_steps, .. } => {
+            for step in &argument_steps.statements {
+                statements(step, out);
+            }
+        }
+        StmtKind::Null | StmtKind::Invalid => {}
         StmtKind::Assignment { .. } | StmtKind::Contribution { .. } => {}
     }
 }
@@ -142,6 +148,7 @@ fn expressions<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         ExprKind::Convert { operand, .. } => expressions(operand, out),
         ExprKind::Const(_)
         | ExprKind::Param(_)
+        | ExprKind::SimParamGiven(_)
         | ExprKind::Var(_)
         | ExprKind::Probe(_)
         | ExprKind::Nature(_)
@@ -180,7 +187,7 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
             StmtKind::Loop(loop_stmt) => vec![&loop_stmt.condition],
             StmtKind::Task(task) => task.arguments().collect(),
             StmtKind::Null | StmtKind::Invalid | StmtKind::Block(_) => Vec::new(),
-            StmtKind::BoundStep(value) => vec![value],
+            StmtKind::BoundStep { value, .. } => vec![value],
         };
         for root in roots {
             expressions(root, &mut found);
@@ -4168,6 +4175,12 @@ fn a_later_module_declaration_hides_an_accessor_in_every_access_form() {
         ("x = I(<p>);", "branch (n) I;"),
         ("x = V(p);", "electrical V;"),
         ("x = V(p);", "analog begin : V ; end"),
+        ("x = V(p);", "analog repeat (1) begin : V ; end"),
+        ("x = V(p);", "analog while (0) begin : V ; end"),
+        (
+            "x = V(p);",
+            "integer i; analog for (i = 0; i < 1; i = i + 1) begin : V ; end",
+        ),
     ] {
         let items = format!("real x; analog {body} {declaration}");
         assert_eq!(reported(&two_nets(&items)), [Kind::InvalidCall], "{items}");
@@ -5237,6 +5250,18 @@ fn what_the_analog_functions_shall_not_hold_is_reported_in_them() {
 fn an_analog_function_is_declared_with_arguments_typed_in_its_body() {
     for (functions, needle, kind, message) in [
         (
+            "  analog function real f; input r; f=1; endfunction\n",
+            "input r;",
+            Kind::Undeclared,
+            "the argument `r` of the analog function `f` has no declaration in the body giving its type: declare it there, as in `real r` (4.7.1)",
+        ),
+        (
+            "  analog function real f; input f; f=f+1; endfunction\n",
+            "input f;",
+            Kind::Redeclared,
+            "the argument `f` has the same name as the result of the analog function (4.7.1)",
+        ),
+        (
             concat!(
                 "  analog function real f;\n",
                 "    input x;\n",
@@ -5308,7 +5333,7 @@ fn an_analog_function_is_declared_with_arguments_typed_in_its_body() {
             "input x, x;" => place_after(&text, needle, "input x, ".chars().count()),
             "f;" => place_after(&text, "real f;", "real ".chars().count()),
             "real f;" => place_after(&text, "    real f;", "    real ".chars().count()),
-            "input x;" => place_after(&text, needle, "input ".chars().count()),
+            "input x;" | "input f;" | "input r;" => place_after(&text, needle, "input ".chars().count()),
             _ => place(&text, needle),
         };
         assert_eq!((found, at), (kind, (line, column)), "{found_message}");
@@ -6728,7 +6753,7 @@ fn discontinuity_and_bound_step_are_lowered_with_their_argument_rules() {
     let steps: Vec<&Expr> = all_statements(module)
         .into_iter()
         .filter_map(|statement| match &statement.kind {
-            StmtKind::BoundStep(value) => Some(value),
+            StmtKind::BoundStep { value, .. } => Some(value),
             _ => None,
         })
         .collect();

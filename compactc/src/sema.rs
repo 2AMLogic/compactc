@@ -658,6 +658,9 @@ pub enum ExprKind {
     Const(Number),
     /// A parameter of the module.
     Param(ParamId),
+    /// Whether the simulator supplied a named parameter. The inliner uses
+    /// this test to guard the statements of a `$simparam` fallback.
+    SimParamGiven(SimParamId),
     /// A variable of the module.
     Var(VarId),
     /// An access function applied to a branch (Accellera Verilog-AMS LRM,
@@ -805,7 +808,12 @@ pub enum StmtKind {
     /// `$bound_step(expr)`: the largest time step the simulator may take
     /// from where the statement stands, in seconds (Accellera Verilog-AMS
     /// LRM, clause 9), with its value converted to a real.
-    BoundStep(Expr),
+    BoundStep {
+        /// Inlined calls evaluated with the bound.
+        argument_steps: ArgumentSteps,
+        /// The maximum time step in seconds.
+        value: Expr,
+    },
     /// A statement the stage left out: one the parser could not read, one
     /// the parser or this stage does not support yet, or one reported by
     /// this stage. Its error is reported, if there was one to report.
@@ -835,11 +843,24 @@ pub struct LoopStmt {
     pub body: Box<Stmt>,
 }
 
+/// The statements needed to evaluate a task's arguments and the extent of
+/// the caller's variable scope before their calls were inlined.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArgumentSteps {
+    /// Calls and captures in evaluation order.
+    pub statements: Vec<Stmt>,
+    /// Variables below this index belong to the caller. Temporaries created
+    /// for the arguments are visible only while evaluating this task.
+    pub caller_variables: usize,
+}
+
 /// A system task of the analog block that reports a message, ends the
 /// simulation or tells the simulator of a discontinuity (Accellera
 /// Verilog-AMS LRM, 9.4, 9.7, clause 9).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
+    /// Inlined calls evaluated in this task's execution phase.
+    pub argument_steps: ArgumentSteps,
     /// Which task it is.
     pub kind: TaskKind,
     /// The optional diagnostic level of `$finish`, `$stop` or `$fatal`. Its
@@ -3232,7 +3253,16 @@ impl Analyzer {
         }
         let mut arguments = Vec::with_capacity(declared.len());
         for (direction, formal) in &declared {
-            match self.lookup(&formal.name) {
+            let scope = self.bindings.last().expect("function scope");
+            match scope.get(&formal.name).copied() {
+                Some(Binding::Var(variable)) if variable == result => self.error(
+                    Kind::Redeclared,
+                    formal.span,
+                    format!(
+                        "the argument `{}` has the same name as the result of the analog function (4.7.1)",
+                        formal.name
+                    ),
+                ),
                 Some(Binding::Var(variable)) => arguments.push(FunctionArgument {
                     name: formal.clone(),
                     direction: *direction,
@@ -3381,7 +3411,7 @@ impl Analyzer {
                     self.break_recursion_in(from, argument, reaches);
                 }
             }
-            StmtKind::BoundStep(value) => self.break_recursion_in(from, value, reaches),
+            StmtKind::BoundStep { value, .. } => self.break_recursion_in(from, value, reaches),
             StmtKind::Loop(loop_stmt) => {
                 for part in [&mut loop_stmt.initial, &mut loop_stmt.step]
                     .into_iter()
@@ -3439,6 +3469,7 @@ impl Analyzer {
             }
             ExprKind::Const(_)
             | ExprKind::Param(_)
+            | ExprKind::SimParamGiven(_)
             | ExprKind::Var(_)
             | ExprKind::Probe(_)
             | ExprKind::Nature(_)
@@ -3664,7 +3695,7 @@ impl Analyzer {
             return self.discontinuity(&task.args, span);
         }
         // `$finish` and `$stop` take the number of the diagnostics they
-        // print, which the interface has no slot for: typed, and not kept.
+        // print. Keep the expression for its effects even though OSDI omits the level.
         if matches!(kind, TaskKind::Finish | TaskKind::Stop) {
             if task.args.len() > 1 {
                 self.error(
@@ -3693,6 +3724,7 @@ impl Analyzer {
                 finish_number = Some(Box::new(number));
             }
             return StmtKind::Task(Task {
+                argument_steps: ArgumentSteps::default(),
                 kind,
                 finish_number,
                 parts: Vec::new(),
@@ -3774,6 +3806,7 @@ impl Analyzer {
             return StmtKind::Invalid;
         }
         StmtKind::Task(Task {
+            argument_steps: ArgumentSteps::default(),
             kind,
             finish_number,
             parts,
@@ -3835,6 +3868,7 @@ impl Analyzer {
             }
         }
         StmtKind::Task(Task {
+            argument_steps: ArgumentSteps::default(),
             kind: TaskKind::Discontinuity,
             finish_number: None,
             parts: Vec::new(),
@@ -3872,7 +3906,10 @@ impl Analyzer {
             );
             return StmtKind::Invalid;
         }
-        StmtKind::BoundStep(value)
+        StmtKind::BoundStep {
+            argument_steps: ArgumentSteps::default(),
+            value,
+        }
     }
 
     /// The text of a string argument of a task (Accellera Verilog-AMS LRM,
@@ -5838,10 +5875,18 @@ impl InlineNode<'_> {
                     }
                     ExprKind::Call { function, args } => {
                         visit(expr, *function, args.len(), depth);
-                        pending.extend(args.iter().map(|arg| (Expression(arg), child)));
+                        // A default's inlined calls can sit inside a presence
+                        // check and its block.
+                        let arg_depth = if matches!(function, Function::SimParam(_)) {
+                            depth + 3
+                        } else {
+                            child
+                        };
+                        pending.extend(args.iter().map(|arg| (Expression(arg), arg_depth)));
                     }
                     ExprKind::Const(_)
                     | ExprKind::Param(_)
+                    | ExprKind::SimParamGiven(_)
                     | ExprKind::Var(_)
                     | ExprKind::Probe(_)
                     | ExprKind::Nature(_)
@@ -5903,9 +5948,26 @@ impl InlineNode<'_> {
                         }
                     }
                     StmtKind::Task(task) => {
+                        pending.extend(
+                            task.argument_steps
+                                .statements
+                                .iter()
+                                .map(|s| (Statement(s), child)),
+                        );
                         pending.extend(task.arguments().map(|expr| (Expression(expr), child)));
                     }
-                    StmtKind::BoundStep(value) => pending.push((Expression(value), child)),
+                    StmtKind::BoundStep {
+                        value,
+                        argument_steps,
+                    } => {
+                        pending.extend(
+                            argument_steps
+                                .statements
+                                .iter()
+                                .map(|s| (Statement(s), child)),
+                        );
+                        pending.push((Expression(value), child));
+                    }
                     StmtKind::Loop(loop_stmt) => {
                         pending.push((Expression(&loop_stmt.condition), child));
                         pending.extend(
@@ -6111,9 +6173,15 @@ impl<'a> Inliner<'a> {
                 let kind = self.case(*kind, selector, items, copies, depth, out);
                 out.push(Stmt { kind, span });
             }
-            StmtKind::Task(task) => {
-                let arguments = self.eager_operands(task.arguments(), copies, depth, out);
-                let mut task = task.clone();
+            StmtKind::Task(source) => {
+                let mut task = source.clone();
+                task.argument_steps.caller_variables = self.vars.len();
+                let arguments = self.eager_operands(
+                    source.arguments(),
+                    copies,
+                    depth,
+                    &mut task.argument_steps.statements,
+                );
                 for (argument, value) in task.arguments_mut().zip(arguments) {
                     *argument = value;
                 }
@@ -6122,10 +6190,17 @@ impl<'a> Inliner<'a> {
                     span,
                 });
             }
-            StmtKind::BoundStep(value) => {
-                let value = self.expression(value, copies, depth, out);
+            StmtKind::BoundStep { value, .. } => {
+                let caller_variables = self.vars.len();
+                let (statements, value) = self.operand(value, copies, depth);
                 out.push(Stmt {
-                    kind: StmtKind::BoundStep(value),
+                    kind: StmtKind::BoundStep {
+                        argument_steps: ArgumentSteps {
+                            statements,
+                            caller_variables,
+                        },
+                        value,
+                    },
                     span,
                 });
             }
@@ -6378,6 +6453,7 @@ impl<'a> Inliner<'a> {
         let kind = match &expr.kind {
             ExprKind::Const(_)
             | ExprKind::Param(_)
+            | ExprKind::SimParamGiven(_)
             | ExprKind::Probe(_)
             | ExprKind::Nature(_)
             | ExprKind::Invalid => expr.kind.clone(),
@@ -6448,17 +6524,34 @@ impl<'a> Inliner<'a> {
                 function: Function::User(id),
                 ..
             } => return self.inline(*id, expr, copies, depth, out),
-            ExprKind::Call { function, args } => {
-                if let Function::SimParam(id) = function {
-                    if args.is_empty() {
-                        self.sim_params[id.0].required = true;
+            ExprKind::Call {
+                function: Function::SimParam(id),
+                args,
+            } => {
+                let default = args.first().map(|arg| {
+                    let (steps, value) = self.operand(arg, copies, depth);
+                    if !steps.is_empty() {
+                        let present = Expr {
+                            kind: ExprKind::SimParamGiven(*id),
+                            ty: Type::Integer,
+                            span,
+                        };
+                        out.push(Self::branch(present, Vec::new(), Some(steps), span));
                     }
+                    value
+                });
+                if default.is_none() {
+                    self.sim_params[id.0].required = true;
                 }
                 ExprKind::Call {
-                    function: *function,
-                    args: self.eager_operands(args, copies, depth, out),
+                    function: Function::SimParam(*id),
+                    args: default.into_iter().collect(),
                 }
             }
+            ExprKind::Call { function, args } => ExprKind::Call {
+                function: *function,
+                args: self.eager_operands(args, copies, depth, out),
+            },
         };
         Expr {
             kind,
@@ -6649,7 +6742,13 @@ fn collect_block_names(stmt: &ast::Stmt, names: &mut HashMap<String, ModuleName>
                 collect_block_names(statement, names);
             }
         }
-        _ => {}
+        ast::StmtKind::Loop(loop_stmt) => collect_block_names(&loop_stmt.body, names),
+        ast::StmtKind::Null
+        | ast::StmtKind::Assignment(_)
+        | ast::StmtKind::Contribution(_)
+        | ast::StmtKind::SystemTask(_)
+        | ast::StmtKind::Unsupported(_)
+        | ast::StmtKind::Invalid => {}
     }
 }
 

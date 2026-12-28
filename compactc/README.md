@@ -190,12 +190,11 @@ is, so an analog operator may stand under a condition that reads it. The
 mathematical functions are also called with `$` before their keyword, as
 `$sqrt(x)` and `$min(x, y)`, and `log` as `$log10` (4.3): each lowers to the
 same nodes as its keyword, in a parameter default as well as the analog
-block. The display tasks `$strobe`, `$display` and `$write` (9.4.1), the
-severity tasks `$info`, `$warning`, `$error` and `$fatal` (9.7.3), whose
-first argument, when it is not a string, is the finish number and is not
-kept, and `$finish` and `$stop` (9.7.1-9.7.2), whose number of diagnostics
-is typed and not kept, are accepted (calls of analog functions in task
-arguments run in argument order, the finish number included); so are `$discontinuity` and
+block. The compiler accepts the display tasks `$strobe`, `$display` and
+`$write` (9.4.1), the severity tasks `$info`, `$warning`, `$error` and
+`$fatal` (9.7.3), and `$finish` and `$stop` (9.7.1–9.7.2). Each task
+evaluates its arguments in order when it runs, including the optional
+finish number. The compiler also accepts `$discontinuity` and
 `$bound_step(expr)` (clause 9). `$discontinuity` stands alone or with a
 constant integer, non-negative or -1, which is checked with each parameter
 at its default and not kept: OSDI v0.3 has no field or
@@ -433,10 +432,11 @@ are added to `va_m` until the exported name is free.
 
 `$simparam` reads the simulator's table of real parameters (§5.11) from the
 pointers the setup routines and `eval` are given, each time it is evaluated.
-A call with a default takes the default where the table holds no name of
-its own; a call without one makes the parameter one the simulator shall
-supply. Where it supplies none, the setup fails: `res->flags` gets the
-fatal flag of §6.6.2, as no init error of §6.8 carries a name, and a message
+A call evaluates its default, including any function calls and writes to
+their output arguments, only when the name is absent. A call without a
+default requires the simulator to supply that parameter. A missing required
+parameter causes setup to set the fatal flag of §6.6.2 in `res->flags`.
+No init error of §6.8 carries a name, so a message
 naming the parameter and the call goes through `osdi_log` at the fatal
 level. `eval` asks the table again and returns the flag where the parameter
 is missing there, with the message once per instance.
@@ -457,9 +457,10 @@ unused. Every evaluation starts with no bound, written as an infinite step.
 The statement is ignored outside a time-domain analysis (9.17.2): `eval`
 computes the argument and its checks under `ANALYSIS_TRAN` alone, so
 `Device::evaluate`, a DC operating point, reads an infinite step and
-`Device::evaluate_transient` reads the bound. `Lowered::evaluate` has no
-analysis and gives the bound of a time-domain one. There each call whose
-conditions hold lowers the step to the smallest asked for; zero is a
+`Device::evaluate_transient` reads the bound. Stand-alone DAG evaluation
+enables all task phases by default. Setting `Input::TaskPhase(TaskPhase::Transient)`
+to zero skips the step bounds. During transient evaluation, each call whose
+conditions hold lowers the step to the smallest asked for. Zero is a
 request like any other, and a negative step or one that is not a number
 binds nothing. An evaluation that executes
 no call therefore leaves no bound from an earlier one. `$discontinuity` is

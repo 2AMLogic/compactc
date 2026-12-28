@@ -3957,15 +3957,19 @@ fn a_task_in_a_loop_captures_function_arguments_before_copy_back() {
         &Options::default(),
     );
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
-    let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
-    near(point.residuals().unwrap()[0].resistive, 8.0, "current");
-    near(
-        point.jacobian_entries(1.0).unwrap()[0].resistive,
-        4.0,
-        "slope",
-    );
-    assert!(device.messages().is_empty());
-    device.evaluate(&[2.0, 0.0]).unwrap();
+    for gain in [1.0, 4.0, 1.0] {
+        let mut point = device.evaluate(&[2.0, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            gain * 2.0,
+            "current",
+        );
+        near(
+            point.jacobian_entries(1.0).unwrap()[0].resistive,
+            gain,
+            "slope",
+        );
+    }
     assert_eq!(
         device.messages(),
         [
@@ -3995,6 +3999,45 @@ fn a_call_in_a_finish_number_runs_before_the_fatal_message() {
         device.messages(),
         [("after 1\n".to_owned(), log::LVL_FATAL)]
     );
+}
+
+#[test]
+fn nested_task_arguments_follow_the_outer_task_and_the_fatal_latch() {
+    let scratch = Scratch::new("nested-task-phase");
+    let library = inline_model(
+        &scratch,
+        r#"analog function integer bump; inout n; integer n;
+             begin n = n + 1; bump = n; end endfunction
+           analog function integer report; input early; integer early, n;
+             begin
+               n = 0;
+               if (early) $fatal(1, "early");
+               $fatal(bump(n), "after %d", n);
+               report = n;
+             end endfunction"#,
+        r#"$display("count %d", report(V(p,n) > 0));"#,
+        &strict_c_options(),
+    );
+    for (bias, fatal, count) in [(1.0, "early\n", 0), (-1.0, "after 1\n", 1)] {
+        let mut device = Device::setup(library.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+        assert_eq!(device.evaluate(&[bias, 0.0]).unwrap().flags(), 0);
+        assert!(device.messages().is_empty());
+        // At the first repeat only the first fatal reached can evaluate its arguments.
+        for voltage in [bias, -bias, -bias] {
+            assert_eq!(
+                device.evaluate(&[voltage, 0.0]).err(),
+                Some(EvalError::Evaluation(eval_ret::FATAL)),
+            );
+        }
+        assert_eq!(
+            device.messages(),
+            [
+                (fatal.to_owned(), log::LVL_FATAL),
+                (format!("count {count}\n"), log::LVL_DISPLAY),
+                ("count 0\n".to_owned(), log::LVL_DISPLAY),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -4030,6 +4073,48 @@ fn a_simulation_parameter_is_required_when_its_function_is_called() {
             8.0,
             "supplied gain",
         );
+    }
+}
+
+#[test]
+fn a_simparam_skips_all_function_evaluation_when_the_value_is_supplied() {
+    let scratch = Scratch::new("simparam-fallback-call");
+    let library = inline_model(
+        &scratch,
+        r#"integer i; real y;
+           analog function integer bump; inout n; integer n;
+             begin n = n + 1; bump = n; end endfunction
+           analog function integer checked; input x, d; integer x, d;
+             checked = x + 7 % d; endfunction"#,
+        r#"i = 0;
+           y = $simparam("gain", checked(bump(i), V(p,n) > 0));
+           I(p,n) <+ (i+y)*V(p,n);"#,
+        &strict_c_options(),
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    for (params, gain) in [(&[("gain", 4.0)][..], 4.0), (&[][..], 2.0)] {
+        let mut device = Device::setup_with(descriptor, 300.0, &[], &[], params).unwrap();
+        for bias in [2.0, -2.0] {
+            if params.is_empty() && bias < 0.0 {
+                assert_eq!(
+                    device.evaluate(&[bias, 0.0]).err(),
+                    Some(EvalError::Evaluation(eval_ret::FATAL)),
+                );
+            } else {
+                let mut point = device.evaluate(&[bias, 0.0]).unwrap();
+                assert_eq!(point.flags(), 0);
+                near(
+                    point.residuals().unwrap()[0].resistive,
+                    gain * bias,
+                    "current",
+                );
+                near(
+                    point.jacobian_entries(1.0).unwrap()[0].resistive,
+                    gain,
+                    "slope",
+                );
+            }
+        }
     }
 }
 
@@ -4159,39 +4244,45 @@ fn fatal_latches_across_bias_changes_and_combines_with_finish_and_stop() {
 #[test]
 fn a_finish_reports_executed_integer_errors_in_the_same_evaluation() {
     let scratch = Scratch::new("task-integer-errors");
-    let library = inline_model(
-        &scratch,
-        "parameter integer d = 0;",
-        r#"
+    for remainder in ["7 % d", "rem7(d)"] {
+        let library = inline_model(
+            &scratch,
+            "parameter integer d = 0;
+             analog function integer rem7; input x; integer x; rem7 = 7 % x; endfunction",
+            &format!(
+                r#"
         I(p,n) <+ (V(p,n) > 1) && (7 % d);
-        $display("%d", (V(p,n) > 0) && $simparam("gain", 7 % d));
+        $display("%d", (V(p,n) > 0) && $simparam("gain", {remainder}));
         $finish;
-        "#,
-        &Options::default(),
-    );
-    let descriptor = library.descriptor(0).unwrap();
-    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
-    // At 2 V the contribution fails immediately. At 1 V only the task
-    // argument fails, on the first repeat when the task actually runs.
-    // At 0 V both remainders short-circuit, including after a prior error.
-    for (bias, first, repeated) in [
-        (2.0, eval_ret::FATAL, eval_ret::FINISH | eval_ret::FATAL),
-        (1.0, 0, eval_ret::FINISH | eval_ret::FATAL),
-        (0.0, 0, eval_ret::FINISH),
-    ] {
-        for expected in [first, repeated] {
-            let flags = match device.evaluate(&[bias, 0.0]) {
-                Ok(point) => point.flags(),
-                Err(EvalError::Evaluation(flags)) => flags,
-                Err(error) => panic!("unexpected evaluation error: {error}"),
-            };
-            assert_eq!(flags, expected, "at {bias} V");
+        "#
+            ),
+            &Options::default(),
+        );
+        let descriptor = library.descriptor(0).unwrap();
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        // At 2 V the contribution fails immediately. At 1 V only the task
+        // argument fails, on the first repeat when the task actually runs.
+        // At 0 V both remainders short-circuit, including after a prior error.
+        for (bias, first, repeated) in [
+            (2.0, eval_ret::FATAL, eval_ret::FINISH | eval_ret::FATAL),
+            (1.0, 0, eval_ret::FINISH | eval_ret::FATAL),
+            (0.0, 0, eval_ret::FINISH),
+        ] {
+            for expected in [first, repeated] {
+                let flags = match device.evaluate(&[bias, 0.0]) {
+                    Ok(point) => point.flags(),
+                    Err(EvalError::Evaluation(flags)) => flags,
+                    Err(error) => panic!("unexpected evaluation error: {error}"),
+                };
+                assert_eq!(flags, expected, "at {bias} V");
+            }
         }
-    }
-    // An enabled task reads the supplied gain and skips its failing default.
-    let mut device = Device::setup_with(descriptor, 300.15, &[], &[], &[("gain", 0.0)]).unwrap();
-    for expected in [0, eval_ret::FINISH] {
-        assert_eq!(device.evaluate(&[1.0, 0.0]).unwrap().flags(), expected);
+        // An enabled task reads the supplied gain and skips its failing default.
+        let mut device =
+            Device::setup_with(descriptor, 300.15, &[], &[], &[("gain", 0.0)]).unwrap();
+        for expected in [0, eval_ret::FINISH] {
+            assert_eq!(device.evaluate(&[1.0, 0.0]).unwrap().flags(), expected);
+        }
     }
 }
 
@@ -5565,28 +5656,35 @@ fn the_step_bound_is_stored_through_the_offset_the_descriptor_names() {
 #[test]
 fn a_step_bound_and_its_checks_run_in_a_time_domain_analysis_alone() {
     let scratch = Scratch::new("codegen-bound-step-analysis");
-    let library = inline_model(
-        &scratch,
-        "",
-        r#"
+    for remainder in ["7 % (V(p,n) > 0.5)", "rem7(V(p,n) > 0.5)"] {
+        let library = inline_model(
+            &scratch,
+            "analog function integer rem7; input x; integer x; rem7 = 7 % x; endfunction",
+            &format!(
+                r#"
         I(p,n) <+ V(p,n);
-        $bound_step(1n * (7 % (V(p,n) > 0.5) + 1));
-    "#,
-        &strict_c_options(),
-    );
-    let descriptor = library.descriptor(0).unwrap();
-    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
-    let point = device.evaluate_transient(&[1.0, 0.0]).unwrap();
-    assert_eq!(point.bound_step(), Some(1e-9));
-    // The same instance at DC: no bound is left over, and the remainder by
-    // zero of the hint is not fatal.
-    for bias in [-1.0, 1.0] {
-        let point = device.evaluate(&[bias, 0.0]).unwrap();
-        assert_eq!(point.bound_step(), Some(f64::INFINITY), "at {bias} V");
-        assert_eq!(point.flags(), 0, "at {bias} V");
+        $bound_step(1n * ({remainder} + 1));
+    "#
+            ),
+            &strict_c_options(),
+        );
+        let descriptor = library.descriptor(0).unwrap();
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        let point = device.evaluate_transient(&[1.0, 0.0]).unwrap();
+        assert_eq!(point.bound_step(), Some(1e-9));
+        // The same instance at DC: no bound is left over, and the remainder by
+        // zero of the hint is not fatal.
+        for bias in [-1.0, 1.0] {
+            let point = device.evaluate(&[bias, 0.0]).unwrap();
+            assert_eq!(point.bound_step(), Some(f64::INFINITY), "at {bias} V");
+            assert_eq!(point.flags(), 0, "at {bias} V");
+        }
+        // A transient analysis runs the argument, and so its check.
+        assert_eq!(
+            device.evaluate_transient(&[-1.0, 0.0]).err(),
+            Some(EvalError::Evaluation(eval_ret::FATAL)),
+        );
     }
-    // A transient analysis runs the argument, and so its check.
-    assert!(device.evaluate_transient(&[-1.0, 0.0]).is_err());
 }
 
 #[test]
@@ -5732,6 +5830,9 @@ fn a_call_in_bound_step_is_inlined_inside_a_loop() {
     let mut point = device.evaluate_transient(&[4.0, 0.0]).unwrap();
     near(point.bound_step().expect("a step bound"), 2e-9, "bound");
     near(point.residuals().unwrap()[0].resistive, 8.0, "current");
+    let mut point = device.evaluate(&[4.0, 0.0]).unwrap();
+    assert_eq!(point.bound_step(), Some(f64::INFINITY));
+    near(point.residuals().unwrap()[0].resistive, 0.0, "DC current");
 }
 
 #[test]

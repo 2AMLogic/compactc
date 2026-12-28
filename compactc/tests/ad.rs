@@ -6523,6 +6523,35 @@ fn integer_errors_in_a_task_argument_follow_its_guards() {
     }
 }
 
+#[test]
+fn inlined_arguments_update_variables_in_the_enabled_task_phases() {
+    // The unused charge is local to each call. Only the update to n crosses
+    // the phase boundary and contributes to the branch.
+    let text = framed(
+        "integer n; analog function integer bump; inout x; input unused; integer x; real unused;
+           begin x = x + 1; bump = x; end endfunction",
+        r#"n = 0; $display("%d", bump(n, ddt(V(a,b)))); $bound_step(bump(n, ddt(V(a,b)))); I(a,b) <+ n;"#,
+    );
+    let (out, analyzed, lowered) = lower("task-phases.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let branch = between(last_module(&analyzed), "a", "b");
+    let current = lowered.contribution(branch).unwrap().static_part.unwrap();
+    for (repeat, transient, count, bound) in [
+        (0.0, 0.0, 0.0, f64::INFINITY),
+        (1.0, 0.0, 1.0, f64::INFINITY),
+        (0.0, 1.0, 1.0, 1.0),
+        (1.0, 1.0, 2.0, 2.0),
+    ] {
+        let mut inputs = Inputs::new();
+        inputs.set(Input::TaskPhase(ad::TaskPhase::FirstRepeat), repeat);
+        inputs.set(Input::TaskPhase(ad::TaskPhase::Transient), transient);
+        let evaluated = lowered.evaluate(&inputs);
+        assert_eq!(evaluated.value(current), Some(count));
+        assert_eq!(evaluated.bound_step(), Some(bound));
+        assert!(!evaluated.failed());
+    }
+}
+
 // ---- Ports, the step bound and the discontinuity ----
 
 #[test]
