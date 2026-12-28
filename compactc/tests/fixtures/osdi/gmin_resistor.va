@@ -1,0 +1,22 @@
+// compactc test fixture: a resistor whose conductance reads two simulation
+// parameters through $simparam (Accellera Verilog-AMS Language Reference
+// Manual, 9.15).
+//
+// The conductance is the simulator's minimum conductance `gmin`, which the
+// call asks for without a default and so the simulator shall supply, plus
+// the conductance 1 / r scaled by `sourceScaleFactor`, whose call gives the
+// default 1.0 for a simulator that supplies none. The tests compile this
+// file to an OSDI library and evaluate it in-process, with and without the
+// parameters in the simulator's table. Written from scratch for the
+// compactc tests.
+
+`include "disciplines.vams"
+
+module gmin_resistor(p, n);
+  inout p, n;
+  electrical p, n;
+  (* units = "Ohm" *) parameter real r = 1k from (0:inf);
+
+  analog I(p, n) <+ V(p, n) * $simparam("gmin")
+    + V(p, n) / r * $simparam("sourceScaleFactor", 1.0);
+endmodule

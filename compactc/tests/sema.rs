@@ -11,8 +11,8 @@ use compactc::preproc::preprocess;
 use compactc::preproc::{preprocess_source, Options as SourceOptions, Preprocessed};
 use compactc::sema::{
     self, AnalogOperator, Analyzed, BranchKind, CaseItem, Direction, Exclusion, Expr, ExprKind,
-    Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, Number, Orientation, Probe,
-    Range, Side, Stmt, StmtKind, Terminal, Type, ValueRange,
+    Format, Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, Number, Orientation,
+    Part, Probe, Range, Side, Stmt, StmtKind, Task, TaskKind, Terminal, Type, ValueRange,
 };
 use compactc::syntax;
 
@@ -96,7 +96,7 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
                 statements(statement, out)
             }
         }),
-        StmtKind::Null | StmtKind::Invalid => {}
+        StmtKind::Null | StmtKind::Invalid | StmtKind::Task(_) => {}
         StmtKind::Assignment { .. } | StmtKind::Contribution { .. } => {}
     }
 }
@@ -165,6 +165,14 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
                 }
                 roots
             }
+            StmtKind::Task(task) => task
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    sema::Part::Argument { value, .. } => Some(value),
+                    sema::Part::Text(_) => None,
+                })
+                .collect(),
             StmtKind::Null | StmtKind::Invalid | StmtKind::Block(_) => Vec::new(),
         };
         for root in roots {
@@ -4091,4 +4099,349 @@ fn a_noise_function_outside_a_contribution_to_a_flow_is_reported_where_it_stands
         assert_eq!(at, place(&text, needle), "{body}: {reported}");
         assert!(reported.starts_with(message), "{body}: {reported}");
     }
+}
+
+#[test]
+fn system_tasks_are_lowered_with_their_message_and_its_formats() {
+    let text = framed(concat!(
+        "    $strobe(\"v=%g id=%e\", V(a), r);\n",
+        "    $display(\"a\", r, \"b\", 2.5, \"%d%%\", 3, \"%5.1f\", r);\n",
+        "    $write(\"no newline\");\n",
+        "    $warning;\n",
+        "    $error(1, \"x\");\n",
+        "    $fatal(2, \"bad %d\", 7);\n",
+        "    $fatal(\"no number %g\", r);\n",
+        "    $finish;\n",
+        "    $stop(2);\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let r = module.param("r").expect("r");
+    let tasks: Vec<&Task> = all_statements(module)
+        .into_iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::Task(task) => Some(task),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tasks.len(), 9);
+    let [strobe, display, write, warning, error, fatal, bare_fatal, finish, stop] =
+        tasks.as_slice()
+    else {
+        panic!("nine tasks")
+    };
+    fn argument(part: &Part) -> (&Expr, &Format) {
+        match part {
+            Part::Argument { value, format } => (value, format),
+            Part::Text(text) => panic!("an argument, found {text:?}"),
+        }
+    }
+    fn text_of(part: &Part) -> &str {
+        match part {
+            Part::Text(text) => text.as_str(),
+            Part::Argument { .. } => panic!("text"),
+        }
+    }
+    assert_eq!(strobe.kind, TaskKind::Strobe);
+    assert!(strobe.newline);
+    assert_eq!(strobe.parts.len(), 4);
+    assert_eq!(text_of(&strobe.parts[0]), "v=");
+    let (value, format) = argument(&strobe.parts[1]);
+    assert!(matches!(value.kind, ExprKind::Probe(_)));
+    assert_eq!(
+        (value.ty, format),
+        (Type::Real, &Format::Real("%g".to_owned()))
+    );
+    assert_eq!(text_of(&strobe.parts[2]), " id=");
+    let (value, format) = argument(&strobe.parts[3]);
+    assert!(matches!(value.kind, ExprKind::Param(id) if id == r));
+    assert_eq!(format, &Format::Real("%e".to_owned()));
+
+    // The text and the arguments in their order, each argument with the
+    // format before it or none: `%d` takes the literal `3`, `%%` is a
+    // percent sign, and the width and precision of C pass through.
+    assert_eq!(display.kind, TaskKind::Display);
+    assert_eq!(text_of(&display.parts[0]), "a");
+    let (value, format) = argument(&display.parts[1]);
+    assert!(matches!(value.kind, ExprKind::Param(id) if id == r));
+    assert_eq!(format, &Format::Default);
+    assert_eq!(text_of(&display.parts[2]), "b");
+    let (value, format) = argument(&display.parts[3]);
+    assert!(matches!(value.kind, ExprKind::Const(Number::Real(_))));
+    assert_eq!(format, &Format::Default);
+    let (value, format) = argument(&display.parts[4]);
+    assert!(matches!(value.kind, ExprKind::Const(Number::Int(3))));
+    assert_eq!(format, &Format::Integer("%lld".to_owned()));
+    assert_eq!(text_of(&display.parts[5]), "%");
+    let (value, format) = argument(&display.parts[6]);
+    assert_eq!(
+        (value.ty, format),
+        (Type::Real, &Format::Real("%5.1f".to_owned()))
+    );
+    assert_eq!(display.parts.len(), 7);
+
+    assert_eq!((write.kind, write.newline), (TaskKind::Write, false));
+    assert_eq!(text_of(&write.parts[0]), "no newline");
+    assert_eq!(
+        (warning.kind, warning.parts.len(), warning.newline),
+        (TaskKind::Warning, 0, true)
+    );
+    // A severity task other than `$fatal` takes no finish number.
+    let (value, _) = argument(&error.parts[0]);
+    assert!(matches!(value.kind, ExprKind::Const(Number::Int(1))));
+    assert_eq!(text_of(&error.parts[1]), "x");
+    // `$fatal` drops its finish number, an integer; a message that starts
+    // with a string has none.
+    assert_eq!(fatal.parts.len(), 2);
+    assert_eq!(text_of(&fatal.parts[0]), "bad ");
+    let (value, format) = argument(&fatal.parts[1]);
+    assert!(matches!(value.kind, ExprKind::Const(Number::Int(7))));
+    assert_eq!(format, &Format::Integer("%lld".to_owned()));
+    assert_eq!(text_of(&bare_fatal.parts[0]), "no number ");
+    let (value, _) = argument(&bare_fatal.parts[1]);
+    assert!(matches!(value.kind, ExprKind::Param(id) if id == r));
+    // The two that end the simulation drop the number of their diagnostics.
+    assert_eq!((finish.kind, finish.parts.len()), (TaskKind::Finish, 0));
+    assert_eq!((stop.kind, stop.parts.len()), (TaskKind::Stop, 0));
+
+    // A real format displays an integer as a real, and `%d` keeps a real,
+    // which the library rounds when it displays it.
+    let text = framed("    $display(\"%g %d\", 3, 2.5);\n");
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let [.., statement] = all_statements(model(&analyzed))[..] else {
+        panic!("the task")
+    };
+    let StmtKind::Task(task) = &statement.kind else {
+        panic!("a task")
+    };
+    assert_eq!(text_of(&task.parts[1]), " ");
+    let (value, _) = argument(&task.parts[0]);
+    assert!(matches!(
+        value.kind,
+        ExprKind::Convert { to: Type::Real, .. }
+    ));
+    let (value, format) = argument(&task.parts[2]);
+    assert_eq!(
+        (value.ty, format),
+        (Type::Real, &Format::Integer("%lld".to_owned()))
+    );
+}
+
+#[test]
+fn message_format_width_and_precision_are_bounded_before_codegen() {
+    let valid = framed(r#"    $display("%4096.4096f %.f %.000000000000000000001f", r, r, r);"#);
+    let (out, _, analyzed) = lower("m.va", &valid);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+
+    for spec in ["%4097d", "%#.4097g", "%999999999999999999999999d"] {
+        let literal = format!(r#""{spec}""#);
+        let text = framed(&format!("    $display({literal}, r);"));
+        let (kind, at, message) = one_diagnostic(&text);
+        assert_eq!(kind, Kind::Unsupported);
+        assert_eq!(at, place(&text, &literal));
+        assert!(message.contains("at most 4096"), "{message}");
+    }
+}
+
+#[test]
+fn a_system_task_the_stage_does_not_lower_or_a_format_it_does_not_write_is_reported() {
+    for (body, kind, needle, message) in [
+        (
+            "$monitor(\"x\", r);",
+            Kind::Unsupported,
+            "$monitor",
+            "the semantic stage does not lower a call of `$monitor` yet",
+        ),
+        (
+            "$debug(\"x %b\", i);",
+            Kind::Unsupported,
+            "$debug",
+            "the semantic stage does not lower a call of `$debug` yet",
+        ),
+        (
+            "$display(\"%b\", i);",
+            Kind::Unsupported,
+            "\"%b\"",
+            "the semantic stage does not write the format specification `%b` yet",
+        ),
+        (
+            "$display(\"%s\", i);",
+            Kind::Unsupported,
+            "\"%s\"",
+            "the semantic stage does not write the format specification `%s` yet",
+        ),
+        (
+            "$display(\"%m\");",
+            Kind::Unsupported,
+            "\"%m\"",
+            "the semantic stage does not write the format specification `%m` yet",
+        ),
+        (
+            "$display(\"x %g\");",
+            Kind::InvalidCall,
+            "\"x %g\"",
+            "a format specification has no argument",
+        ),
+        (
+            "$display(\"%g\", \"a string is no argument\");",
+            Kind::InvalidCall,
+            "\"%g\"",
+            "a format specification has no argument",
+        ),
+        (
+            "$display(\"a dangling %\");",
+            Kind::InvalidCall,
+            "\"a dangling %\"",
+            "a `%` ends the string, and no format specification follows it",
+        ),
+        (
+            "$fatal(2.5, \"x\");",
+            Kind::TypeMismatch,
+            "2.5",
+            "the finish number",
+        ),
+        (
+            "$finish(1, 2);",
+            Kind::InvalidCall,
+            "$finish(1, 2)",
+            "at most 1 argument",
+        ),
+        (
+            "$stop(\"x\");",
+            Kind::TypeMismatch,
+            "\"x\"",
+            "the number of the diagnostics",
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(
+            reported.contains(message),
+            "{body}: {reported:?} does not contain {message:?}"
+        );
+        // The statement is left out of the HIR, with its span.
+        let (_, _, analyzed) = lower("m.va", &text);
+        let module = model(&analyzed);
+        let [.., statement] = all_statements(module)[..] else {
+            panic!("the statement")
+        };
+        assert_eq!(statement.kind, StmtKind::Invalid);
+    }
+}
+
+#[test]
+fn simparam_and_mfactor_are_lowered_as_the_simulator_supplies_them() {
+    let text = framed(concat!(
+        "    x = $simparam(\"gmin\");\n",
+        "    x = $simparam(\"gmin\", 1e-12);\n",
+        "    i = $simparam(\"iteration\", 3);\n",
+        "    x = $mfactor + $mfactor();\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    // One entry per name, in order of the first call, and a default in a
+    // later call does not make a required parameter optional.
+    assert_eq!(module.sim_params.len(), 2);
+    let gmin = module.sim_param("gmin").expect("gmin");
+    assert_eq!(
+        (
+            module.sim_params[gmin.0].param.as_str(),
+            module.sim_params[gmin.0].required
+        ),
+        ("gmin", true)
+    );
+    let iteration = module.sim_param("iteration").expect("iteration");
+    assert_eq!(
+        (
+            module.sim_params[iteration.0].param.as_str(),
+            module.sim_params[iteration.0].required
+        ),
+        ("iteration", false)
+    );
+    let calls: Vec<(Function, usize, Type)> = all_expressions(module)
+        .into_iter()
+        .filter_map(|expr| match &expr.kind {
+            ExprKind::Call { function, args } => Some((*function, args.len(), expr.ty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (Function::SimParam(gmin), 0, Type::Real),
+            (Function::SimParam(gmin), 1, Type::Real),
+            (Function::SimParam(iteration), 1, Type::Real),
+            (Function::Mfactor, 0, Type::Real),
+            (Function::Mfactor, 0, Type::Real),
+        ]
+    );
+    // An integer default becomes a real, as the function gives a real.
+    let defaulted = all_expressions(module)
+        .into_iter()
+        .find_map(|expr| match &expr.kind {
+            ExprKind::Call {
+                function: Function::SimParam(id),
+                args,
+            } if *id == iteration && !args.is_empty() => Some(args[0].clone()),
+            _ => None,
+        });
+    let ExprKind::Convert { to, .. } = defaulted.expect("the defaulted call").kind else {
+        panic!("the default is converted")
+    };
+    assert_eq!(to, Type::Real);
+
+    for (body, kind, needle, message) in [
+        (
+            "x = $simparam();",
+            Kind::InvalidCall,
+            "$simparam()",
+            "1 or 2 arguments",
+        ),
+        (
+            "x = $simparam(\"a\", 1.0, 2.0);",
+            Kind::InvalidCall,
+            "$simparam(\"a\", 1.0, 2.0)",
+            "1 or 2 arguments",
+        ),
+        ("x = $simparam(r);", Kind::TypeMismatch, "r)", "a string"),
+        (
+            "x = $simparam;",
+            Kind::InvalidCall,
+            "$simparam",
+            "the name of a simulation parameter",
+        ),
+        (
+            "x = $mfactor(1.0);",
+            Kind::InvalidCall,
+            "$mfactor(1.0)",
+            "0 arguments",
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.contains(message), "{body}: {reported}");
+    }
+    // `$mfactor` is the multiplier of one instance, constant through the
+    // simulation, so an analog operator may stand under it; a simulation
+    // parameter may change as the simulator iterates, so not under it.
+    let text = framed("    if ($mfactor > 1.0) x = ddt(V(a));\n");
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let text = framed("    if ($simparam(\"gmin\", 1e-12) > 0.0) x = ddt(V(a));\n");
+    let (_, _, analyzed) = lower("m.va", &text);
+    assert_eq!(
+        analyzed
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.kind)
+            .collect::<Vec<_>>(),
+        [Kind::InvalidContext]
+    );
 }

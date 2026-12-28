@@ -38,7 +38,7 @@ mod eval;
 pub mod loader;
 
 pub use check::{Check, Discrepancy, Finding, Part, Tolerance};
-pub use eval::{Device, EvalError, Evaluation, SetupError, Values};
+pub use eval::{Device, EvalError, Evaluation, SetupError, SimParams, Values};
 
 pub use abi::{access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, symbol};
 pub use abi::{

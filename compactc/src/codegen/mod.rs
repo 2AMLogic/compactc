@@ -90,10 +90,28 @@
 //! (measured, 2026-12-27). The noise adds nothing to the residuals or to
 //! the Jacobian.
 //!
-//! The library exports the message slot of §4.1.1 and emits no message: the
-//! slot is optional in the interface, and ngspice 47 refuses a library
-//! without it (measured, 2026-12-27). What the generated libraries did in
-//! that simulator is recorded in `compactc/README.md`.
+//! Every descriptor declares the instance parameter `m`, the multiplier of
+//! the instance (Accellera Verilog-AMS LRM, 6.3.6): the simulator sets it
+//! through `access` from the `m=` of the instance line, and `eval` scales
+//! the currents, the charges and the noise by it, as the simulator does not
+//! (measured with ngspice 47, 2026-12-28). `$mfactor` reads it. `$simparam`
+//! reads the simulator's table of real parameters (§5.11); a call without a
+//! default whose parameter the simulator does not supply fails the setup by
+//! the fatal flag (§6.6.2) and a message naming it.
+//!
+//! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
+//! format their text in C and send it through the message slot of §4.1.1
+//! with the level of their task (§6.7). The interface has no flag that says
+//! an iteration was accepted. Ordinary tasks report on the first consecutive
+//! repeat of time and all local unknowns (node voltages and branch currents).
+//! Several accepted points can share those values, and an intermediate
+//! iteration can repeat them.
+//! `$fatal` logs once, immediately, and latches the fatal flag for the
+//! instance. `$finish` and `$stop` add their flags where the rule lets them
+//! report. The slot is optional in the interface, and ngspice 47 refuses a
+//! library without it (measured, 2026-12-27). What the generated libraries
+//! did in that simulator is recorded in `compactc/README.md`; the parity
+//! checks of ngspice are #14 and not here.
 //!
 //! # What is not compiled
 //!
