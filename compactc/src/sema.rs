@@ -1470,6 +1470,9 @@ pub struct NoiseSource {
 /// with a built-in function of its own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {
+    /// Call identity after preprocessing and function expansion. Separate
+    /// calls can share the diagnostic span of one macro invocation.
+    pub site: usize,
     /// The built-in limiting function of the simulator the string names.
     pub function: LimitFunction,
     /// The access function whose value is limited, in the orientation it is
@@ -3595,6 +3598,8 @@ impl Analyzer {
             sim_params: &mut module.sim_params,
             body_heights,
             call_depths,
+            limit_sites: 0,
+            task_argument: false,
             nesting: 1, // `one` may group the analog statement and its calls in a block.
             diags: &mut self.diags,
             expansions: 0,
@@ -5591,7 +5596,7 @@ impl Analyzer {
     /// voltage, and `"fetlim"`, with its threshold voltage. The language
     /// leaves the choice to the simulator where no name is given, or a name
     /// it does not know, and lets the name be a user-defined analog
-    /// function; OSDI v0.3 names a limiting function by its string alone,
+    /// function; OSDI v0.3 identifies a built-in by name and arity,
     /// so those calls are reported rather than written to something the
     /// simulator would not recognise.
     fn limit(&mut self, args: &[ast::Expr], span: Span) -> Expr {
@@ -5683,6 +5688,7 @@ impl Analyzer {
         }
         Expr {
             kind: ExprKind::Limit(Limit {
+                site: 0, // Assigned during inlining, before loops are unrolled.
                 function,
                 probe,
                 args: checked,
@@ -6217,6 +6223,10 @@ struct Inliner<'a> {
     body_heights: Vec<usize>,
     /// Depth at each call site in its original, immutably borrowed tree.
     call_depths: HashMap<*const Expr, usize>,
+    /// Number of distinct limiting calls in the expanded module so far.
+    limit_sites: usize,
+    /// Capture stateful calls in the task's phase-guarded argument steps.
+    task_argument: bool,
     /// Depth at which the current body's statements are being inserted.
     nesting: usize,
     diags: &'a mut Diagnostics,
@@ -6389,12 +6399,14 @@ impl<'a> Inliner<'a> {
             StmtKind::Task(source) => {
                 let mut task = source.clone();
                 task.argument_steps.caller_variables = self.vars.len();
+                let outer = std::mem::replace(&mut self.task_argument, true);
                 let arguments = self.eager_operands(
                     source.arguments(),
                     copies,
                     depth,
                     &mut task.argument_steps.statements,
                 );
+                self.task_argument = outer;
                 for (argument, value) in task.arguments_mut().zip(arguments) {
                     *argument = value;
                 }
@@ -6405,7 +6417,9 @@ impl<'a> Inliner<'a> {
             }
             StmtKind::BoundStep { value, .. } => {
                 let caller_variables = self.vars.len();
+                let outer = std::mem::replace(&mut self.task_argument, true);
                 let (statements, value) = self.operand(value, copies, depth);
+                self.task_argument = outer;
                 out.push(Stmt {
                     kind: StmtKind::BoundStep {
                         argument_steps: ArgumentSteps {
@@ -6765,12 +6779,26 @@ impl<'a> Inliner<'a> {
                 function: *function,
                 args: self.eager_operands(args, copies, depth, out),
             },
-            ExprKind::Limit(limit) => ExprKind::Limit(Limit {
-                function: limit.function,
-                probe: limit.probe.clone(),
-                args: self.eager_operands(&limit.args, copies, depth, out),
-                span: limit.span,
-            }),
+            ExprKind::Limit(limit) => {
+                let args = self.eager_operands(&limit.args, copies, depth, out);
+                self.limit_sites += 1;
+                let kind = ExprKind::Limit(Limit {
+                    site: self.limit_sites,
+                    function: limit.function,
+                    probe: limit.probe.clone(),
+                    args,
+                    span: limit.span,
+                });
+                if self.task_argument {
+                    let value = Expr {
+                        kind,
+                        ty: expr.ty,
+                        span,
+                    };
+                    return self.capture("limited", value, depth, out);
+                }
+                kind
+            }
         };
         Expr {
             kind,

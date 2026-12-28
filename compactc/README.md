@@ -28,13 +28,15 @@ simulation parameters by name and value, as a simulator supplies them to
 level `osdi_log` was given (§6.7), and `Evaluation::flags` tells of a
 `$finish` or `$stop` the library let report.
 `Device::evaluate` runs with limiting off (§6.5.9): a `$limit` call gives
-the value of its access function and no state is read.
-`Library::set_limit_function` installs the callback of a built-in `$limit`
-function the library names (§4.2.2), as a simulator does when it loads the
-library, and `Device::evaluate_limited` applies the functions: each call
-gives its callback the value of its access function, the value its state
-slot holds and its arguments, and what the callback returns is what the
-model is evaluated at. The slot keeps the value of this iteration for the
+the value of its access function. Every evaluation supplies the model's
+state buffers and carries unwritten slots forward on success.
+`Library::set_limit_function` matches the name and argument count of a
+built-in `$limit` function (§5.12.2). Install `LimitCallback::One` for
+`fetlim` and `LimitCallback::Two` for `pnjlim`. `Library::lim_functions`
+returns a snapshot of the table. `Device::evaluate_limited` applies the
+installed functions. Each call supplies the access value, the previous
+state and the function arguments. The model evaluates at the returned
+value. The slot keeps the value of this iteration for the
 next one (`Device::state`, `Device::set_state`, `Evaluation::state`),
 `Evaluation::limited` tells that a callback reduced a change (§6.6.1), and
 `Evaluation::stored_limit_rhs`, `Evaluation::load_limit_rhs` and
@@ -264,7 +266,7 @@ function, a user-defined analog function as the limiting function, a name
 other than those two, another count of arguments, and the form with no name
 are reported where they stand: the language leaves the choice to the
 simulator where no name is given or the simulator does not know it, and
-OSDI v0.3 names a limiting function by its string alone.
+OSDI v0.3 identifies a built-in function by name and argument count (§5.12).
 `$bound_step` takes one real expression, the largest step in
 seconds the simulator may take from where the statement stands; what the
 library does with it is below. A string argument gives
@@ -586,10 +588,9 @@ slot, and its C is what it was before `$limit` was compiled. `eval` computes
 each call once, in a block of its own ahead of the expressions that read it
 and where the conditions that lead to it hold. With `ENABLE_LIM` (§6.5.9)
 and a callback, the call gives the callback the value of the access
-function, the value of the slot and two trailing arguments whatever the
-entry names (§4.2 gives the callback one signature; one the call does not
-have is zero), with `INIT_LIM` (§6.5.10) as its `init`. What the callback
-returns is written to the slot of `next_state` and is what the model is
+function, the value of the slot and the number of trailing arguments the
+entry specifies (§5.12.2), with `INIT_LIM` (§6.5.10) as its `init`. The
+callback's result is written to the slot of `next_state` and is what the model is
 evaluated at, and `OSDI_EVAL_LIM` is added to the flags when the callback
 says it limited (§6.6.1). Without the flag or without a callback the call
 gives the value of the access function and touches no state: the simulator
@@ -598,6 +599,9 @@ limiting, a call whose conditions do not hold carries its slot of
 `prev_state` over to `next_state`, so the state is defined when the two
 buffers differ (§5.10.5). The table is the library's, with the entries of
 each module in one block in module order; the slots are each module's own.
+Each call in a macro expansion gets its own slot. A call in a task
+argument runs in the task's execution phase, including the transient
+phase for `$bound_step` and the first repeated bias for `$strobe`.
 A `$limit` in a loop is one call and state slot for the iterations that
 reach it with the same arguments under the same conditions; iterations that
 differ in either have their own.

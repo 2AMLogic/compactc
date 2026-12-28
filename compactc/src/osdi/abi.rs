@@ -470,6 +470,18 @@ pub type LimFn = unsafe extern "C" fn(
     arg2: f64,
 ) -> f64;
 
+/// A callback with one trailing argument, such as `fetlim` (§5.12.2).
+pub type LimFn1 = unsafe extern "C" fn(bool, *mut bool, f64, f64, f64) -> f64;
+
+/// A limiting callback paired with its number of trailing arguments.
+#[derive(Clone, Copy, Debug)]
+pub enum LimitCallback {
+    /// One trailing argument.
+    One(LimFn1),
+    /// Two trailing arguments.
+    Two(LimFn),
+}
+
 /// One built-in `$limit` function the library uses (§5.12).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -479,8 +491,8 @@ pub struct OsdiLimFunction {
     /// The number of trailing `f64` arguments the callback takes (§5.12.2).
     pub num_args: u32,
     /// The callback: written by the simulator at load time, null when it has
-    /// no implementation (§5.12.3).
-    pub func_ptr: Option<LimFn>,
+    /// no implementation (§5.12.3). The signature depends on `num_args`.
+    pub func_ptr: *mut c_void,
 }
 
 /// Everything the simulator needs to use one compiled Verilog-A module (§5.1).

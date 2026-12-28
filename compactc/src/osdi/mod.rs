@@ -47,11 +47,11 @@ pub use eval::{Device, EvalError, Evaluation, SetupError, SimParams, Values};
 
 pub use abi::{access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, symbol};
 pub use abi::{
-    AccessFn, EvalFn, LimFn, LoadJacobianAlphaFn, LoadJacobianResistFn, LoadNoiseFn,
-    LoadResidualFn, LoadSpiceRhsDcFn, LoadSpiceRhsTranFn, OsdiDescriptor, OsdiInitError,
-    OsdiInitErrorPayload, OsdiInitInfo, OsdiJacobianEntry, OsdiLimFunction, OsdiLogFn, OsdiNode,
-    OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, OsdiSimInfo, OsdiSimParas, SetupInstanceFn,
-    SetupModelFn, Version, NO_OFFSET, VERSION_MAJOR_CURR, VERSION_MINOR_CURR,
+    AccessFn, EvalFn, LimFn, LimFn1, LimitCallback, LoadJacobianAlphaFn, LoadJacobianResistFn,
+    LoadNoiseFn, LoadResidualFn, LoadSpiceRhsDcFn, LoadSpiceRhsTranFn, OsdiDescriptor,
+    OsdiInitError, OsdiInitErrorPayload, OsdiInitInfo, OsdiJacobianEntry, OsdiLimFunction,
+    OsdiLogFn, OsdiNode, OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, OsdiSimInfo, OsdiSimParas,
+    SetupInstanceFn, SetupModelFn, Version, NO_OFFSET, VERSION_MAJOR_CURR, VERSION_MINOR_CURR,
 };
 pub use loader::{
     Descriptor, DescriptorProblem, Library, LoadError, Node, NoiseSource, ParamOpvar,

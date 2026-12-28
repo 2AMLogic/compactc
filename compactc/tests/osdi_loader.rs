@@ -631,6 +631,22 @@ fn a_descriptor_that_leaves_optional_offsets_unused_loads() {
 }
 
 #[test]
+fn internal_state_advances_in_dc_and_transient_without_limiting() {
+    let scratch = Scratch::new("stateful");
+    let path = common::compile(scratch.path(), "stateful", &fixture_source(), &["stateful"]);
+    let library = Library::open(&path).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let bias = [0.5, 0.0];
+    assert_eq!(device.evaluate(&bias).unwrap().state(), [1.0]);
+    assert_eq!(
+        device.evaluate(&[-0.5, 0.0]).err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+    assert_eq!(device.state(), [1.0]);
+    assert_eq!(device.evaluate_transient(&bias).unwrap().state(), [2.0]);
+}
+
+#[test]
 fn a_malformed_descriptor_is_rejected() {
     for (problem, expected, text) in [
         (

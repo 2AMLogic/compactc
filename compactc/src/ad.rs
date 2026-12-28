@@ -620,6 +620,8 @@ pub enum NodeKind {
     /// iteration, over `args`. The evaluation gives the value of the access
     /// function; the derivative with respect to `value` is one.
     Limit {
+        /// The call site after macro expansion and function inlining.
+        site: usize,
         /// The limiting function of the simulator.
         function: LimitFunction,
         /// The access function whose value is limited, in the orientation it
@@ -695,7 +697,7 @@ impl NodeKind {
 
     /// `path` holds the conditions that lead to the node, which tell the
     /// calls of `$limit` apart and no other node.
-    fn key(&self, span: Span, path: &[(NodeId, bool)]) -> Key {
+    fn key(&self, path: &[(NodeId, bool)]) -> Key {
         use NodeKind::*;
         match self {
             Const(value) => Key::Const(value.to_bits()),
@@ -703,15 +705,11 @@ impl NodeKind {
             SimParamGiven(id) => Key::SimParamGiven(*id),
             Unary { op, operand } => Key::Unary(*op, *operand),
             Binary { op, lhs, rhs } => Key::Binary(*op, *lhs, *rhs),
+            // Loop iterations can share a site, but only under the same
+            // conditions and with the same inputs.
             Limit {
-                function,
-                value,
-                args,
-                // The span keeps each `$limit` of the source its own node.
-                // A loop lowers one call once per iteration: iterations
-                // under other conditions are other nodes, so that none
-                // takes the guard of another.
-            } => Key::Limit(*function, *value, args.clone(), span, path.to_vec()),
+                site, value, args, ..
+            } => Key::Limit(*site, *value, args.clone(), path.to_vec()),
             Select {
                 condition,
                 then,
@@ -729,7 +727,7 @@ impl NodeKind {
 }
 
 /// What tells two nodes apart: a node's kind, with its constant by its bits
-/// and a `$limit` call by where it is written and the conditions that lead to
+/// and a `$limit` call by its expanded site and the conditions that lead to
 /// it, so that every call of the source is a node of its own.
 #[derive(Hash, PartialEq, Eq)]
 enum Key {
@@ -738,13 +736,7 @@ enum Key {
     SimParamGiven(SimParamId),
     Unary(UnaryOp, NodeId),
     Binary(BinaryOp, NodeId, NodeId),
-    Limit(
-        LimitFunction,
-        NodeId,
-        Vec<NodeId>,
-        Span,
-        Vec<(NodeId, bool)>,
-    ),
+    Limit(usize, NodeId, Vec<NodeId>, Vec<(NodeId, bool)>),
     Select(NodeId, NodeId, NodeId),
     Function(MathFunction, Vec<NodeId>),
     Limexp(NodeId),
@@ -2011,7 +2003,7 @@ impl<'a> Builder<'a> {
                     .iter()
                     .find(|call| call.node.0 == index)
                     .map_or(&[][..], |call| &call.conditions);
-                (node.kind.key(node.span, path), NodeId(index))
+                (node.kind.key(path), NodeId(index))
             })
             .collect();
         let mut builder = Self {
@@ -2072,8 +2064,8 @@ impl<'a> Builder<'a> {
 
     fn intern(&mut self, kind: NodeKind, span: Span) -> NodeId {
         let key = match kind {
-            NodeKind::Limit { .. } => kind.key(span, &self.path()),
-            _ => kind.key(span, &[]),
+            NodeKind::Limit { .. } => kind.key(&self.path()),
+            _ => kind.key(&[]),
         };
         if let Some(&id) = self.keys.get(&key) {
             return id;
@@ -3199,6 +3191,7 @@ impl<'a> Builder<'a> {
                     return Form::zero();
                 };
                 let kind = NodeKind::Limit {
+                    site: limit.site,
                     function: limit.function,
                     value,
                     args,

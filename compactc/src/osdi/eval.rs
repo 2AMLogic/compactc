@@ -6,8 +6,9 @@
 //!
 //! [`Device::evaluate`] runs `eval` as a DC operating point with limiting
 //! off (OSDI v0.3 §6.5.9): a `$limit` call gives the value of its access
-//! function, and no state is read. [`Device::evaluate_limited`] applies the
-//! `$limit` functions: the callbacks a simulator installed with
+//! function. Every evaluation supplies the model's state buffers.
+//! [`Device::evaluate_limited`] applies the `$limit` functions: the
+//! callbacks a simulator installed with
 //! [`super::loader::Library::set_limit_function`] (§4.2.2) are called with
 //! the value of the previous iteration, which the device keeps for each
 //! state slot of the descriptor (§5.1.18-§5.1.19), and the value of this
@@ -667,7 +668,7 @@ impl<'lib> Device<'lib> {
     /// (§6.5.5), so that [`Evaluation::noise_densities`] may follow it.
     ///
     /// Limiting is off (OSDI v0.3 §6.5.9): a `$limit` call gives the value
-    /// of its access function, and no state is read or written.
+    /// of its access function. The model can still update internal state.
     pub fn evaluate(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
         self.evaluate_as(bias, calc::ANALYSIS_DC | calc::ANALYSIS_STATIC, None)
     }
@@ -720,14 +721,15 @@ impl<'lib> Device<'lib> {
         solution.push(0.0); // global reference
         let inst = self.instance_ptr();
         let model = self.model_ptr();
-        // With limiting off no state is handed over: the library reads none.
-        let state = limiting.is_some();
+        // §5.10.4–5.10.5: internal state is independent of ENABLE_LIM.
+        // Carry forward slots the model leaves unwritten this iteration.
+        self.next_state.copy_from_slice(&self.state);
         let mut info = OsdiSimInfo {
             paras: self.sim_params.as_raw(),
             abstime: 0.0,
             prev_solve: solution.as_mut_ptr(),
-            prev_state: null_mut(),
-            next_state: null_mut(),
+            prev_state: self.state.as_mut_ptr(),
+            next_state: self.next_state.as_mut_ptr(),
             flags: calc::RESIST_RESIDUAL
                 | calc::REACT_RESIDUAL
                 | calc::RESIST_JACOBIAN
@@ -741,41 +743,28 @@ impl<'lib> Device<'lib> {
         };
         if let Some(init) = limiting {
             info.flags |= calc::ENABLE_LIM | if init { calc::INIT_LIM } else { 0 };
-            // §5.10.4-§5.10.5: the slots are read from one vector and
-            // written to the other, each as long as the descriptor declares.
-            info.prev_state = self.state.as_mut_ptr();
-            info.next_state = self.next_state.as_mut_ptr();
         }
-        // SAFETY: §§3.4, 5.10. Setup initialized the buffers and mapping,
-        // including the reference slot and the state indices; the state
-        // vectors hold one double per slot and stay for the call. A `$limit`
-        // table is read under the lock that excludes a write to it.
-        let mut eval = || {
+        let flags = {
+            let _guard = super::loader::LIM_SLOT.read().unwrap();
+            // SAFETY: §§3.4, 5.10. The solution and state vectors cover all
+            // mapped indices. The read lock prevents callback replacement
+            // during the call, including through other opens of this library.
             with_log(&mut self.messages, || unsafe {
                 self.descriptor.raw().eval.unwrap()(null_mut(), inst, model, &mut info)
             })
-        };
-        let flags = if state {
-            let _guard = super::loader::LIM_SLOT.read().unwrap();
-            eval()
-        } else {
-            eval()
         };
         // A `$finish` or `$stop` the library let report (§6.6.3-§6.6.4) ends
         // the simulation, not this evaluation: its values stand, and the
         // flags say what the caller should do. With limiting on, `LIM` says
         // a callback reduced a change (§6.6.1), which the next iteration
         // sees through the state. Any other flag is a failure.
-        let accepted = eval_ret::FINISH | eval_ret::STOP | if state { eval_ret::LIM } else { 0 };
+        let accepted =
+            eval_ret::FINISH | eval_ret::STOP | if limiting.is_some() { eval_ret::LIM } else { 0 };
         if flags & !accepted != 0 {
             return Err(EvalError::Evaluation(flags));
         }
-        if state {
-            // The iteration stands: what it wrote is the value of the
-            // iteration before for the next one. A caller discarding the
-            // iteration restores the state with [`Self::set_state`].
-            self.state.copy_from_slice(&self.next_state);
-        }
+        // Commit only after a successful evaluation.
+        std::mem::swap(&mut self.state, &mut self.next_state);
         Ok(Evaluation {
             device: self,
             solution,
@@ -783,10 +772,9 @@ impl<'lib> Device<'lib> {
         })
     }
 
-    /// The value each state slot holds for the next [`Self::evaluate_limited`]:
-    /// what its limiting function reads as the value of the iteration
-    /// before (OSDI v0.3 §4.2), zero until an evaluation wrote one. Empty
-    /// for a device without `$limit`.
+    /// Internal model state for the next evaluation (§5.10.4), initially
+    /// zero. A limiting function reads its slot as the preceding iteration's
+    /// value (§4.2). A stateless descriptor gives an empty slice.
     pub fn state(&self) -> &[f64] {
         &self.state
     }
@@ -823,9 +811,7 @@ impl Evaluation<'_, '_> {
         self.flags & eval_ret::LIM != 0
     }
 
-    /// What each state slot holds after this evaluation (OSDI v0.3 §5.10.5):
-    /// what each limiting function reads as the value of the iteration
-    /// before in the next one, as [`Device::state`] gives it.
+    /// Internal state after this evaluation (§5.10.5), as [`Device::state`] gives it.
     pub fn state(&self) -> &[f64] {
         self.device.state()
     }

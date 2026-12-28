@@ -110,9 +110,8 @@
 //! a block of its own ahead of the expressions that read it and where the
 //! conditions that lead to it hold. With `ENABLE_LIM` (§6.5.9) and a
 //! callback the simulator wrote, the call gives the callback the value of
-//! the access function, then the value of the slot, then the arguments (two
-//! trailing arguments whatever the entry names, as §4.2 gives the callback
-//! one signature: one the call does not have is zero),
+//! the access function, then the value of the slot, then exactly the
+//! arguments named by the entry (§5.12.2),
 //! with `INIT_LIM` (§6.5.10) as its `init`: the order of the worked
 //! example of §8, which ngspice 47 reads, where the prose of §4.2 names the
 //! stored value first (measured, 2026-12-28: in that order the same diode
@@ -2325,18 +2324,16 @@ fn lim_table(out: &mut String, models: &[Model<'_>]) {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "/* §4.2: the callback of a built-in $limit function, which the simulator writes into the table at load time; called with two trailing arguments whatever the number the entry names, a missing one being zero. */"
+        "/* §5.12.2: num_args determines the callback signature. */"
     );
-    let _ = writeln!(
-        out,
-        "typedef double (*OsdiLimFn)(bool init, bool *limit, double new_val, double old_val, double arg1, double arg2);"
-    );
+    let _ = writeln!(out, "typedef double (*OsdiLimFn1)(bool init, bool *limit, double new_val, double old_val, double arg1);");
+    let _ = writeln!(out, "typedef double (*OsdiLimFn2)(bool init, bool *limit, double new_val, double old_val, double arg1, double arg2);");
     let _ = writeln!(out);
     let _ = writeln!(out, "/* §5.12 */");
     let _ = writeln!(out, "typedef struct OsdiLimFunction {{");
     let _ = writeln!(out, "    const char *name;");
     let _ = writeln!(out, "    uint32_t num_args;");
-    let _ = writeln!(out, "    OsdiLimFn func_ptr;");
+    let _ = writeln!(out, "    void *func_ptr;");
     let _ = writeln!(out, "}} OsdiLimFunction;");
     let _ = writeln!(out);
     let _ = writeln!(out, "/* §4.2.1, §4.2.2 */");
@@ -3808,6 +3805,7 @@ impl Model<'_> {
                 function,
                 value,
                 args,
+                ..
             } = &self.lowered()[call.node].kind
             else {
                 unreachable!("a `$limit` call is a Limit node")
@@ -3869,16 +3867,11 @@ impl Model<'_> {
             // what ngspice 47 reads (measured, 2026-12-28).
             let _ = write!(
                 out,
-                "            lim{node} = OSDI_LIM_TABLE[{entry}].func_ptr((info->flags & OSDI_INIT_LIM) != 0u, &limited, a{}, info->prev_state[in->state_idx[{slot}]]",
-                value.0
+                "            lim{node} = ((OsdiLimFn{})OSDI_LIM_TABLE[{entry}].func_ptr)((info->flags & OSDI_INIT_LIM) != 0u, &limited, a{}, info->prev_state[in->state_idx[{slot}]]",
+                args.len(), value.0
             );
             for arg in args {
                 let _ = write!(out, ", a{}", arg.0);
-            }
-            // §4.2 gives the callback one signature, with two trailing
-            // arguments: one the call does not have is zero.
-            for _ in args.len()..2 {
-                let _ = write!(out, ", 0.0");
             }
             let _ = writeln!(out, ");");
             if has_rhs {

@@ -18,7 +18,7 @@ use common::Scratch;
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
     access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, Descriptor, Device,
-    EvalError, Library, LimFn, OsdiInitInfo, OsdiNodePair, OsdiSimInfo, OsdiSimParas, Part,
+    EvalError, Library, LimitCallback, OsdiInitInfo, OsdiNodePair, OsdiSimInfo, OsdiSimParas, Part,
     SetupError, Tolerance, Values, Version, NO_OFFSET,
 };
 
@@ -6120,7 +6120,7 @@ struct Call {
     /// The value the state slot held.
     old: f64,
     arg1: f64,
-    arg2: f64,
+    arg2: Option<f64>,
 }
 
 thread_local! {
@@ -6143,16 +6143,46 @@ unsafe extern "C" fn pnjlim(
     arg1: f64,
     arg2: f64,
 ) -> f64 {
-    CALLS.with(|calls| {
-        calls.borrow_mut().push(Call {
-            name: "pnjlim",
-            init,
-            new,
-            old,
-            arg1,
-            arg2,
-        })
-    });
+    unsafe {
+        reduce(
+            limit,
+            Call {
+                name: "pnjlim",
+                init,
+                new,
+                old,
+                arg1,
+                arg2: Some(arg2),
+            },
+        )
+    }
+}
+
+unsafe extern "C" fn reduce_fet(
+    init: bool,
+    limit: *mut bool,
+    new: f64,
+    old: f64,
+    arg1: f64,
+) -> f64 {
+    unsafe {
+        reduce(
+            limit,
+            Call {
+                name: "fetlim",
+                init,
+                new,
+                old,
+                arg1,
+                arg2: None,
+            },
+        )
+    }
+}
+
+unsafe fn reduce(limit: *mut bool, call: Call) -> f64 {
+    CALLS.with(|calls| calls.borrow_mut().push(call));
+    let Call { init, new, old, .. } = call;
     let (value, limited) = if init {
         (INITIAL.with(Cell::get), true)
     } else if (new - old).abs() > STEP.with(Cell::get) {
@@ -6164,8 +6194,8 @@ unsafe extern "C" fn pnjlim(
     value
 }
 
-/// A limiting function that limits nothing: the new value, and never the flag.
-unsafe extern "C" fn fetlim(
+/// Both callbacks return the access value and leave the flag clear.
+unsafe extern "C" fn identity(
     init: bool,
     limit: *mut bool,
     new: f64,
@@ -6175,12 +6205,27 @@ unsafe extern "C" fn fetlim(
 ) -> f64 {
     CALLS.with(|calls| {
         calls.borrow_mut().push(Call {
+            name: "identity",
+            init,
+            new,
+            old,
+            arg1,
+            arg2: Some(arg2),
+        })
+    });
+    unsafe { *limit = false };
+    new
+}
+
+unsafe extern "C" fn fetlim(init: bool, limit: *mut bool, new: f64, old: f64, arg1: f64) -> f64 {
+    CALLS.with(|calls| {
+        calls.borrow_mut().push(Call {
             name: "fetlim",
             init,
             new,
             old,
             arg1,
-            arg2,
+            arg2: None,
         })
     });
     unsafe { *limit = false };
@@ -6207,7 +6252,7 @@ unsafe extern "C" fn spicepnjlim(
             new,
             old,
             arg1: vt,
-            arg2: vcrit,
+            arg2: Some(vcrit),
         })
     });
     let mut value = new;
@@ -6254,7 +6299,7 @@ fn limiters(library: &Library) -> Vec<(String, u32, bool)> {
             let name = unsafe { CStr::from_ptr(entry.name) }
                 .to_string_lossy()
                 .into_owned();
-            (name, entry.num_args, entry.func_ptr.is_some())
+            (name, entry.num_args, !entry.func_ptr.is_null())
         })
         .collect()
 }
@@ -6309,7 +6354,7 @@ fn limit_compiles_to_the_limiting_table_with_a_state_slot_per_call() {
         "uint32_t OSDI_LIM_TABLE_LEN = 1u;",
         "OsdiLimFunction OSDI_LIM_TABLE[1] = {",
         "    { \"pnjlim\", 2u, 0 }, /* limited_diode */",
-        "typedef double (*OsdiLimFn)(bool init, bool *limit, double new_val, double old_val, double arg1, double arg2);",
+        "typedef double (*OsdiLimFn2)(bool init, bool *limit, double new_val, double old_val, double arg1, double arg2);",
         "    uint32_t state_idx[1]; /* §5.1.19: where the simulator keeps the $limit state, one slot per call */",
         "    double resist_limit_rhs[2]; /* §5.4.6: the resistive term of the limiting right-hand side */",
         "    double react_limit_rhs[2]; /* §5.4.7: the reactive term of the limiting right-hand side */",
@@ -6327,10 +6372,10 @@ fn limit_compiles_to_the_limiting_table_with_a_state_slot_per_call() {
     // the value of the state slot, then the arguments (§4.2).
     let call = c
         .lines()
-        .find(|line| line.contains("= OSDI_LIM_TABLE[0].func_ptr("))
+        .find(|line| line.contains("= ((OsdiLimFn2)OSDI_LIM_TABLE[0].func_ptr)("))
         .expect("the call");
     assert!(
-        call.contains(".func_ptr((info->flags & OSDI_INIT_LIM) != 0u, &limited, a"),
+        call.contains(".func_ptr)((info->flags & OSDI_INIT_LIM) != 0u, &limited, a"),
         "{call}"
     );
     assert!(
@@ -6339,7 +6384,7 @@ fn limit_compiles_to_the_limiting_table_with_a_state_slot_per_call() {
     );
     assert_eq!(limiters(&library), [("pnjlim".to_owned(), 2, false)]);
     assert!(
-        !library.set_limit_function("fetlim", fetlim),
+        !library.set_limit_function("fetlim", LimitCallback::One(fetlim)),
         "no fetlim here"
     );
     let descriptor = library.descriptor(0).unwrap();
@@ -6365,6 +6410,18 @@ fn limit_compiles_to_the_limiting_table_with_a_state_slot_per_call() {
         ]
     );
     assert_eq!(library.descriptor(0).unwrap().raw().num_states, 2);
+    let before = library.lim_functions();
+    assert!(!library.set_limit_function("fetlim", LimitCallback::Two(pnjlim)));
+    assert!(!library.set_limit_function("pnjlim", LimitCallback::One(fetlim)));
+    let other = Library::open(library.path()).unwrap();
+    assert!(other.set_limit_function("fetlim", LimitCallback::One(fetlim)));
+    assert!(before[1].func_ptr.is_null());
+    assert!(!library.lim_functions()[1].func_ptr.is_null());
+    let call = c
+        .lines()
+        .find(|line| line.contains("= ((OsdiLimFn1)OSDI_LIM_TABLE[1].func_ptr)"))
+        .unwrap();
+    assert!(!call.contains(", 0.0"), "{call}");
 
     // Without a `$limit` the library exports no table, the descriptor
     // names no slot and the nodes no term, and the limiting loads are the
@@ -6448,10 +6505,10 @@ fn each_module_of_a_library_calls_its_own_entries_of_the_limiting_table() {
                 .1;
             let call = body
                 .lines()
-                .find(|line| line.contains("].func_ptr((info->flags"))
+                .find(|line| line.contains("].func_ptr)((info->flags"))
                 .unwrap();
             assert!(
-                call.contains(&format!("OSDI_LIM_TABLE[{entry}].func_ptr("))
+                call.contains(&format!("OSDI_LIM_TABLE[{entry}].func_ptr)("))
                     && call.contains("info->prev_state[in->state_idx[0]]"),
                 "{function}: {call}"
             );
@@ -6461,10 +6518,10 @@ fn each_module_of_a_library_calls_its_own_entries_of_the_limiting_table() {
             let path = scratch.path().join(format!("{case}-{function}.osdi"));
             codegen::compile_source("pair.va", &text, &path, &strict_c_options()).unwrap();
             let library = Library::open(&path).unwrap();
-            let callback: LimFn = if *function == "pnjlim" {
-                pnjlim
+            let callback = if *function == "pnjlim" {
+                LimitCallback::Two(pnjlim)
             } else {
-                fetlim
+                LimitCallback::One(fetlim)
             };
             assert!(library.set_limit_function(function, callback));
             for index in 0..2 {
@@ -6513,8 +6570,9 @@ fn without_a_callback_or_the_flag_a_limit_gives_the_access_function() {
             .all(|v| v == &Values::default()));
         assert_eq!(device.state(), [0.0]);
     }
-    // With the flag and no callback, the same: the simulator left the
-    // pointer null for a function it does not know (§4.2.2).
+    device.set_state(&[0.75]).unwrap();
+    // A restored value survives both disabled limiting and a missing callback.
+    assert_eq!(device.evaluate(&[0.65, 0.2]).unwrap().state(), [0.75]);
     let mut point = device.evaluate_limited(&[0.65, 0.2], false).unwrap();
     let mut expected = plain.evaluate(&[0.65, 0.2]).unwrap();
     assert!(!point.limited());
@@ -6531,7 +6589,7 @@ fn without_a_callback_or_the_flag_a_limit_gives_the_access_function() {
     for (found, expected) in rhs.iter().zip(reference) {
         near(*found, expected, "the SPICE right-hand side");
     }
-    assert_eq!(device.state(), [0.0]);
+    assert_eq!(device.state(), [0.75]);
     // A device without `$limit` has no state to set.
     assert!(plain.state().is_empty());
     assert_eq!(
@@ -6552,7 +6610,7 @@ fn a_limiting_function_that_changes_nothing_leaves_the_stamp_of_the_model_withou
     // flag says the solution moved.
     let (_scratch, library) = compiled("limited-diode", LIMITED_DIODE);
     let (_plain, unlimited) = compiled("unlimited-diode", UNLIMITED_DIODE);
-    assert!(library.set_limit_function("pnjlim", fetlim));
+    assert!(library.set_limit_function("pnjlim", LimitCallback::Two(identity)));
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     let mut plain = Device::setup(unlimited.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     // The first evaluation reads the zero the slot starts at; each one
@@ -6584,12 +6642,12 @@ fn a_limiting_function_that_changes_nothing_leaves_the_stamp_of_the_model_withou
         assert_eq!(
             calls(),
             [Call {
-                name: "fetlim",
+                name: "identity",
                 init: false,
                 new: bias[0] - bias[1],
                 old: previous,
                 arg1: vte(),
-                arg2: vcrit(),
+                arg2: Some(vcrit()),
             }],
             "at {bias:?}"
         );
@@ -6601,7 +6659,7 @@ fn a_limiting_function_that_changes_nothing_leaves_the_stamp_of_the_model_withou
 #[test]
 fn a_reducing_limiting_function_moves_the_linearization_to_the_limited_value() {
     let (_scratch, library) = compiled("limited-diode", LIMITED_DIODE);
-    assert!(library.set_limit_function("pnjlim", pnjlim));
+    assert!(library.set_limit_function("pnjlim", LimitCallback::Two(pnjlim)));
     step(0.1);
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     // The state starts at zero, so a change from zero wider than the step
@@ -6619,7 +6677,7 @@ fn a_reducing_limiting_function_moves_the_linearization_to_the_limited_value() {
             new: 0.8,
             old: 0.0,
             arg1: vte(),
-            arg2: vcrit(),
+            arg2: Some(vcrit()),
         }]
     );
     drop(point);
@@ -6777,7 +6835,7 @@ fn a_newton_iteration_with_limiting_reaches_the_point_the_equations_satisfy() {
     // the equations satisfy, where the function limits nothing more and the
     // flag of §6.6.1 is clear.
     let (_scratch, library) = compiled("limited-diode", LIMITED_DIODE);
-    assert!(library.set_limit_function("pnjlim", spicepnjlim));
+    assert!(library.set_limit_function("pnjlim", LimitCallback::Two(spicepnjlim)));
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     let (source, resistance) = (5.0, 1e3);
     // The point itself, by bisection on the current: the source less the
@@ -6840,9 +6898,10 @@ fn a_limit_runs_where_the_conditions_that_lead_to_it_hold() {
         "    if (vth > 0.25) vd2 = $limit(V(a, c), \"fetlim\", vth); else vd2 = V(a, c);\n",
     ));
     let (_scratch, library) = compiled("conditional-limit", &text);
-    assert!(library.set_limit_function("fetlim", fetlim));
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(fetlim)));
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     assert_eq!(library.descriptor(0).unwrap().raw().num_states, 2);
+
     // Below half a volt the first call does not run; the second does.
     let mut point = device.evaluate_limited(&[0.3, 0.0], false).unwrap();
     assert!(!point.limited());
@@ -6894,7 +6953,7 @@ fn operating_point_outputs_share_the_value_of_a_single_limiting_call() {
     let output = scratch.path().join("meter.osdi");
     codegen::compile_source("meter.va", source, &output, &strict_c_options()).unwrap();
     let library = Library::open(&output).unwrap();
-    assert!(library.set_limit_function("pnjlim", pnjlim));
+    assert!(library.set_limit_function("pnjlim", LimitCallback::Two(pnjlim)));
     let descriptor = library.descriptor(0).unwrap();
     let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
     step(0.0);
@@ -6919,7 +6978,7 @@ fn operating_point_outputs_share_the_value_of_a_single_limiting_call() {
                 new: bias,
                 old: previous,
                 arg1: 0.025,
-                arg2: 2.0 * bias
+                arg2: Some(2.0 * bias)
             }]
         );
     }
@@ -6927,17 +6986,79 @@ fn operating_point_outputs_share_the_value_of_a_single_limiting_call() {
 }
 
 #[test]
+fn limits_in_task_arguments_wait_for_the_task_phase() {
+    let source = r#"`include "disciplines.vams"
+        module phases(p, n);
+          inout p, n; electrical p, n;
+          analog begin
+            I(p,n) <+ V(p,n);
+            $bound_step($limit(V(p,n), "fetlim", 0.5));
+            $strobe("sample=%g", $limit(V(p,n), "fetlim", 0.25));
+          end
+        endmodule"#;
+    let (_scratch, library) = compiled("task-limits", source);
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(reduce_fet)));
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    step(0.0);
+    device.set_state(&[0.1, 0.2]).unwrap();
+    let bias = [0.8, 0.0];
+    let first = device.evaluate_limited(&bias, false).unwrap();
+    assert_eq!(first.flags(), 0);
+    assert_eq!(first.bound_step(), Some(f64::INFINITY));
+    assert_eq!(first.state(), [0.1, 0.2]);
+    assert!(calls().is_empty());
+    let repeated = device.evaluate_limited(&bias, false).unwrap();
+    assert!(repeated.limited());
+    assert_eq!(repeated.state(), [0.1, 0.5]);
+    let made = calls();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].arg1, 0.25);
+    let later = device.evaluate_limited(&bias, false).unwrap();
+    assert_eq!(later.flags(), 0);
+    assert_eq!(later.state(), [0.1, 0.5]);
+    assert!(calls().is_empty());
+    assert_eq!(
+        device.evaluate_transient(&bias).unwrap().bound_step(),
+        Some(0.8)
+    );
+    step(f64::INFINITY);
+}
+
+#[test]
+fn two_calls_in_one_macro_expansion_keep_independent_state() {
+    let source = r#"`include "disciplines.vams"
+        `define PAIR(v) ($limit(v,"fetlim",0.5) + $limit(v,"fetlim",0.5))
+        module pair(p, n);
+          inout p, n; electrical p, n;
+          analog I(p,n) <+ `PAIR(V(p,n));
+        endmodule"#;
+    let (_scratch, library) = compiled("macro-limits", source);
+    assert_eq!(library.lim_functions().len(), 2);
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(reduce_fet)));
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    device.set_state(&[0.0, 0.5]).unwrap();
+    step(0.0);
+    let mut point = device.evaluate_limited(&[1.0, 0.0], false).unwrap();
+    assert_eq!(point.state(), [0.5, 0.75]);
+    assert_eq!(
+        calls().iter().map(|call| call.old).collect::<Vec<_>>(),
+        [0.0, 0.5]
+    );
+    assert_eq!(point.residuals().unwrap()[0].resistive, 1.25);
+    step(f64::INFINITY);
+}
+
+#[test]
 fn two_calls_on_one_branch_keep_a_state_and_a_callback_each() {
     let (_scratch, library) = compiled("twice", &twice(TWO_CALLS));
-    assert!(library.set_limit_function("pnjlim", pnjlim));
-    assert!(library.set_limit_function("fetlim", fetlim));
+    assert!(library.set_limit_function("pnjlim", LimitCallback::Two(pnjlim)));
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(fetlim)));
     step(0.1);
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     let mut point = device.evaluate_limited(&[0.8, 0.0], false).unwrap();
     assert!(point.limited());
     // Each call saw the bias and the zero its own slot held, and each
     // wrote its own value: `pnjlim` moved halfway, `fetlim` did not move.
-    // The one-argument function is given a zero for the argument it lacks.
     assert_eq!(
         calls(),
         [
@@ -6947,7 +7068,7 @@ fn two_calls_on_one_branch_keep_a_state_and_a_callback_each() {
                 new: 0.8,
                 old: 0.0,
                 arg1: vte(),
-                arg2: vcrit(),
+                arg2: Some(vcrit()),
             },
             Call {
                 name: "fetlim",
@@ -6955,7 +7076,7 @@ fn two_calls_on_one_branch_keep_a_state_and_a_callback_each() {
                 new: 0.8,
                 old: 0.0,
                 arg1: 0.5,
-                arg2: 0.0,
+                arg2: None,
             }
         ]
     );
@@ -7006,7 +7127,7 @@ fn a_reverse_access_in_a_limit_is_negated_before_the_call() {
         "endmodule\n",
     );
     let (_scratch, library) = compiled("reverse-limit", text);
-    assert!(library.set_limit_function("fetlim", pnjlim));
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(reduce_fet)));
     step(0.1);
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     // V(c, a) is -0.5 V; from a state of zero, halfway is -0.25 V.
@@ -7015,12 +7136,12 @@ fn a_reverse_access_in_a_limit_is_negated_before_the_call() {
     assert_eq!(
         calls(),
         [Call {
-            name: "pnjlim",
+            name: "fetlim",
             init: false,
             new: -0.5,
             old: 0.0,
             arg1: 0.5,
-            arg2: 0.0,
+            arg2: None,
         }]
     );
     let residuals = point.residuals().unwrap();
@@ -7069,8 +7190,9 @@ fn a_limit_in_a_loop_runs_under_the_conditions_of_its_iteration() {
         "endmodule\n",
     );
     let (_scratch, library) = compiled("looped-limit", text);
-    assert!(library.set_limit_function("fetlim", fetlim));
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(fetlim)));
     assert_eq!(library.descriptor(0).unwrap().raw().num_states, 2);
+
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     for (bias, ran, current) in [(0.3, 1, 3e-4), (0.8, 2, 1.6e-3)] {
         let mut point = device.evaluate_limited(&[bias, 0.0], false).unwrap();
@@ -7099,7 +7221,7 @@ fn an_argument_of_a_limit_may_call_an_analog_function() {
         "endmodule\n",
     );
     let (_scratch, library) = compiled("called-limit", text);
-    assert!(library.set_limit_function("fetlim", fetlim));
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(fetlim)));
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     drop(device.evaluate_limited(&[0.8, 0.0], false).unwrap());
     assert_eq!(calls()[0].arg1, 0.5);

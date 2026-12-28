@@ -6871,6 +6871,7 @@ fn limit_is_a_node_over_its_access_function_that_passes_its_derivative_through()
             function,
             value,
             args,
+            ..
         } => {
             assert_eq!(*function, LimitFunction::Fetlim);
             assert_eq!(kind(&lowered, *value), &NodeKind::Input(potential(ab)));
