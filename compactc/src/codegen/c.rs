@@ -45,7 +45,11 @@
 //! the square of its factor, when the flags ask for the noise sources
 //! (§6.5.5), and `load_noise` writes the density of each source at the
 //! frequency it is given into `noise_dens` (§3.5): the argument of a white
-//! source, and the argument of a flicker source over `freq^exp`. The
+//! source, and the argument of a flicker source over `freq^exp`. A source
+//! whose power a table gives (4.6.4.3, 4.6.4.4) has the square of its
+//! factor alone for argument; its table is a constant array of the library,
+//! and its density is that argument times the table interpolated at the
+//! frequency by `compactc_noise_table`, a helper of the prelude. The
 //! natural logarithm of each density goes into `ln_noise_dens` only when
 //! [`Options::log_noise_density`] is set, as ngspice 42 and 47 pass no array
 //! there (measured, 2026-12-27).
@@ -871,6 +875,41 @@ static void compactc_report(OsdiInitInfo *res, const OsdiInitError *errors, uint
 COMPACTC_INLINE double compactc_limexp(double x) {{
     const double limit = {limit};
     return (x < limit) ? exp(x) : (x - limit + 1.0) * {slope};
+}}
+
+/* The power a noise table gives at a frequency (Accellera Verilog-AMS LRM,
+   4.6.4.3, 4.6.4.4): `table` holds `pairs` of a frequency in hertz and the
+   power there, sorted by frequency. Below the lowest frequency the power is
+   the one there, and above the highest the one there; at a point of the
+   table it is the one written. Between two neighbours (f1, p1) and (f2, p2)
+   it is interpolated linearly in the frequency, p1 + (p2 - p1) (freq - f1)
+   / (f2 - f1), or, for noise_table_log, linearly in the base-10 logarithm
+   of both, 10^(log p1 + (log p2 - log p1) (log freq - log f1) / (log f2 -
+   log f1)), which `logarithmic` asks for. */
+COMPACTC_INLINE double compactc_noise_table(const double *table, uint32_t pairs, double freq, int logarithmic) {{
+    uint32_t below = 0u;
+    while (below + 1u < pairs && freq > table[2u * below + 2u]) {{
+        below++;
+    }}
+    const double f1 = table[2u * below];
+    const double p1 = table[2u * below + 1u];
+    if (below + 1u == pairs || freq <= f1) {{
+        return p1;
+    }}
+    const double f2 = table[2u * below + 2u];
+    const double p2 = table[2u * below + 3u];
+    if (freq >= f2) {{
+        return p2;
+    }}
+    if (logarithmic) {{
+        const double lg = log10(freq);
+        const double l1 = log10(f1);
+        const double l2 = log10(f2);
+        const double q1 = log10(p1);
+        const double q2 = log10(p2);
+        return pow(10.0, q1 + (q2 - q1) * (lg - l1) / (l2 - l1));
+    }}
+    return p1 + (p2 - p1) * (freq - f1) / (f2 - f1);
 }}
 
 /* A real of the language converted to an integer of 32 bits, which saturates
@@ -2122,6 +2161,34 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "}};");
         }
+        // The table of each source whose power a table gives (4.6.4.3): a
+        // frequency in hertz and the power there, pair after pair, as the
+        // semantic stage sorted them.
+        for (index, source) in noise.iter().enumerate() {
+            if source.table.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "/* The table of `{}` (Accellera Verilog-AMS LRM, 4.6.4.3, 4.6.4.4): a frequency in Hz and the power there, per pair. */",
+                source.function.as_str()
+            );
+            let _ = writeln!(
+                out,
+                "static const double {p}noise_table_{index}[{}] = {{",
+                2 * source.table.len()
+            );
+            for point in &source.table {
+                let _ = writeln!(
+                    out,
+                    "    {}, {},",
+                    literal(point.frequency),
+                    literal(point.power)
+                );
+            }
+            let _ = writeln!(out, "}};");
+        }
         let _ = writeln!(out);
         for (index, entry) in self.table.iter().enumerate() {
             let _ = writeln!(
@@ -3177,11 +3244,13 @@ impl Model<'_> {
     /// Writes `load_noise` (§3.5): the density of each noise source at the
     /// frequency given, from the argument `eval` stored. A white source has
     /// its argument for density; a flicker source has its argument over
-    /// `freq^exp` (Accellera Verilog-AMS LRM, 4.6.4.2). The natural
-    /// logarithm of each density goes to `ln_noise_dens` only when the
-    /// compilation asks for it: ngspice 42 and 47 pass no array there
-    /// (measured, 2026-12-27). A module without a noise source gets no
-    /// function: its descriptor names the no-op of the library.
+    /// `freq^exp` (Accellera Verilog-AMS LRM, 4.6.4.2); and a table source
+    /// its argument times its table at `freq` (4.6.4.3, 4.6.4.4), which the
+    /// helper of the prelude interpolates. The natural logarithm of each
+    /// density goes to `ln_noise_dens` only when the compilation asks for
+    /// it: ngspice 42 and 47 pass no array there (measured, 2026-12-27). A
+    /// module without a noise source gets no function: its descriptor names
+    /// the no-op of the library.
     fn write_load_noise(&self, p: &str, out: &mut String) {
         let noise = self.noise();
         if noise.is_empty() {
@@ -3209,7 +3278,14 @@ impl Model<'_> {
         }
         for (index, source) in noise.iter().enumerate() {
             let _ = writeln!(out, "    /* {} (4.6.4) */", source.function.as_str());
-            if source.exponent.is_some() {
+            if source.function.is_table() {
+                let _ = writeln!(
+                    out,
+                    "    noise_dens[{index}] = in->noise_argument[{index}] * compactc_noise_table({p}noise_table_{index}, {}u, freq, {}u);",
+                    source.table.len(),
+                    usize::from(source.function == ad::NoiseFunction::TableLog)
+                );
+            } else if source.exponent.is_some() {
                 let _ = writeln!(
                     out,
                     "    noise_dens[{index}] = in->noise_argument[{index}] * pow(freq, -in->noise_exponent[{index}]);"

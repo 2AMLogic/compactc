@@ -6,9 +6,11 @@
 //! reads what is in scope of this stage: natures and disciplines, the
 //! declarations of a module with the constant expressions they hold, and the
 //! analog block of the module: its statements, the blocks and conditions
-//! that nest them, and the contributions and expressions they hold. Which
-//! name stands for what, and of what type it is, is for the stage that
-//! resolves them.
+//! that nest them, and the contributions and expressions they hold. An
+//! assignment pattern `'{ ... }` is read as an expression that holds its
+//! entries as a list (Accellera Verilog-AMS LRM, 4.6.4.3). Which name
+//! stands for what, and of what type it is, and where a pattern may stand,
+//! is for the stage that resolves them.
 //!
 //! # What is wrong
 //!
@@ -1420,7 +1422,7 @@ impl<'t> Parser<'t> {
             match self.kind() {
                 TokenKind::Punct(Punct::LParen) => closers.push(Punct::RParen),
                 TokenKind::Punct(Punct::LBracket) => closers.push(Punct::RBracket),
-                TokenKind::Punct(Punct::LBrace) => closers.push(Punct::RBrace),
+                TokenKind::Punct(Punct::LBrace | Punct::PatternOpen) => closers.push(Punct::RBrace),
                 TokenKind::Punct(punct) if punct == expected => {
                     closers.pop();
                 }
@@ -1598,7 +1600,9 @@ impl<'t> Parser<'t> {
             match self.kind() {
                 TokenKind::Punct(Punct::LParen) => self.skip_enclosed(Punct::RParen, 0),
                 TokenKind::Punct(Punct::LBracket) => self.skip_enclosed(Punct::RBracket, 0),
-                TokenKind::Punct(Punct::LBrace) => self.skip_enclosed(Punct::RBrace, 0),
+                TokenKind::Punct(Punct::LBrace | Punct::PatternOpen) => {
+                    self.skip_enclosed(Punct::RBrace, 0)
+                }
                 TokenKind::Punct(
                     Punct::Semi
                     | Punct::Comma
@@ -1763,10 +1767,43 @@ impl<'t> Parser<'t> {
                 })
                 .unwrap_or_else(|| Expr::missing(span))
             }
+            TokenKind::Punct(Punct::PatternOpen) => {
+                let span = self.span();
+                self.nested(Self::assignment_pattern)
+                    .unwrap_or_else(|| Expr::missing(span))
+            }
             _ => {
                 self.expected(what);
                 Expr::missing(Span::new(token.span.lo, token.span.lo))
             }
+        }
+    }
+
+    /// An assignment pattern `'{ expression, expression, ... }` (Accellera
+    /// Verilog-AMS LRM, 4.6.4.3): the entries as the parser reads
+    /// expressions, in the order they are written. The stage that resolves
+    /// them says where a pattern may stand. A `}` that does not close it is
+    /// reported, and the parser goes on after the last entry it read.
+    fn assignment_pattern(&mut self) -> Expr {
+        let start = self.pos;
+        self.bump();
+        let mut entries = Vec::new();
+        if !self.at_punct(Punct::RBrace) {
+            loop {
+                entries.push(self.sub_expr(0));
+                if self.overflow || !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect_punct(
+            Punct::RBrace,
+            "`,` or `}` after an entry of the assignment pattern",
+        );
+        let span = self.since(start);
+        Expr {
+            kind: ExprKind::List(entries),
+            span,
         }
     }
 
@@ -2227,6 +2264,7 @@ mod tests {
                 args: args.iter().map(shape).collect(),
             },
             ExprKind::PortAccess(access) => ExprKind::PortAccess(Box::new(access_shape(access))),
+            ExprKind::List(entries) => ExprKind::List(entries.iter().map(shape).collect()),
         };
         expr(kind)
     }
@@ -2244,6 +2282,7 @@ mod tests {
                 otherwise,
             } => holds_missing(condition) || holds_missing(then) || holds_missing(otherwise),
             ExprKind::Call { args, .. } => args.iter().any(holds_missing),
+            ExprKind::List(entries) => entries.iter().any(holds_missing),
             ExprKind::PortAccess(_) => false,
             _ => false,
         }
@@ -4363,6 +4402,157 @@ mod tests {
             parsed.snippet(conditional.arms[0].condition.span),
             "a + b * c > -p ? q : !r"
         );
+    }
+
+    #[test]
+    fn an_assignment_pattern_is_read_as_a_list_of_its_entries() {
+        // The inline table of the noise functions (4.6.4.3), with the
+        // optional name of the source after it; and a pattern anywhere an
+        // expression stands, which the stage after this one reports.
+        let parsed = behavior(concat!(
+            "begin\n",
+            "    I(p, n) <+ k * noise_table('{1.0, 1e-20, 1e3, 1e-22}, \"table\")\n",
+            "      + noise_table_log('{10, 2e-20,\n",
+            "                         -3});\n",
+            "    x = '{a, f(b), c ? 1 : 2, (d)};\n",
+            "    y = '{1, '{2, 3}};\n",
+            "    z = '{};\n",
+            "end",
+        ));
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        use BinaryOp::{Add, Mul};
+        let list = |entries: Vec<Expr>| expr(ExprKind::List(entries));
+        let table = fcn(
+            "noise_table",
+            vec![
+                list(vec![real(1.0), real(1e-20), real(1e3), real(1e-22)]),
+                expr(ExprKind::Str("table".to_owned())),
+            ],
+        );
+        let logarithmic = fcn(
+            "noise_table_log",
+            vec![list(vec![int(10), real(2e-20), minus(int(3))])],
+        );
+        assert_eq!(
+            statement_shapes(&parsed),
+            vec![
+                stmt(contribute(
+                    "I",
+                    nets("p", "n"),
+                    bin(Add, bin(Mul, id("k"), table.clone()), logarithmic.clone()),
+                )),
+                stmt(assign(
+                    "x",
+                    list(vec![
+                        id("a"),
+                        fcn("f", vec![id("b")]),
+                        choice(id("c"), int(1), int(2)),
+                        id("d"),
+                    ])
+                )),
+                stmt(assign("y", list(vec![int(1), list(vec![int(2), int(3)])]))),
+                stmt(assign("z", list(Vec::new()))),
+            ]
+        );
+        // A pattern covers its `'{` and its `}`, over the lines it is
+        // written on, and each entry the text it is written in.
+        let StmtKind::Block(block) = one_analog(&parsed).statement.kind else {
+            panic!("a block")
+        };
+        let (pattern, name_arg) = {
+            let (_, product, _) = binary(value_of(&block.statements[0]));
+            let (_, _, product) = binary(product);
+            let (_, args) = call(product);
+            (&args[0], &args[1])
+        };
+        assert_eq!(parsed.snippet(pattern.span), "'{1.0, 1e-20, 1e3, 1e-22}");
+        assert_eq!(parsed.snippet(name_arg.span), "\"table\"");
+        let ExprKind::List(entries) = &pattern.kind else {
+            panic!("a pattern")
+        };
+        for (entry, written) in entries.iter().zip(["1.0", "1e-20", "1e3", "1e-22"]) {
+            assert_eq!(parsed.snippet(entry.span), written);
+        }
+        let (_, _, parsed_logarithmic) = binary(value_of(&block.statements[0]));
+        let (_, args) = call(parsed_logarithmic);
+        assert_eq!(
+            parsed.snippet(args[0].span),
+            "'{10, 2e-20,\n                         -3}"
+        );
+        let ExprKind::List(entries) = &args[0].kind else {
+            panic!("a pattern")
+        };
+        assert_eq!(parsed.snippet(entries[2].span), "-3");
+
+        // A pattern that is not closed is reported where its `}` should
+        // stand, once; the entries read are kept, and the `;` that ends the
+        // statement ends it too.
+        let parsed = behavior("begin x = '{1, 2; y = 3; end");
+        assert_eq!(
+            parsed.messages(),
+            ["expected `,` or `}` after an entry of the assignment pattern, found `;`"]
+        );
+        assert_eq!(parsed.anchors(), [";"]);
+        assert_eq!(
+            statement_shapes(&parsed),
+            vec![
+                stmt(assign("x", list(vec![int(1), int(2)]))),
+                stmt(assign("y", int(3))),
+            ]
+        );
+        let parsed = behavior("x = '{1, 2");
+        assert_eq!(
+            parsed.messages(),
+            [
+                "expected `,` or `}` after an entry of the assignment pattern, found `endmodule`",
+                "expected `;` after the assignment, found `endmodule`",
+            ]
+        );
+        // An entry that is missing is reported, and so is a comma that is;
+        // what stands in the place of the `}` is left for what follows.
+        let parsed = behavior("x = '{1, , 2 3};");
+        assert_eq!(
+            parsed.messages(),
+            [
+                "expected an expression, found `,`",
+                "expected `,` or `}` after an entry of the assignment pattern, found number `3`",
+                "expected `;` after the assignment, found number `3`",
+                "expected a declaration, found number `3`",
+            ]
+        );
+        assert_eq!(parsed.anchors(), [",", "3", "3", "3"]);
+        // A trailing comma asks for another entry.
+        let parsed = behavior("x = '{1, 2,");
+        assert_eq!(
+            parsed.messages(),
+            [
+                "expected an expression, found `endmodule`",
+                "expected `,` or `}` after an entry of the assignment pattern, found `endmodule`",
+                "expected `;` after the assignment, found `endmodule`",
+            ]
+        );
+        // An apostrophe apart from a brace is no token of an expression.
+        let parsed = behavior("x = ' {1};");
+        assert_eq!(
+            parsed.messages(),
+            ["expected a value for the variable, found `'`"]
+        );
+
+        // A pattern nests a level, as a parenthesized expression does.
+        let parsed = behavior(&format!("x = {}1{};", "'{".repeat(200), "}".repeat(200)));
+        assert_eq!(parsed.kinds(), [Kind::NestingTooDeep]);
+        assert!(holds_missing(value_of(&one_analog(&parsed).statement)));
+        let parsed = behavior(&format!("x = {}1{};", "'{".repeat(128), "}".repeat(128)));
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        assert!(!value_of(&one_analog(&parsed).statement).is_missing());
+
+        // A pattern inside a statement or a header the parser skips is
+        // skipped with it, its braces counted.
+        let parsed = behavior("for (i = '{1, 2}; i < 2; i = i + 1) x = '{3, 4};");
+        assert_eq!(parsed.kinds(), [Kind::Unsupported]);
+        assert_eq!(parsed.anchors(), ["for"]);
+        let parsed = behavior("for (i = 0; i < 2; i = i + 1) begin x = '{1, 2}; end");
+        assert_eq!(parsed.kinds(), [Kind::Unsupported]);
     }
 
     #[test]

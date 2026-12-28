@@ -83,16 +83,18 @@
 //! of the table of parameters (§5.3.3-5.3.4). Other attributes are kept in
 //! the HIR and not written.
 //!
-//! The noise functions `white_noise` and `flicker_noise` (Accellera
-//! Verilog-AMS LRM, 4.6.4) in a contribution to a flow each make one noise
-//! source of the descriptor (OSDI v0.3 §5.1.10-5.1.11, §5.2), attached to the
-//! nodes of the branch or to its current equation if one is present. The
-//! density is its power times the squared factor, over `freq^exp` for a flicker
-//! source, and nothing where a conditional statement leaves the
-//! contribution out. `eval` calculates what the density needs of the
-//! operating point when the flags ask for the noise sources (§6.5.5), and
-//! `load_noise` writes the density of each source into `noise_dens` (§3.5).
-//! The logarithm of §3.5 goes into `ln_noise_dens` only with
+//! The noise functions `white_noise`, `flicker_noise`, `noise_table` and
+//! `noise_table_log` (Accellera Verilog-AMS LRM, 4.6.4) in a contribution
+//! to a flow each make one noise source of the descriptor (OSDI v0.3
+//! §5.1.10-5.1.11, §5.2), attached to the nodes of the branch or to its
+//! current equation if one is present. The density is its power times the
+//! squared factor, over `freq^exp` for a flicker source, and the table
+//! interpolated at the frequency times the squared factor for a table
+//! source (4.6.4.3, 4.6.4.4), and nothing where a conditional statement
+//! leaves the contribution out. `eval` calculates what the density needs of
+//! the operating point when the flags ask for the noise sources (§6.5.5),
+//! and `load_noise` writes the density of each source into `noise_dens`
+//! (§3.5). The logarithm of §3.5 goes into `ln_noise_dens` only with
 //! [`Options::log_noise_density`]: ngspice 42 and 47 pass no array there
 //! (measured, 2026-12-27). The noise adds nothing to the residuals or to
 //! the Jacobian.
@@ -129,8 +131,8 @@
 //! for each port. No node collapses, no `$limit` function is written, and
 //! the library uses no state. A noise function anywhere but in
 //! a contribution to a flow, multiplied by factors alone, is reported by the
-//! semantic stage where the call stands; `noise_table` and
-//! `noise_table_log` are not compiled.
+//! semantic stage where the call stands, as is a table of `noise_table` or
+//! `noise_table_log` that is not written inline.
 //!
 //! # The host toolchain
 //!

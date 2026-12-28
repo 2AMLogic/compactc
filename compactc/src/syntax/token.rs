@@ -190,6 +190,9 @@ words! {
         LParen => "(",
         /// `)`
         RParen => ")",
+        /// `'{`, which opens an assignment pattern, the inline table of
+        /// `noise_table` and `noise_table_log` (4.6.4.3).
+        PatternOpen => "'{",
         /// `[`
         LBracket => "[",
         /// `]`
@@ -317,6 +320,10 @@ mod tests {
         assert_eq!(
             token(TokenKind::Punct(Punct::AttrClose), "").describe(),
             "`*)`"
+        );
+        assert_eq!(
+            token(TokenKind::Punct(Punct::PatternOpen), "").describe(),
+            "`'{`"
         );
         assert_eq!(token(TokenKind::Eof, "").describe(), "the end of the text");
     }

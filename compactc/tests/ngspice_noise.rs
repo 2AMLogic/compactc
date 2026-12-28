@@ -1,8 +1,9 @@
 //! The noise of a compiled resistor in the external simulator, run as a
 //! black box: ngspice gives a resistor compiled by compactc, with its noise
 //! written in Verilog-A, the same `onoise_spectrum` it gives its built-in
-//! resistor, and gives a flicker noise source the spectrum the test computes
-//! on its own. A source on a branch to the reference node is heard too.
+//! resistor, gives a flicker noise source the spectrum the test computes on
+//! its own, and gives a noise table the spectrum the test interpolates by
+//! hand. A source on a branch to the reference node is heard too.
 //!
 //! Without ngspice the test skips unless `COMPACTC_REQUIRE_NGSPICE` is set.
 
@@ -23,6 +24,110 @@ const MODEL: &str = include_str!("fixtures/osdi/noisy_resistor.va");
 /// The relative error of `found` from `expected`, which is not zero.
 fn relative(found: f64, expected: f64) -> f64 {
     (found - expected).abs() / expected.abs()
+}
+
+/// The fixture of the noise tables: `table_resistor.va`, a resistor with a
+/// `noise_table` and a `noise_table_log` on its branch, each scaled by a
+/// factor (Accellera Verilog-AMS LRM, 4.6.4.3, 4.6.4.4), and a second
+/// module that writes the same tables with its pairs out of order.
+const TABLES: &str = include_str!("fixtures/osdi/table_resistor.va");
+
+/// The points of the two tables of the fixture, each as `(frequency,
+/// power)`, sorted by frequency: the linear one, and the logarithmic one.
+const LINEAR: [(f64, f64); 3] = [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)];
+const LOGARITHMIC: [(f64, f64); 3] = [(1.0, 1e-19), (10.0, 1e-20), (100.0, 1e-22)];
+
+/// The power a table of three points gives at `freq`, as the test computes
+/// it by hand (Accellera Verilog-AMS LRM, 4.6.4.3, 4.6.4.4): the power of
+/// an end outside the table, and between two neighbours a line in the
+/// frequency, or in the base-10 logarithm of both when `logarithmic`.
+fn table_power(freq: f64, points: &[(f64, f64); 3], logarithmic: bool) -> f64 {
+    if freq <= points[0].0 {
+        return points[0].1;
+    }
+    if freq >= points[2].0 {
+        return points[2].1;
+    }
+    let next = usize::from(freq > points[1].0);
+    let ((f1, p1), (f2, p2)) = (points[next], points[next + 1]);
+    if logarithmic {
+        let share = (freq.log10() - f1.log10()) / (f2.log10() - f1.log10());
+        return 10f64.powf(p1.log10() + (p2.log10() - p1.log10()) * share);
+    }
+    p1 + (p2 - p1) * (freq - f1) / (f2 - f1)
+}
+
+#[test]
+fn ngspice_gives_a_resistor_with_noise_tables_the_spectrum_computed_by_hand() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-noise-table");
+    let library = scratch.path().join("table_resistor.osdi");
+    let compiled = codegen::compile_source(
+        "table_resistor.va",
+        TABLES,
+        &library,
+        &codegen::Options::default(),
+    )
+    .unwrap();
+    assert_eq!(compiled.modules, ["table_resistor", "shuffled_resistor"]);
+    // Two points per decade from 0.1 Hz to 1 kHz: the sweep holds the three
+    // points of the tables, 1, 10 and 100 Hz, one frequency between each
+    // two of them, and two below and two above them.
+    let analysis = Analysis::Noise {
+        output: "v(out)".to_owned(),
+        source: "V1".to_owned(),
+        scale: AcScale::Dec,
+        points: 2,
+        start: 0.1,
+        stop: 1.0e3,
+    };
+    // The resistor from the input node, itself at ground for the noise, to
+    // the output: each noise current becomes a noise voltage over the
+    // resistance, so the spectrum in volts over the square root of a hertz
+    // is r times the square root of the sum of the two densities, each the
+    // table at the frequency times the square of its factor.
+    let r = 1.0e3;
+    let deck = |module: &str, a: f64, b: f64| {
+        Deck::new("noise tables")
+            .pre_osdi(&library)
+            .line("N1 in out tabled")
+            .line(format!(".model tabled {module} r=1k a={a} b={b}"))
+            .line("V1 in 0 DC 0 AC 1")
+            .saves(["onoise_spectrum"])
+    };
+    let mut checked = 0;
+    // Both modules, the second with its pairs written out of order; each
+    // source alone; and both together.
+    for (module, a, b) in [
+        ("table_resistor", 2.0, 0.5),
+        ("shuffled_resistor", 2.0, 0.5),
+        ("table_resistor", 0.0, 0.5),
+        ("table_resistor", 2.0, 0.0),
+        ("shuffled_resistor", 0.0, 1.0),
+    ] {
+        let found = harness.run(&deck(module, a, b), &analysis).unwrap();
+        let spectrum = found.signal("onoise_spectrum").unwrap();
+        assert_eq!(spectrum.sweep.len(), 9, "{:?}", spectrum.sweep);
+        for (frequency, sample) in spectrum.sweep.iter().zip(&spectrum.samples) {
+            let linear = a * a * table_power(*frequency, &LINEAR, false);
+            let logarithmic = b * b * table_power(*frequency, &LOGARITHMIC, true);
+            let expected = r * (linear + logarithmic).sqrt();
+            let error = relative(sample.re, expected);
+            eprintln!(
+                "table check at {frequency} Hz ({module}, a = {a}, b = {b}): compiled {}, by hand {expected}",
+                sample.re
+            );
+            assert!(
+                error <= 1e-6,
+                "at {frequency} Hz ({module}, a = {a}, b = {b}): the compiled resistor gives {}, by hand {expected}",
+                sample.re
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 5 * 9);
 }
 
 #[test]

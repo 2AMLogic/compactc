@@ -11,8 +11,9 @@ use compactc::preproc::preprocess;
 use compactc::preproc::{preprocess_source, Options as SourceOptions, Preprocessed};
 use compactc::sema::{
     self, AnalogOperator, Analyzed, BranchKind, CaseItem, Direction, Exclusion, Expr, ExprKind,
-    Format, Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, Number, Orientation,
-    Part, Probe, Range, Side, Stmt, StmtKind, Task, TaskKind, Terminal, Type, ValueRange,
+    Format, Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, NoisePoint, Number,
+    Orientation, Part, Probe, Range, Side, Stmt, StmtKind, Task, TaskKind, Terminal, Type,
+    ValueRange,
 };
 use compactc::syntax;
 
@@ -148,7 +149,9 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
             StmtKind::Contribution { value, noise, .. } => value
                 .iter()
                 .chain(noise.iter().flat_map(|source| {
-                    std::iter::once(&source.power)
+                    source
+                        .power
+                        .iter()
                         .chain(source.exponent.iter())
                         .chain(source.factor.iter())
                 }))
@@ -2103,13 +2106,12 @@ fn what_cannot_be_resolved_or_typed_is_reported_at_its_file_line_and_column() {
 #[test]
 fn a_parsed_construct_outside_the_supported_subset_is_reported_with_its_span() {
     // Analog operators the stage does not type: filters over arrays of
-    // coefficients, noise tables, and the generic `potential` and `flow`.
-    // The noise functions are lowered from contributions, and reported
-    // elsewhere (`a_noise_function_outside_a_contribution_to_a_flow`).
+    // coefficients, and the generic `potential` and `flow`. The noise
+    // functions are lowered from contributions, and reported elsewhere
+    // (`a_noise_function_outside_a_contribution_to_a_flow`).
     for (body, needle) in [
         ("x = laplace_nd(x, r, r);", "laplace_nd(x, r, r)"),
         ("x = zi_np(x, r, r);", "zi_np(x, r, r)"),
-        ("x = noise_table_log(r);", "noise_table_log(r)"),
         ("x = analysis(\"ac\");", "analysis(\"ac\")"),
         ("x = potential(a);", "potential(a)"),
         ("x = flow(a);", "flow(a)"),
@@ -4020,8 +4022,11 @@ fn noise_functions_are_lowered_as_the_sources_a_contribution_adds_to_a_flow() {
     let is_r = |expr: &Expr| matches!(expr.kind, ExprKind::Param(id) if id == r);
     assert_eq!(sources[0].function, NoiseFunction::White);
     assert_eq!(sources[0].name.as_deref(), Some("thermal"));
+    fn power(source: &sema::NoiseSource) -> &Expr {
+        source.power.as_ref().expect("a power")
+    }
     assert!(matches!(
-        &sources[0].power.kind,
+        &power(&sources[0]).kind,
         ExprKind::Binary {
             op: sema::BinaryOp::Mul,
             ..
@@ -4031,12 +4036,12 @@ fn noise_functions_are_lowered_as_the_sources_a_contribution_adds_to_a_flow() {
     assert_eq!(sources[0].factor, None);
     assert_eq!(sources[1].function, NoiseFunction::Flicker);
     assert_eq!(sources[1].name.as_deref(), Some("flicker"));
-    assert!(is_r(&sources[1].power));
+    assert!(is_r(power(&sources[1])));
     assert_eq!(sources[1].exponent.as_ref().map(|e| e.ty), Some(Type::Real));
     assert!(sources[1].factor.as_ref().is_some_and(is_r));
     assert_eq!(sources[2].function, NoiseFunction::White);
     assert_eq!(sources[2].name, None);
-    assert!(is_r(&sources[2].power));
+    assert!(is_r(power(&sources[2])));
     // An integer factor is converted to a real, as the contribution is.
     assert!(matches!(
         &sources[2].factor.as_ref().expect("the factor").kind,
@@ -4123,6 +4128,13 @@ fn a_noise_function_outside_a_contribution_to_a_flow_is_reported_where_it_stands
             "white_noise(r)",
             Kind::InvalidContext,
             "`white_noise` is a noise function",
+        ),
+        // A table function too, with its pattern left unread.
+        (
+            "x = noise_table_log('{1.0, 1e-20}, \"fn\");",
+            "noise_table_log('{1.0, 1e-20}, \"fn\")",
+            Kind::InvalidContext,
+            "`noise_table_log` is a noise function",
         ),
         (
             "I(a, b) <+ ddt(white_noise(r));",
@@ -4217,6 +4229,245 @@ fn a_noise_function_outside_a_contribution_to_a_flow_is_reported_where_it_stands
         assert_eq!(found, kind, "{body}: {reported}");
         assert_eq!(at, place(&text, needle), "{body}: {reported}");
         assert!(reported.starts_with(message), "{body}: {reported}");
+    }
+}
+
+#[test]
+fn noise_tables_are_lowered_with_their_pairs_sorted_by_frequency() {
+    // The pairs need not be written in order (Accellera Verilog-AMS LRM,
+    // 4.6.4.3): the HIR holds them sorted by frequency. A source is scaled
+    // by the factors around its call, and its name may be given or left
+    // out. An entry may be an expression of numbers alone.
+    let text = framed(concat!(
+        "    I(a, b) <+ V(a, b) / r\n",
+        "      + noise_table('{1e3, 2e-22, 1.0, 2e-20, 10, 2e-21, 100.0, 2e-21 + 1e-22}, \"linear\")\n",
+        "      + 2.0 * noise_table_log('{100, 1e-21, 1.0, 1e-20}) * r;\n",
+        "    I(a, b) <+ noise_table('{0, 1e-20});\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    let module = model(&analyzed);
+    let found = noise(module);
+    let point = |frequency, power| NoisePoint { frequency, power };
+    let [(Some(value), sources), (None, single)] = &found[..] else {
+        panic!("two contributions: {found:?}")
+    };
+    assert_eq!(found.len(), 2);
+    // The value is the term without a noise function, as before.
+    assert!(matches!(
+        &value.kind,
+        ExprKind::Binary {
+            op: sema::BinaryOp::Div,
+            ..
+        }
+    ));
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].function, NoiseFunction::Table);
+    assert_eq!(sources[0].name.as_deref(), Some("linear"));
+    assert_eq!(sources[0].power, None);
+    assert_eq!(sources[0].exponent, None);
+    assert_eq!(sources[0].factor, None);
+    assert_eq!(
+        sources[0].table,
+        [
+            point(1.0, 2e-20),
+            point(10.0, 2e-21),
+            point(100.0, 2e-21 + 1e-22),
+            point(1e3, 2e-22),
+        ]
+    );
+    assert_eq!(sources[1].function, NoiseFunction::TableLog);
+    assert_eq!(sources[1].name, None);
+    assert_eq!(sources[1].table, [point(1.0, 1e-20), point(100.0, 1e-21)]);
+    // The factors before and after the call multiply, the number and the
+    // parameter.
+    let factor = sources[1].factor.as_ref().expect("the factor");
+    let ExprKind::Binary { op, lhs, rhs } = &factor.kind else {
+        panic!("a product of the factors: {factor:?}")
+    };
+    assert_eq!((*op, factor.ty), (sema::BinaryOp::Mul, Type::Real));
+    assert!(matches!(lhs.kind, ExprKind::Const(Number::Real(2.0))));
+    assert!(matches!(rhs.kind, ExprKind::Param(_)));
+    // Each source keeps the place its call is written in, from the name of
+    // the function to the closing parenthesis.
+    for (source, call) in sources.iter().zip([
+        "noise_table('{1e3, 2e-22, 1.0, 2e-20, 10, 2e-21, 100.0, 2e-21 + 1e-22}, \"linear\")",
+        "noise_table_log('{100, 1e-21, 1.0, 1e-20})",
+    ]) {
+        assert_eq!(out.source_map().snippet(source.span), Some(call));
+    }
+    // A zero frequency is a point of a linear table, and one pair alone is
+    // a table whose power is the same at every frequency.
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].table, [point(0.0, 1e-20)]);
+    // Every expression of the sources is written in the model file.
+    for expr in all_expressions(module) {
+        assert!(out.source_map().lookup(expr.span.lo).is_some(), "{expr:?}");
+    }
+}
+
+#[test]
+fn a_noise_table_is_checked_and_what_is_wrong_with_it_is_reported_where_it_stands() {
+    let inline = "the input of `noise_table` shall be a table of frequencies and powers written inline, as in `noise_table('{1.0, 1e-20, 1e3, 1e-22})` (Accellera Verilog-AMS LRM, 4.6.4.3): the compiler does not support";
+    let entry = "an entry of the table of `noise_table` shall be a number, or an expression of numbers alone, as the compiler evaluates the table when it compiles the model (Accellera Verilog-AMS LRM, 4.6.4.3): this one";
+    for (body, needle, kind, message) in [
+        // A file, an array or another expression as the input.
+        (
+            "I(a, b) <+ noise_table(\"table.dat\");",
+            "\"table.dat\"",
+            Kind::Unsupported,
+            format!("{inline} a file as the input"),
+        ),
+        (
+            "I(a, b) <+ noise_table(r);",
+            "r);",
+            Kind::Unsupported,
+            format!("{inline} an array or another expression as the input"),
+        ),
+        (
+            "I(a, b) <+ noise_table_log(2 * r);",
+            "2 * r);",
+            Kind::Unsupported,
+            "the input of `noise_table_log` shall be a table of frequencies and powers written inline, as in `noise_table_log('{1.0, 1e-20, 1e3, 1e-22})` (Accellera Verilog-AMS LRM, 4.6.4.3): the compiler does not support an array or another expression as the input".to_owned(),
+        ),
+        // The shape of the table.
+        (
+            "I(a, b) <+ noise_table('{});",
+            "'{}",
+            Kind::InvalidCall,
+            "the table of `noise_table` is empty: it shall hold a frequency and the power at it, at the least".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table_log('{1.0, 1e-20, 1e3});",
+            "'{1.0, 1e-20, 1e3}",
+            Kind::InvalidCall,
+            "the table of `noise_table_log` holds 3 entries, an odd number: each frequency is followed by the power at it".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, 1e-20, 10, 1e-21, 1.0, 1e-22});",
+            "1.0, 1e-22}",
+            Kind::InvalidCall,
+            "the table of `noise_table` gives the frequency 1.0 twice: each frequency shall be given once".to_owned(),
+        ),
+        // The values: negative, not finite, and zero where a logarithm is taken.
+        (
+            "I(a, b) <+ noise_table('{-1.0, 1e-20});",
+            "-1.0",
+            Kind::InvalidCall,
+            "the frequency -1.0 of the table of `noise_table` is negative: a frequency and a power shall not be (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, -1e-20});",
+            "-1e-20",
+            Kind::InvalidCall,
+            "the power -1e-20 of the table of `noise_table` is negative: a frequency and a power shall not be (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, 1e308 * 10});",
+            "1e308 * 10",
+            Kind::InvalidCall,
+            "the power inf of the table of `noise_table` is not a finite number (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table_log('{0, 1e-20});",
+            "0, 1e-20}",
+            Kind::InvalidCall,
+            "the frequency 0.0 of the table of `noise_table_log` is zero: the logarithm the table interpolates in is undefined there (Accellera Verilog-AMS LRM, 4.6.4.4)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table_log('{1.0, 0});",
+            "0}",
+            Kind::InvalidCall,
+            "the power 0.0 of the table of `noise_table_log` is zero: the logarithm the table interpolates in is undefined there (Accellera Verilog-AMS LRM, 4.6.4.4)".to_owned(),
+        ),
+        // An entry the compiler cannot evaluate when it compiles the model:
+        // a parameter, a variable, a signal, or a value outside its domain.
+        (
+            "I(a, b) <+ noise_table('{r, 1e-20});",
+            "r, 1e-20}",
+            Kind::Unsupported,
+            format!("{entry} reads a parameter, a variable or a signal, whose value an instance or a solution gives"),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, x});",
+            "x}",
+            Kind::Unsupported,
+            format!("{entry} reads a parameter, a variable or a signal, whose value an instance or a solution gives"),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, V(a, b)});",
+            "V(a, b)}",
+            Kind::Unsupported,
+            format!("{entry} reads a parameter, a variable or a signal, whose value an instance or a solution gives"),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1.0, ln(-1.0)});",
+            "ln(-1.0)",
+            Kind::Unsupported,
+            format!("{entry} a constant function or power is evaluated outside its domain"),
+        ),
+        // The same call as any noise function: another number of arguments,
+        // a name that is no string, and a contribution to a potential.
+        (
+            "I(a, b) <+ noise_table();",
+            "noise_table()",
+            Kind::InvalidCall,
+            "`noise_table` takes from 1 to 2 arguments, found 0".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table('{1, 1}, \"a\", \"b\");",
+            "noise_table('{1, 1}, \"a\", \"b\")",
+            Kind::InvalidCall,
+            "`noise_table` takes from 1 to 2 arguments, found 3".to_owned(),
+        ),
+        (
+            "I(a, b) <+ noise_table_log('{1, 1}, 1.0);",
+            "1.0);",
+            Kind::TypeMismatch,
+            "the last argument of `noise_table_log` is the name of the noise source, a string".to_owned(),
+        ),
+        (
+            "V(a, b) <+ r * I(a, b) + noise_table('{1, 1e-20});",
+            "noise_table('{1, 1e-20})",
+            Kind::InvalidContext,
+            "a noise source is contributed to the flow of a branch, not to its potential".to_owned(),
+        ),
+        // An assignment pattern where no table function reads it.
+        (
+            "x = '{1.0, r};",
+            "'{1.0, r}",
+            Kind::Unsupported,
+            "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+        (
+            "I(a, b) <+ white_noise('{1.0});",
+            "'{1.0}",
+            Kind::Unsupported,
+            "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+        ),
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (found, at, reported) = one_diagnostic(&text);
+        assert_eq!(found, kind, "{body}: {reported}");
+        assert_eq!(at, place(&text, needle), "{body}: {reported}");
+        assert!(reported.starts_with(&message), "{body}: {reported}");
+    }
+    // What the parser left out is reported by the parser alone: an entry
+    // it could not read, and an element of an array, which it does not read
+    // yet. The semantic stage reports nothing more, and the source is left
+    // out.
+    for body in [
+        "I(a, b) <+ noise_table('{1.0,);",
+        "I(a, b) <+ noise_table(tbl[0]);",
+    ] {
+        let text = framed(&format!("    {body}\n"));
+        let (out, parsed, analyzed) = lower_any("m.va", &text);
+        assert!(parsed.has_errors(), "{body}");
+        assert!(!analyzed.has_errors(), "{body}: {}", analyzed.render(&out));
+        let [(None, sources)] = noise(model(&analyzed))[..] else {
+            panic!("{body}: one contribution of noise alone")
+        };
+        assert!(sources.is_empty(), "{body}");
     }
 }
 
