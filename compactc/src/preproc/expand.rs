@@ -524,6 +524,7 @@ impl<'o> Pass<'o> {
             let body = self.file_fragment(root).part(0..0);
             Arc::make_mut(&mut self.macros)
                 .insert(VAMS_ENABLE.into(), Arc::new(Macro { params: None, body }));
+            self.predefine();
         }
         self.stack.push(ActiveFile {
             id: root,
@@ -541,6 +542,51 @@ impl<'o> Pass<'o> {
             }
         }
         self.finish()
+    }
+
+    /// Define the macros of [`Options::defines`]. Their text is a file of
+    /// its own, added after the root, so that no line of the source moves.
+    fn predefine(&mut self) {
+        if self.options.defines.is_empty() {
+            return;
+        }
+        let mut text = String::new();
+        let mut operands = Vec::with_capacity(self.options.defines.len());
+        for (name, value) in &self.options.defines {
+            text.push_str("`define ");
+            let start = text.len();
+            text.push_str(name);
+            text.push(' ');
+            text.push_str(value);
+            operands.push((start..text.len(), name, value));
+            text.push('\n');
+        }
+        let file = self.map.add_file(search::COMMAND_LINE, text, None);
+        let base = self.map.file(file).span().lo.0;
+        for (operand, name, value) in operands {
+            let keyword = Span::new(
+                BytePos(base + operand.start - "`define ".len()),
+                BytePos(base + operand.start - 1),
+            );
+            let simple = name.bytes().next().is_some_and(scan::is_ident_start)
+                && scan::ident_end(name.as_bytes(), 0) == name.len();
+            let problem = if !simple {
+                Some(format!("macro name {name:?} is not a simple identifier"))
+            } else if scan::define_end(value.as_bytes(), 0) != Ok(value.len()) {
+                Some(format!(
+                    "the text of macro {name:?} is not one line with its comments closed"
+                ))
+            } else {
+                None
+            };
+            match problem {
+                Some(message) => self.error(Kind::MalformedDefine, keyword, message),
+                None => {
+                    let fragment = self.file_fragment(file).part(operand);
+                    self.define(keyword, fragment);
+                }
+            }
+        }
     }
 
     fn file_fragment(&self, id: FileId) -> Fragment {

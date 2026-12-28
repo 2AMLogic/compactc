@@ -298,7 +298,7 @@ impl Pass<'_> {
         output.map(Output::into_fragment)
     }
 
-    fn define(&mut self, keyword: Span, operand: Fragment) {
+    pub(super) fn define(&mut self, keyword: Span, operand: Fragment) {
         let text = operand.remaining();
         let bytes = text.as_bytes();
         let at = |range: Range<usize>| {
