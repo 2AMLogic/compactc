@@ -1,0 +1,12 @@
+`include "disciplines.vams"
+
+module series_resistance(p, n);
+  inout p, n;
+  electrical p, n;
+  branch (p, n) path;
+  parameter real r = 0 from [0:inf);
+  analog begin
+    if (r > 0) I(path) <+ V(path) / r;
+    else V(path) <+ 0;
+  end
+endmodule

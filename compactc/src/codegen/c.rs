@@ -22,14 +22,14 @@
 //! setting the effective parameters and temperature. Each call to `eval`
 //! reads the values stored in that instance.
 //!
-//! The residual of a node is the current that leaves it through the branches
-//! of the module, plus the charge whose time derivative leaves it, and the
-//! Jacobian entry `(k, m)` is the derivative of that residual with respect
-//! to the voltage of `m` (OSDI v0.3 §2.4). The SPICE right-hand side loads
-//! give `J x` minus the stored current.
+//! Voltage rows sum the currents leaving each node. A current row enforces
+//! the equation of its branch. Each Jacobian entry is the derivative of a
+//! row with respect to an independent voltage or current (OSDI v0.3 §2.4).
+//! The SPICE right-hand side loads give `J x` minus the stored residual.
 //!
 //! A noise source a contribution adds (Accellera Verilog-AMS LRM, 4.6.4) is
-//! one entry of the descriptor's table, attached to the nodes of the branch
+//! one entry of the descriptor's table, attached to the branch current row
+//! if one exists or to the two terminal rows
 //! (§5.1.10-5.1.11, §5.2). `eval` calculates its argument, the power times
 //! the square of its factor, when the flags ask for the noise sources
 //! (§6.5.5), and `load_noise` writes the density of each source at the
@@ -48,14 +48,15 @@
 //! [`Options::log_noise_density`]: super::Options::log_noise_density
 //! [`no_ops`]: no_ops
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::ad::{self, Differentiated, Input, Lowered, NodeId, NodeKind, Residual};
+use crate::ad::{self, Differentiated, Input, Lowered, NodeId, NodeKind, Residual, Unknown};
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
-    BinaryOp, Exclusion, Ident, MathFunction, Module, NodeId as CircuitNode,
-    NodeKind as CircuitNodeKind, Orientation, ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
+    Analyzed, BinaryOp, Branch, Exclusion, Ident, MathFunction, Module, NatureId,
+    NodeId as CircuitNode, NodeKind as CircuitNodeKind, Orientation, ParamId, Side, Terminal, Type,
+    UnaryOp, ValueRange,
 };
 use crate::syntax as ast;
 
@@ -144,9 +145,10 @@ pub(super) struct Model<'a> {
     /// Its parameters in the order of the descriptor's table: the instance
     /// parameters, then the model parameters (OSDI v0.3 §5.1.15).
     table: Vec<ParamId>,
-    /// For each terminal of the module, its index among the unknowns of the
-    /// descriptor, or `None` for a ground: the ground is no unknown.
-    nodes: Vec<Option<usize>>,
+    /// Descriptor index of each solver unknown, in the same order as the stamp.
+    nodes: BTreeMap<Unknown, usize>,
+    /// The units of the flow and of the potential of each branch.
+    branch_units: Vec<(String, String)>,
     /// Whether `load_noise` writes the logarithm of each density into
     /// `ln_noise_dens` (§3.5).
     log_noise_density: bool,
@@ -232,6 +234,29 @@ fn is_ground(node: &crate::sema::Node) -> bool {
     node.ground.is_some() || matches!(node.kind, CircuitNodeKind::Ground)
 }
 
+/// The units of the flow and of the potential of `branch`, which its
+/// discipline gives (Accellera Verilog-AMS LRM, 3.6.2.1); empty where it
+/// gives none.
+fn branch_units(analyzed: &Analyzed, module: &Module, branch: &Branch) -> (String, String) {
+    let discipline = [&branch.from, &branch.to]
+        .into_iter()
+        .find_map(|terminal| match terminal {
+            Terminal::Node(node) => module[*node].discipline,
+            Terminal::Ground => None,
+        })
+        .map(|id| &analyzed.disciplines()[id.0]);
+    let units = |nature: Option<NatureId>| {
+        nature
+            .and_then(|id| analyzed.nature_units(id))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    (
+        units(discipline.and_then(|d| d.flow)),
+        units(discipline.and_then(|d| d.potential)),
+    )
+}
+
 /// The diagnostics of a pass that reported errors.
 fn collect(diags: &crate::preproc::Diagnostics, reported: &mut Vec<Diagnostic>) {
     if diags.has_errors() {
@@ -244,6 +269,7 @@ impl<'a> Model<'a> {
     /// library needs of its parameters. What a pass reports, or what the code
     /// generation cannot write, is the error, in the order it was found.
     pub(super) fn lower(
+        analyzed: &Analyzed,
         source: &'a Module,
         options: &ad::Options,
         log_noise_density: bool,
@@ -368,13 +394,29 @@ impl<'a> Model<'a> {
             .collect();
         // The unknowns of the descriptor: the terminals first, in the order
         // of the source, then the internal nodes (§5.1.4); a ground is none.
-        let mut next = 0;
-        let nodes = source
+        let voltages = source
             .nodes
             .iter()
-            .map(|node| (!is_ground(node)).then_some(next).inspect(|_| next += 1))
+            .enumerate()
+            .filter(|(_, node)| !is_ground(node))
+            .map(|(index, _)| Unknown::Voltage(CircuitNode(index)));
+        let currents = dag
+            .jacobian()
+            .residuals()
+            .map(|(row, _)| row)
+            .filter(|row| matches!(row, Unknown::Current(_)));
+        let nodes = voltages
+            .chain(currents)
+            .enumerate()
+            .map(|(i, unknown)| (unknown, i))
+            .collect();
+        let branch_units = source
+            .branches
+            .iter()
+            .map(|branch| branch_units(analyzed, source, branch))
             .collect();
         Ok(Self {
+            branch_units,
             source,
             dag,
             params,
@@ -402,26 +444,38 @@ impl<'a> Model<'a> {
             .expect("in the table")
     }
 
-    /// The unknowns of the descriptor with the terminals of the HIR they
-    /// stand for, in their order: the ports first, then the internal nodes
-    /// (§5.1.4).
-    fn unknowns(&self) -> impl Iterator<Item = (usize, CircuitNode)> + '_ {
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(node, unknown)| unknown.map(|unknown| (unknown, CircuitNode(node))))
+    /// Descriptor order is ports, internal voltages, then branch currents (§5.1.4).
+    fn unknowns(&self) -> impl Iterator<Item = (usize, Unknown)> + '_ {
+        self.nodes.iter().map(|(&node, &index)| (index, node))
     }
 
-    /// How many of the unknowns are terminals (§5.1.3).
     fn terminals(&self) -> usize {
-        self.unknowns()
-            .filter(|(_, node)| matches!(self.source[*node].kind, CircuitNodeKind::Port { .. }))
+        self.source
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, CircuitNodeKind::Port { .. }))
             .count()
     }
 
-    /// The unknown a terminal of the HIR stands for, or `None` for a ground.
-    fn unknown(&self, node: CircuitNode) -> Option<usize> {
-        self.nodes[node.0]
+    fn unknown(&self, node: impl Into<Unknown>) -> Option<usize> {
+        self.nodes.get(&node.into()).copied()
+    }
+
+    fn unknown_name(&self, unknown: Unknown) -> String {
+        match unknown {
+            Unknown::Voltage(node) => self.source[node].name.name.clone(),
+            Unknown::Current(branch) => {
+                let path = &self.source[branch];
+                match &path.name {
+                    Some(name) => format!("I({})", name.name),
+                    None => format!(
+                        "I({},{})",
+                        self.terminal_name(&path.from),
+                        self.terminal_name(&path.to)
+                    ),
+                }
+            }
+        }
     }
 
     /// The noise sources of the module, in the order they are written.
@@ -871,19 +925,19 @@ impl<'a> Block<'a> {
     fn input(&mut self, input: &Input, span: Span) -> Result<String, Diagnostic> {
         match input {
             Input::Probe { branch, side } => {
-                if *side != Side::Potential {
-                    return Err(Diagnostic::error(
-                        Kind::Unsupported,
-                        Some(span),
-                        "the flow of a branch is read, and a branch current is an unknown of its own rather than a node voltage, which the generated library does not stamp",
-                    ));
-                }
                 if self.scope == Scope::Model {
                     return Err(Diagnostic::error(
                         Kind::Unsupported,
                         Some(span),
                         "a branch signal is read where the parameters are set up, which no constant expression does",
                     ));
+                }
+                if *side == Side::Flow {
+                    let index = self.model.unknown(Unknown::Current(*branch)).ok_or_else(||
+                        Diagnostic::error(Kind::Unsupported, Some(span), "a branch current is read outside the device equations")
+                    )?;
+                    self.used.nodes.insert(index);
+                    return Ok(format!("n{index}"));
                 }
                 let branch = &self.model.source.branches[branch.0];
                 let voltage = |this: &mut Self, terminal: &Terminal| match terminal {
@@ -1437,10 +1491,27 @@ impl Model<'_> {
                     ),
                     None => "OSDI_NO_OFFSET".to_owned(),
                 };
+                let (units, residual_units, is_flow) = match node {
+                    Unknown::Voltage(_) => ("V", "A", false),
+                    Unknown::Current(branch) => {
+                        let (flow, potential) = &self.branch_units[branch.0];
+                        // The row of a flow source balances flows. That of a
+                        // probe or a potential source balances potentials,
+                        // which also labels a switched source.
+                        let residual = if self.lowered().is_flow_source(branch) {
+                            flow
+                        } else {
+                            potential
+                        };
+                        (flow.as_str(), residual.as_str(), true)
+                    }
+                };
                 let _ = writeln!(
                     out,
-                    "    {{ {}, \"V\", \"A\", {}, {}, OSDI_NO_OFFSET, OSDI_NO_OFFSET, false }},",
-                    c_string(&self.source[node].name.name),
+                    "    {{ {}, {}, {}, {}, {}, OSDI_NO_OFFSET, OSDI_NO_OFFSET, {is_flow} }},",
+                    c_string(&self.unknown_name(node)),
+                    c_string(units),
+                    c_string(residual_units),
                     offset(residual.and_then(|r| r.static_part), "resist_residual"),
                     offset(residual.and_then(|r| r.charge), "react_residual"),
                 );
@@ -1487,8 +1558,8 @@ impl Model<'_> {
                     } else {
                         flags.join(" | ")
                     },
-                    c_comment(&self.source[CircuitNode(self.position(row))].name.name),
-                    c_comment(&self.source[CircuitNode(self.position(col))].name.name),
+                    c_comment(&self.unknown_name(entry.row)),
+                    c_comment(&self.unknown_name(entry.col)),
                 );
             }
             let _ = writeln!(out, "}};");
@@ -1513,6 +1584,13 @@ impl Model<'_> {
                     Orientation::Forward => (&branch.from, &branch.to),
                     Orientation::Reverse => (&branch.to, &branch.from),
                 };
+                // When the flow is itself an unknown, the source drives
+                // i - I_contributed = 0. Injecting it into terminal KCL
+                // instead would bypass an expression sensing that current.
+                let pair = match self.unknown(Unknown::Current(source.branch)) {
+                    Some(index) => (index as u32, u32::MAX),
+                    None => (self.noise_node(from), self.noise_node(to)),
+                };
                 let name = source
                     .name
                     .as_deref()
@@ -1522,8 +1600,8 @@ impl Model<'_> {
                     out,
                     "    {{ {}, {{ {}u, {}u }} }}, /* {} ({}, {}) */",
                     name,
-                    self.noise_node(from),
-                    self.noise_node(to),
+                    pair.0,
+                    pair.1,
                     source.function.as_str(),
                     c_comment(self.terminal_name(from)),
                     c_comment(self.terminal_name(to)),
@@ -1570,14 +1648,6 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "}};");
         }
-    }
-
-    /// The position of the unknown `index` among the terminals of the HIR.
-    fn position(&self, index: usize) -> usize {
-        self.nodes
-            .iter()
-            .position(|&unknown| unknown == Some(index))
-            .expect("the index is an unknown")
     }
 
     /// Writes `access` (§3.1): the address of the value of a parameter, in
