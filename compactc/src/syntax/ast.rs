@@ -637,6 +637,8 @@ pub enum StmtKind {
     If(IfStmt),
     /// A case statement, `case ... endcase` (5.8.3).
     Case(CaseStmt),
+    /// A system task enable, `$strobe("x is %g", x);` (A.6.9).
+    SystemTask(SystemTask),
     /// A construct of the language the parser does not read yet. It is
     /// reported where it stands and kept in the tree.
     Unsupported(Unsupported),
@@ -733,6 +735,16 @@ pub enum AccessBranch {
     Port(Ident),
 }
 
+/// A system task enable (Accellera Verilog-AMS LRM, A.6.9): the task by
+/// its system name, with its arguments where it takes any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemTask {
+    /// The task, `$strobe`.
+    pub name: Ident,
+    /// The arguments, in order.
+    pub args: Vec<Expr>,
+}
+
 /// A conditional statement: each `if` or `else if` with its condition and
 /// its statement, then the `else` when there is one (Accellera Verilog-AMS
 /// LRM, 5.8.1, A.6.6). An `else if` is another arm of the same statement,
@@ -814,8 +826,6 @@ pub enum Unsupported {
     EventControl,
     /// An indirect contribution, `V(out): V(in) == 0;` (5.6.7, A.6.10).
     IndirectContribution,
-    /// A system task enable, such as `$strobe(...);` (A.6.9).
-    SystemTask,
     /// An element of an array, assigned or read (A.8.5).
     ArrayElement,
     /// An `analog function` declaration (4.7.1, A.2.6).

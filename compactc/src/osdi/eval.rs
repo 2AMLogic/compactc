@@ -7,13 +7,13 @@
 use std::alloc::Layout;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt;
 use std::mem::{size_of, MaybeUninit};
 use std::ptr::null_mut;
 
 use super::{
-    access_flag, calc, init_error, jacobian_entry, log, param, Descriptor, OsdiInitInfo,
+    access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, Descriptor, OsdiInitInfo,
     OsdiSimInfo, OsdiSimParas, NO_OFFSET,
 };
 
@@ -43,6 +43,9 @@ pub enum EvalError {
         stage: &'static str,
         flags: u32,
         errors: Vec<SetupError>,
+        /// The messages the library logged while the setup ran, in order:
+        /// the text and the level (§6.7), as [`Device::messages`] gives them.
+        messages: Vec<(String, u32)>,
     },
     VoltageCount {
         expected: usize,
@@ -71,11 +74,18 @@ impl fmt::Display for EvalError {
                 stage,
                 flags,
                 errors,
-            } => write!(
-                f,
-                "{stage} returned flags {flags:#x} and {} errors",
-                errors.len()
-            ),
+                messages,
+            } => {
+                write!(
+                    f,
+                    "{stage} returned flags {flags:#x} and {} errors",
+                    errors.len()
+                )?;
+                for (message, _) in messages {
+                    write!(f, "; {}", message.trim_end_matches('\n'))?;
+                }
+                Ok(())
+            }
             Self::VoltageCount { expected, actual } => {
                 write!(f, "expected {expected} voltages, got {actual}")
             }
@@ -97,12 +107,72 @@ pub struct Values {
     pub reactive: f64,
 }
 
+/// The simulation parameters a device is given, as the simulator's table of
+/// real parameters (OSDI v0.3 §5.11): the names and values [`Device::setup_with`]
+/// takes, laid out as the null-terminated lists the interface passes. The
+/// string-valued parameters of §5.11.3-5.11.4 are an empty list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimParams {
+    names: Vec<CString>,
+    values: Vec<f64>,
+    /// The null-terminated list of the names' pointers.
+    pointers: Vec<*mut c_char>,
+    /// The null-terminated empty list of the string parameters.
+    strings: [*mut c_char; 1],
+}
+
+impl SimParams {
+    /// The parameters `params` names, in order; a name that holds a NUL byte
+    /// is left out, as the interface has no string for it.
+    pub fn new(params: &[(&str, f64)]) -> Self {
+        let mut table = Self {
+            names: Vec::new(),
+            values: Vec::new(),
+            pointers: vec![null_mut()],
+            strings: [null_mut()],
+        };
+        for &(name, value) in params {
+            if let Ok(name) = CString::new(name) {
+                table
+                    .pointers
+                    .insert(table.pointers.len() - 1, name.as_ptr() as *mut c_char);
+                table.names.push(name);
+                table.values.push(value);
+            }
+        }
+        // The names are now owned: the pointers are taken anew, as the first
+        // push may have moved them.
+        table.pointers = table
+            .names
+            .iter()
+            .map(|name| name.as_ptr() as *mut c_char)
+            .chain(std::iter::once(null_mut()))
+            .collect();
+        table
+    }
+
+    /// Whether no parameter is in the table.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    fn table(&self) -> OsdiSimParas {
+        OsdiSimParas {
+            names: self.pointers.as_ptr() as *mut *mut c_char,
+            vals: self.values.as_ptr() as *mut f64,
+            names_str: self.strings.as_ptr() as *mut *mut c_char,
+            vals_str: null_mut(),
+        }
+    }
+}
+
 /// A model and one initialized instance. The descriptor borrows its library,
 /// keeping the callbacks mapped for the life of the device.
 pub struct Device<'lib> {
     pub(super) descriptor: Descriptor<'lib>,
     model: Vec<MaybeUninit<u128>>,
     instance: Vec<MaybeUninit<u128>>,
+    sim_params: SimParams,
     collapsed: Vec<bool>,
     // One slot per independent unknown, then one for the fixed reference.
     mapping: Vec<usize>,
@@ -117,6 +187,9 @@ pub struct Device<'lib> {
 pub struct Evaluation<'a, 'lib> {
     device: &'a mut Device<'lib>,
     solution: Vec<f64>,
+    /// The flags `eval` returned (OSDI v0.3 §6.6): zero, or `FINISH` or `STOP`
+    /// after a `$finish` or `$stop` task the library let report.
+    flags: u32,
 }
 
 // §3 requires zero-filled, aligned storage. The callbacks may leave padding
@@ -158,17 +231,11 @@ pub(super) unsafe extern "C" fn record(_handle: *mut c_void, msg: *mut c_char, l
     }
 }
 
-// §5.11 requires null-terminated name lists even when there are no parameters.
-fn empty_params(end: &mut *mut c_char) -> OsdiSimParas {
-    OsdiSimParas {
-        names: end,
-        vals: null_mut(),
-        names_str: end,
-        vals_str: null_mut(),
-    }
-}
-
-fn setup_result(stage: &'static str, result: OsdiInitInfo) -> Result<(), EvalError> {
+fn setup_result(
+    stage: &'static str,
+    result: OsdiInitInfo,
+    messages: &[(String, u32)],
+) -> Result<(), EvalError> {
     let mut errors = Vec::new();
     if !result.errors.is_null() {
         // SAFETY: §5.7.3 transfers a calloc array of num_errors entries. Only
@@ -191,6 +258,7 @@ fn setup_result(stage: &'static str, result: OsdiInitInfo) -> Result<(), EvalErr
             stage,
             flags: result.flags,
             errors,
+            messages: messages.to_vec(),
         });
     }
     Ok(())
@@ -311,6 +379,21 @@ impl<'lib> Device<'lib> {
         model: &[(&str, f64)],
         instance: &[(&str, f64)],
     ) -> Result<Self, EvalError> {
+        Self::setup_with(descriptor, temperature, model, instance, &[])
+    }
+
+    /// [`Self::setup`] with the simulation parameters `sim_params` names, by
+    /// name and value, as a simulator supplies them to `$simparam` (OSDI
+    /// v0.3 §5.11): the setup routines and every `eval` are given the table.
+    /// A `$simparam` without a default whose parameter is not in it fails the
+    /// setup with the flag [`eval_ret::FATAL`] and a message that names it.
+    pub fn setup_with(
+        descriptor: Descriptor<'lib>,
+        temperature: f64,
+        model: &[(&str, f64)],
+        instance: &[(&str, f64)],
+        sim_params: &[(&str, f64)],
+    ) -> Result<Self, EvalError> {
         validate(descriptor)?;
         let raw = descriptor.raw();
         let mut device = Device {
@@ -322,6 +405,7 @@ impl<'lib> Device<'lib> {
             unknowns: Vec::new(),
             resist: vec![0.0; raw.num_jacobian_entries as usize],
             react: vec![0.0; raw.num_jacobian_entries as usize],
+            sim_params: SimParams::new(sim_params),
             messages: Vec::new(),
         };
         for (scope, values) in [(param::KIND_MODEL, model), (param::KIND_INST, instance)] {
@@ -329,8 +413,7 @@ impl<'lib> Device<'lib> {
                 device.access(name, scope, Some(value))?;
             }
         }
-        let mut end = null_mut();
-        let mut params = empty_params(&mut end);
+        let mut params = device.sim_params.table();
         let empty = OsdiInitInfo {
             flags: 0,
             num_errors: 0,
@@ -342,10 +425,14 @@ impl<'lib> Device<'lib> {
         // SAFETY: §§3.2–3.3 receive the descriptor's zeroed, populated
         // buffers, valid simulator parameters and fresh outputs.
         // Only run instance setup after model setup has succeeded.
-        with_log(&mut device.messages, || unsafe {
+        // Only run instance setup after model setup has succeeded; the
+        // messages each logged stay with the device, or with its error.
+        let outcome = with_log(&mut device.messages, || unsafe {
             raw.setup_model.unwrap()(null_mut(), model, &mut params, &mut result);
-            setup_result("setup_model", result)?;
-            result = empty;
+            std::mem::replace(&mut result, empty)
+        });
+        setup_result("setup_model", outcome, &device.messages)?;
+        let outcome = with_log(&mut device.messages, || unsafe {
             raw.setup_instance.unwrap()(
                 null_mut(),
                 inst,
@@ -355,8 +442,9 @@ impl<'lib> Device<'lib> {
                 &mut params,
                 &mut result,
             );
-            setup_result("setup_instance", result)
-        })?;
+            result
+        });
+        setup_result("setup_instance", outcome, &device.messages)?;
         device.connect();
         Ok(device)
     }
@@ -431,7 +519,11 @@ impl<'lib> Device<'lib> {
         self.access(name, param::KIND_INST, None)
     }
 
-    /// Up to 64 log messages and levels, when using the default log callback.
+    /// Up to 64 log messages and levels, when using the default log callback:
+    /// each with its text and the level `osdi_log` was given (§6.7), among
+    /// the constants of [`log`]. A message task reports when two evaluations
+    /// in a row are made at the same bias, as the libraries [`crate::codegen`]
+    /// writes follow that rule; `$fatal` reports at once.
     pub fn messages(&self) -> &[(String, u32)] {
         &self.messages
     }
@@ -536,9 +628,9 @@ impl<'lib> Device<'lib> {
         }
         let mut solution = bias.to_vec();
         solution.push(0.0); // global reference
-        let mut end = null_mut();
+        let params = self.sim_params.table();
         let mut info = OsdiSimInfo {
-            paras: empty_params(&mut end),
+            paras: params,
             abstime: 0.0,
             prev_solve: solution.as_mut_ptr(),
             prev_state: null_mut(),
@@ -562,13 +654,26 @@ impl<'lib> Device<'lib> {
         let flags = with_log(&mut self.messages, || unsafe {
             self.descriptor.raw().eval.unwrap()(null_mut(), inst, model, &mut info)
         });
-        if flags != 0 {
+        // A `$finish` or `$stop` the library let report (§6.6.3-§6.6.4) ends
+        // the simulation, not this evaluation: its values stand, and the
+        // flags say what the caller should do. Any other flag is a failure.
+        if flags & !(eval_ret::FINISH | eval_ret::STOP) != 0 {
             return Err(EvalError::Evaluation(flags));
         }
         Ok(Evaluation {
             device: self,
             solution,
+            flags,
         })
+    }
+}
+
+impl Evaluation<'_, '_> {
+    /// The flags `eval` returned (OSDI v0.3 §6.6): zero, or `eval_ret::FINISH`
+    /// or `eval_ret::STOP` once a `$finish` or `$stop` task has reported, which
+    /// the rule of [`Device::messages`] lets it do at an accepted solution.
+    pub fn flags(&self) -> u32 {
+        self.flags
     }
 }
 

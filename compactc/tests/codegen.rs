@@ -15,11 +15,13 @@ use std::sync::OnceLock;
 use common::Scratch;
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
-    init_error, jacobian_entry, param, Descriptor, Device, EvalError, Library, OsdiNodePair,
-    SetupError, Tolerance, Version, NO_OFFSET,
+    eval_ret, init_error, jacobian_entry, log, param, Descriptor, Device, EvalError, Library,
+    OsdiNodePair, SetupError, Tolerance, Values, Version, NO_OFFSET,
 };
 
 const RESISTOR: &str = include_str!("fixtures/osdi/resistor.va");
+const GMIN_RESISTOR: &str = include_str!("fixtures/osdi/gmin_resistor.va");
+const REPORTER: &str = include_str!("fixtures/osdi/reporter.va");
 const CAPACITOR: &str = include_str!("fixtures/analog/capacitor.va");
 const DIODE: &str = include_str!("fixtures/osdi/diode.va");
 const NOISY_RESISTOR: &str = include_str!("fixtures/osdi/noisy_resistor.va");
@@ -141,6 +143,7 @@ fn out_of_bounds(id: u32) -> EvalError {
             code: init_error::OUT_OF_BOUNDS,
             parameter_id: Some(id),
         }],
+        messages: Vec::new(),
     }
 }
 
@@ -180,8 +183,12 @@ fn the_fixtures_compile_to_libraries_that_load_with_their_descriptor_metadata() 
         assert_eq!(node.raw().react_limit_rhs_off, NO_OFFSET);
         assert_eq!(node.raw().resist_residual_off, first + 8 * index as u32);
     }
-    assert_eq!(param_names(descriptor), ["r"]);
-    let r = descriptor.param_opvar().next().unwrap();
+    // The multiplier `m` of the instance comes before the model parameters.
+    assert_eq!(param_names(descriptor), ["m", "r"]);
+    let multiplier = descriptor.param_opvar().next().unwrap();
+    assert_eq!(multiplier.kind(), param::KIND_INST);
+    assert_eq!(multiplier.ty(), param::TY_REAL);
+    let r = descriptor.param_opvar().nth(1).unwrap();
     assert_eq!(r.ty(), param::TY_REAL);
     assert_eq!(r.kind(), param::KIND_MODEL);
     assert_eq!(r.units(), Some("Ohm"));
@@ -190,7 +197,7 @@ fn the_fixtures_compile_to_libraries_that_load_with_their_descriptor_metadata() 
     assert_eq!(r.names().count(), 1);
     assert_eq!(
         (raw.num_params, raw.num_instance_params, raw.num_opvars),
-        (1, 0, 0)
+        (2, 1, 0)
     );
     assert_eq!(raw.num_collapsible, 0);
     assert_eq!(raw.collapsed_offset, NO_OFFSET);
@@ -238,12 +245,12 @@ fn the_fixtures_compile_to_libraries_that_load_with_their_descriptor_metadata() 
         assert_eq!(node.raw().resist_residual_off, NO_OFFSET);
         assert_ne!(node.raw().react_residual_off, NO_OFFSET);
     }
-    assert_eq!(param_names(descriptor), ["c"]);
+    assert_eq!(param_names(descriptor), ["m", "c"]);
     assert_eq!(
-        descriptor.param_opvar().next().unwrap().ty(),
+        descriptor.param_opvar().nth(1).unwrap().ty(),
         param::TY_REAL
     );
-    assert_eq!(descriptor.param_opvar().next().unwrap().units(), None);
+    assert_eq!(descriptor.param_opvar().nth(1).unwrap().units(), None);
 
     // The diode: the anode and the cathode, then the internal node the
     // series resistance meets the junction at, which is a row and a column
@@ -270,22 +277,26 @@ fn the_fixtures_compile_to_libraries_that_load_with_their_descriptor_metadata() 
             "resist react"
         ]
     );
+    // The multiplier `m` follows the instance parameters of the module.
     assert_eq!(
         param_names(descriptor),
-        ["rs", "is", "n", "cjo", "phi", "tt"]
+        ["rs", "m", "is", "n", "cjo", "phi", "tt"]
     );
     assert_eq!(
         (raw.num_params, raw.num_instance_params, raw.num_opvars),
-        (6, 1, 0)
+        (7, 2, 0)
     );
     let table: Vec<_> = descriptor.param_opvar().collect();
     assert_eq!(table[0].kind(), param::KIND_INST);
     assert_eq!(table[0].units(), Some("Ohm"));
-    assert_eq!(table[1].kind(), param::KIND_MODEL);
-    assert_eq!(table[1].description(), Some("saturation current"));
-    assert_eq!(table[1].units(), Some("A"));
+    assert_eq!(table[1].kind(), param::KIND_INST);
+    assert_eq!(table[1].name(), Some("m"));
+    assert_eq!(table[2].kind(), param::KIND_MODEL);
+    assert_eq!(table[2].description(), Some("saturation current"));
+    assert_eq!(table[2].units(), Some("A"));
     for (entry, units) in table.iter().zip([
         Some("Ohm"),
+        None,
         Some("A"),
         None,
         Some("F"),
@@ -900,6 +911,7 @@ fn defaults_and_overrides_behave_as_declared_and_a_value_outside_its_range_is_na
                 code: init_error::OUT_OF_BOUNDS,
                 parameter_id: Some(0),
             }],
+            messages: Vec::new(),
         }
     );
     assert_eq!(named(descriptor, 0), "rs");
@@ -907,14 +919,15 @@ fn defaults_and_overrides_behave_as_declared_and_a_value_outside_its_range_is_na
         Device::setup(descriptor, 300.15, &[], &[("rs", -1.0)]).err(),
         Some(error)
     );
+    // The multiplier `m` follows the instance parameters in the table.
     for (name, value, id) in [
         ("rs", 0.0, 0),
-        ("is", 0.0, 1),
-        ("n", -1.0, 2),
-        ("n", f64::INFINITY, 2),
-        ("cjo", -1e-12, 3),
-        ("phi", 0.0, 4),
-        ("tt", -1.0, 5),
+        ("is", 0.0, 2),
+        ("n", -1.0, 3),
+        ("n", f64::INFINITY, 3),
+        ("cjo", -1e-12, 4),
+        ("phi", 0.0, 5),
+        ("tt", -1.0, 6),
     ] {
         let error = Device::setup(descriptor, 300.15, &[(name, value)], &[])
             .err()
@@ -933,13 +946,14 @@ fn defaults_and_overrides_behave_as_declared_and_a_value_outside_its_range_is_na
             errors: vec![
                 SetupError {
                     code: init_error::OUT_OF_BOUNDS,
-                    parameter_id: Some(1),
+                    parameter_id: Some(2),
                 },
                 SetupError {
                     code: init_error::OUT_OF_BOUNDS,
-                    parameter_id: Some(5),
+                    parameter_id: Some(6),
                 },
             ],
+            messages: Vec::new(),
         })
     );
     // An unknown name is not a parameter of the device.
@@ -974,10 +988,10 @@ fn exclusions_integer_parameters_and_bounds_over_other_parameters_are_checked() 
     .unwrap();
     let library = Library::open(&output).unwrap();
     let descriptor = library.descriptor(0).unwrap();
-    assert_eq!(param_names(descriptor), ["law", "lo", "hi", "w", "g"]);
+    assert_eq!(param_names(descriptor), ["m", "law", "lo", "hi", "w", "g"]);
     let table: Vec<_> = descriptor.param_opvar().collect();
-    assert_eq!(table[0].ty(), param::TY_INT);
-    assert_eq!(table[1].ty(), param::TY_REAL);
+    assert_eq!(table[1].ty(), param::TY_INT);
+    assert_eq!(table[2].ty(), param::TY_REAL);
 
     // The defaults: law is 1 and g follows w, which the defaults give.
     let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
@@ -1012,12 +1026,12 @@ fn exclusions_integer_parameters_and_bounds_over_other_parameters_are_checked() 
         Device::setup(descriptor, 300.15, &[("law", law)], &[]).unwrap();
     }
     for (name, value, id) in [
-        ("law", 2.0, 0),
-        ("law", 4.0, 0),
-        ("law", 0.0, 0),
-        ("w", 1.75, 3),
-        ("w", 0.49, 3),
-        ("w", 2.51, 3),
+        ("law", 2.0, 1),
+        ("law", 4.0, 1),
+        ("law", 0.0, 1),
+        ("w", 1.75, 4),
+        ("w", 0.49, 4),
+        ("w", 2.51, 4),
     ] {
         let error = Device::setup(descriptor, 300.15, &[(name, value)], &[])
             .err()
@@ -1030,7 +1044,7 @@ fn exclusions_integer_parameters_and_bounds_over_other_parameters_are_checked() 
     Device::setup(descriptor, 300.15, &[("w", 1.5)], &[]).unwrap();
     assert_eq!(
         Device::setup(descriptor, 300.15, &[("w", 1.0), ("hi", 0.75)], &[]).err(),
-        Some(out_of_bounds(3))
+        Some(out_of_bounds(4))
     );
 }
 
@@ -1061,11 +1075,11 @@ fn exclusions_apply_wherever_they_are_written_among_the_ranges() {
         Device::setup(descriptor, 300.15, &[(name, value)], &[]).unwrap();
     }
     for (name, value, id) in [
-        ("first", 2.0, 0),
-        ("first", -1.0, 0),
-        ("between", 2.5, 1),
-        ("between", 1.5, 1),
-        ("span", 1.75, 2),
+        ("first", 2.0, 1),
+        ("first", -1.0, 1),
+        ("between", 2.5, 2),
+        ("between", 1.5, 2),
+        ("span", 1.75, 3),
     ] {
         assert_eq!(
             Device::setup(descriptor, 300.15, &[(name, value)], &[]).err(),
@@ -1133,7 +1147,7 @@ fn param_given_and_the_scope_of_a_parameter_are_kept() {
     .unwrap();
     let library = Library::open(&output).unwrap();
     let descriptor = library.descriptor(0).unwrap();
-    assert_eq!(param_names(descriptor), ["w", "r"]);
+    assert_eq!(param_names(descriptor), ["w", "m", "r"]);
     let conductance = |model: &[(&str, f64)], instance: &[(&str, f64)]| {
         let mut device = Device::setup(descriptor, 300.15, model, instance).unwrap();
         let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
@@ -1196,11 +1210,11 @@ fn every_module_of_a_file_becomes_a_descriptor() {
     assert_eq!(library.len(), 2);
     let first = library.descriptor(0).unwrap();
     assert_eq!(first.name(), Some("first"));
-    assert_eq!(param_names(first), ["g"]);
+    assert_eq!(param_names(first), ["m", "g"]);
     assert_eq!(flags(first), ["resist const"; 4]);
     let second = library.descriptor(1).unwrap();
     assert_eq!(second.name(), Some("second"));
-    assert_eq!(param_names(second), ["c"]);
+    assert_eq!(param_names(second), ["m", "c"]);
     assert_eq!(flags(second), ["react const"; 4]);
     // Each descriptor drives its own data: the same instance storage is not
     // shared, and each evaluates as it declares.
@@ -1805,7 +1819,7 @@ fn model_text_stays_out_of_the_c_syntax_and_names_survive_it() {
     let descriptor = library.descriptor(0).unwrap();
     assert_eq!(descriptor.name(), Some("m*/??/"));
     assert_eq!(node_names(descriptor), ["p", "n*/x"]);
-    assert_eq!(param_names(descriptor), ["r*/??!"]);
+    assert_eq!(param_names(descriptor), ["m", "r*/??!"]);
     let sources: Vec<_> = descriptor.noise_sources().collect();
     let names: Vec<_> = sources.iter().map(|source| source.name()).collect();
     assert_eq!(
@@ -1844,4 +1858,315 @@ fn a_noise_source_keeps_the_positive_terminal_its_contribution_names() {
         .collect();
     let pair = |node_1, node_2| OsdiNodePair { node_1, node_2 };
     assert_eq!(nodes, [pair(0, 1), pair(1, 0)]);
+}
+
+/// The currents, the entries of the Jacobian and the noise densities of the
+/// noisy resistor at 1 V, as the instance `m` multiplies it: `None` leaves
+/// the multiplier alone.
+fn noisy_resistor_at(m: Option<(&str, f64)>) -> (Vec<Values>, Vec<Values>, Vec<f64>) {
+    let library = Library::open(&libraries().noisy_resistor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let instance: Vec<(&str, f64)> = m.into_iter().collect();
+    let mut device = Device::setup(descriptor, 300.15, &[("kf", 1e-12)], &instance).unwrap();
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    let residuals = point.residuals().unwrap();
+    let jacobian = point.jacobian().unwrap();
+    let entries = [(0, 0), (0, 1), (1, 0), (1, 1)]
+        .map(|pair| jacobian[&pair])
+        .to_vec();
+    let noise = point.noise_densities(1.0).unwrap();
+    (residuals, entries, noise)
+}
+
+#[test]
+fn the_multiplier_of_the_instance_scales_the_currents_the_charges_and_the_noise() {
+    let library = Library::open(&libraries().noisy_resistor).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    // Every descriptor declares `m` as an instance parameter, and an
+    // instance the line gave none has the multiplier one.
+    assert_eq!(
+        param_names(descriptor),
+        ["m", "r", "kf", "ef", "k", "c", "g"]
+    );
+    let m = descriptor.param_opvar().next().unwrap();
+    assert_eq!((m.kind(), m.ty()), (param::KIND_INST, param::TY_REAL));
+    assert_eq!(
+        (
+            descriptor.raw().num_params,
+            descriptor.raw().num_instance_params
+        ),
+        (7, 1)
+    );
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(device.instance_parameter("m").unwrap(), 1.0);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[("m", 3.0)]).unwrap();
+    assert_eq!(device.instance_parameter("m").unwrap(), 3.0);
+    // A multiplier of three is three devices in parallel: the currents, the
+    // charges and the noise powers are three times those of one device.
+    let (single_residuals, single_entries, single_noise) = noisy_resistor_at(None);
+    let (triple_residuals, triple_entries, triple_noise) = noisy_resistor_at(Some(("m", 3.0)));
+    for (single, triple) in single_residuals.iter().zip(&triple_residuals) {
+        near(triple.resistive, 3.0 * single.resistive, "the current");
+        near(triple.reactive, 3.0 * single.reactive, "the charge");
+    }
+    for (single, triple) in single_entries.iter().zip(&triple_entries) {
+        near(triple.resistive, 3.0 * single.resistive, "dI/dV");
+        near(triple.reactive, 3.0 * single.reactive, "dQ/dV");
+    }
+    assert_eq!(single_noise.len(), 5);
+    for (single, triple) in single_noise.iter().zip(&triple_noise) {
+        near(*triple, 3.0 * single, "the noise density");
+    }
+}
+
+#[test]
+fn a_fixture_reads_gmin_and_a_parameter_the_simulator_does_not_supply() {
+    let scratch = Scratch::new("codegen-simparam");
+    let output = scratch.path().join("gmin_resistor.osdi");
+    codegen::compile_source(
+        "gmin_resistor.va",
+        GMIN_RESISTOR,
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(node_names(descriptor), ["p", "n"]);
+    assert_eq!(param_names(descriptor), ["m", "r"]);
+    let conductance = |model: &[(&str, f64)], params: &[(&str, f64)]| {
+        let mut device = Device::setup_with(descriptor, 300.15, model, &[], params)?;
+        let mut point = device.evaluate(&[1.0, 0.0])?;
+        Ok(point.residuals()?[0].resistive)
+    };
+    // The supplied value for the first, the default for the second.
+    near(
+        conductance(&[], &[("gmin", 1e-9)]).unwrap(),
+        1e-9 + 1e-3,
+        "`gmin` supplied, `sourceScaleFactor` defaulted",
+    );
+    near(
+        conductance(
+            &[("r", 2.0e3)],
+            &[("gmin", 1e-6), ("sourceScaleFactor", 2.0)],
+        )
+        .unwrap(),
+        1e-6 + 1e-3,
+        "both supplied",
+    );
+    near(
+        conductance(&[], &[("reltol", 1e-3), ("gmin", 1e-12)]).unwrap(),
+        1e-12 + 1e-3,
+        "other parameters of the table are not read",
+    );
+    // A missing parameter without a default fails setup, and the message
+    // names it: the fatal flag of §6.6.2, as no init error of §6.8 carries
+    // a name.
+    let missing = "the simulator supplies no simulation parameter of that name, and the call gives no default";
+    for params in [vec![], vec![("sourceScaleFactor", 1.0)]] {
+        let error = conductance(&[], &params).err().unwrap();
+        let EvalError::Setup {
+            stage,
+            flags,
+            errors,
+            messages,
+        } = &error
+        else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            (*stage, *flags, errors.len()),
+            ("setup_instance", eval_ret::FATAL, 0)
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].1, log::LVL_FATAL);
+        assert!(
+            messages[0].0.contains("$simparam(\"gmin\")") && messages[0].0.contains(missing),
+            "{}",
+            messages[0].0
+        );
+        assert!(error.to_string().contains("gmin"), "{error}");
+    }
+}
+
+#[test]
+fn the_message_tasks_report_their_level_and_text_once_the_solution_holds() {
+    let scratch = Scratch::new("codegen-messages");
+    let output = scratch.path().join("reporter.osdi");
+    codegen::compile_source("reporter.va", REPORTER, &output, &Options::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    // The rule: a task reports when two evaluations in a row see the same
+    // solution, so the first evaluation at a bias reports nothing.
+    {
+        let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+        near(point.residuals().unwrap()[0].resistive, 1e-3, "the current");
+        assert_eq!(point.flags(), 0);
+    }
+    assert!(device.messages().is_empty(), "{:?}", device.messages());
+    // The second evaluation at the same bias reports, each task with the
+    // level of §6.7 and the formats of 9.4.3: `%g`, the exponential notation
+    // and the width of C, a real rounded by `%d`, a literal percent sign.
+    {
+        let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+        near(point.residuals().unwrap()[0].resistive, 1e-3, "the current");
+    }
+    assert_eq!(
+        device.messages(),
+        [
+            ("strobe: v=1 id=1.000000e-03\n".to_owned(), log::LVL_DISPLAY),
+            (
+                "display: 7% of 1,   0.0 and 3\n".to_owned(),
+                log::LVL_DISPLAY
+            ),
+            ("warning: r=1000\n".to_owned(), log::LVL_WARN),
+            ("error: id=0.001\n".to_owned(), log::LVL_ERR),
+        ]
+    );
+    // A third evaluation at the same bias reports nothing more; a new bias
+    // starts over, and reports at its own second evaluation.
+    device.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(device.messages().len(), 4);
+    device.evaluate(&[0.5, 0.0]).unwrap();
+    assert_eq!(
+        device.messages().len(),
+        4,
+        "a new solution reports nothing yet"
+    );
+    device.evaluate(&[0.5, 0.0]).unwrap();
+    assert_eq!(
+        device.messages()[4..],
+        [
+            (
+                "strobe: v=0.5 id=5.000000e-04\n".to_owned(),
+                log::LVL_DISPLAY
+            ),
+            (
+                "display: 7% of 0.5,   0.0 and 3\n".to_owned(),
+                log::LVL_DISPLAY
+            ),
+            ("warning: r=1000\n".to_owned(), log::LVL_WARN),
+            ("error: id=0.0005\n".to_owned(), log::LVL_ERR),
+        ]
+    );
+
+    // `$fatal` reports at once, whatever the iteration, and returns the
+    // fatal flag: a bad parameter stops the evaluation with the model's own
+    // message, which is logged once for the instance.
+    let mut device = Device::setup(descriptor, 300.15, &[("r", -1.0)], &[]).unwrap();
+    let error = device.evaluate(&[1.0, 0.0]).err().unwrap();
+    assert_eq!(error, EvalError::Evaluation(eval_ret::FATAL));
+    assert_eq!(
+        device.messages(),
+        [("fatal: r=-1 is not positive\n".to_owned(), log::LVL_FATAL)]
+    );
+    assert!(device.evaluate(&[1.0, 0.0]).err().is_some());
+    // The other tasks report at the second evaluation, as the rule says;
+    // the fatal message is not repeated.
+    let fatals: Vec<_> = device
+        .messages()
+        .iter()
+        .filter(|(_, level)| *level == log::LVL_FATAL)
+        .collect();
+    assert_eq!(
+        fatals.len(),
+        1,
+        "once per instance: {:?}",
+        device.messages()
+    );
+
+    // `$finish` and `$stop` follow the rule, and return their flags with
+    // the evaluation, which stands.
+    let output = scratch.path().join("finisher.osdi");
+    codegen::compile_source(
+        "finisher.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module finisher(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  analog begin\n",
+            "    I(p, n) <+ V(p, n);\n",
+            "    if (V(p, n) > 0.5) $finish;\n",
+            "    if (V(p, n) < -0.5) $stop(2);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let point = device.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(point.flags(), 0, "the first evaluation reports nothing");
+    let mut point = device.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(point.flags(), eval_ret::FINISH);
+    near(
+        point.residuals().unwrap()[0].resistive,
+        1.0,
+        "the evaluation stands",
+    );
+    let point = device.evaluate(&[0.0, 0.0]).unwrap();
+    assert_eq!(point.flags(), 0);
+    let point = device.evaluate(&[-1.0, 0.0]).unwrap();
+    assert_eq!(point.flags(), 0, "a new solution reports nothing yet");
+    let point = device.evaluate(&[-1.0, 0.0]).unwrap();
+    assert_eq!(point.flags(), eval_ret::STOP);
+}
+
+#[test]
+fn a_task_under_a_condition_reports_where_the_condition_holds() {
+    let scratch = Scratch::new("codegen-conditional-message");
+    let output = scratch.path().join("guard.osdi");
+    codegen::compile_source(
+        "guard.va",
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module guard(p, n);\n",
+            "  inout p, n;\n",
+            "  electrical p, n;\n",
+            "  analog begin\n",
+            "    I(p, n) <+ V(p, n);\n",
+            "    if (V(p, n) > 0.5) begin\n",
+            "      $display(\"high %g\", V(p, n));\n",
+            "    end else begin\n",
+            "      $display(\"low %g\", V(p, n));\n",
+            "    end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &output,
+        &Options::default(),
+    )
+    .unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    device.evaluate(&[1.0, 0.0]).unwrap();
+    device.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(
+        device.messages(),
+        [("high 1\n".to_owned(), log::LVL_DISPLAY)]
+    );
+    device.evaluate(&[0.25, 0.0]).unwrap();
+    device.evaluate(&[0.25, 0.0]).unwrap();
+    assert_eq!(
+        device.messages()[1..],
+        [("low 0.25\n".to_owned(), log::LVL_DISPLAY)]
+    );
+    // The C names the levels of the tasks and the slot they go through.
+    let c = codegen::c_source_text("reporter.va", REPORTER, &Options::default()).unwrap();
+    for text in [
+        "void (*osdi_log)(void *handle, char *msg, unsigned int lvl) = 0;",
+        "compactc_log(handle, msg, OSDI_LOG_LVL_DISPLAY,",
+        "compactc_log(handle, msg, OSDI_LOG_LVL_WARN,",
+        "compactc_log(handle, msg, OSDI_LOG_LVL_ERR,",
+        "compactc_log(handle, msg, OSDI_LOG_LVL_FATAL,",
+        "in->repeated = same;",
+    ] {
+        assert!(c.contains(text), "{text:?} is not in the C");
+    }
 }

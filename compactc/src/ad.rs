@@ -113,8 +113,13 @@
 //! The inputs are the branch signals the model reads, its parameters, the
 //! circuit temperature (`$temperature`, 9.15) and whether a parameter was
 //! given (`$param_given`, clause 9); `$vt` is a node over the temperature it
-//! is given, or over the circuit temperature (clause 9). Every node has a
-//! real value. An integer expression of the language is a real here whose
+//! is given, or over the circuit temperature (clause 9). A simulation
+//! parameter (`$simparam`, 9.15) is an input, `nan` where the simulator
+//! supplies none, and a call with a default selects between what is
+//! supplied and the default over whether the value equals itself. The
+//! multiplier of the instance (`$mfactor`, 6.3.6) is an input: the DAG
+//! describes one device, and the scaling of 6.3.6 is the generated library's
+//! `eval`, not this stage. Every node has a real value. An integer expression of the language is a real here whose
 //! integer division truncates and whose conversion to an integer rounds to
 //! the nearest integer (4.2).
 //!
@@ -227,6 +232,17 @@
 //! over zero. A noise source contributed to a potential, and a power or a
 //! factor that holds `ddt`, are reported where they stand.
 //!
+//! # The system tasks
+//!
+//! The tasks that report a message or end the simulation (9.4, 9.7) are
+//! [`Lowered::messages`], in the order they are written: each with the node
+//! of every argument it displays, the format it displays it with, and the
+//! conditions of the statements that lead to it with the way each goes. An
+//! argument is a value, so one that holds `ddt` is reported where it
+//! stands. What a task does with its message is for the stage that evaluates
+//! the DAG: the generated library sends it through `osdi_log` where its rule
+//! lets it report ([`crate::codegen`]).
+//!
 //! # Diagnostics
 //!
 //! What the lowering does not take is reported where it stands: a statement
@@ -251,11 +267,12 @@ use std::ops::Index;
 
 pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 use crate::sema::NodeId as CircuitNode;
-pub use crate::sema::NoiseFunction;
 use crate::sema::{
     AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, MathFunction,
-    Module, Number, Orientation, ParamId, Probe, Side, Stmt, StmtKind, Terminal, Type, UnaryOp,
+    Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt, StmtKind, Task, Terminal, Type,
+    UnaryOp,
 };
+pub use crate::sema::{Format, NoiseFunction, SimParamId, TaskKind};
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
@@ -299,6 +316,13 @@ pub enum Input {
     /// Whether a parameter was given a value from outside the module,
     /// `$param_given` (Accellera Verilog-AMS LRM, clause 9): 1 or 0.
     Given(ParamId),
+    /// The number of identical devices the instance stands for, `$mfactor`
+    /// (Accellera Verilog-AMS LRM, 6.3.6, 9.18).
+    Mfactor,
+    /// The value of a real simulation parameter the simulator supplies,
+    /// `$simparam` (Accellera Verilog-AMS LRM, 9.15): `nan` where it
+    /// supplies none, which the default of the call replaces.
+    SimParam(SimParamId),
 }
 
 /// What a node of the DAG is.
@@ -445,6 +469,40 @@ pub struct Contribution {
     pub charge: Option<NodeId>,
 }
 
+/// A system task of the analog block that reports a message or ends the
+/// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7), over the DAG.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    /// Which task it is.
+    pub kind: TaskKind,
+    /// What it reports, in order.
+    pub parts: Vec<MessagePart>,
+    /// Whether a newline ends the message.
+    pub newline: bool,
+    /// The conditions of the statements that lead to the task, and the way
+    /// each goes: the task reports where every one of them holds.
+    pub conditions: Vec<(NodeId, bool)>,
+    /// From the name of the task to the semicolon.
+    pub span: Span,
+}
+
+/// One piece of what a task reports.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MessagePart {
+    /// Literal text.
+    Text(String),
+    /// An argument of the task, with the format it is displayed with and
+    /// whether the language gives it the type integer.
+    Argument {
+        /// The value.
+        node: NodeId,
+        /// How it is displayed (Accellera Verilog-AMS LRM, 9.4.3).
+        format: Format,
+        /// Whether the argument has the type integer.
+        integer: bool,
+    },
+}
+
 /// What one lowering pass made of a module.
 #[derive(Debug)]
 pub struct Lowered {
@@ -453,6 +511,9 @@ pub struct Lowered {
     contributions: Vec<Option<Contribution>>,
     /// The noise sources of the module, in the order they are written.
     noise: Vec<NoiseSource>,
+    /// The system tasks of the analog block that report or end the
+    /// simulation, in the order they are written.
+    messages: Vec<Message>,
     /// The roots the Jacobian extraction added, which the evaluation reaches
     /// with the contributions: the nodes of its entries and of its residuals.
     /// A lowering pass alone leaves none.
@@ -500,6 +561,13 @@ impl Lowered {
     /// The noise sources of the module, in the order they are written.
     pub fn noise_sources(&self) -> &[NoiseSource] {
         &self.noise
+    }
+
+    /// The system tasks of the analog block that report or end the
+    /// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7), in the order they
+    /// are written, with the node of each argument they displays.
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
     }
 
     /// The contributions to the branches of the module, in the order of the
@@ -556,6 +624,16 @@ impl Lowered {
                 [Some(source.argument), source.exponent]
                     .into_iter()
                     .flatten()
+            }))
+            .chain(self.messages.iter().flat_map(|message| {
+                message
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        MessagePart::Argument { node, .. } => Some(*node),
+                        MessagePart::Text(_) => None,
+                    })
+                    .chain(message.conditions.iter().map(|(condition, _)| *condition))
             }))
             .chain(self.roots.iter().copied());
         let mut stack: Vec<Visit> = roots.map(Visit::Enter).collect();
@@ -944,6 +1022,7 @@ struct Builder<'a> {
     one: NodeId,
     contributions: Vec<Option<Contribution>>,
     noise: Vec<NoiseSource>,
+    messages: Vec<Message>,
     probed: HashMap<(BranchId, Side), Span>,
     guards: Vec<Guard>,
     diags: Diagnostics,
@@ -960,6 +1039,7 @@ impl<'a> Builder<'a> {
             one: NodeId(0),
             contributions: vec![None; module.branches.len()],
             noise: Vec::new(),
+            messages: Vec::new(),
             probed: HashMap::new(),
             guards: Vec::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
@@ -1014,6 +1094,7 @@ impl<'a> Builder<'a> {
             inputs: self.inputs,
             contributions: self.contributions,
             noise: self.noise,
+            messages: self.messages,
             roots,
             diags: self.diags,
         }
@@ -1030,6 +1111,7 @@ impl<'a> Builder<'a> {
             inputs,
             contributions,
             noise,
+            messages,
             diags,
             ..
         } = lowered;
@@ -1047,6 +1129,7 @@ impl<'a> Builder<'a> {
             nodes,
             contributions,
             noise,
+            messages,
             probed: HashMap::new(),
             guards: Vec::new(),
             diags,
@@ -1255,6 +1338,7 @@ impl<'a> Builder<'a> {
                 }
                 self.choose(&conditions, &branches, fallback, env, stmt.span);
             }
+            StmtKind::Task(task) => self.task(task, env),
             StmtKind::Invalid => {
                 self.unsupported(
                     stmt.span,
@@ -1262,6 +1346,44 @@ impl<'a> Builder<'a> {
                 );
             }
         }
+    }
+
+    /// A system task that reports or ends the simulation (Accellera
+    /// Verilog-AMS LRM, 9.4, 9.7): its arguments are nodes of the DAG, and
+    /// it reports where the conditions that lead to it hold. What it does
+    /// with its message is for the stage that evaluates the DAG.
+    fn task(&mut self, task: &Task, env: &Env) {
+        let mut parts = Vec::with_capacity(task.parts.len());
+        for part in &task.parts {
+            match part {
+                Part::Text(text) => parts.push(MessagePart::Text(text.clone())),
+                Part::Argument { value, format } => {
+                    let form = self.expr(value, env);
+                    let Some(node) =
+                        self.plain(form, "is an argument of a system task", value.span)
+                    else {
+                        return;
+                    };
+                    parts.push(MessagePart::Argument {
+                        node,
+                        format: format.clone(),
+                        integer: value.ty == Type::Integer,
+                    });
+                }
+            }
+        }
+        let conditions = self
+            .guards
+            .iter()
+            .map(|guard| (guard.condition, guard.when_true))
+            .collect();
+        self.messages.push(Message {
+            kind: task.kind,
+            parts,
+            newline: task.newline,
+            conditions,
+            span: task.span,
+        });
     }
 
     /// The arms of a conditional statement, taken in order: the first whose
@@ -1826,6 +1948,26 @@ impl<'a> Builder<'a> {
             }
             Function::ParamGiven(id) => {
                 Form::of(self.intern(NodeKind::Input(Input::Given(id)), span))
+            }
+            Function::Mfactor => Form::of(self.intern(NodeKind::Input(Input::Mfactor), span)),
+            Function::SimParam(id) => {
+                let supplied = self.intern(NodeKind::Input(Input::SimParam(id)), span);
+                // The value where the simulator supplies the parameter, and
+                // the default where it supplies none: `nan` is not equal to
+                // itself, so the default is the alternative it chooses then.
+                match args.first() {
+                    None => Form::of(supplied),
+                    Some(default) => {
+                        let form = self.expr(default, env);
+                        let Some(default) =
+                            self.plain(form, "is the default of `$simparam`", default.span)
+                        else {
+                            return Form::zero();
+                        };
+                        let same = self.binary(BinaryOp::Eq, supplied, supplied, span);
+                        Form::of(self.select(same, supplied, default, span))
+                    }
+                }
             }
         }
     }

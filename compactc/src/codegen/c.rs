@@ -33,6 +33,29 @@
 //! [`Options::log_noise_density`] is set, as ngspice 42 and 47 pass no array
 //! there (measured, 2026-12-27).
 //!
+//! Every descriptor declares the instance parameter `m`, the multiplier of
+//! the instance (Accellera Verilog-AMS LRM, 6.3.6): ngspice 47 sets it
+//! through `access` from the `m=` of the instance line and scales nothing
+//! itself (measured, 2026-12-28), so `eval` multiplies by it the currents,
+//! the charges and the noise it stores, as 6.3.6 asks, and `$mfactor` reads
+//! it. The simulation parameters of §5.11 reach `$simparam` through the
+//! table the setup routines and `eval` are given; a call without a default
+//! whose parameter the simulator does not supply fails the setup by the
+//! fatal flag of §6.6.2 and a message that names the parameter, as no init
+//! error of §6.8 carries a name.
+//!
+//! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
+//! format their text in C and send it through `osdi_log` (§4.1.1) with the
+//! level of its task (§6.7). The interface has no flag that says an
+//! iteration was accepted, so the rule [`write_eval`] applies is that a
+//! task reports when two evaluations of the instance in a row see the same
+//! solution, the same `abstime` and the same voltage at every unknown: the
+//! iterations before that change the solution and report nothing, and the
+//! evaluations after it report nothing more. `$fatal` is the exception: it
+//! reports at once and returns the fatal flag (§6.6.2), once per instance;
+//! `$finish` and `$stop` return their flags (§6.6.3, §6.6.4) where the rule
+//! lets them report.
+//!
 //! The callbacks whose bodies read nothing of the module come once per
 //! library, not once per module, and every descriptor that needs one names
 //! it: the limiting right-hand side, as no device has a `$limit` function,
@@ -45,12 +68,13 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::ad::{self, Differentiated, Input, Lowered, NodeId, NodeKind, Residual};
+use crate::ad::{self, Differentiated, Input, Lowered, MessagePart, NodeId, NodeKind, Residual};
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
     BinaryOp, Exclusion, MathFunction, Module, NodeId as CircuitNode, NodeKind as CircuitNodeKind,
     Orientation, ParamId, Side, Terminal, Type, UnaryOp, ValueRange,
 };
+use crate::sema::{Format, TaskKind};
 use crate::syntax as ast;
 
 use super::dag::{self, Arm, Schedule};
@@ -126,6 +150,18 @@ struct Parameter {
     units: Option<String>,
 }
 
+/// An entry of the descriptor's table of parameters (OSDI v0.3 §5.1.15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableEntry {
+    /// A parameter the module declares.
+    Param(ParamId),
+    /// The multiplier of the instance, `m` (Accellera Verilog-AMS LRM,
+    /// 6.3.6), which every module declares as an instance parameter: the
+    /// simulator sets it from the `m=` of the instance line through
+    /// `access`, and ngspice 47 reads nothing else into a library.
+    Multiplier,
+}
+
 /// One module, lowered, differentiated and stamped, ready to be written.
 #[derive(Debug)]
 pub(super) struct Model<'a> {
@@ -136,8 +172,9 @@ pub(super) struct Model<'a> {
     /// Its parameters, in the order they are declared.
     params: Vec<Parameter>,
     /// Its parameters in the order of the descriptor's table: the instance
-    /// parameters, then the model parameters (OSDI v0.3 §5.1.15).
-    table: Vec<ParamId>,
+    /// parameters, then the multiplier `m`, then the model parameters (OSDI
+    /// v0.3 §5.1.15).
+    table: Vec<TableEntry>,
     /// For each terminal of the module, its index among the unknowns of the
     /// descriptor, or `None` for a ground: the ground is no unknown.
     nodes: Vec<Option<usize>>,
@@ -352,12 +389,13 @@ impl<'a> Model<'a> {
         let table = params
             .iter()
             .filter(|param| param.scope == Scope::Instance)
-            .map(|param| param.id)
+            .map(|param| TableEntry::Param(param.id))
+            .chain(std::iter::once(TableEntry::Multiplier))
             .chain(
                 params
                     .iter()
                     .filter(|param| param.scope == Scope::Model)
-                    .map(|param| param.id),
+                    .map(|param| TableEntry::Param(param.id)),
             )
             .collect();
         // The unknowns of the descriptor: the terminals first, in the order
@@ -392,8 +430,28 @@ impl<'a> Model<'a> {
     fn table_id(&self, id: ParamId) -> usize {
         self.table
             .iter()
-            .position(|&entry| entry == id)
+            .position(|&entry| entry == TableEntry::Param(id))
             .expect("in the table")
+    }
+
+    /// How many entries of the table are set on an instance: the instance
+    /// parameters of the module and the multiplier (§5.1.13).
+    fn instance_params(&self) -> usize {
+        self.table
+            .iter()
+            .filter(|entry| match entry {
+                TableEntry::Multiplier => true,
+                TableEntry::Param(id) => self.param(*id).scope == Scope::Instance,
+            })
+            .count()
+    }
+
+    /// The name of the parameter an entry of the table declares.
+    fn entry_name(&self, entry: &TableEntry) -> String {
+        match entry {
+            TableEntry::Param(id) => self.source.params[id.0].name.name.clone(),
+            TableEntry::Multiplier => "m".to_owned(),
+        }
     }
 
     /// The unknowns of the descriptor with the terminals of the HIR they
@@ -504,6 +562,7 @@ fn prelude() -> String {
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -537,8 +596,18 @@ fn prelude() -> String {
 #define OSDI_CALC_NOISE 16u
 
 /* §6.6, §6.8 */
+#define OSDI_EVAL_FINISH 4u
+#define OSDI_EVAL_STOP 8u
 #define OSDI_EVAL_FATAL 2u
 #define OSDI_INIT_OUT_OF_BOUNDS 1u
+
+/* §6.7 */
+#define OSDI_LOG_LVL_DISPLAY 1u
+#define OSDI_LOG_LVL_INFO 2u
+#define OSDI_LOG_LVL_WARN 3u
+#define OSDI_LOG_LVL_ERR 4u
+#define OSDI_LOG_LVL_FATAL 5u
+#define OSDI_LOG_FMT_ERR 16u
 
 /* §5.6 */
 typedef struct OsdiNodePair {{
@@ -697,6 +766,113 @@ static inline int32_t compactc_to_int(double value) {{
     }}
     return (int32_t)round(value);
 }}
+
+/* §4.1.1: the simulator installs its message handler here. */
+void (*osdi_log)(void *handle, char *msg, unsigned int lvl) = 0;
+
+/* A message for the slot of §4.1.1. `msg` is allocated for the simulator
+    to free; where it could not be formatted, the constant `fallback` goes
+    instead with FMT_ERR set (§6.7.8), and the simulator frees nothing. A
+    simulator that installed no handler leaves the freeing here. */
+static void compactc_log(void *handle, char *msg, unsigned int lvl, const char *fallback) {{
+    if (osdi_log == 0) {{
+        free(msg);
+        return;
+    }}
+    if (msg == 0) {{
+        osdi_log(handle, (char *)fallback, lvl | OSDI_LOG_FMT_ERR);
+        return;
+    }}
+    osdi_log(handle, msg, lvl);
+}}
+
+/* The message of a task starts as a copy of its first text; null when the
+    copy cannot be had (§4.1.1). */
+static char *compactc_text(const char *text) {{
+    const size_t len = strlen(text);
+    char *msg = malloc(len + 1u);
+    if (msg != 0) {{
+        memcpy(msg, text, len + 1u);
+    }}
+    return msg;
+}}
+
+/* `text` appended to `msg`, which gives way to the result: null when either
+    cannot be had. */
+static char *compactc_more(char *msg, const char *text) {{
+    const size_t len = (msg == 0) ? 0u : strlen(msg);
+    const size_t add = strlen(text);
+    char *grown;
+    if (msg == 0) {{
+        return 0;
+    }}
+    grown = realloc(msg, len + add + 1u);
+    if (grown == 0) {{
+        free(msg);
+        return 0;
+    }}
+    memcpy(grown + len, text, add + 1u);
+    return grown;
+}}
+
+/* `value` as the format of C `spec` prints it, appended to `msg` (Accellera
+    Verilog-AMS LRM, 9.4.3). A piece longer than any buffer is still whole. */
+static char *compactc_format(char *msg, const char *spec, double value) {{
+    const int len = snprintf(0, 0u, spec, value);
+    char *text;
+    if (len < 0) {{
+        return msg;
+    }}
+    text = malloc((size_t)len + 1u);
+    if (text == 0) {{
+        free(msg);
+        return 0;
+    }}
+    snprintf(text, (size_t)len + 1u, spec, value);
+    msg = compactc_more(msg, text);
+    free(text);
+    return msg;
+}}
+
+/* An integer of the language as the format of C `spec` prints it, `%lld`,
+    `%llx` or `%llo`, appended to `msg`. */
+static char *compactc_integer(char *msg, const char *spec, int32_t value) {{
+    const int len = snprintf(0, 0u, spec, (long long)value);
+    char *text;
+    if (len < 0) {{
+        return msg;
+    }}
+    text = malloc((size_t)len + 1u);
+    if (text == 0) {{
+        free(msg);
+        return 0;
+    }}
+    snprintf(text, (size_t)len + 1u, spec, (long long)value);
+    msg = compactc_more(msg, text);
+    free(text);
+    return msg;
+}}
+
+/* The value of the real simulation parameter `name` (§5.11), or NAN where
+    the simulator supplies none. */
+static double compactc_sim_param(const OsdiSimParas *params, const char *name) {{
+    size_t i;
+    if (params == 0 || params->names == 0 || params->vals == 0) {{
+        return NAN;
+    }}
+    for (i = 0u; params->names[i] != 0; i++) {{
+        if (strcmp(params->names[i], name) == 0) {{
+            return params->vals[i];
+        }}
+    }}
+    return NAN;
+}}
+
+/* Whether the simulator supplies no simulation parameter `name` (§5.11). */
+static int compactc_missing(const OsdiSimParas *params, const char *name) {{
+    const double value = compactc_sim_param(params, name);
+    return value != value;
+}}
 "#,
         limit = literal(f64::MAX.ln()),
         slope = literal(f64::MAX.ln().exp()),
@@ -708,8 +884,19 @@ static inline int32_t compactc_to_int(double value) {{
 struct Used {
     /// The unknowns whose voltage the block reads.
     nodes: BTreeSet<usize>,
+    /// The simulation parameters the block reads through `$simparam`, by id.
+    sim_params: BTreeSet<usize>,
     /// Whether the block reads the data of the model.
     model: bool,
+}
+
+impl Used {
+    /// What `other` read, added to what this one read.
+    fn extend(&mut self, other: Used) {
+        self.nodes.extend(other.nodes);
+        self.sim_params.extend(other.sim_params);
+        self.model |= other.model;
+    }
 }
 
 /// A run of consecutive nodes of a schedule computed under the same arms.
@@ -749,6 +936,9 @@ struct Block<'a> {
     model: &'a Model<'a>,
     /// Whether the block reads the parameters of the model or of the instance.
     scope: Scope,
+    /// The C expression of the table of simulation parameters the block
+    /// reads: the argument of a setup routine, or the field of `eval`.
+    params: &'static str,
     /// The prefix of the C names of the nodes.
     prefix: &'static str,
     /// The indentation of every line.
@@ -911,6 +1101,22 @@ impl<'a> Block<'a> {
                     "the temperature is read where the parameters are set up, which no constant expression does",
                 )),
             },
+            Input::Mfactor => match self.scope {
+                Scope::Instance => Ok("in->p_m".to_owned()),
+                Scope::Model => Err(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(span),
+                    "$mfactor is read where the parameters of a model are set up: it is the multiplier of an instance, which no constant expression of a model names",
+                )),
+            },
+            Input::SimParam(id) => {
+                self.used.sim_params.insert(id.0);
+                Ok(format!(
+                    "compactc_sim_param({}, {})",
+                    self.params,
+                    c_string(&self.model.source.sim_params[id.0].param)
+                ))
+            }
         }
     }
 
@@ -1142,11 +1348,10 @@ fn no_ops(out: &mut String, models: &[Model<'_>]) {
 }
 
 /// Writes the exported symbols: the version, the count and the descriptors
-/// of the modules (§2.1), in the order of the source, and the message slot
-/// of §4.1.1. The library emits no message and never calls the slot; it
-/// exports it because ngspice 47 refuses to instantiate a device of a
-/// library that lacks it (measured, 2026-12-27), although the interface
-/// leaves it optional.
+/// of the modules (§2.1), in the order of the source. The message slot of
+/// §4.1.1 stands in the prelude, ahead of the helpers that call it: ngspice
+/// 47 refuses to instantiate a device of a library that lacks it (measured,
+/// 2026-12-27), although the interface leaves it optional.
 fn exports(out: &mut String, models: &[Model<'_>]) {
     let _ = writeln!(out);
     let _ = writeln!(out, "/* §2.1 */");
@@ -1218,18 +1423,14 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         );
         let _ = writeln!(
             out,
-            "        {}u, {}u, 0u, /* §5.1.12-5.1.14 */",
-            model.params.len(),
-            model
-                .table
-                .iter()
-                .filter(|id| model.param(**id).scope == Scope::Instance)
-                .count(),
+            "        {}u, {}u, 0u, /* §5.1.12-5.1.14: the table counts the multiplier `m` among the instance parameters */",
+            model.table.len(),
+            model.instance_params()
         );
         let _ = writeln!(
             out,
             "        {}, /* §5.1.15 */",
-            list("param_opvar", model.params.len(), "OsdiParamOpvar")
+            list("param_opvar", model.table.len(), "OsdiParamOpvar")
         );
         let _ = writeln!(
             out,
@@ -1273,15 +1474,6 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
         let _ = writeln!(out, "    }},");
     }
     let _ = writeln!(out, "}};");
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "/* §4.1.1: the simulator installs its message handler here. */"
-    );
-    let _ = writeln!(
-        out,
-        "void (*osdi_log)(void *handle, char *msg, unsigned int lvl) = 0;"
-    );
 }
 
 impl Model<'_> {
@@ -1325,9 +1517,6 @@ impl Model<'_> {
             instances.clone().count(),
         );
         let _ = writeln!(out, "typedef struct {p}Model {{");
-        if self.params.is_empty() {
-            let _ = writeln!(out, "    char none;");
-        }
         for param in &self.params {
             let _ = writeln!(
                 out,
@@ -1340,6 +1529,13 @@ impl Model<'_> {
         for param in &self.params {
             let _ = writeln!(out, "    bool given_{};", param.c_name);
         }
+        // The model's own value of the multiplier, which an instance not
+        // given one takes.
+        let _ = writeln!(
+            out,
+            "    double p_m; /* m: the multiplier of the instance (6.3.6) */"
+        );
+        let _ = writeln!(out, "    bool given_m;");
         let _ = writeln!(out, "}} {p}Model;");
         let _ = writeln!(out);
         let _ = writeln!(out, "typedef struct {p}Instance {{");
@@ -1362,6 +1558,24 @@ impl Model<'_> {
         }
         for param in instances {
             let _ = writeln!(out, "    bool given_{};", param.c_name);
+        }
+        // The multiplier of the instance, set through `access` from the `m=`
+        // of the instance line, one where the line gives none.
+        let _ = writeln!(
+            out,
+            "    double p_m; /* m: the multiplier of the instance (6.3.6) */"
+        );
+        let _ = writeln!(out, "    bool given_m;");
+        if !self.lowered().messages().is_empty() {
+            let _ = writeln!(
+                out,
+                "    double last_solve[{nodes}]; /* the solution of the evaluation before, for the rule of the messages */"
+            );
+            let _ = writeln!(out, "    double last_abstime;");
+            let _ = writeln!(out, "    bool repeated;");
+        }
+        if self.logs_fatal_once() {
+            let _ = writeln!(out, "    bool fatal_reported;");
         }
         if nodes > 0 {
             let _ = writeln!(out, "    double resist_residual[{nodes}]; /* §5.4.4 */");
@@ -1498,45 +1712,55 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "}};");
         }
-        if !self.params.is_empty() {
-            let _ = writeln!(out);
-            for (index, id) in self.table.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "static const char *const {p}names_{index}[] = {{ {} }};",
-                    c_string(&self.source.params[id.0].name.name)
-                );
-            }
+        let _ = writeln!(out);
+        for (index, entry) in self.table.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "static const OsdiParamOpvar {p}param_opvar[{}] = {{",
-                self.table.len()
+                "static const char *const {p}names_{index}[] = {{ {} }};",
+                c_string(&self.entry_name(entry))
             );
-            for (index, id) in self.table.iter().enumerate() {
-                let param = self.param(*id);
-                let text = |value: &Option<String>| {
-                    value
-                        .as_deref()
-                        .map(c_string)
-                        .unwrap_or_else(|| "(const char *)0".to_owned())
-                };
-                let _ = writeln!(
-                    out,
-                    "    {{ {p}names_{index}, 0u, {}, {}, OSDI_PARAM_KIND_{} | OSDI_PARAM_TY_{}, 0u }},",
-                    text(&param.description),
-                    text(&param.units),
-                    match param.scope {
-                        Scope::Model => "MODEL",
-                        Scope::Instance => "INSTANCE",
-                    },
-                    match param.ty {
-                        Type::Real => "REAL",
-                        Type::Integer => "INT",
-                    },
-                );
-            }
-            let _ = writeln!(out, "}};");
         }
+        let _ = writeln!(
+            out,
+            "static const OsdiParamOpvar {p}param_opvar[{}] = {{",
+            self.table.len()
+        );
+        for (index, entry) in self.table.iter().enumerate() {
+            let text = |value: &Option<String>| {
+                value
+                    .as_deref()
+                    .map(c_string)
+                    .unwrap_or_else(|| "(const char *)0".to_owned())
+            };
+            let (description, units, kind, ty) = match entry {
+                TableEntry::Param(id) => {
+                    let param = self.param(*id);
+                    (
+                        text(&param.description),
+                        text(&param.units),
+                        match param.scope {
+                            Scope::Model => "MODEL",
+                            Scope::Instance => "INSTANCE",
+                        },
+                        match param.ty {
+                            Type::Real => "REAL",
+                            Type::Integer => "INT",
+                        },
+                    )
+                }
+                TableEntry::Multiplier => (
+                    c_string("the multiplier of the instance: m devices in parallel"),
+                    "(const char *)0".to_owned(),
+                    "INSTANCE",
+                    "REAL",
+                ),
+            };
+            let _ = writeln!(
+                out,
+                "    {{ {p}names_{index}, 0u, {description}, {units}, OSDI_PARAM_KIND_{kind} | OSDI_PARAM_TY_{ty}, 0u }},"
+            );
+        }
+        let _ = writeln!(out, "}};");
     }
 
     /// The position of the unknown `index` among the terminals of the HIR.
@@ -1558,26 +1782,23 @@ impl Model<'_> {
             out,
             "static void *{p}access(void *inst, void *model, uint32_t id, uint32_t flags) {{"
         );
-        if self.params.is_empty() {
-            let _ = writeln!(out, "    (void)inst;");
-            let _ = writeln!(out, "    (void)model;");
-            let _ = writeln!(out, "    (void)flags;");
-            let _ = writeln!(out, "    return 0;");
-            let _ = writeln!(out, "}}");
-            return;
-        }
         let _ = writeln!(out, "    {p}Model *m = model;");
         let _ = writeln!(out, "    {p}Instance *in = inst;");
-        let _ = writeln!(out, "    (void)in;");
         let _ = writeln!(out, "    switch (id) {{");
-        for (index, id) in self.table.iter().enumerate() {
-            let param = self.param(*id);
-            let _ = writeln!(
-                out,
-                "    case {index}u: /* {} */",
-                c_comment(&self.source.params[id.0].name.name)
-            );
-            if param.scope == Scope::Instance {
+        for (index, entry) in self.table.iter().enumerate() {
+            let (name, c_name, instance) = match entry {
+                TableEntry::Param(id) => {
+                    let param = self.param(*id);
+                    (
+                        self.source.params[id.0].name.name.clone(),
+                        param.c_name.clone(),
+                        param.scope == Scope::Instance,
+                    )
+                }
+                TableEntry::Multiplier => ("m".to_owned(), "m".to_owned(), true),
+            };
+            let _ = writeln!(out, "    case {index}u: /* {} */", c_comment(&name));
+            if instance {
                 let _ = writeln!(
                     out,
                     "        if ((flags & OSDI_ACCESS_INSTANCE) != 0u) {{ /* §6.3.3: the value of the instance */"
@@ -1586,9 +1807,9 @@ impl Model<'_> {
                 let _ = writeln!(out, "                return 0;");
                 let _ = writeln!(out, "            }}");
                 let _ = writeln!(out, "            if ((flags & OSDI_ACCESS_SET) != 0u) {{");
-                let _ = writeln!(out, "                in->given_{} = true;", param.c_name);
+                let _ = writeln!(out, "                in->given_{c_name} = true;");
                 let _ = writeln!(out, "            }}");
-                let _ = writeln!(out, "            return &in->p_{};", param.c_name);
+                let _ = writeln!(out, "            return &in->p_{c_name};");
                 let _ = writeln!(out, "        }}");
             }
             // The value of the model, which the default of an instance
@@ -1600,9 +1821,9 @@ impl Model<'_> {
                 out,
                 "        if ((flags & OSDI_ACCESS_SET) != 0u) {{ /* §6.3.2 */"
             );
-            let _ = writeln!(out, "            m->given_{} = true;", param.c_name);
+            let _ = writeln!(out, "            m->given_{c_name} = true;");
             let _ = writeln!(out, "        }}");
-            let _ = writeln!(out, "        return &m->p_{};", param.c_name);
+            let _ = writeln!(out, "        return &m->p_{c_name};");
         }
         let _ = writeln!(out, "    default:");
         let _ = writeln!(out, "        return 0;");
@@ -1626,7 +1847,8 @@ impl Model<'_> {
     }
 
     /// Writes the check of the ranges of `param` against `value`, adding an
-    /// out-of-bounds error for the parameter when it is outside (§5.8, §6.8.1).
+    /// out-of-bounds error for the parameter when it is outside (§5.8, §6.8.1),
+    /// and gives what the bounds read.
     fn write_range(
         &self,
         param: &Parameter,
@@ -1634,9 +1856,9 @@ impl Model<'_> {
         prefix: &'static str,
         indent: &str,
         out: &mut String,
-    ) -> Result<(), Vec<Diagnostic>> {
+    ) -> Result<Used, Vec<Diagnostic>> {
         if param.bounds.is_empty() {
-            return Ok(());
+            return Ok(Used::default());
         }
         let roots = param
             .bounds
@@ -1650,11 +1872,12 @@ impl Model<'_> {
         let block = Block {
             model: self,
             scope,
+            params: "sim_params",
             prefix,
             indent: format!("{indent}    "),
             used: Used::default(),
         };
-        let (text, _) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
+        let (text, used) = block.write(&roots).map_err(|diagnostic| vec![diagnostic])?;
         out.push_str(&text);
         let value = self.value_of(param.id, scope);
         let from = param
@@ -1725,11 +1948,73 @@ impl Model<'_> {
         let _ = writeln!(out, "{indent}        count++;");
         let _ = writeln!(out, "{indent}    }}");
         let _ = writeln!(out, "{indent}}}");
-        Ok(())
+        Ok(used)
+    }
+
+    /// The simulation parameters of the module that a `$simparam` without a
+    /// default reads, among those `used` lists when the block that reads
+    /// them is known, and every one otherwise.
+    fn required_sim_params<'b>(
+        &'b self,
+        used: Option<&'b BTreeSet<usize>>,
+    ) -> impl Iterator<Item = usize> + 'b {
+        (0..self.source.sim_params.len()).filter(move |index| {
+            self.source.sim_params[*index].required && used.is_none_or(|used| used.contains(index))
+        })
+    }
+
+    /// Whether any `$simparam` of the module reads a parameter without a
+    /// default, so that a setup routine has to look at the table it is given.
+    fn requires_sim_params(&self) -> bool {
+        self.source.sim_params.iter().any(|param| param.required)
+    }
+
+    /// Whether the instance remembers a fatal message it logged, so that
+    /// the tasks and a missing simulation parameter log it once: the
+    /// `fatal_reported` field of the instance data.
+    fn logs_fatal_once(&self) -> bool {
+        !self.lowered().messages().is_empty() || self.requires_sim_params()
+    }
+
+    /// Writes the check that the simulator supplies every simulation
+    /// parameter `required` of the module, which a `$simparam` without a
+    /// default reads: one the simulator supplies none fails the setup by the
+    /// fatal flag (§6.6.2) together with a message that names it, as no init
+    /// error of §6.8 carries a name (§5.9). A table the simulator passes
+    /// nowhere is not asked; `eval` asks again.
+    fn write_sim_params(
+        &self,
+        indent: &str,
+        required: impl IntoIterator<Item = usize>,
+        out: &mut String,
+    ) {
+        let fallback = "compactc: a $simparam parameter the simulator does not supply, and the call gives no default\n";
+        for index in required {
+            let param = &self.source.sim_params[index];
+            let name = c_string(&param.param);
+            let message = format!(
+                "$simparam(\"{}\"): the simulator supplies no simulation parameter of that name, and the call gives no default\n",
+                param.param
+            );
+            let _ = writeln!(
+                out,
+                "{indent}if (sim_params != 0 && compactc_missing(sim_params, {name})) {{"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}    compactc_log(handle, compactc_text({}), OSDI_LOG_LVL_FATAL, {});",
+                c_string(&message),
+                c_string(fallback)
+            );
+            let _ = writeln!(out, "{indent}    res->flags |= OSDI_EVAL_FATAL;");
+            let _ = writeln!(out, "{indent}}}");
+        }
     }
 
     /// Writes `setup_model` (§3.2): the defaults of the parameters the model
-    /// was not given, then the check of their ranges.
+    /// was not given, then the check of their ranges, then the check that
+    /// the simulator supplies every simulation parameter a default or a
+    /// bound reads without a default.
     fn write_setup_model(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         let _ = writeln!(out);
         let _ = writeln!(
@@ -1737,77 +2022,128 @@ impl Model<'_> {
             "static void {p}setup_model(void *handle, void *model, OsdiSimParas *sim_params, OsdiInitInfo *res) {{"
         );
         let _ = writeln!(out, "    {p}Model *m = model;");
-        let _ = writeln!(out, "    (void)handle;");
-        let _ = writeln!(out, "    (void)sim_params;");
+        let asks = self.requires_sim_params();
+        if !asks {
+            let _ = writeln!(out, "    (void)handle;");
+            let _ = writeln!(out, "    (void)sim_params;");
+        }
+        let _ = writeln!(
+            out,
+            "    /* The multiplier of the model, which an instance not given one takes: one device (6.3.6). */"
+        );
+        let _ = writeln!(out, "    if (!m->given_m) {{");
+        let _ = writeln!(out, "        m->p_m = 1.0;");
+        let _ = writeln!(out, "    }}");
+        let mut used = Used::default();
         if self.params.is_empty() {
-            let _ = writeln!(out, "    (void)m;");
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
-            let _ = writeln!(out, "}}");
-            return Ok(());
-        }
-        let _ = writeln!(out, "    OsdiInitError errors[{}];", self.params.len());
-        let _ = writeln!(out, "    uint32_t count = 0u;");
-        let _ = writeln!(
-            out,
-            "    /* The defaults, in the order the parameters are declared: a default may name the parameters before it (3.4). */"
-        );
-        for param in &self.params {
-            let _ = writeln!(out, "    if (!m->given_{}) {{", param.c_name);
-            let block = Block {
-                model: self,
-                scope: Scope::Model,
-                prefix: "d",
-                indent: "        ".to_owned(),
-                used: Used::default(),
-            };
-            let (text, _) = block
-                .write(&[param.default])
-                .map_err(|diagnostic| vec![diagnostic])?;
-            out.push_str(&text);
-            match param.ty {
-                Type::Integer => {
-                    let _ = writeln!(
-                        out,
-                        "        m->p_{} = compactc_to_int(d{});",
-                        param.c_name, param.default.0
-                    );
+        } else {
+            let _ = writeln!(out, "    OsdiInitError errors[{}];", self.params.len());
+            let _ = writeln!(out, "    uint32_t count = 0u;");
+            let _ = writeln!(
+                out,
+                "    /* The defaults, in the order the parameters are declared: a default may name the parameters before it (3.4). */"
+            );
+            for param in &self.params {
+                let _ = writeln!(out, "    if (!m->given_{}) {{", param.c_name);
+                let block = Block {
+                    model: self,
+                    scope: Scope::Model,
+                    params: "sim_params",
+                    prefix: "d",
+                    indent: "        ".to_owned(),
+                    used: Used::default(),
+                };
+                let (text, read) = block
+                    .write(&[param.default])
+                    .map_err(|diagnostic| vec![diagnostic])?;
+                used.extend(read);
+                out.push_str(&text);
+                match param.ty {
+                    Type::Integer => {
+                        let _ = writeln!(
+                            out,
+                            "        m->p_{} = compactc_to_int(d{});",
+                            param.c_name, param.default.0
+                        );
+                    }
+                    Type::Real => {
+                        let _ =
+                            writeln!(out, "        m->p_{} = d{};", param.c_name, param.default.0);
+                    }
                 }
-                Type::Real => {
-                    let _ = writeln!(out, "        m->p_{} = d{};", param.c_name, param.default.0);
-                }
+                let _ = writeln!(out, "    }}");
             }
-            let _ = writeln!(out, "    }}");
+            let _ = writeln!(
+                out,
+                "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
+            );
+            for param in &self.params {
+                let read = self.write_range(param, Scope::Model, "b", "    ", out)?;
+                used.extend(read);
+            }
+            let _ = writeln!(out, "    compactc_report(res, errors, count);");
         }
-        let _ = writeln!(
+        self.write_sim_params(
+            "    ",
+            self.required_sim_params(Some(&used.sim_params)),
             out,
-            "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
         );
-        for param in &self.params {
-            self.write_range(param, Scope::Model, "b", "    ", out)?;
-        }
-        let _ = writeln!(out, "    compactc_report(res, errors, count);");
         let _ = writeln!(out, "}}");
         Ok(())
     }
 
-    /// Writes `setup_instance` (§3.3): the temperature, the instance
-    /// parameters the instance was not given, and the check of their ranges.
+    /// Writes `setup_instance` (§3.3): the temperature, the multiplier, the
+    /// instance parameters the instance was not given, the check of their
+    /// ranges, and the check that the simulator supplies every simulation
+    /// parameter a `$simparam` without a default reads, as the instance is
+    /// what evaluates them.
     fn write_setup_instance(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         let instances = self
             .params
             .iter()
             .filter(|param| param.scope == Scope::Instance)
             .collect::<Vec<_>>();
+        let unknowns = self.unknowns().count();
+        let asks = self.requires_sim_params();
         let _ = writeln!(out);
         let _ = writeln!(
             out,
             "static void {p}setup_instance(void *handle, void *inst, void *model, double temperature, uint32_t num_terminals, OsdiSimParas *sim_params, OsdiInitInfo *res) {{"
         );
         let _ = writeln!(out, "    {p}Instance *in = inst;");
-        let _ = writeln!(out, "    (void)handle;");
         let _ = writeln!(out, "    (void)num_terminals;");
-        let _ = writeln!(out, "    (void)sim_params;");
+        if !asks {
+            let _ = writeln!(out, "    (void)handle;");
+            let _ = writeln!(out, "    (void)sim_params;");
+        }
         let _ = writeln!(out, "    in->temperature = temperature;");
+        // The multiplier of an instance the line gave none is one: the
+        // instance is a single device (6.3.6, Table 9-29).
+        let _ = writeln!(
+            out,
+            "    /* The multiplier of an instance the line gave none is one: a single device (6.3.6). */"
+        );
+        let _ = writeln!(out, "    if (!in->given_m) {{");
+        let _ = writeln!(out, "        in->p_m = 1.0;");
+        let _ = writeln!(out, "    }}");
+        if !self.lowered().messages().is_empty() {
+            let _ = writeln!(
+                out,
+                "    /* No evaluation yet: the rule of the messages compares the solution with the one before, which none is. */"
+            );
+            let _ = writeln!(out, "    {{");
+            let _ = writeln!(out, "        uint32_t i;");
+            let _ = writeln!(out, "        for (i = 0u; i < {unknowns}u; i++) {{");
+            let _ = writeln!(out, "            in->last_solve[i] = NAN;");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out, "    in->last_abstime = NAN;");
+            let _ = writeln!(out, "    in->repeated = false;");
+        }
+        if self.logs_fatal_once() {
+            let _ = writeln!(out, "    in->fatal_reported = false;");
+        }
         // `load_noise` reads what only `eval` under `CALC_NOISE` writes: a
         // host calling it early reads no noise, not uninitialised memory.
         for (index, source) in self.noise().iter().enumerate() {
@@ -1819,52 +2155,55 @@ impl Model<'_> {
         if instances.is_empty() {
             let _ = writeln!(out, "    (void)model;");
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
-            let _ = writeln!(out, "}}");
-            return Ok(());
-        }
-        let _ = writeln!(out, "    const {p}Model *m = model;");
-        let _ = writeln!(
-            out,
-            "    /* An instance parameter the instance was not given takes the value of the model, and was given when the model gave it (§3.1, §6.3). */"
-        );
-        for param in &instances {
-            let _ = writeln!(out, "    if (!in->given_{}) {{", param.c_name);
+        } else {
+            let _ = writeln!(out, "    const {p}Model *m = model;");
             let _ = writeln!(
                 out,
-                "        in->p_{} = m->p_{};",
-                param.c_name, param.c_name
+                "    /* An instance parameter the instance was not given takes the value of the model, and was given when the model gave it (§3.1, §6.3). */"
             );
-            let _ = writeln!(out, "    }}");
+            for param in &instances {
+                let _ = writeln!(out, "    if (!in->given_{}) {{", param.c_name);
+                let _ = writeln!(
+                    out,
+                    "        in->p_{} = m->p_{};",
+                    param.c_name, param.c_name
+                );
+                let _ = writeln!(out, "    }}");
+                let _ = writeln!(
+                    out,
+                    "    in->given_{} = in->given_{} || m->given_{};",
+                    param.c_name, param.c_name, param.c_name
+                );
+            }
+            let _ = writeln!(out, "    OsdiInitError errors[{}];", instances.len());
+            let _ = writeln!(out, "    uint32_t count = 0u;");
             let _ = writeln!(
                 out,
-                "    in->given_{} = in->given_{} || m->given_{};",
-                param.c_name, param.c_name, param.c_name
+                "    /* The ranges of the instance parameters as the instance sets them (3.4.2). */"
             );
+            for param in &instances {
+                self.write_range(param, Scope::Instance, "b", "    ", out)?;
+            }
+            let _ = writeln!(out, "    compactc_report(res, errors, count);");
         }
-        let _ = writeln!(out, "    OsdiInitError errors[{}];", instances.len());
-        let _ = writeln!(out, "    uint32_t count = 0u;");
-        let _ = writeln!(
-            out,
-            "    /* The ranges of the instance parameters as the instance sets them (3.4.2). */"
-        );
-        for param in &instances {
-            self.write_range(param, Scope::Instance, "b", "    ", out)?;
-        }
-        let _ = writeln!(out, "    compactc_report(res, errors, count);");
+        self.write_sim_params("    ", self.required_sim_params(None), out);
         let _ = writeln!(out, "}}");
         Ok(())
     }
 
     /// Writes `eval` (§3.4): the residuals of the unknowns, the entries of
     /// the Jacobian and the arguments of the noise sources, those the flags
-    /// ask for.
+    /// ask for, each multiplied by the multiplier of the instance (6.3.6);
+    /// then the messages of the tasks, where the rule lets them report; and
+    /// the fatal flag where a simulation parameter is missing.
     fn write_eval(&self, p: &str, out: &mut String) -> Result<(), Vec<Diagnostic>> {
         let jacobian = self.dag.jacobian();
         let nodes = self
             .unknowns()
             .map(|(index, node)| (index, jacobian.residual(node).cloned()))
             .collect::<Vec<_>>();
-        let roots = nodes
+        let messages = self.lowered().messages();
+        let mut roots = nodes
             .iter()
             .filter_map(|(_, residual)| residual.as_ref())
             .flat_map(|residual| {
@@ -1879,9 +2218,20 @@ impl Model<'_> {
                     .flat_map(|entry| [entry.static_part, entry.charge].into_iter().flatten()),
             )
             .collect::<Vec<_>>();
+        roots.extend(messages.iter().flat_map(|message| {
+            message
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    MessagePart::Argument { node, .. } => Some(*node),
+                    MessagePart::Text(_) => None,
+                })
+                .chain(message.conditions.iter().map(|(condition, _)| *condition))
+        }));
         let block = Block {
             model: self,
             scope: Scope::Instance,
+            params: "&info->paras",
             prefix: "v",
             indent: "    ".to_owned(),
             used: Used::default(),
@@ -1904,6 +2254,7 @@ impl Model<'_> {
             let block = Block {
                 model: self,
                 scope: Scope::Instance,
+                params: "&info->paras",
                 prefix: "z",
                 indent: "        ".to_owned(),
                 used: Used::default(),
@@ -1911,10 +2262,20 @@ impl Model<'_> {
             let (text, noise_used) = block
                 .write(&noise_roots)
                 .map_err(|diagnostic| vec![diagnostic])?;
-            used.nodes.extend(noise_used.nodes);
-            used.model |= noise_used.model;
+            used.extend(noise_used);
             text
         };
+        // The rule of the messages compares the solution at every unknown.
+        let unknowns: Vec<usize> = self.unknowns().map(|(index, _)| index).collect();
+        if !messages.is_empty() {
+            used.nodes.extend(unknowns.iter().copied());
+        }
+        // A simulation parameter the block reads without a default is NaN
+        // where the simulator supplies none: the table is asked again.
+        let missing: Vec<usize> = self.required_sim_params(Some(&used.sim_params)).collect();
+        let scaled = !noise.is_empty()
+            || !jacobian.entries().is_empty()
+            || nodes.iter().any(|(_, residual)| residual.is_some());
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -1926,7 +2287,17 @@ impl Model<'_> {
         } else {
             let _ = writeln!(out, "    (void)model;");
         }
-        let _ = writeln!(out, "    (void)handle;");
+        if messages.is_empty() && missing.is_empty() {
+            let _ = writeln!(out, "    (void)handle;");
+        } else {
+            let _ = writeln!(out, "    uint32_t flags = 0u; /* §6.6 */");
+        }
+        if scaled {
+            let _ = writeln!(
+                out,
+                "    const double mfactor = in->p_m; /* the multiplier of the instance: currents, charges and noise scale with it (6.3.6) */"
+            );
+        }
         if used.nodes.is_empty() {
             let _ = writeln!(out, "    (void)info;");
         } else {
@@ -1942,8 +2313,13 @@ impl Model<'_> {
             }
         }
         out.push_str(&text);
-        let value =
-            |part: Option<NodeId>| part.map_or("0.0".to_owned(), |part| format!("v{}", part.0));
+        // What a residual or an entry holds, multiplied by the multiplier: m
+        // devices in parallel draw m times the current and the charge.
+        let value = |part: Option<NodeId>| match part {
+            None => "0.0".to_owned(),
+            Some(part) if scaled => format!("mfactor * v{}", part.0),
+            Some(part) => format!("v{}", part.0),
+        };
         let stores =
             |flag: &str, field: &str, part: &dyn Fn(&Option<Residual>) -> Option<NodeId>| {
                 let mut text = String::new();
@@ -2004,9 +2380,10 @@ impl Model<'_> {
             let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_NOISE) != 0u) {{");
             out.push_str(&noise_text);
             for (index, source) in noise.iter().enumerate() {
+                // The noise power of m devices in parallel is m times ours.
                 let _ = writeln!(
                     out,
-                    "        in->noise_argument[{index}] = z{};",
+                    "        in->noise_argument[{index}] = mfactor * z{};",
                     source.argument.0
                 );
                 if let Some(exponent) = source.exponent {
@@ -2019,9 +2396,186 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "    }}");
         }
-        let _ = writeln!(out, "    return 0u;");
+        if !messages.is_empty() {
+            self.write_messages(&unknowns, out);
+        }
+        for index in &missing {
+            let param = &self.source.sim_params[*index];
+            let message = format!(
+                "$simparam(\"{}\"): the simulator supplies no simulation parameter of that name, and the call gives no default\n",
+                param.param
+            );
+            let _ = writeln!(
+                out,
+                "    if (compactc_missing(&info->paras, {})) {{ /* `{}` supplies none */",
+                c_string(&param.param),
+                param.param
+            );
+            let _ = writeln!(out, "        if (!in->fatal_reported) {{");
+            let _ = writeln!(
+                out,
+                "            compactc_log(handle, compactc_text({}), OSDI_LOG_LVL_FATAL, {});",
+                c_string(&message),
+                c_string("compactc: a $simparam parameter the simulator does not supply, and the call gives no default\n")
+            );
+            let _ = writeln!(out, "            in->fatal_reported = true;");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        flags = OSDI_EVAL_FATAL;");
+            let _ = writeln!(out, "    }}");
+        }
+        if messages.is_empty() && missing.is_empty() {
+            let _ = writeln!(out, "    return 0u;");
+        } else {
+            let _ = writeln!(out, "    return flags;");
+        }
         let _ = writeln!(out, "}}");
         Ok(())
+    }
+
+    /// Writes the messages of the tasks (§4.1.1, §6.7): the rule that lets
+    /// them report, then each task in the order it is written, where the
+    /// conditions that lead to it hold. The interface has no flag that says
+    /// an iteration was accepted, so the rule is that a task reports when two
+    /// evaluations of the instance in a row see the same solution: the same
+    /// `abstime` and the same voltage at every unknown. A simulator iterates
+    /// until its solution holds still and then evaluates the device once more
+    /// at it (measured with ngspice 47, 2026-12-28), so the message carries
+    /// the values the simulator accepted, once per point, and the iterations
+    /// before it report nothing. `$fatal` reports at once and returns the
+    /// fatal flag, whatever the iteration (9.7.3); `$finish` and `$stop`
+    /// return their flags where the rule lets them report (9.7.1, 9.7.2).
+    fn write_messages(&self, unknowns: &[usize], out: &mut String) {
+        let _ = writeln!(
+            out,
+            "    /* A task reports when two evaluations in a row see the same solution: the same abstime and the same voltage at every unknown. The iterations before that change the solution and report nothing; the evaluations after it report nothing more. */"
+        );
+        let _ = writeln!(out, "    int same = (info->abstime == in->last_abstime);");
+        for index in unknowns {
+            let _ = writeln!(
+                out,
+                "    same = same && (solve[in->node_mapping[{index}]] == in->last_solve[{index}]);"
+            );
+        }
+        for index in unknowns {
+            let _ = writeln!(
+                out,
+                "    in->last_solve[{index}] = solve[in->node_mapping[{index}]];"
+            );
+        }
+        let _ = writeln!(out, "    in->last_abstime = info->abstime;");
+        let _ = writeln!(out, "    const int accepted = same && !in->repeated;");
+        let _ = writeln!(out, "    in->repeated = same;");
+        for message in self.lowered().messages() {
+            let name = message.kind.as_str();
+            let mut conditions = Vec::new();
+            if !matches!(message.kind, TaskKind::Fatal) {
+                conditions.push("accepted".to_owned());
+            }
+            conditions.extend(message.conditions.iter().map(|(condition, when)| {
+                format!("(v{} {} 0.0)", condition.0, if *when { "!=" } else { "==" })
+            }));
+            let guard = conditions.join(" && ");
+            // `$finish` and `$stop` say nothing: the simulator prints what
+            // its diagnostics ask (9.7.1, 9.7.2).
+            let level = match message.kind {
+                TaskKind::Strobe | TaskKind::Display | TaskKind::Write => {
+                    Some("OSDI_LOG_LVL_DISPLAY")
+                }
+                TaskKind::Info => Some("OSDI_LOG_LVL_INFO"),
+                TaskKind::Warning => Some("OSDI_LOG_LVL_WARN"),
+                TaskKind::Error => Some("OSDI_LOG_LVL_ERR"),
+                TaskKind::Fatal => Some("OSDI_LOG_LVL_FATAL"),
+                TaskKind::Finish | TaskKind::Stop => None,
+            };
+            let flag = match message.kind {
+                TaskKind::Fatal => Some("OSDI_EVAL_FATAL"),
+                TaskKind::Finish => Some("OSDI_EVAL_FINISH"),
+                TaskKind::Stop => Some("OSDI_EVAL_STOP"),
+                _ => None,
+            };
+            let reports = level.is_some();
+            let level = level.unwrap_or("");
+            let _ = writeln!(out, "    /* {} */", name);
+            let _ = writeln!(out, "    if ({guard}) {{");
+            if message.kind == TaskKind::Fatal {
+                let _ = writeln!(out, "        if (!in->fatal_reported) {{");
+            }
+            let body = |out: &mut String, indent: &str| {
+                if message.parts.is_empty() {
+                    let _ = writeln!(out, "{indent}char *msg = compactc_text(\"\");");
+                }
+                for part in &message.parts {
+                    match part {
+                        MessagePart::Text(text) => {
+                            if std::ptr::eq(part, &message.parts[0]) {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}char *msg = compactc_text({});",
+                                    c_string(text)
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}msg = compactc_more(msg, {});",
+                                    c_string(text)
+                                );
+                            }
+                        }
+                        MessagePart::Argument {
+                            node,
+                            format,
+                            integer,
+                        } => {
+                            let call = match format {
+                                Format::Integer(spec) => {
+                                    format!(
+                                        "compactc_integer(msg, {}, compactc_to_int(v{}))",
+                                        c_string(spec),
+                                        node.0
+                                    )
+                                }
+                                Format::Real(spec) => {
+                                    format!("compactc_format(msg, {}, v{})", c_string(spec), node.0)
+                                }
+                                Format::Default if *integer => {
+                                    format!(
+                                        "compactc_integer(msg, \"%lld\", compactc_to_int(v{}))",
+                                        node.0
+                                    )
+                                }
+                                Format::Default => {
+                                    format!("compactc_format(msg, \"%g\", v{})", node.0)
+                                }
+                            };
+                            if std::ptr::eq(part, &message.parts[0]) {
+                                let _ = writeln!(out, "{indent}char *msg = compactc_text(\"\");");
+                            }
+                            let _ = writeln!(out, "{indent}msg = {call};");
+                        }
+                    }
+                }
+                if message.newline {
+                    let _ = writeln!(out, "{indent}msg = compactc_more(msg, \"\\n\");");
+                }
+                let fallback = format!("compactc: the message of {name} could not be formatted\n");
+                let _ = writeln!(
+                    out,
+                    "{indent}compactc_log(handle, msg, {level}, {});",
+                    c_string(&fallback)
+                );
+            };
+            if message.kind == TaskKind::Fatal {
+                body(out, "            ");
+                let _ = writeln!(out, "            in->fatal_reported = true;");
+                let _ = writeln!(out, "        }}");
+            } else if reports {
+                body(out, "        ");
+            }
+            if let Some(flag) = flag {
+                let _ = writeln!(out, "        flags = {flag};");
+            }
+            let _ = writeln!(out, "    }}");
+        }
     }
 
     /// Writes the loads (§3.5-§3.14): the residuals into the right-hand side

@@ -1,0 +1,38 @@
+// compactc test fixture: a resistor that reports through the system tasks
+// that take a message (Accellera Verilog-AMS Language Reference Manual,
+// 9.4.1, 9.7.3).
+//
+// The resistor contributes its current, and five tasks report at every
+// evaluation the rule of the generated library lets report, each with its
+// own level and a format of the language: `$strobe` and `$display` at the
+// display level, `$warning`, `$error`, and `$fatal`, which stands in an if
+// statement and terminates the simulation when the resistance is not
+// positive. The formats show what the tasks display: a
+// real as `%g` and in the exponential notation of C, an integer in decimal
+// with the width and precision of C, a real rounded to an integer by `%d`,
+// and a literal percent sign. The resistance has no range, so that a value
+// the task rejects reaches the task and not the range check of the setup.
+// The tests compile this file to an OSDI library, evaluate it in-process,
+// and run it in ngspice. Written from scratch for the compactc tests.
+
+`include "disciplines.vams"
+
+module reporter(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real r = 1k;
+  parameter integer count = 7;
+  real id;
+
+  analog begin
+    id = V(p, n) / r;
+    I(p, n) <+ id;
+    $strobe("strobe: v=%g id=%e", V(p, n), id);
+    $display("display: %d%% of %g, %5.1f and %d", count, 1000.0 * id, id, 2.5);
+    $warning("warning: r=%g", r);
+    $error("error: id=%g", id);
+    if (r <= 0.0) begin
+      $fatal(1, "fatal: r=%g is not positive", r);
+    end
+  end
+endmodule
