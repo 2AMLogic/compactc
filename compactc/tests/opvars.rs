@@ -10,8 +10,8 @@ use std::ptr::null_mut;
 use common::Scratch;
 use compactc::codegen::{self, Error, Options};
 use compactc::osdi::{
-    access_flag, calc, param, Descriptor, Device, EvalError, Library, OsdiInitInfo, OsdiSimInfo,
-    OsdiSimParas,
+    access_flag, calc, eval_ret, param, Descriptor, Device, EvalError, Library, OsdiInitInfo,
+    OsdiSimInfo, OsdiSimParas,
 };
 
 const DIODE: &str = include_str!("fixtures/osdi/opvar_diode.va");
@@ -267,6 +267,18 @@ fn what_cannot_be_exported_is_diagnosed_where_it_is_written() {
         ),
         ("desc", "`desc` of the variable `x` is not a string"),
         (
+            "units=\"V\", units=3",
+            "`units` of the variable `x` is not a string",
+        ),
+        (
+            "desc=3, desc=\"x\"",
+            "`desc` of the variable `x` is not a string",
+        ),
+        (
+            "desc=\"x\", multiplicity=\"none\", multiplicity=\"twice\"",
+            "`multiplicity` of the variable `x` is not",
+        ),
+        (
             "desc=\"x\", multiplicity=\"twice\"",
             "`multiplicity` of the variable `x` is not",
         ),
@@ -360,6 +372,152 @@ fn eval_stores_the_values_only_when_the_operating_point_is_asked_for() {
         assert_eq!(value.read(), 2.0);
         eval(3.0, calc::OP);
         assert_eq!(value.read(), 6.0);
+    }
+}
+
+#[test]
+fn the_last_definition_of_a_repeated_attribute_holds() {
+    let text = module(
+        "(* units=\"V\", units=\"A\" *) real x;",
+        "x = 1.0; I(p,n) <+ V(p,n);",
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    let units: Vec<_> = descriptor
+        .param_opvar()
+        .filter(|entry| entry.kind() == param::KIND_OPVAR)
+        .map(|entry| entry.units().map(str::to_owned))
+        .collect();
+    assert_eq!(units, [Some("A".to_owned())]);
+}
+
+#[test]
+fn a_variable_shadowed_by_one_of_a_named_block_keeps_its_own_value() {
+    let text = module(
+        "(* units=\"V\" *) real x = 1;",
+        "begin : inner real x = 2; I(p,n) <+ x; end",
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+    assert_eq!(point.opvar("x").unwrap(), 1.0);
+    assert_eq!(point.residuals().unwrap()[0].resistive, 2.0);
+}
+
+#[test]
+fn escaped_names_of_one_macro_use_have_their_own_values() {
+    let text = format!(
+        "`define OUTPUT_PAIR(a,b) (* units=\"V\" *) real \\sense.``a , \\sense.``b ;\n{}",
+        module(
+            "`OUTPUT_PAIR(left,right)",
+            "\\sense.left = V(p,n); \\sense.right = -V(p,n); I(p,n) <+ V(p,n);",
+        )
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    assert_eq!(opvar_names(descriptor), ["sense.left", "sense.right"]);
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[1.5, 0.0]).unwrap();
+    assert_eq!(point.opvar("sense.left").unwrap(), 1.5);
+    assert_eq!(point.opvar("sense.right").unwrap(), -1.5);
+}
+
+/// Sets up one instance with `meter_scale` supplied, then calls `eval` with
+/// an empty table and `flags`: what it returns, and what the first
+/// operating-point variable then holds.
+fn eval_without_meter_scale(descriptor: Descriptor<'_>, flags: u32) -> (u32, f64) {
+    let raw = descriptor.raw();
+    let storage = |bytes: u32| vec![0u128; (bytes as usize).div_ceil(16).max(1)];
+    let mut model = storage(raw.model_size);
+    let mut instance = storage(raw.instance_size);
+    let model = model.as_mut_ptr().cast();
+    let inst = instance.as_mut_ptr().cast();
+    let mut names = [c"meter_scale".as_ptr().cast_mut(), null_mut()];
+    let mut values = [2.0];
+    let mut end = null_mut();
+    let mut supplied = OsdiSimParas {
+        names: names.as_mut_ptr(),
+        vals: values.as_mut_ptr(),
+        names_str: &raw mut end,
+        vals_str: null_mut(),
+    };
+    let empty = OsdiSimParas {
+        names: &raw mut end,
+        vals: null_mut(),
+        names_str: &raw mut end,
+        vals_str: null_mut(),
+    };
+    let mut result = OsdiInitInfo {
+        flags: 0,
+        num_errors: 0,
+        errors: null_mut(),
+    };
+    let mut solve = [1.0, 0.0];
+    let mut info = OsdiSimInfo {
+        paras: empty,
+        abstime: 0.0,
+        prev_solve: solve.as_mut_ptr(),
+        prev_state: null_mut(),
+        next_state: null_mut(),
+        flags,
+    };
+    // SAFETY: §§3.1-3.4 and 5.10. The buffers have the sizes and alignment
+    // the descriptor asks for, the parameter lists are null-terminated, the
+    // node mapping stays within `solve`, and `eval` logs through no handle it
+    // reads.
+    unsafe {
+        raw.setup_model.unwrap()(null_mut(), model, &mut supplied, &mut result);
+        assert_eq!((result.flags, result.num_errors), (0, 0));
+        raw.setup_instance.unwrap()(
+            null_mut(),
+            inst,
+            model,
+            300.15,
+            raw.num_terminals,
+            &mut supplied,
+            &mut result,
+        );
+        assert_eq!((result.flags, result.num_errors), (0, 0));
+        let mapping = inst
+            .cast::<u8>()
+            .add(raw.node_mapping_offset as usize)
+            .cast::<u32>();
+        mapping.write(0);
+        mapping.add(1).write(1);
+        let returned = raw.eval.unwrap()(null_mut(), inst, model, &mut info);
+        let value = raw.access.unwrap()(inst, model, raw.num_params, access_flag::INSTANCE);
+        (returned, value.cast::<f64>().read())
+    }
+}
+
+/// A parameter only an output variable reads is asked for by the evaluation
+/// that computes it; one a residual reads is asked for by every one.
+#[test]
+fn a_simulation_parameter_of_an_output_alone_is_checked_under_calc_op() {
+    let others = calc::RESIST_RESIDUAL;
+    for (statements, shared) in [
+        ("x = $simparam(\"meter_scale\"); I(p,n) <+ V(p,n);", false),
+        (
+            "x = $simparam(\"meter_scale\"); I(p,n) <+ x * V(p,n);",
+            true,
+        ),
+    ] {
+        let text = module("(* desc=\"report\" *) real x;", statements);
+        let (_scratch, library) = compiled("dut", &text);
+        let descriptor = library.descriptor(0).unwrap();
+        let fatal = eval_ret::FATAL;
+        let expected = if shared { fatal } else { 0 };
+        assert_eq!(
+            eval_without_meter_scale(descriptor, others),
+            (expected, 0.0),
+            "{statements}"
+        );
+        assert_eq!(
+            eval_without_meter_scale(descriptor, others | calc::OP).0,
+            fatal,
+            "{statements}"
+        );
     }
 }
 

@@ -234,8 +234,6 @@ struct Opvar {
     ty: Type,
     /// The name exposed by the OSDI descriptor.
     name: String,
-    /// The base of its C name: `op_<base>` in the instance holds the value.
-    c_name: String,
     /// The value at the end of the analog block, as a node of the DAG.
     value: NodeId,
     /// How the value is scaled by the multiplier.
@@ -299,9 +297,10 @@ fn scope(param: &crate::sema::Param) -> Result<Scope, Diagnostic> {
     }
 }
 
-/// The string value of the first attribute `name` of the `kind` (a
-/// parameter or a variable) called `of`, when it has that attribute. A value
-/// that is not a string is reported where the attribute is written.
+/// The string value of the attribute `name` of the `kind` (a parameter or a
+/// variable) called `of`, when it has that attribute: that of the last
+/// definition, when there is more than one (Accellera Verilog-AMS LRM, 2.9).
+/// Each value that is not a string is reported where it is written.
 fn text_attribute(
     attributes: &[ast::Attribute],
     name: &str,
@@ -309,48 +308,51 @@ fn text_attribute(
     of: &str,
     reported: &mut Vec<Diagnostic>,
 ) -> Option<String> {
-    let attribute = attributes
-        .iter()
-        .find(|attribute| attribute.name.name == name)?;
-    Some(match attribute.value.as_ref().map(|value| &value.kind) {
-        Some(ast::ExprKind::Str(found)) => found.clone(),
-        _ => {
-            reported.push(Diagnostic::error(
-                Kind::Unsupported,
-                Some(attribute.span),
-                format!("the attribute `{name}` of the {kind} `{of}` is not a string"),
-            ));
-            String::new()
-        }
-    })
+    let mut found = None;
+    for attribute in attributes.iter().filter(|a| a.name.name == name) {
+        found = Some(match attribute.value.as_ref().map(|value| &value.kind) {
+            Some(ast::ExprKind::Str(text)) => text.clone(),
+            _ => {
+                reported.push(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(attribute.span),
+                    format!("the attribute `{name}` of the {kind} `{of}` is not a string"),
+                ));
+                String::new()
+            }
+        });
+    }
+    found
 }
 
-/// The `multiplicity` attribute of the output variable `var`. A value that
-/// is none of the three is reported where the attribute is written.
+/// The `multiplicity` attribute of the output variable `var`, read as
+/// [`text_attribute`] reads one. Each value that is none of the three is
+/// reported where it is written.
 fn multiplicity(var: &crate::sema::Var, reported: &mut Vec<Diagnostic>) -> Multiplicity {
-    let Some(attribute) = var
+    let mut found = Multiplicity::None;
+    for attribute in var
         .attributes
         .iter()
-        .find(|attribute| attribute.name.name == "multiplicity")
-    else {
-        return Multiplicity::None;
-    };
-    match attribute.value.as_ref().map(|value| &value.kind) {
-        Some(ast::ExprKind::Str(found)) if found == "none" => Multiplicity::None,
-        Some(ast::ExprKind::Str(found)) if found == "multiply" => Multiplicity::Multiply,
-        Some(ast::ExprKind::Str(found)) if found == "divide" => Multiplicity::Divide,
-        _ => {
-            reported.push(Diagnostic::error(
-                Kind::Unsupported,
-                Some(attribute.span),
-                format!(
-                    "the attribute `multiplicity` of the variable `{}` is not `multiply`, `divide` or `none`",
-                    var.name.name
-                ),
-            ));
-            Multiplicity::None
-        }
+        .filter(|attribute| attribute.name.name == "multiplicity")
+    {
+        found = match attribute.value.as_ref().map(|value| &value.kind) {
+            Some(ast::ExprKind::Str(text)) if text == "none" => Multiplicity::None,
+            Some(ast::ExprKind::Str(text)) if text == "multiply" => Multiplicity::Multiply,
+            Some(ast::ExprKind::Str(text)) if text == "divide" => Multiplicity::Divide,
+            _ => {
+                reported.push(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(attribute.span),
+                    format!(
+                        "the attribute `multiplicity` of the variable `{}` is not `multiply`, `divide` or `none`",
+                        var.name.name
+                    ),
+                ));
+                Multiplicity::None
+            }
+        };
     }
+    found
 }
 
 /// The output variables of `module`, with the names they are exported under.
@@ -392,7 +394,6 @@ fn opvars(
             let (description, units) = (text("desc"), text("units"));
             Opvar {
                 ty: var.ty,
-                c_name: c_name(&name, var.name.span),
                 name,
                 value,
                 multiplicity: multiplicity(var, reported),
@@ -732,9 +733,19 @@ impl<'a> Model<'a> {
         self.lowered().has_bound_step()
     }
 
+    /// The base of the C name of the setup value of `var`: its name when it
+    /// is a module variable whose name is a C identifier. A variable of a
+    /// named block may shadow another, and one macro use gives its escaped
+    /// identifiers one span, so any other is named by its id, which starts
+    /// with a digit as no identifier does.
     fn setup_name(&self, var: crate::sema::VarId) -> String {
-        let ident = &self.source[var].name;
-        c_name(&ident.name, ident.span)
+        let declared = &self.source[var];
+        let name = &declared.name.name;
+        if declared.depth == 0 && c_name(name, declared.name.span) == *name {
+            name.clone()
+        } else {
+            format!("{}_", var.0)
+        }
     }
 
     /// The values the declarations and the `analog initial` blocks give the
@@ -2246,12 +2257,11 @@ impl Model<'_> {
                 noise.len()
             );
         }
-        for opvar in &self.opvars {
+        for (index, opvar) in self.opvars.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "    {} op_{}; /* {}: an output variable (3.2.1), stored under CALC_OP */",
+                "    {} op_{index}; /* {}: an output variable (3.2.1), stored under CALC_OP */",
                 c_type(opvar.ty),
-                opvar.c_name,
                 c_comment(&opvar.name),
             );
         }
@@ -2498,10 +2508,10 @@ impl Model<'_> {
         let _ = writeln!(out, "    {p}Instance *in = inst;");
         let _ = writeln!(out, "    switch (id) {{");
         for (index, entry) in self.table.iter().enumerate() {
-            if let TableEntry::Opvar(opvar) = entry {
+            if let TableEntry::Opvar(position) = entry {
                 // An operating point variable is read, never set, and only
                 // an instance holds it, whatever the flags say.
-                let opvar = &self.opvars[*opvar];
+                let opvar = &self.opvars[*position];
                 let _ = writeln!(out, "    case {index}u: /* {} */", c_comment(&opvar.name));
                 let _ = writeln!(
                     out,
@@ -2509,7 +2519,7 @@ impl Model<'_> {
                 );
                 let _ = writeln!(out, "            return 0;");
                 let _ = writeln!(out, "        }}");
-                let _ = writeln!(out, "        return &in->op_{};", opvar.c_name);
+                let _ = writeln!(out, "        return &in->op_{position};");
                 continue;
             }
             let (c_name, instance) = match entry {
@@ -2737,6 +2747,19 @@ impl Model<'_> {
             c_string(&message),
             c_string(fallback)
         );
+    }
+
+    /// Writes the check of `eval` that the simulator supplies the required
+    /// simulation parameter `index`, logged once per instance.
+    fn write_eval_sim_param(&self, index: usize, indent: &str, out: &mut String) {
+        let name = c_string(&self.source.sim_params[index].param);
+        let _ = writeln!(
+            out,
+            "{indent}if (!in->fatal_reported && compactc_find_param(&info->paras, {name}) == 0) {{"
+        );
+        self.write_missing_param_log(index, &format!("{indent}    "), out);
+        let _ = writeln!(out, "{indent}    in->fatal_reported = true;");
+        let _ = writeln!(out, "{indent}}}");
     }
 
     /// Writes the check that the simulator supplies every simulation
@@ -3063,7 +3086,6 @@ impl Model<'_> {
         // operating point computes them (§6.5.6).
         let opvar_roots: Vec<NodeId> = self.opvars.iter().map(|opvar| opvar.value).collect();
         let (opvar_text, opvar_used) = self.eval_block(&opvar_roots, &[], "o", "        ")?;
-        used.extend(opvar_used);
         let mut task_text = String::new();
         if self.checks_repeat() {
             let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
@@ -3080,7 +3102,14 @@ impl Model<'_> {
         for step in steps {
             used.extend(self.write_bound_step(step, &mut bound_text)?);
         }
+        // A parameter the output variables alone read is missed only by an
+        // evaluation that computes them.
         let missing: Vec<usize> = self.required_sim_params(Some(&used.sim_params)).collect();
+        let op_missing: Vec<usize> = self
+            .required_sim_params(Some(&opvar_used.sim_params))
+            .filter(|index| !used.sim_params.contains(index))
+            .collect();
+        used.extend(opvar_used);
         let scaled = self
             .opvars
             .iter()
@@ -3099,7 +3128,7 @@ impl Model<'_> {
         } else {
             let _ = writeln!(out, "    (void)model;");
         }
-        if messages.is_empty() && missing.is_empty() {
+        if messages.is_empty() && missing.is_empty() && op_missing.is_empty() {
             let _ = writeln!(out, "    (void)handle;");
         }
         let _ = writeln!(out, "    uint32_t flags = 0u; /* §6.6 */");
@@ -3216,7 +3245,7 @@ impl Model<'_> {
         if !self.opvars.is_empty() {
             let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_OP) != 0u) {{");
             out.push_str(&opvar_text);
-            for opvar in &self.opvars {
+            for (position, opvar) in self.opvars.iter().enumerate() {
                 let node = opvar.value.0;
                 let value = match opvar.multiplicity {
                     Multiplicity::None => format!("o{node}"),
@@ -3227,7 +3256,7 @@ impl Model<'_> {
                     Type::Integer => format!("compactc_to_int({value})"),
                     Type::Real => value,
                 };
-                let _ = writeln!(out, "        in->op_{} = {value};", opvar.c_name);
+                let _ = writeln!(out, "        in->op_{position} = {value};");
             }
             let _ = writeln!(out, "    }}");
         }
@@ -3241,13 +3270,13 @@ impl Model<'_> {
             let _ = writeln!(out, "    }}");
         }
         for &index in &missing {
-            let name = c_string(&self.source.sim_params[index].param);
-            let _ = writeln!(
-                out,
-                "    if (!in->fatal_reported && compactc_find_param(&info->paras, {name}) == 0) {{"
-            );
-            self.write_missing_param_log(index, "        ", out);
-            let _ = writeln!(out, "        in->fatal_reported = true;");
+            self.write_eval_sim_param(index, "    ", out);
+        }
+        if !op_missing.is_empty() {
+            let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_OP) != 0u) {{");
+            for &index in &op_missing {
+                self.write_eval_sim_param(index, "        ", out);
+            }
             let _ = writeln!(out, "    }}");
         }
         if self.logs_fatal_once() {
