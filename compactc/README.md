@@ -59,14 +59,19 @@ parameters with their ranges and exclusions, `integer` and `real` variables,
 and named branches. What is parsed of the analog block are `analog` and
 `analog initial`, each with one statement or a `begin ... end` block; named
 and nested blocks, with the variables a named block declares; `if`, `else if`
-and `else`; `case` with `default`; assignments to variables; and
-contributions `I(a, b) <+ expr;` and `V(a, b) <+ expr;` to a named branch, to
-a net and the ground, or from one net to another. The expressions they hold
+and `else`; `case` with `default`; the loops `repeat (n)`, `while (c)` and
+`for (i = a; c; i = b)`; assignments to variables; and contributions
+`I(a, b) <+ expr;` and `V(a, b) <+ expr;` to a named branch, to a net and the
+ground, or from one net to another. An `analog function` declaration is read
+with the `input`, `output` and `inout` declarations of its arguments, the
+`parameter`, `integer` and `real` declarations of its body, and its
+statement, as the statement of an analog block is. The expressions they hold
 take the operators, the mathematical functions, the analog operators such as
-`ddt` and `limexp`, and the system functions such as `$vt` and
-`$param_given`. Which name stands for a parameter, a variable, a branch or an
-access function is not decided at this stage. Loops, event controls, indirect
-contributions, system tasks, arrays and `analog function` declarations are
+`ddt` and `limexp`, the system functions such as `$vt` and `$param_given`,
+and the calls of the analog functions of the module. Which name stands for a
+parameter, a variable, a branch, an access function or an analog function is
+not decided at this stage. `forever` loops, `return` statements, event
+controls, indirect contributions, system tasks and elements of arrays are
 reported as unsupported and kept in the tree. Both stages are written from
 the published Accellera Verilog-AMS Language Reference Manual and cite its
 clauses.
@@ -118,6 +123,31 @@ declarations and a statement the parser could not read are reported the same
 way. The models under `tests/fixtures/analog` pass through all three stages
 with no diagnostic.
 
+An analog function (4.7) is typed as an analog block of its own: its
+arguments take their types from the declarations of its body (4.7.1), the
+variable it returns through is named after it (4.7.2.1), it reads no
+variable, net or branch of the module, and what it shall not use is reported
+where it stands: an access function (4.7.1), an analog operator (4.5.15), a
+contribution or a named block (4.7.1). A call takes one argument per
+argument of the function, in the order they are declared, and a variable
+alone where the argument is an `output` or an `inout` one (4.7.2.2,
+4.7.2.3). A function that calls itself, directly or through other analog
+functions, is reported at the call (4.7.3). Every call is then inlined into
+the analog block: a copy of each variable of the function, the arguments
+bound to theirs first, an `output` argument at zero and an `inout` argument
+at the value of its variable, the statements of the body, and the `output`
+and `inout` arguments written back, so that the HIR the stage hands on holds
+no call and the derivative of a call is exact. Where a call stands in a place
+that is read only sometimes, in an `else if` condition, in an alternative of
+`? :` or in the condition of a loop, what it needs is written where that
+place is read. A module may have 1024 bodies inlined in all and calls nested
+32 deep; past either, a call is reported and left out. The fixtures
+`smooth_abs.va`, `horner.va` and `soft_step.va` cover a function with an
+`output` argument, one with an `inout` argument and local variables, nested
+calls and one function called at two places; `tests/ad.rs` finds the stamp
+of `soft_step.va` the same as that of the model with its functions written
+out, within 1e-12 relative.
+
 `compactc::ad` takes a module of that HIR and writes every contribution of its
 analog block as a static expression plus the time derivative of a charge, over
 the branch signals the model reads, its parameters, the circuit temperature
@@ -137,6 +167,23 @@ signal read back are reported the same way. The tests under `tests/ad.rs`
 lower the models of `tests/fixtures/analog` and evaluate their DAGs at biases
 on both sides of the diode's barrier against values the test computes on its
 own.
+
+`compactc::ad` also unrolls the loops of a module (5.9): the statement of a
+loop is lowered once for each time the loop runs it, as often as the loop
+counts when the module is compiled. A loop counts then only where its count
+and its condition depend on nothing but constants and on variables the analog
+block assigns from them. One that reads a branch signal depends on the bias,
+and one that reads a parameter depends on the instance, which may override
+the default of the parameter: both are reported where they stand, naming what
+the loop reads, and not unrolled. The loops of a module may run 1024
+iterations in all, a nested loop counting each of its own with those of the
+loops it is nested in; past that a loop is reported and left out. An analog
+operator stands in no loop (4.5.15) and a contribution in none (5.9), which
+the semantic stage reports; what a loop is left with is assignments, `if`,
+`case` and the functions it calls, which need no derivative rule of their
+own. The fixtures `for_series.va`, `repeat_series.va` and `while_series.va`
+sum a series with each kind of loop, and `tests/ad.rs` checks their current
+and their stamp against closed forms, with nested loops over a call.
 
 The noise sources of a module are nodes of the same DAG, apart from its
 contributions: `Lowered::noise_sources` gives each with the branch it is
@@ -231,9 +278,10 @@ compilation leaves nothing at the output path: the library is made beside it
 and moved into place once it exists.
 
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
-the capacitor under `tests/fixtures/analog`, `tests/fixtures/osdi/diode.va`
-and the two fixtures with noise, `noisy_resistor.va` and `noisy_diode.va`,
-with the host compiler. That diode has the junction of `diode.va` behind a
+the capacitor under `tests/fixtures/analog`, `tests/fixtures/osdi/diode.va`,
+the six fixtures with analog functions and loops under
+`tests/fixtures/analog`, and the two fixtures with noise, `noisy_resistor.va`
+and `noisy_diode.va`, with the host compiler. That diode has the junction of `diode.va` behind a
 series resistance that is an instance parameter, at an internal node which is
 a row and a column of the Jacobian. The tests open each library with
 `Library` and check the names, the unknowns, the entries and the parameters
@@ -242,8 +290,10 @@ line and on the instance line, and a value outside the range of its
 parameter; the residuals and the Jacobians against closed forms the test
 computes on its own at biases on both sides of the barrier and at 273.15,
 300.15, 350 and 400 kelvin; `check_jacobian` at those biases; that the
-libraries need only the C runtime and libm; and that a source error and a
-missing or failing compiler leave no file. They need no ngspice.
+libraries need only the C runtime and libm; that `check_jacobian` finds no
+failed entry at biases on both sides of every condition the fixtures with
+functions and loops hold, away from their kinks; and that a source error and
+a missing or failing compiler leave no file. They need no ngspice.
 
 The noise of the two fixtures is checked through `Evaluation::noise_densities`
 against closed forms: the thermal noise 4 k T / r at three temperatures and

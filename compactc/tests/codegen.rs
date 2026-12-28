@@ -1845,3 +1845,172 @@ fn a_noise_source_keeps_the_positive_terminal_its_contribution_names() {
     let pair = |node_1, node_2| OsdiNodePair { node_1, node_2 };
     assert_eq!(nodes, [pair(0, 1), pair(1, 0)]);
 }
+
+const SMOOTH_ABS: &str = include_str!("fixtures/analog/smooth_abs.va");
+const HORNER: &str = include_str!("fixtures/analog/horner.va");
+const SOFT_STEP: &str = include_str!("fixtures/analog/soft_step.va");
+const FOR_SERIES: &str = include_str!("fixtures/analog/for_series.va");
+const REPEAT_SERIES: &str = include_str!("fixtures/analog/repeat_series.va");
+const WHILE_SERIES: &str = include_str!("fixtures/analog/while_series.va");
+
+/// The conductance of every fixture, `g` at its default.
+const FIXTURE_G: f64 = 1e-3;
+
+/// The fixtures with analog functions and loops, each over `v = V(p, n)`
+/// with the defaults of its parameters (`g` = 1e-3): the current it
+/// contributes and the slope of that current, as closed forms the test
+/// computes on its own, and the biases to check them at, on both sides of
+/// every condition the model holds and away from its kinks.
+type Law = (
+    &'static str,
+    &'static str,
+    fn(f64) -> f64,
+    fn(f64) -> f64,
+    &'static [f64],
+);
+
+fn fixture_laws() -> Vec<Law> {
+    vec![
+        (
+            "smooth_abs",
+            SMOOTH_ABS,
+            |v| {
+                let a = 0.2;
+                FIXTURE_G
+                    * if v > a {
+                        2.0 * v
+                    } else if v < -a {
+                        -2.0 * v
+                    } else {
+                        (v * v + a * a) / (2.0 * a) + v * v / a
+                    }
+            },
+            |v| {
+                let a = 0.2;
+                FIXTURE_G
+                    * if v > a {
+                        2.0
+                    } else if v < -a {
+                        -2.0
+                    } else {
+                        3.0 * v / a
+                    }
+            },
+            &[-0.6, -0.1, 0.05, 0.5],
+        ),
+        (
+            "horner",
+            HORNER,
+            |v| {
+                let (c0, c1, c2, c3, k) = (0.5, 1.0, 0.25, 0.125, 0.5);
+                FIXTURE_G * (c0 + c1 * v + c2 * v * v + c3 * v * v * v) + k * v * v.abs()
+            },
+            |v| {
+                let (c1, c2, c3, k) = (1.0, 0.25, 0.125, 0.5);
+                FIXTURE_G * (c1 + 2.0 * c2 * v + 3.0 * c3 * v * v) + 2.0 * k * v.abs()
+            },
+            &[-0.7, -0.3, 0.25, 0.8],
+        ),
+        (
+            "soft_step",
+            SOFT_STEP,
+            |v| {
+                let step = |x: f64| (1.0 + (x + 0.5).exp()).ln() - (1.0 + (-x + 0.5).exp()).ln();
+                FIXTURE_G * (step(v) + 0.5 * step(2.0 * v))
+            },
+            |v| {
+                let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
+                let slope = |x: f64| sigmoid(x + 0.5) + sigmoid(-x + 0.5);
+                FIXTURE_G * (slope(v) + slope(2.0 * v))
+            },
+            &[-1.5, -0.4, 0.6, 2.0],
+        ),
+        (
+            "for_series",
+            FOR_SERIES,
+            |v| FIXTURE_G * (0..5).map(|i| v.powi(i) / (i + 1) as f64).sum::<f64>(),
+            |v| {
+                FIXTURE_G
+                    * (1..5)
+                        .map(|i| i as f64 * v.powi(i - 1) / (i + 1) as f64)
+                        .sum::<f64>()
+            },
+            &[-0.7, -0.3, 0.1, 0.8],
+        ),
+        (
+            "repeat_series",
+            REPEAT_SERIES,
+            |v| FIXTURE_G * ((0..4).map(|i| (v / 2.0).powi(i)).sum::<f64>() - 2.0),
+            |v| {
+                FIXTURE_G
+                    * (1..4)
+                        .map(|i| i as f64 * (v / 2.0).powi(i - 1) / 2.0)
+                        .sum::<f64>()
+            },
+            &[-0.7, -0.3, 0.1, 0.8],
+        ),
+        (
+            "while_series",
+            WHILE_SERIES,
+            |v| FIXTURE_G * (0..6).map(|i| (-v).powi(i) / (i + 1) as f64).sum::<f64>(),
+            |v| {
+                FIXTURE_G
+                    * (1..6)
+                        .map(|i| -(-v).powi(i - 1) * i as f64 / (i + 1) as f64)
+                        .sum::<f64>()
+            },
+            &[-0.7, -0.3, 0.1, 0.8],
+        ),
+    ]
+}
+
+#[test]
+fn the_function_and_loop_fixtures_compile_and_their_stamps_pass_the_finite_difference_check() {
+    let scratch = Scratch::new("codegen_functions_loops");
+    for (name, text, current, slope, biases) in fixture_laws() {
+        let output = scratch.path().join(format!("{name}.osdi"));
+        codegen::compile_source(&format!("{name}.va"), text, &output, &Options::default())
+            .unwrap_or_else(|err| panic!("{name} compiles: {err}"));
+        let library = Library::open(&output).unwrap();
+        let descriptor = library.descriptor(0).unwrap();
+        assert_eq!(node_names(descriptor), ["p", "n"], "{name}");
+        let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+        for v in biases {
+            let bias = [*v, 0.0];
+            let mut point = device.evaluate(&bias).unwrap();
+            // The tolerance: every residual and every entry within 1e-12
+            // relative of its closed form.
+            let residuals = point.residuals().unwrap();
+            near(
+                residuals[0].resistive,
+                current(*v),
+                &format!("{name} at {v}: the current leaving p"),
+            );
+            near(
+                residuals[1].resistive,
+                -current(*v),
+                &format!("{name} at {v}: the current entering n"),
+            );
+            let entries = point.jacobian_entries(1.0).unwrap();
+            assert_eq!(entries.len(), 4, "{name}");
+            for (index, entry) in entries.iter().enumerate() {
+                let sign = if index == 0 || index == 3 { 1.0 } else { -1.0 };
+                near(
+                    entry.resistive,
+                    sign * slope(*v),
+                    &format!("{name} at {v}: the conductance of entry {index}"),
+                );
+                near(
+                    entry.reactive,
+                    0.0,
+                    &format!("{name} at {v}: no capacitance"),
+                );
+            }
+            // The finite differences of the residuals agree with the stamp
+            // at every entry and both parts, with the default tolerance.
+            let report = device.check_jacobian(&bias, Tolerance::default()).unwrap();
+            assert!(report.passed(), "{name} at {v}: {report:?}");
+            assert_eq!(report.checked, 8, "{name}");
+        }
+    }
+}

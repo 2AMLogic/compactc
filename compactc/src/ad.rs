@@ -97,6 +97,29 @@
 //! negative. The logical operators (4.2) are lowered the same way, as each
 //! stops at the operand that settles it.
 //!
+//! # Loops
+//!
+//! A loop (5.9) is unrolled: its statement is lowered once for each time
+//! the loop runs it, from the first assignment and the condition of a `for`
+//! loop, from the condition of a `while` loop, or from the count of a
+//! `repeat` loop, which is read once, before the loop (5.9.1). A loop counts
+//! as it does when the circuit is biased only where its count and its
+//! condition depend on nothing but constants and on the variables the analog
+//! block assigns from them, with the operators, the mathematical functions
+//! and the selections of the DAG over constants evaluated as the DAG
+//! evaluates them. One that reads a branch signal depends on the bias, and
+//! one that reads a parameter depends on the instance, which gives the
+//! parameter its value in place of its default (3.4): both are reported
+//! where they stand, naming what the loop reads, and not unrolled. The loops
+//! of a module may run [`MAX_ITERATIONS`] iterations in all, a loop nested
+//! in another counting each of its own with those of the one around it; past
+//! that, a loop is reported and left out. The semantic stage reports a
+//! contribution in a loop (5.9) and an analog operator in one (4.5.15)
+//! before this stage, so what a loop lowers is assignments, `if`, `case`
+//! and the functions it calls, which the semantic stage inlined: nothing in
+//! a loop needs a derivative rule of its own. The tests unroll the three
+//! fixtures with loops against closed forms, and nested loops over a call.
+//!
 //! # The DAG
 //!
 //! Every node is one operation over the nodes it reads, and the nodes it
@@ -253,9 +276,16 @@ pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 use crate::sema::NodeId as CircuitNode;
 pub use crate::sema::NoiseFunction;
 use crate::sema::{
-    AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, MathFunction,
-    Module, Number, Orientation, ParamId, Probe, Side, Stmt, StmtKind, Terminal, Type, UnaryOp,
+    AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, LoopKind,
+    LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Probe, Side, Stmt, StmtKind,
+    Terminal, Type, UnaryOp,
 };
+
+/// How many iterations the loops of a module may run in all, counted as
+/// the lowering unrolls them: one for every time any loop runs its
+/// statement, with the loops it is nested in. Past this many, a loop is
+/// reported where it stands and left out.
+pub const MAX_ITERATIONS: usize = 1024;
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
@@ -946,6 +976,14 @@ struct Builder<'a> {
     noise: Vec<NoiseSource>,
     probed: HashMap<(BranchId, Side), Span>,
     guards: Vec<Guard>,
+    /// The iterations of loops unrolled so far.
+    unrolled: usize,
+    /// Set once a loop has been reported for running past [`MAX_ITERATIONS`],
+    /// so that the loops nested in it and around it are not reported too.
+    exhausted: bool,
+    /// The value of a node that depends on nothing but constants, once
+    /// asked for: `None` when it reads an input or has no defined value.
+    constants: HashMap<NodeId, Option<f64>>,
     diags: Diagnostics,
 }
 
@@ -962,6 +1000,9 @@ impl<'a> Builder<'a> {
             noise: Vec::new(),
             probed: HashMap::new(),
             guards: Vec::new(),
+            unrolled: 0,
+            exhausted: false,
+            constants: HashMap::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
         };
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
@@ -1049,6 +1090,9 @@ impl<'a> Builder<'a> {
             noise,
             probed: HashMap::new(),
             guards: Vec::new(),
+            unrolled: 0,
+            exhausted: false,
+            constants: HashMap::new(),
             diags,
         };
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
@@ -1255,6 +1299,7 @@ impl<'a> Builder<'a> {
                 }
                 self.choose(&conditions, &branches, fallback, env, stmt.span);
             }
+            StmtKind::Loop(loop_stmt) => self.unroll(loop_stmt, env, stmt.span),
             StmtKind::Invalid => {
                 self.unsupported(
                     stmt.span,
@@ -1262,6 +1307,209 @@ impl<'a> Builder<'a> {
                 );
             }
         }
+    }
+
+    /// Unrolls a loop (Accellera Verilog-AMS LRM, 5.9): its statement is
+    /// lowered once for each time the loop runs it, from the first
+    /// assignment and the condition of a `for` loop, from the condition of
+    /// a `while` loop, or from the count of a `repeat` loop, which is read
+    /// once, before the loop (5.9.1). A loop counts as it does when the
+    /// circuit is biased only where its count and its condition depend on
+    /// nothing but constants: one that reads a branch signal or a
+    /// parameter is reported where it stands and not unrolled, as the
+    /// bias is unknown until the circuit is solved and an instance gives a
+    /// parameter its value (3.4). So is one that, with the loops it is
+    /// nested in, runs more than [`MAX_ITERATIONS`] iterations.
+    fn unroll(&mut self, loop_stmt: &LoopStmt, env: &mut Env, span: Span) {
+        if let Some(initial) = &loop_stmt.initial {
+            self.statement(initial, env);
+        }
+        let keyword = loop_stmt.kind.as_str();
+        let count = match loop_stmt.kind {
+            LoopKind::Repeat => {
+                let form = self.expr(&loop_stmt.condition, env);
+                let node = self.plain(
+                    form,
+                    &format!("is the count of the `{keyword}` loop"),
+                    loop_stmt.condition.span,
+                );
+                match node.and_then(|node| self.known(node)) {
+                    Some(count) => Some(count.trunc()),
+                    None => {
+                        let node = node.unwrap_or(self.zero);
+                        self.uncountable(loop_stmt, node, "its count", span);
+                        return;
+                    }
+                }
+            }
+            LoopKind::While | LoopKind::For => None,
+        };
+        let mut iterations = 0usize;
+        loop {
+            let again = match count {
+                Some(count) => iterations < count.max(0.0) as usize,
+                None => {
+                    let form = self.expr(&loop_stmt.condition, env);
+                    let node = self.plain(
+                        form,
+                        &format!("is the condition of the `{keyword}` loop"),
+                        loop_stmt.condition.span,
+                    );
+                    match node.and_then(|node| self.known(node)) {
+                        Some(value) => value != 0.0,
+                        None => {
+                            let node = node.unwrap_or(self.zero);
+                            self.uncountable(loop_stmt, node, "its condition", span);
+                            return;
+                        }
+                    }
+                }
+            };
+            if !again {
+                return;
+            }
+            if self.unrolled == MAX_ITERATIONS {
+                if !self.exhausted {
+                    self.exhausted = true;
+                    self.unsupported(
+                        span,
+                        format!(
+                            "the `{keyword}` loop, with the loops it is nested in, would run more than {MAX_ITERATIONS} iterations in all, more than the lowering unrolls, and it is left out"
+                        ),
+                    );
+                }
+                return;
+            }
+            self.unrolled += 1;
+            self.statement(&loop_stmt.body, env);
+            if let Some(step) = &loop_stmt.step {
+                self.statement(step, env);
+            }
+            iterations += 1;
+        }
+    }
+
+    /// Reports a loop whose `part` reads what the lowering cannot evaluate
+    /// when the module is compiled, naming what it reads.
+    fn uncountable(&mut self, loop_stmt: &LoopStmt, node: NodeId, part: &str, span: Span) {
+        let keyword = loop_stmt.kind.as_str();
+        let mut bias = false;
+        let mut parameters: Vec<&str> = Vec::new();
+        let mut temperature = false;
+        for input in self.reads(node) {
+            match input {
+                Input::Probe { .. } => bias = true,
+                Input::Param(id) | Input::Given(id) => {
+                    let name = self.module[id].name.name.as_str();
+                    if !parameters.contains(&name) {
+                        parameters.push(name);
+                    }
+                }
+                Input::Temperature => temperature = true,
+            }
+        }
+        let mut depends = Vec::new();
+        if bias {
+            depends.push("the bias, through a branch signal".to_owned());
+        }
+        for name in &parameters {
+            depends.push(format!(
+                "the parameter `{name}`, whose value an instance gives"
+            ));
+        }
+        if temperature {
+            depends.push("the temperature of the circuit".to_owned());
+        }
+        let message = if depends.is_empty() {
+            format!(
+                "the `{keyword}` loop has {part} the lowering cannot evaluate when the module is compiled, and it is not unrolled"
+            )
+        } else {
+            format!(
+                "the `{keyword}` loop depends on {}, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+                depends.join(" and ")
+            )
+        };
+        self.unsupported(span, message);
+    }
+
+    /// The inputs of the circuit and of the instance that `root` reads,
+    /// each once, in the order of the nodes.
+    fn reads(&self, root: NodeId) -> Vec<Input> {
+        let mut found = Vec::new();
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if seen[node.0] {
+                continue;
+            }
+            seen[node.0] = true;
+            match self.nodes[node.0].kind {
+                NodeKind::Input(input) => {
+                    if !found.contains(&input) {
+                        found.push(input);
+                    }
+                }
+                ref kind => stack.extend(kind.operands()),
+            }
+        }
+        found
+    }
+
+    /// The value of `node` when everything it reads is a constant, as the
+    /// evaluation computes it: what lets the lowering count the iterations
+    /// of a loop. `None` when it reads an input of the circuit or of the
+    /// instance, or when its value is not finite. The pass follows no
+    /// recursion, however deep the DAG.
+    fn known(&mut self, root: NodeId) -> Option<f64> {
+        if let Some(known) = self.constants.get(&root) {
+            return *known;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((node, ready)) = stack.pop() {
+            if self.constants.contains_key(&node) {
+                continue;
+            }
+            let kind = self.nodes[node.0].kind.clone();
+            if !ready {
+                stack.push((node, true));
+                stack.extend(kind.operands().into_iter().map(|operand| (operand, false)));
+                continue;
+            }
+            let known = |operand: NodeId| self.constants.get(&operand).copied().flatten();
+            let value = match kind {
+                NodeKind::Const(value) => Some(value),
+                NodeKind::Input(_) | NodeKind::Vt { .. } => None,
+                NodeKind::Unary { op, operand } => known(operand).map(|x| match op {
+                    UnaryOp::Minus => -x,
+                    UnaryOp::LogicalNot => f64::from(x == 0.0),
+                    _ => f64::NAN,
+                }),
+                NodeKind::Binary { op, lhs, rhs } => {
+                    known(lhs).zip(known(rhs)).map(|(a, b)| binary(op, a, b))
+                }
+                NodeKind::Select {
+                    condition,
+                    then,
+                    otherwise,
+                } => match known(condition) {
+                    Some(0.0) => known(otherwise),
+                    Some(_) => known(then),
+                    None => None,
+                },
+                NodeKind::Function { function, args } => args
+                    .iter()
+                    .map(|arg| known(*arg))
+                    .collect::<Option<Vec<f64>>>()
+                    .map(|args| math(function, &args)),
+                NodeKind::Limexp(operand) => known(operand).map(limexp),
+                NodeKind::Round(operand) => known(operand).map(f64::round),
+                NodeKind::Trunc(operand) => known(operand).map(f64::trunc),
+            };
+            self.constants
+                .insert(node, value.filter(|value| value.is_finite()));
+        }
+        self.constants.get(&root).copied().flatten()
     }
 
     /// The arms of a conditional statement, taken in order: the first whose
@@ -1826,6 +2074,13 @@ impl<'a> Builder<'a> {
             }
             Function::ParamGiven(id) => {
                 Form::of(self.intern(NodeKind::Input(Input::Given(id)), span))
+            }
+            Function::User(_) => {
+                self.unsupported(
+                    span,
+                    "a call of an analog function stands in the HIR: the semantic stage inlines every call, and the lowering takes none",
+                );
+                Form::zero()
             }
         }
     }

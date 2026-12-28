@@ -1,0 +1,49 @@
+// compactc test fixture: a cubic by Horner's rule through a function with
+// an inout argument and local variables.
+//
+// The analog function cubic evaluates a cubic in x from its four
+// coefficients by Horner's rule, in the local variable t, and adds the
+// magnitude of x to its inout argument, which the call binds to a variable
+// of the module: the argument carries a value in and another one out. The
+// current is the cubic, plus the accumulated magnitude times the voltage,
+// so that both the value the function returns and the one it writes back
+// reach the stamp. Written from scratch for the compactc tests from the
+// behaviour the Accellera Verilog-AMS Language Reference Manual defines for
+// analog functions (4.7) and their inout arguments (4.7.2.3).
+
+`include "disciplines.vams"
+
+module horner(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real c0 = 0.5 from (-inf:inf);
+  parameter real c1 = 1.0 from (-inf:inf);
+  parameter real c2 = 0.25 from (-inf:inf);
+  parameter real c3 = 0.125 from (-inf:inf);
+  parameter real g = 1m from (0:inf);
+  parameter real k = 0.5 from (0:inf);
+
+  real v, y, travel;
+
+  analog function real cubic;
+    input x, b0, b1, b2, b3;
+    inout total;
+    real x, b0, b1, b2, b3, total;
+    real t;
+    begin
+      t = b3;
+      t = t * x + b2;
+      t = t * x + b1;
+      t = t * x + b0;
+      total = total + abs(x);
+      cubic = t;
+    end
+  endfunction
+
+  analog begin
+    v = V(p, n);
+    travel = 0.0;
+    y = cubic(v, c0, c1, c2, c3, travel);
+    I(p, n) <+ g * y + k * travel * v;
+  end
+endmodule

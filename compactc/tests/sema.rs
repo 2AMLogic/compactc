@@ -10,9 +10,9 @@ use common::{crate_dir, shown, Scratch, Sequence};
 use compactc::preproc::preprocess;
 use compactc::preproc::{preprocess_source, Options as SourceOptions, Preprocessed};
 use compactc::sema::{
-    self, AnalogOperator, Analyzed, BranchKind, CaseItem, Direction, Exclusion, Expr, ExprKind,
-    Function, Kind, MathFunction, Module, NodeKind, NoiseFunction, Number, Orientation, Probe,
-    Range, Side, Stmt, StmtKind, Terminal, Type, ValueRange,
+    self, AnalogOperator, Analyzed, BinaryOp, BranchKind, CaseItem, Direction, Exclusion, Expr,
+    ExprKind, Function, Kind, LoopKind, MathFunction, Module, NodeKind, NoiseFunction, Number,
+    Orientation, Probe, Range, Side, Stmt, StmtKind, Terminal, Type, ValueRange,
 };
 use compactc::syntax;
 
@@ -96,6 +96,12 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
                 statements(statement, out)
             }
         }),
+        StmtKind::Loop(loop_stmt) => {
+            for part in [&loop_stmt.initial, &loop_stmt.step].into_iter().flatten() {
+                statements(part, out);
+            }
+            statements(&loop_stmt.body, out);
+        }
         StmtKind::Null | StmtKind::Invalid => {}
         StmtKind::Assignment { .. } | StmtKind::Contribution { .. } => {}
     }
@@ -165,6 +171,7 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
                 }
                 roots
             }
+            StmtKind::Loop(loop_stmt) => vec![&loop_stmt.condition],
             StmtKind::Null | StmtKind::Invalid | StmtKind::Block(_) => Vec::new(),
         };
         for root in roots {
@@ -1582,11 +1589,11 @@ fn an_invalid_intrinsic_call_is_reported_where_it_is_written() {
         ),
         (
             "x = foo(x);",
-            "`foo` is not a function of the language: the analog block calls an access function, a mathematical function, an analog operator or a system function",
+            "`foo` is not a function of the language: the analog block calls an access function, a mathematical function, an analog operator, a system function or an analog function of the module",
         ),
         (
             "x = r(1);",
-            "`r` is a parameter: the analog block calls an access function, a mathematical function, an analog operator or a system function",
+            "`r` is a parameter: the analog block calls an access function, a mathematical function, an analog operator, a system function or an analog function of the module",
         ),
         (
             "i = $param_given(x);",
@@ -2165,7 +2172,7 @@ fn a_parsed_construct_outside_the_supported_subset_is_reported_with_its_span() {
 
     // A statement the parser does not read reaches the stage as it is: the
     // stage stands it, reports it again with its span, and leaves a hole.
-    let text = framed("    for (i = 0; i < 3; i = i + 1) begin x = 1.0; end\n");
+    let text = framed("    forever begin x = 1.0; end\n");
     let (out, parsed, analyzed) = lower_any("m.va", &text);
     assert!(parsed.has_errors());
     assert!(parsed
@@ -2183,7 +2190,7 @@ fn a_parsed_construct_outside_the_supported_subset_is_reported_with_its_span() {
                 .span
                 .expect("a span")
         ),
-        Some("for (i = 0; i < 3; i = i + 1) begin x = 1.0; end")
+        Some("forever begin x = 1.0; end")
     );
     let module = model(&analyzed);
     let found = all_statements(module);
@@ -4009,4 +4016,954 @@ fn a_noise_function_outside_a_contribution_to_a_flow_is_reported_where_it_stands
         assert_eq!(at, place(&text, needle), "{body}: {reported}");
         assert!(reported.starts_with(message), "{body}: {reported}");
     }
+}
+
+const SMOOTH_ABS: &str = include_str!("fixtures/analog/smooth_abs.va");
+const HORNER: &str = include_str!("fixtures/analog/horner.va");
+const SOFT_STEP: &str = include_str!("fixtures/analog/soft_step.va");
+const FOR_SERIES: &str = include_str!("fixtures/analog/for_series.va");
+const REPEAT_SERIES: &str = include_str!("fixtures/analog/repeat_series.va");
+const WHILE_SERIES: &str = include_str!("fixtures/analog/while_series.va");
+
+/// A module with the analog functions `functions` before an analog block
+/// that holds `body`.
+fn with_functions(functions: &str, body: &str) -> String {
+    format!(
+        concat!(
+            "`include \"disciplines.vams\"\n",
+            "module m(a, b);\n",
+            "  inout a, b;\n",
+            "  electrical a, b;\n",
+            "  parameter real r = 1.0;\n",
+            "  real x, y, z;\n",
+            "  integer i, n;\n",
+            "{}",
+            "  analog begin\n",
+            "{}",
+            "  end\n",
+            "endmodule\n",
+        ),
+        functions, body
+    )
+}
+
+/// The one-based line and column of the first place `needle` is in `text`
+/// after the analog block begins.
+fn place_in_body(text: &str, needle: &str) -> (usize, usize) {
+    let at = text.find("analog begin\n").expect("the analog block") + "analog begin\n".len();
+    let at = at
+        + text[at..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is in the analog block"));
+    let before = &text[..at];
+    (
+        before.matches('\n').count() + 1,
+        before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
+    )
+}
+
+/// Whether the module still holds a call of one of its analog functions.
+fn calls_user_function(module: &Module) -> bool {
+    all_expressions(module).iter().any(|expr| {
+        matches!(
+            &expr.kind,
+            ExprKind::Call {
+                function: Function::User(_),
+                ..
+            }
+        )
+    })
+}
+
+/// The names of the variables a statement assigns to, and the variable each
+/// value reads, for the assignments of the analog blocks: `(target, read)`.
+fn assigned_names<'a>(module: &'a Module, statement: &Stmt) -> Vec<(&'a str, Option<&'a str>)> {
+    let mut found = Vec::new();
+    let mut all = Vec::new();
+    statements(statement, &mut all);
+    for statement in all {
+        if let StmtKind::Assignment { target, value } = &statement.kind {
+            let read = match &value.kind {
+                ExprKind::Var(variable) => Some(module[*variable].name.name.as_str()),
+                _ => None,
+            };
+            found.push((module[*target].name.name.as_str(), read));
+        }
+    }
+    found
+}
+
+#[test]
+fn the_function_and_loop_fixtures_lower_to_the_hir_with_no_diagnostic() {
+    for (file, text, functions) in [
+        ("smooth_abs.va", SMOOTH_ABS, 1),
+        ("horner.va", HORNER, 1),
+        ("soft_step.va", SOFT_STEP, 2),
+        ("for_series.va", FOR_SERIES, 0),
+        ("repeat_series.va", REPEAT_SERIES, 0),
+        ("while_series.va", WHILE_SERIES, 0),
+    ] {
+        let (out, _, analyzed) = lower(file, text);
+        assert!(!analyzed.has_errors(), "{file}: {}", analyzed.render(&out));
+        let module = model(&analyzed);
+        assert_eq!(module.functions.len(), functions, "{file}");
+        assert_eq!(module.analog.len(), 1, "{file}");
+        // Every call is inlined: the HIR hands on none.
+        assert!(!calls_user_function(module), "{file}");
+        for function in &module.functions {
+            let loc = out.source_map().lookup(function.span.lo).expect("located");
+            assert_eq!(out.source_map().file(loc.file).name(), file);
+            assert_eq!(module[function.result].name.name, function.name.name);
+            assert_eq!(module[function.result].ty, function.returns);
+        }
+        let map = out.source_map();
+        for var in &module.vars {
+            assert!(
+                map.lookup(var.span.lo).is_some(),
+                "{file}: {}",
+                var.name.name
+            );
+        }
+    }
+
+    // The output argument: its copy starts at zero, the body writes it, and
+    // its last value goes to the variable of the module.
+    let (out, _, analyzed) = lower("smooth_abs.va", SMOOTH_ABS);
+    let module = model(&analyzed);
+    let [function] = &module.functions[..] else {
+        panic!("one function")
+    };
+    assert_eq!(function.name.name, "smooth_abs");
+    assert_eq!(function.returns, Type::Real);
+    let directions: Vec<(&str, Direction)> = function
+        .arguments
+        .iter()
+        .map(|argument| (argument.name.name.as_str(), argument.direction))
+        .collect();
+    assert_eq!(
+        directions,
+        [
+            ("x", Direction::Input),
+            ("width", Direction::Input),
+            ("slope", Direction::Output)
+        ]
+    );
+    assert!(function.locals.is_empty());
+    let StmtKind::Block(block) = &module.analog[0].statement.kind else {
+        panic!("a block")
+    };
+    let assigned = assigned_names(module, &module.analog[0].statement);
+    let slopes: Vec<&(&str, Option<&str>)> = assigned
+        .iter()
+        .filter(|(name, _)| *name == "slope")
+        .collect();
+    // The copy at zero, the three the body writes, and the one written back.
+    assert_eq!(slopes.len(), 5, "{assigned:?}");
+    // The copy of the argument starts at zero, and the module's slope is
+    // the copy, written back after the body.
+    let zero = assigned
+        .iter()
+        .position(|(name, _)| *name == "slope")
+        .expect("the copy of the output argument");
+    assert!(
+        matches!(&block[zero].kind, StmtKind::Assignment { value, .. } if value.kind == ExprKind::Const(Number::Real(0.0))),
+        "{:?}",
+        block[zero]
+    );
+    let last = slopes.last().expect("the copy back");
+    assert_eq!(last.1, Some("slope"));
+    // The if of the body stands in the analog block with its three paths,
+    // after the three arguments are bound.
+    let index = block
+        .iter()
+        .position(|statement| matches!(statement.kind, StmtKind::If { .. }))
+        .expect("the if of the body");
+    assert_eq!(index, 4, "{assigned:?}");
+    assert!(
+        matches!(&block[index].kind, StmtKind::If { arms, otherwise: Some(_) } if arms.len() == 2),
+        "{:?}",
+        block[index]
+    );
+    let loc = out
+        .source_map()
+        .lookup(block[index].span.lo)
+        .expect("located");
+    assert_eq!((loc.line, loc.column), place(SMOOTH_ABS, "if (x > width)"));
+
+    // The inout argument: its copy starts at the variable of the module,
+    // and goes back to it.
+    let (_, _, analyzed) = lower("horner.va", HORNER);
+    let module = model(&analyzed);
+    let [function] = &module.functions[..] else {
+        panic!("one function")
+    };
+    assert_eq!(
+        module[function.locals[0]].name.name, "t",
+        "the local variable of the body"
+    );
+    let assigned = assigned_names(module, &module.analog[0].statement);
+    let totals: Vec<&(&str, Option<&str>)> = assigned
+        .iter()
+        .filter(|(name, _)| *name == "total")
+        .collect();
+    assert_eq!(totals.len(), 2, "{assigned:?}");
+    assert_eq!(totals[0].1, Some("travel"), "the copy carries the value in");
+    assert_eq!(
+        totals[1].1, None,
+        "the body adds to the copy: {:?}",
+        assigned
+    );
+    let travel: Vec<&(&str, Option<&str>)> = assigned
+        .iter()
+        .filter(|(name, _)| *name == "travel")
+        .collect();
+    assert_eq!(travel.len(), 2, "{assigned:?}");
+    assert_eq!(
+        travel[1].1,
+        Some("total"),
+        "the copy goes back to the variable"
+    );
+    // The module's variable keeps its own identity, and the copies are
+    // apart from the variables of the function.
+    let module_travel = module.var("travel").expect("travel");
+    assert_eq!(module[module_travel].depth, 0);
+    let function_total = function.arguments[5].variable;
+    assert_eq!(module[function_total].depth, 1);
+
+    // Nested calls, and one function at two places: four bodies in all.
+    let (out, _, analyzed) = lower("soft_step.va", SOFT_STEP);
+    let module = model(&analyzed);
+    assert_eq!(
+        module
+            .functions
+            .iter()
+            .map(|f| f.name.name.as_str())
+            .collect::<Vec<_>>(),
+        ["softplus", "step"]
+    );
+    let assigned = assigned_names(module, &module.analog[0].statement);
+    let steps = assigned.iter().filter(|(name, _)| *name == "step").count();
+    let softpluses = assigned
+        .iter()
+        .filter(|(name, _)| *name == "softplus")
+        .count();
+    // Each call of step copies its one assignment, and each of those
+    // holds two calls of softplus.
+    assert_eq!((steps, softpluses), (2, 4), "{assigned:?}");
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+
+    // The loops, as the stage typed them.
+    for (file, text, kind, initial, step) in [
+        ("for_series.va", FOR_SERIES, LoopKind::For, true, true),
+        (
+            "repeat_series.va",
+            REPEAT_SERIES,
+            LoopKind::Repeat,
+            false,
+            false,
+        ),
+        (
+            "while_series.va",
+            WHILE_SERIES,
+            LoopKind::While,
+            false,
+            false,
+        ),
+    ] {
+        let (out, _, analyzed) = lower(file, text);
+        let module = model(&analyzed);
+        let loops: Vec<&sema::LoopStmt> = all_statements(module)
+            .into_iter()
+            .filter_map(|statement| match &statement.kind {
+                StmtKind::Loop(loop_stmt) => Some(loop_stmt),
+                _ => None,
+            })
+            .collect();
+        let [loop_stmt] = &loops[..] else {
+            panic!("{file}: one loop")
+        };
+        assert_eq!(loop_stmt.kind, kind, "{file}");
+        assert_eq!(loop_stmt.initial.is_some(), initial, "{file}");
+        assert_eq!(loop_stmt.step.is_some(), step, "{file}");
+        for part in [loop_stmt.initial.as_deref(), loop_stmt.step.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(matches!(part.kind, StmtKind::Assignment { .. }), "{file}");
+        }
+        let loc = out
+            .source_map()
+            .lookup(loop_stmt.condition.span.lo)
+            .expect("located");
+        let (line, column) = place(
+            text,
+            match kind {
+                LoopKind::For => "i < 5",
+                LoopKind::Repeat => "(4)",
+                LoopKind::While => "i < terms",
+            },
+        );
+        assert_eq!(
+            (loc.line, loc.column),
+            (line, column + usize::from(kind == LoopKind::Repeat)),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_call_is_inlined_with_its_own_copy_of_the_arguments_the_locals_and_the_result() {
+    let text = with_functions(
+        concat!(
+            "  analog function real f;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    real t;\n",
+            "    begin\n",
+            "      t = 3.0;\n",
+            "      f = t * x + 1.0;\n",
+            "    end\n",
+            "  endfunction\n",
+            "  analog function integer g;\n",
+            "    input x;\n",
+            "    integer x;\n",
+            "    begin g = x + 1; end\n",
+            "  endfunction\n",
+        ),
+        "    y = f(r) + f(2.0 * r);\n    z = g(2.6) + i;\n    I(a, b) <+ y * z;\n",
+    );
+    let (out, _, analyzed) = lower("m.va", &text);
+    let module = model(&analyzed);
+    assert_eq!(module.functions.len(), 2);
+    let f = module.function("f").expect("f");
+    let g = module.function("g").expect("g");
+    assert_eq!(module[f].returns, Type::Real);
+    assert_eq!(module[g].returns, Type::Integer);
+    assert_eq!(
+        module[f]
+            .locals
+            .iter()
+            .map(|id| module[*id].name.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t"]
+    );
+    // The analog block, as inlined: two copies of f, one of g.
+    let StmtKind::Block(block) = &module.analog[0].statement.kind else {
+        panic!("a block")
+    };
+    let assigned = assigned_names(module, &module.analog[0].statement);
+    assert_eq!(
+        assigned,
+        vec![
+            ("x", None),
+            ("t", None),
+            ("f", None),
+            ("x", None),
+            ("t", None),
+            ("f", None),
+            ("y", None),
+            ("x", None),
+            ("g", None),
+            ("z", None),
+        ],
+        "{assigned:?}"
+    );
+    // The first copy of f takes r, the second 2.0 * r; each keeps its own
+    // variables, apart from the variables of the function and from one another.
+    let copies: Vec<sema::VarId> = assigned
+        .iter()
+        .map(|(name, _)| *name)
+        .filter_map(|_| None)
+        .collect();
+    let _ = copies;
+    let target = |index: usize| match &block[index].kind {
+        StmtKind::Assignment { target, .. } => *target,
+        _ => panic!("an assignment"),
+    };
+    let (x1, t1, f1) = (target(0), target(1), target(2));
+    let (x2, t2, f2) = (target(3), target(4), target(5));
+    assert_ne!((x1, t1, f1), (x2, t2, f2));
+    for copy in [x1, t1, f1, x2, t2, f2] {
+        // Declared where the call stands: inside the block of the analog block.
+        assert_eq!(module[copy].depth, 1);
+        assert!(out.source_map().lookup(module[copy].span.lo).is_some());
+    }
+    let reads = |index: usize| match &block[index].kind {
+        StmtKind::Assignment { value, .. } => match &value.kind {
+            ExprKind::Param(id) => format!("param {}", module[*id].name.name),
+            ExprKind::Var(id) => format!("var {}", module[*id].name.name),
+            ExprKind::Const(number) => format!("const {number:?}"),
+            ExprKind::Convert { operand, .. } => format!("convert {:?}", operand.kind),
+            kind => format!("{kind:?}"),
+        },
+        _ => panic!("an assignment"),
+    };
+    assert_eq!(reads(0), "param r", "the first copy takes r");
+    assert!(
+        reads(3).starts_with("Binary"),
+        "the second copy takes 2.0 * r"
+    );
+    assert_eq!(
+        reads(7),
+        "convert Const(Real(2.6))",
+        "an integer argument is rounded"
+    );
+    // The call of g is the variable the function returns through.
+    let g_result = target(8);
+    assert!(
+        all_expressions(module)
+            .iter()
+            .any(|expr| matches!(expr.kind, ExprKind::Var(id) if id == g_result)),
+        "{:?}",
+        block[9]
+    );
+    // The values of the calls are the two copies of the result, apart.
+    let contribution = contributions(module);
+    let [(_, value)] = &contribution[..] else {
+        panic!("one contribution")
+    };
+    let all = all_expressions(module);
+    assert!(all
+        .iter()
+        .any(|expr| matches!(expr.kind, ExprKind::Var(id) if id == f1)));
+    assert!(all
+        .iter()
+        .any(|expr| matches!(expr.kind, ExprKind::Var(id) if id == f2)));
+    let _ = value;
+}
+
+#[test]
+fn a_call_is_reported_where_it_is_written_when_it_cannot_be_typed() {
+    let functions = concat!(
+        "  analog function real f;\n",
+        "    input x;\n",
+        "    real x;\n",
+        "    begin f = x; end\n",
+        "  endfunction\n",
+        "  analog function real g;\n",
+        "    input x;\n",
+        "    output y;\n",
+        "    real x, y;\n",
+        "    begin g = x; y = 2.0 * x; end\n",
+        "  endfunction\n",
+    );
+    for (body, needle, kind, message) in [
+        (
+            "x = f(1.0, 2.0);\n",
+            "f(1.0, 2.0)",
+            Kind::InvalidCall,
+            "`f` takes 1 argument, found 2",
+        ),
+        (
+            "x = f();\n",
+            "f()",
+            Kind::InvalidCall,
+            "`f` takes 1 argument, found 0",
+        ),
+        (
+            "x = g(1.0, 2.0);\n",
+            "2.0",
+            Kind::TypeMismatch,
+            "argument 2 of `g` is its output argument `y`, which takes a variable alone, as the function assigns to it",
+        ),
+        (
+            "x = g(1.0, r);\n",
+            "r",
+            Kind::TypeMismatch,
+            "argument 2 of `g` is its output argument `y`, which takes a variable alone, as the function assigns to it",
+        ),
+        (
+            "x = g(1.0, a);\n",
+            "a",
+            Kind::TypeMismatch,
+            "argument 2 of `g` is its output argument `y`, which takes a variable alone, as the function assigns to it",
+        ),
+        (
+            "x = g(1.0, nosuch);\n",
+            "nosuch",
+            Kind::TypeMismatch,
+            "argument 2 of `g` is its output argument `y`, which takes a variable alone, as the function assigns to it",
+        ),
+        (
+            "x = f;\n",
+            "f",
+            Kind::InvalidCall,
+            "`f` is an analog function: call it, as in `f(x)`",
+        ),
+        (
+            "f = 1.0;\n",
+            "f",
+            Kind::InvalidAssignment,
+            "`f` is an analog function: assign to a variable, and give `f` its value inside the function",
+        ),
+    ] {
+        let text = with_functions(functions, &format!("    {body}"));
+        let (found, at, found_message) = one_diagnostic(&text);
+        let (line, column) = place_in_body(&text, needle);
+        assert_eq!((found, at), (kind, (line, column)), "{body}: {found_message}");
+        assert_eq!(found_message, message, "{body}");
+    }
+}
+
+#[test]
+fn a_loop_is_typed_with_its_assignments_its_condition_and_its_body() {
+    let text = framed(concat!(
+        "    i = 0;\n",
+        "    for (i = 0; i < 3; i = i + 1) begin x = x + V(a, b); end\n",
+        "    while (i > 0) i = i - 1;\n",
+        "    repeat (2) ;\n",
+        "    I(a, b) <+ x;\n",
+    ));
+    let (out, _, analyzed) = lower("m.va", &text);
+    let module = model(&analyzed);
+    let loops: Vec<&sema::LoopStmt> = all_statements(module)
+        .into_iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::Loop(loop_stmt) => Some(loop_stmt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loops.len(), 3);
+    let [for_loop, while_loop, repeat_loop] = &loops[..] else {
+        panic!("three loops")
+    };
+    assert_eq!(
+        (for_loop.kind, while_loop.kind, repeat_loop.kind),
+        (LoopKind::For, LoopKind::While, LoopKind::Repeat)
+    );
+    // The first assignment of the for loop is a statement of its own, at
+    // its place in the header.
+    let initial = for_loop.initial.as_deref().expect("the first assignment");
+    let loc = out.source_map().lookup(initial.span.lo).expect("located");
+    let (line, column) = place_after(&text, "for (i = 0;", "for (".chars().count());
+    assert_eq!((loc.line, loc.column), (line, column));
+    let StmtKind::Assignment { target, value } = &initial.kind else {
+        panic!("an assignment")
+    };
+    assert_eq!(*target, module.var("i").expect("i"));
+    assert_eq!(value.kind, ExprKind::Const(Number::Int(0)));
+    let step = for_loop.step.as_deref().expect("the last assignment");
+    let StmtKind::Assignment { value, .. } = &step.kind else {
+        panic!("an assignment")
+    };
+    assert!(matches!(
+        &value.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Add,
+            ..
+        }
+    ));
+    assert_eq!(for_loop.condition.ty, Type::Integer);
+    assert!(matches!(repeat_loop.body.kind, StmtKind::Null));
+    assert_eq!(repeat_loop.condition.ty, Type::Integer);
+    // The statements of the loops are part of the analog block: the block,
+    // its five statements, the three bodies, and the two assignments of the
+    // header of the for loop.
+    assert_eq!(all_statements(module).len(), 12);
+}
+
+#[test]
+fn what_the_analog_functions_shall_not_hold_is_reported_in_them() {
+    for (body, needle, kind, message) in [
+        (
+            "f = V(a);\n",
+            "V(a)",
+            Kind::InvalidContext,
+            "an access function shall not be used in an analog function (4.7.1)",
+        ),
+        (
+            "f = ddt(x);\n",
+            "ddt(x)",
+            Kind::InvalidContext,
+            "the analog operator `ddt` shall not be used in an analog function",
+        ),
+        (
+            "f = limexp(x);\n",
+            "limexp(x)",
+            Kind::InvalidContext,
+            "the analog operator `limexp` shall not be used in an analog function",
+        ),
+        (
+            "I(a, b) <+ x;\n",
+            "I(a, b) <+ x;",
+            Kind::InvalidContext,
+            "a contribution shall not stand in an analog function",
+        ),
+        (
+            "begin : named f = x; end\n",
+            "named",
+            Kind::InvalidContext,
+            "an analog function shall not use a named block, and `named` is one (4.7.1)",
+        ),
+        (
+            "f = y + 1.0;\n",
+            "y + 1.0",
+            Kind::Undeclared,
+            "`y` is not a declared parameter or variable: an analog function reads its arguments, its own variables and the parameters of the module alone (4.7.1)",
+        ),
+        (
+            "f = white_noise(1.0);\n",
+            "white_noise(1.0)",
+            Kind::InvalidContext,
+            "`white_noise` is a noise function, which stands in a contribution to a flow alone, added to it or multiplied by factors, as in `I(a, b) <+ k * white_noise(p)`",
+        ),
+    ] {
+        let text = with_functions(
+            &format!(
+                concat!(
+                    "  analog function real f;\n",
+                    "    input x;\n",
+                    "    real x;\n",
+                    "    begin\n",
+                    "      {}\n",
+                    "    end\n",
+                    "  endfunction\n",
+                ),
+                body.trim_end()
+            ),
+            "    y = f(r);\n",
+        );
+        let (found, at, found_message) = one_diagnostic(&text);
+        let (line, column) = place(&text, needle);
+        assert_eq!((found, at), (kind, (line, column)), "{body}: {found_message}");
+        assert_eq!(found_message, message, "{body}");
+        // The call of the function is inlined all the same, with what was
+        // left out of the body.
+        let (out, _, analyzed) = lower_any("m.va", &text);
+        assert!(analyzed.has_errors());
+        assert!(!model(&analyzed).analog.is_empty(), "{body}: {}", analyzed.render(&out));
+    }
+}
+
+#[test]
+fn an_analog_function_is_declared_with_arguments_typed_in_its_body() {
+    for (functions, needle, kind, message) in [
+        (
+            concat!(
+                "  analog function real f;\n",
+                "    input x;\n",
+                "    begin f = 1.0; end\n",
+                "  endfunction\n",
+            ),
+            "input x;",
+            Kind::Undeclared,
+            "the argument `x` of the analog function `f` has no declaration in the body giving its type: declare it there, as in `real x` (4.7.1)",
+        ),
+        (
+            concat!(
+                "  analog function real f;\n",
+                "    input x;\n",
+                "    parameter real x = 1.0;\n",
+                "    begin f = x; end\n",
+                "  endfunction\n",
+            ),
+            "input x;",
+            Kind::InvalidAssignment,
+            "the argument `x` of the analog function `f` is assigned by a call, and shall be declared as a variable, not as a parameter",
+        ),
+        (
+            concat!(
+                "  analog function real f;\n",
+                "    input x, x;\n",
+                "    real x;\n",
+                "    begin f = x; end\n",
+                "  endfunction\n",
+            ),
+            "input x, x;",
+            Kind::Redeclared,
+            "`x` is declared a second time in the same scope",
+        ),
+        (
+            concat!(
+                "  analog function real f;\n",
+                "    begin f = 1.0; end\n",
+                "  endfunction\n",
+            ),
+            "f;",
+            Kind::InvalidCall,
+            "the analog function `f` shall have at least one argument, as in `input x;` (4.7.1)",
+        ),
+        (
+            concat!(
+                "  analog function real f;\n",
+                "    input x;\n",
+                "    real x;\n",
+                "    real f;\n",
+                "    begin f = x; end\n",
+                "  endfunction\n",
+            ),
+            "real f;",
+            Kind::Redeclared,
+            "`f` is declared a second time in the same scope",
+        ),
+    ] {
+        let call = if message.contains("at least one argument") {
+            "    y = f();\n"
+        } else {
+            "    y = f(r);\n"
+        };
+        let text = with_functions(functions, call);
+        let (found, at, found_message) = one_diagnostic(&text);
+        // The second of two names of one declaration, and a function
+        // without arguments, are reported at the name itself.
+        let (line, column) = match needle {
+            "input x, x;" => place_after(&text, needle, "input x, ".chars().count()),
+            "f;" => place_after(&text, "real f;", "real ".chars().count()),
+            "real f;" => place_after(&text, "    real f;", "    real ".chars().count()),
+            "input x;" => place_after(&text, needle, "input ".chars().count()),
+            _ => place(&text, needle),
+        };
+        assert_eq!((found, at), (kind, (line, column)), "{found_message}");
+        assert_eq!(found_message, message);
+    }
+    // A parameter of the module is read in a function wherever it is
+    // declared, and a parameter of the function shadows it.
+    let text = with_functions(
+        concat!(
+            "  analog function real f;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    parameter real r = 2.0;\n",
+            "    begin f = r * x; end\n",
+            "  endfunction\n",
+        ),
+        "    y = f(r);\n",
+    );
+    let (out, _, analyzed) = lower("m.va", &text);
+    let module = model(&analyzed);
+    let local = module
+        .params
+        .iter()
+        .find(|param| param.name.name == "r" && param.depth == 1)
+        .expect("the parameter of the function");
+    assert_eq!(
+        (local.ty, local.value),
+        (Type::Real, Some(Number::Real(2.0))),
+        "{}",
+        analyzed.render(&out)
+    );
+    assert_eq!(
+        module.params.iter().filter(|p| p.name.name == "r").count(),
+        2
+    );
+    let f = module.function("f").expect("f");
+    let StmtKind::Block(block) = &module[f].statement.kind else {
+        panic!("a block")
+    };
+    let StmtKind::Assignment { value, .. } = &block[0].kind else {
+        panic!("an assignment")
+    };
+    let ExprKind::Binary { lhs, .. } = &value.kind else {
+        panic!("a product")
+    };
+    assert!(matches!(&lhs.kind, ExprKind::Param(id) if module[*id].depth == 1));
+}
+
+#[test]
+fn a_function_that_calls_itself_directly_or_indirectly_is_reported_at_the_call() {
+    let (out, _, analyzed) = lower_any(
+        "m.va",
+        &with_functions(
+            concat!(
+                "  analog function real f;\n",
+                "    input x;\n",
+                "    real x;\n",
+                "    begin f = x * f(x - 1.0); end\n",
+                "  endfunction\n",
+            ),
+            "    y = f(r);\n",
+        ),
+    );
+    let [(kind, line, column)] = anchors(&out, &analyzed)[..] else {
+        panic!("one diagnostic: {}", analyzed.render(&out))
+    };
+    let text = with_functions(
+        concat!(
+            "  analog function real f;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    begin f = x * f(x - 1.0); end\n",
+            "  endfunction\n",
+        ),
+        "    y = f(r);\n",
+    );
+    assert_eq!(kind, Kind::InvalidCall);
+    assert_eq!((line, column), place(&text, "f(x - 1.0)"));
+    assert_eq!(
+        analyzed.diagnostics().iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+        ["the analog function `f` calls itself: an analog function shall not call itself, directly or indirectly (4.7.3)"]
+    );
+
+    let text = with_functions(
+        concat!(
+            "  analog function real even;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    begin even = x < 1.0 ? 1.0 : odd(x - 1.0); end\n",
+            "  endfunction\n",
+            "  analog function real odd;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    begin odd = x < 1.0 ? 0.0 : even(x - 1.0); end\n",
+            "  endfunction\n",
+        ),
+        "    y = even(i);\n",
+    );
+    let (out, parsed, analyzed) = lower_any("m.va", &text);
+    assert!(!parsed.has_errors(), "{}", parsed.render(&out));
+    let found = anchors(&out, &analyzed);
+    assert_eq!(found.len(), 2, "{}", analyzed.render(&out));
+    assert_eq!(found[0].0, Kind::InvalidCall);
+    assert_eq!((found[0].1, found[0].2), place(&text, "odd(x - 1.0)"));
+    assert_eq!((found[1].1, found[1].2), place(&text, "even(x - 1.0)"));
+    assert_eq!(
+        analyzed.diagnostics().iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+        [
+            "the analog function `even` calls `odd`, which calls `even` again, directly or through other analog functions: an analog function shall not call itself, directly or indirectly (4.7.3)",
+            "the analog function `odd` calls `even`, which calls `odd` again, directly or through other analog functions: an analog function shall not call itself, directly or indirectly (4.7.3)",
+        ]
+    );
+}
+
+#[test]
+fn a_loop_shall_hold_no_contribution_and_no_analog_operator() {
+    for (body, needle, kind, message) in [
+        (
+            "for (i = 0; i < 2; i = i + 1) I(a, b) <+ x;\n",
+            "I(a, b) <+ x;",
+            Kind::InvalidContext,
+            "a contribution shall not stand in a loop",
+        ),
+        (
+            "while (i > 0) begin I(a, b) <+ x; end\n",
+            "I(a, b) <+ x;",
+            Kind::InvalidContext,
+            "a contribution shall not stand in a loop",
+        ),
+        (
+            "repeat (2) begin if (x > 0.0) I(a, b) <+ x; end\n",
+            "I(a, b) <+ x;",
+            Kind::InvalidContext,
+            "a contribution shall not stand in a loop",
+        ),
+        (
+            "repeat (2) x = ddt(V(a, b));\n",
+            "ddt(V(a, b))",
+            Kind::InvalidContext,
+            "the analog operator `ddt` shall not be used in a loop",
+        ),
+        (
+            "for (i = 0; i < 2; i = i + 1) x = ddx(V(a, b), V(a));\n",
+            "ddx(",
+            Kind::InvalidContext,
+            "the analog operator `ddx` shall not be used in a loop",
+        ),
+        (
+            "while (i > 0) x = limexp(x);\n",
+            "limexp(x)",
+            Kind::InvalidContext,
+            "the analog operator `limexp` shall not be used in a loop",
+        ),
+    ] {
+        let text = framed(&format!("    {body}"));
+        let (found, at, found_message) = one_diagnostic(&text);
+        let (line, column) = place(&text, needle);
+        assert_eq!(
+            (found, at),
+            (kind, (line, column)),
+            "{body}: {found_message}"
+        );
+        assert_eq!(found_message, message, "{body}");
+    }
+}
+
+#[test]
+fn a_call_stands_in_no_parameter_expression() {
+    let text = with_functions(
+        concat!(
+            "  analog function real f;\n",
+            "    input x;\n",
+            "    real x;\n",
+            "    begin f = x; end\n",
+            "  endfunction\n",
+        ),
+        "",
+    )
+    .replace(
+        "  real x, y, z;",
+        "  real x, y, z;\n  parameter real k = f(1.0);",
+    );
+    let (found, at, message) = one_diagnostic(&text);
+    assert_eq!(found, Kind::InvalidParameter);
+    assert_eq!(at, place(&text, "f(1.0)"));
+    assert_eq!(
+        message,
+        "the default of the parameter `k` is not a constant expression"
+    );
+}
+
+#[test]
+fn a_call_in_the_condition_or_the_step_of_a_loop_is_read_at_every_iteration() {
+    let functions = concat!(
+        "  analog function real f;\n",
+        "    input x;\n",
+        "    real x;\n",
+        "    begin f = x + 1.0; end\n",
+        "  endfunction\n",
+    );
+    let text = with_functions(
+        functions,
+        concat!(
+            "    for (i = 0; i < f(n); i = f(i)) begin x = x + V(a, b); end\n",
+            "    while (f(i) < 3.0) i = i - 1;\n",
+            "    repeat (f(2)) x = 1.0;\n",
+        ),
+    );
+    let (out, _, analyzed) = lower("m.va", &text);
+    let module = model(&analyzed);
+    let loops: Vec<&sema::LoopStmt> = all_statements(module)
+        .into_iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::Loop(loop_stmt) => Some(loop_stmt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loops.len(), 3, "{}", analyzed.render(&out));
+    // Each of the three loops reads what its call returns from a variable:
+    // the count of the repeat loop once, before the loop, and the condition
+    // of the other two at every iteration, from a variable the iteration
+    // writes again at its end.
+    let [for_loop, while_loop, repeat_loop] = &loops[..] else {
+        panic!("three loops")
+    };
+    assert_eq!(
+        (for_loop.kind, while_loop.kind, repeat_loop.kind),
+        (LoopKind::While, LoopKind::While, LoopKind::Repeat)
+    );
+    for loop_stmt in [for_loop, while_loop, repeat_loop] {
+        let ExprKind::Var(condition) = loop_stmt.condition.kind else {
+            panic!("a variable: {:?}", loop_stmt.condition)
+        };
+        let name = module[condition].name.name.as_str();
+        if name == "again" {
+            assert!(loop_stmt.initial.is_none() && loop_stmt.step.is_none());
+            let StmtKind::Block(iteration) = &loop_stmt.body.kind else {
+                panic!("a block")
+            };
+            let StmtKind::Assignment { target, value } = &iteration.last().expect("one").kind
+            else {
+                panic!("an assignment")
+            };
+            assert_eq!(module[*target].name.name, "again");
+            let _ = value;
+        } else {
+            assert_eq!(name, "f");
+            assert_eq!(loop_stmt.kind, LoopKind::Repeat);
+        }
+    }
+    let names = assigned_names(module, &module.analog[0].statement);
+    let copies = names.iter().filter(|(name, _)| *name == "f").count();
+    assert_eq!(copies, 5, "{names:?}");
+    let again = names.iter().filter(|(name, _)| *name == "again").count();
+    assert_eq!(again, 4, "{names:?}");
 }

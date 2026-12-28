@@ -1,0 +1,31 @@
+// compactc test fixture: a power series summed by a for loop.
+//
+// The loop runs its integer variable from 0 to 4 and adds one power of the
+// voltage, over the index plus one, to a sum at each iteration, so that the
+// current is the first five terms of the series of -ln(1 - v) / v. The
+// loop variable is read in the body as well as in the condition, and the
+// loop steps it with an assignment. Written from scratch for the compactc
+// tests from the behaviour the Accellera Verilog-AMS Language Reference
+// Manual defines for for loops (5.9.2).
+
+`include "disciplines.vams"
+
+module for_series(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real g = 1m from (0:inf);
+
+  integer i;
+  real v, power, sum;
+
+  analog begin
+    v = V(p, n);
+    power = 1.0;
+    sum = 0.0;
+    for (i = 0; i < 5; i = i + 1) begin
+      sum = sum + power / (i + 1);
+      power = power * v;
+    end
+    I(p, n) <+ g * sum;
+  end
+endmodule

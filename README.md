@@ -6,8 +6,9 @@ A from-scratch, MIT-licensed Rust compiler for Verilog-A semiconductor compact d
 capacitor and diode models to OSDI v0.3 libraries.** This repository holds
 the plan, the clean-room MIT licence boundary and its CI gate, the `include`
 stage of the preprocessor, the lexer and the parser for nature, discipline
-and module declarations and for the analog block of a module
-(`compactc::syntax`), the semantic stage that resolves and type-checks them
+and module declarations, for the analog functions and for the analog block
+of a module (`compactc::syntax`), the semantic stage that resolves and
+type-checks them
 into a typed HIR with branch orientation (`compactc::sema`), the lowering of
 contributions to static and charge expression DAGs and their analytical
 differentiation into sparse node Jacobian stamps (`compactc::ad`), the code

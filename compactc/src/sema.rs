@@ -89,6 +89,12 @@
 //!   of its named blocks (5.3.2). A name resolves to the nearest
 //!   declaration that precedes it. Accessor imports use the complete module
 //!   namespace (3.13.2).
+//! - **Analog functions** (4.7): the `input`, `output` and `inout`
+//!   declarations of the arguments, in the order they are written; the
+//!   `parameter`, `integer` and `real` declarations of the body, which give
+//!   the arguments their types (4.7.1); and the statement of the body. The
+//!   parameters of the module are visible in a function wherever they are
+//!   declared, and no variable, net or branch of the module is (4.7.1).
 //!
 //! # What is typed
 //!
@@ -136,12 +142,46 @@
 //! contributed to a potential, is reported where the call stands.
 //! `noise_table` and `noise_table_log` are not lowered.
 //!
+//! An analog function shall have at least one argument (4.7.1), each typed
+//! by a declaration of its body and declared `input`, `output` or `inout`
+//! alone; it shall use no access function, no contribution, no event
+//! control and no named block (4.7.1), and no analog operator (4.5.15),
+//! each reported where it stands. A call takes one argument per argument of
+//! the function (4.7.3), and a variable alone where the argument is an
+//! `output` or an `inout` one (4.7.2.2, 4.7.2.3). A function that calls
+//! itself, directly or through other analog functions, is reported at the
+//! call (4.7.3). A loop (5.9) holds no contribution (5.9) and no analog
+//! operator, `ddx` included (4.5.15).
+//!
 //! An access function gives a real. It applies to a branch whose discipline
 //! binds its nature, as potential or as flow (5.5.1); an access function of
 //! a nature the discipline does not bind, on a net without a discipline or
 //! on nets of two disciplines, is reported. Both ends of a branch supply
 //! the side accessed, and a branch nothing contributes to is probed for its
 //! potential or for its flow, not both (5.4.2).
+//!
+//! # Calls and loops
+//!
+//! Every call of an analog function is inlined into the analog block it
+//! stands in, so that the HIR holds none and the stage after this one needs
+//! no rule for a call. A call gets a copy of each variable of the function:
+//! the arguments are bound to theirs first, in the order they are declared,
+//! an `output` argument at zero and an `inout` argument at the value of its
+//! variable (4.7.2.2, 4.7.2.3); then the statements of the body run; then
+//! the `output` and `inout` arguments are written back to their variables.
+//! The value of the call is the variable the function returns through
+//! (4.7.2.1), which the body assigns to and which starts at zero. What a
+//! call needs is written before the statement it stands in, except where
+//! that place is read only sometimes: in an `else if` condition, in an
+//! alternative of `? :` or in the condition of a `while` or `for` loop, it
+//! is written where the place is read, the rest of the chain becoming the
+//! statement of the `else`. A module may have at most 1024 bodies inlined
+//! in all, with calls nested at most 32 deep; past either, a call is
+//! reported where it stands and left out.
+//!
+//! A loop is typed with its count or its condition, the two assignments of
+//! a `for` header as statements (5.9.2), and the statement of each
+//! iteration, and is left for [`ad`](crate::ad) to unroll.
 //!
 //! # The HIR
 //!
@@ -175,8 +215,22 @@ pub use crate::preproc::{
 };
 use crate::syntax::{self as ast, Keyword};
 pub use crate::syntax::{
-    BinaryOp, CaseKind, Direction, Domain, Ident, Number, Side, Type, UnaryOp,
+    BinaryOp, CaseKind, Direction, Domain, Ident, LoopKind, Number, Side, Type, UnaryOp,
 };
+
+/// How many bodies of analog functions one module may have inlined in all.
+/// Calls nest: a function that calls two others, each of which calls two
+/// more, doubles the bodies at every level, without any recursion for the
+/// stage to report. Past this many, a call is reported where it stands and
+/// left out.
+const MAX_INLINED: usize = 1024;
+
+/// How deep the calls of analog functions may nest: a call whose argument
+/// or whose body holds another call holds that one's too, and the body
+/// inlined in the place of the call is as deep again. This bounds the
+/// depth of what the inlining writes, as [`MAX_STATEMENT_DEPTH`] of the
+/// parser bounds the depth of what it reads.
+const MAX_CALL_DEPTH: usize = 32;
 
 macro_rules! identifiers {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -201,6 +255,8 @@ identifiers! {
     ParamId,
     /// A variable of a module.
     VarId,
+    /// An analog user-defined function of a module.
+    FunctionId,
 }
 
 /// A nature as the stage resolved it (Accellera Verilog-AMS LRM, 3.6.1).
@@ -275,8 +331,49 @@ pub struct Module {
     pub params: Vec<Param>,
     /// The variables, in the order they are declared.
     pub vars: Vec<Var>,
+    /// The analog user-defined functions, in the order they are declared,
+    /// as the stage typed them (4.7).
+    pub functions: Vec<AnalogFunction>,
     /// The analog blocks, in the order they are written.
     pub analog: Vec<Analog>,
+}
+
+/// An analog user-defined function of a module, typed (Accellera Verilog-AMS
+/// LRM, 4.7). Its arguments, the variable it returns through and its local
+/// variables are variables of the module's table, which the body reads
+/// alone: a call gets a copy of each (4.7.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalogFunction {
+    /// The name of the function, which is also the name of the variable
+    /// that holds the value it returns (4.7.2.1).
+    pub name: Ident,
+    /// The type of the value the function returns.
+    pub returns: Type,
+    /// From `analog` to `endfunction`.
+    pub span: Span,
+    /// The arguments, in the order they are declared: a call binds its
+    /// arguments to them in this order (4.7.3).
+    pub arguments: Vec<FunctionArgument>,
+    /// The variable the function returns the last value assigned to
+    /// through, which is named after the function (4.7.2.1).
+    pub result: VarId,
+    /// The variables the body declares apart from its arguments and its
+    /// result, in the order they are declared.
+    pub locals: Vec<VarId>,
+    /// The one statement of the body.
+    pub statement: Stmt,
+}
+
+/// One argument of an [`AnalogFunction`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionArgument {
+    /// The name of the argument.
+    pub name: Ident,
+    /// Whether the call gives the argument its value, takes one from it,
+    /// or both (Accellera Verilog-AMS LRM, 4.7.2.2, 4.7.2.3).
+    pub direction: Direction,
+    /// The variable the argument is inside the body.
+    pub variable: VarId,
 }
 
 /// A terminal of a module.
@@ -501,7 +598,9 @@ pub enum ExprKind {
         otherwise: Box<Expr>,
     },
     /// A call of an intrinsic function (Accellera Verilog-AMS LRM, 4.3,
-    /// 4.5, clause 9), with its arguments typed.
+    /// 4.5, clause 9), with its arguments typed, or of an analog
+    /// user-defined function of the module (4.7.3) between its typing and
+    /// its inlining.
     Call {
         /// The function.
         function: Function,
@@ -604,10 +703,34 @@ pub enum StmtKind {
         /// The items, in the order they are written.
         items: Vec<CaseItem>,
     },
+    /// A looping statement (5.9, A.6.8): the statement of each iteration
+    /// runs the number of times the loop says.
+    Loop(LoopStmt),
     /// A statement the stage left out: one the parser could not read, one
     /// the parser or this stage does not support yet, or one reported by
     /// this stage. Its error is reported, if there was one to report.
     Invalid,
+}
+
+/// A looping statement of the HIR (Accellera Verilog-AMS LRM, 5.9, A.6.8):
+/// `repeat (n) s` runs `s` `n` times; `while (c) s` runs `s` again while
+/// `c` is not zero; `for (i = a; c; i = b) s` runs its first assignment
+/// once, then `s` and its last assignment again while `c` is not zero.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopStmt {
+    /// The keyword that opens the loop.
+    pub kind: LoopKind,
+    /// The assignment a `for` loop starts from (5.9.2), when there is one:
+    /// an assignment statement, or one the stage left out.
+    pub initial: Option<Box<Stmt>>,
+    /// How many times a `repeat` loop runs its statement, or whether a
+    /// `while` or `for` loop runs it again.
+    pub condition: Expr,
+    /// The assignment a `for` loop ends each iteration with (5.9.2), when
+    /// there is one.
+    pub step: Option<Box<Stmt>>,
+    /// The statement of each iteration.
+    pub body: Box<Stmt>,
 }
 
 /// One `if` or `else if` of a conditional statement.
@@ -649,6 +772,11 @@ pub enum Function {
     /// `$param_given(p)`: whether `p` was given a value from outside the
     /// module (Accellera Verilog-AMS LRM, clause 9).
     ParamGiven(ParamId),
+    /// A call of the analog user-defined function of the module
+    /// (Accellera Verilog-AMS LRM, 4.7.3), between the typing of the call
+    /// and its inlining: the stage inlines every call into the analog
+    /// block that stands in it, so the HIR it hands on holds none.
+    User(FunctionId),
 }
 
 impl Function {
@@ -660,6 +788,7 @@ impl Function {
             Self::Vt => "$vt",
             Self::Temperature => "$temperature",
             Self::ParamGiven(_) => "$param_given",
+            Self::User(_) => "an analog function",
         }
     }
 
@@ -672,6 +801,7 @@ impl Function {
             Self::Vt => (0, Some(1)),
             Self::Temperature => (0, Some(0)),
             Self::ParamGiven(_) => (1, Some(1)),
+            Self::User(_) => (0, None),
         }
     }
 }
@@ -1116,6 +1246,7 @@ impl Module {
             branches: Vec::new(),
             params: Vec::new(),
             vars: Vec::new(),
+            functions: Vec::new(),
             analog: Vec::new(),
         }
     }
@@ -1126,6 +1257,15 @@ impl Module {
             .iter()
             .position(|node| node.name.name == name)
             .map(NodeId)
+    }
+
+    /// The analog user-defined function `name` declares, the first of that
+    /// name in the module.
+    pub fn function(&self, name: &str) -> Option<FunctionId> {
+        self.functions
+            .iter()
+            .position(|function| function.name.name == name)
+            .map(FunctionId)
     }
 
     /// The named branch `name` declares.
@@ -1204,6 +1344,14 @@ impl Index<VarId> for Module {
     }
 }
 
+impl Index<FunctionId> for Module {
+    type Output = AnalogFunction;
+
+    fn index(&self, id: FunctionId) -> &AnalogFunction {
+        &self.functions[id.0]
+    }
+}
+
 /// Resolves and types the declarations of a parse, and lowers its modules
 /// to the HIR. `items` are what [`syntax::parse`] read; the parse's own
 /// diagnostics are not repeated, except for a construct the parser reported
@@ -1225,6 +1373,9 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         in_initial: false,
         conditional: false,
         in_analog: false,
+        in_function: None,
+        loops: 0,
+        signatures: Vec::new(),
         module_names: HashMap::new(),
         usage: HashMap::new(),
         without_discipline: Vec::new(),
@@ -1298,6 +1449,19 @@ enum Binding {
     Branch(Option<(BranchId, BranchPath)>),
     Var(VarId),
     Param(ParamId),
+    Function(FunctionId),
+}
+
+/// An analog function as its declaration names it, before its body is
+/// typed: what a call needs to be typed, whichever function is declared
+/// first (4.7.3).
+#[derive(Clone)]
+struct Signature {
+    name: Ident,
+    returns: Type,
+    span: Span,
+    /// The arguments with their directions, in the order they are declared.
+    arguments: Vec<(Direction, Ident)>,
 }
 
 /// A circuit connection in its written orientation. An explicitly named
@@ -1367,6 +1531,15 @@ struct Analyzer {
     conditional: bool,
     /// Whether what is being lowered stands in an analog block.
     in_analog: bool,
+    /// The analog user-defined function whose body is being lowered, when
+    /// one is: it reads no variable, net or branch of the module (4.7.1),
+    /// and its own name is the variable it returns through (4.7.2.1).
+    in_function: Option<FunctionId>,
+    /// How many loops what is being lowered stands in.
+    loops: usize,
+    /// The analog functions of the module, in the order they are declared,
+    /// as long as their bodies are being typed.
+    signatures: Vec<Signature>,
     /// Module identifiers exclude same-named global accessors even before
     /// the ordinary binding is visible (3.13.2).
     module_names: HashMap<String, ModuleName>,
@@ -1898,6 +2071,7 @@ impl Analyzer {
             branches: Vec::new(),
             params: Vec::new(),
             vars: Vec::new(),
+            functions: Vec::new(),
             analog: Vec::new(),
         };
         self.bindings = vec![HashMap::new()];
@@ -1905,8 +2079,11 @@ impl Analyzer {
         self.conditional = false;
         self.without_discipline.clear();
         self.in_analog = false;
+        self.in_function = None;
+        self.loops = 0;
         self.usage.clear();
         self.module_names.clear();
+        self.signatures.clear();
         self.collect_module_declarations(decl);
         for port in &decl.ports {
             self.bind_terminal(&port.name);
@@ -1914,6 +2091,20 @@ impl Analyzer {
         for declaration in &decl.parameters {
             self.parameters(declaration);
         }
+        let functions: Vec<&ast::AnalogFunction> = decl
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ast::ModuleItem::Function(decl) => Some(decl),
+                _ => None,
+            })
+            .collect();
+        // An analog function is known by what a call needs of it before any
+        // of them is typed: one may call another declared after it (4.7.3).
+        for decl in &functions {
+            self.declare_function(decl);
+        }
+        let mut analogs = Vec::new();
         for item in &decl.items {
             match item {
                 ast::ModuleItem::Node(decl) => {
@@ -1929,10 +2120,26 @@ impl Analyzer {
                 ast::ModuleItem::Parameter(declaration) => self.parameters(declaration),
                 ast::ModuleItem::Variable(declaration) => self.variables(declaration),
                 ast::ModuleItem::Branch(declaration) => self.branch_decl(declaration),
-                ast::ModuleItem::Analog(block) => self.analog(block),
-                ast::ModuleItem::Port(_) | ast::ModuleItem::Unsupported { .. } => {}
+                // An analog block is lowered once the functions are typed:
+                // a call in it stands inline.
+                ast::ModuleItem::Analog(block) => analogs.push((block, self.bindings.clone())),
+                ast::ModuleItem::Port(_)
+                | ast::ModuleItem::Function(_)
+                | ast::ModuleItem::Unsupported { .. } => {}
             }
         }
+        // The parameters of the module are declared by now, wherever they
+        // stand: a function reads them all and no variable of the module.
+        for (index, decl) in functions.into_iter().enumerate() {
+            self.function(decl, FunctionId(index));
+        }
+        self.check_recursion();
+        for (block, bindings) in analogs {
+            self.bindings = bindings;
+            self.analog(block);
+        }
+        self.bindings = vec![HashMap::new()];
+        self.inline_calls();
         self.finish_module();
         self.modules
             .push(mem::replace(&mut self.module, Module::vacant()));
@@ -1979,6 +2186,9 @@ impl Analyzer {
                     self.reserve_names(declaration.vars.iter().map(|var| &var.name))
                 }
                 ast::ModuleItem::Branch(declaration) => self.reserve_names(&declaration.names),
+                ast::ModuleItem::Function(declaration) => {
+                    self.reserve_names(std::iter::once(&declaration.name))
+                }
                 ast::ModuleItem::Analog(block) => {
                     collect_block_names(&block.statement, &mut self.module_names)
                 }
@@ -2488,6 +2698,337 @@ impl Analyzer {
         });
     }
 
+    /// Declares an analog function by what a call needs of it before any of
+    /// them is typed: its name, the type of the value it returns, and its
+    /// arguments with their directions, in the order they are declared
+    /// (Accellera Verilog-AMS LRM, 4.7.1, 4.7.3). The function shall have
+    /// at least one argument (4.7.1).
+    fn declare_function(&mut self, decl: &ast::AnalogFunction) {
+        let id = FunctionId(self.signatures.len());
+        let mut arguments = Vec::with_capacity(decl.arguments.len());
+        for argument in &decl.arguments {
+            if arguments
+                .iter()
+                .any(|(_, name): &(Direction, Ident)| name.name == argument.name.name)
+            {
+                self.redeclared(&argument.name);
+                continue;
+            }
+            arguments.push((argument.direction, argument.name.clone()));
+        }
+        if arguments.is_empty() && !decl.name.name.is_empty() {
+            self.error(
+                Kind::InvalidCall,
+                decl.name.span,
+                format!(
+                    "the analog function `{}` shall have at least one argument, as in `input x;` (4.7.1)",
+                    decl.name.name
+                ),
+            );
+        }
+        if !decl.name.name.is_empty() && !self.taken(&decl.name.name) {
+            self.bindings
+                .last_mut()
+                .expect("a scope")
+                .insert(decl.name.name.clone(), Binding::Function(id));
+        }
+        self.signatures.push(Signature {
+            name: decl.name.clone(),
+            returns: decl.returns,
+            span: decl.span,
+            arguments,
+        });
+    }
+
+    /// The scope the body of an analog function sees of the module: its
+    /// parameters and its analog functions, as a function references no
+    /// variable, net or branch of the module (Accellera Verilog-AMS LRM,
+    /// 4.7.1), and a parameter it declares shadows one of the module.
+    fn static_view(&self) -> HashMap<String, Binding> {
+        self.bindings[0]
+            .iter()
+            .filter(|(_, binding)| matches!(binding, Binding::Param(_) | Binding::Function(_)))
+            .map(|(name, binding)| (name.clone(), *binding))
+            .collect()
+    }
+
+    /// Types the body of the analog function `id` (Accellera Verilog-AMS
+    /// LRM, 4.7.1): the variable it returns through, which is named after
+    /// it and starts at zero (4.7.2.1); its arguments, each typed by the
+    /// declaration of the body that names it; its parameters and its local
+    /// variables; and its statement, as the statement of an analog block
+    /// is typed, apart from what a function shall not use.
+    fn function(&mut self, decl: &ast::AnalogFunction, id: FunctionId) {
+        let Signature {
+            name,
+            returns,
+            span,
+            arguments: declared,
+        } = self.signatures[id.0].clone();
+        let view = self.static_view();
+        let scopes = mem::replace(&mut self.bindings, vec![view, HashMap::new()]);
+        let outer = (
+            self.in_analog,
+            self.in_initial,
+            self.conditional,
+            self.loops,
+        );
+        self.in_analog = true;
+        self.in_initial = false;
+        self.conditional = false;
+        self.loops = 0;
+        self.in_function = Some(id);
+
+        let result = VarId(self.module.vars.len());
+        self.module.vars.push(Var {
+            name: name.clone(),
+            span: name.span,
+            ty: returns,
+            depth: 1,
+        });
+        if !name.name.is_empty() {
+            self.bindings
+                .last_mut()
+                .expect("a scope")
+                .insert(name.name.clone(), Binding::Var(result));
+        }
+        for declaration in &decl.declarations {
+            match declaration {
+                ast::BlockItem::Parameter(decl) => self.parameters(decl),
+                ast::BlockItem::Variable(decl) => self.variables(decl),
+            }
+        }
+        let mut arguments = Vec::with_capacity(declared.len());
+        for (direction, formal) in &declared {
+            match self.lookup(&formal.name) {
+                Some(Binding::Var(variable)) => arguments.push(FunctionArgument {
+                    name: formal.clone(),
+                    direction: *direction,
+                    variable,
+                }),
+                Some(Binding::Param(_)) => self.error(
+                    Kind::InvalidAssignment,
+                    formal.span,
+                    format!(
+                        "the argument `{}` of the analog function `{}` is assigned by a call, and shall be declared as a variable, not as a parameter",
+                        formal.name, name.name
+                    ),
+                ),
+                _ => self.error(
+                    Kind::Undeclared,
+                    formal.span,
+                    format!(
+                        "the argument `{}` of the analog function `{}` has no declaration in the body giving its type: declare it there, as in `real {}` (4.7.1)",
+                        formal.name, name.name, formal.name
+                    ),
+                ),
+            }
+        }
+        let statement = self.statement(&decl.statement);
+        let locals = (result.0 + 1..self.module.vars.len())
+            .map(VarId)
+            .filter(|var| !arguments.iter().any(|argument| argument.variable == *var))
+            .collect();
+        self.module.functions.push(AnalogFunction {
+            name,
+            returns,
+            span,
+            arguments,
+            result,
+            locals,
+            statement,
+        });
+
+        self.bindings = scopes;
+        self.in_function = None;
+        (
+            self.in_analog,
+            self.in_initial,
+            self.conditional,
+            self.loops,
+        ) = outer;
+    }
+
+    /// Reports every call through which an analog function calls itself,
+    /// directly or through other analog functions, and leaves the call out
+    /// (Accellera Verilog-AMS LRM, 4.7.3).
+    fn check_recursion(&mut self) {
+        let count = self.module.functions.len();
+        let calls: Vec<Vec<FunctionId>> = self
+            .module
+            .functions
+            .iter()
+            .map(|function| called(&function.statement))
+            .collect();
+        // `reaches[from][to]`: `from` calls `to`, directly or through others.
+        let mut reaches = vec![vec![false; count]; count];
+        for from in 0..count {
+            let mut stack: Vec<usize> = calls[from].iter().map(|id| id.0).collect();
+            while let Some(to) = stack.pop() {
+                if reaches[from][to] {
+                    continue;
+                }
+                reaches[from][to] = true;
+                stack.extend(calls[to].iter().map(|id| id.0));
+            }
+        }
+        for from in 0..count {
+            let vacant = Stmt {
+                kind: StmtKind::Null,
+                span: self.module.functions[from].span,
+            };
+            let mut statement = mem::replace(&mut self.module.functions[from].statement, vacant);
+            self.break_recursion(FunctionId(from), &mut statement, &reaches);
+            self.module.functions[from].statement = statement;
+        }
+    }
+
+    fn break_recursion(&mut self, from: FunctionId, stmt: &mut Stmt, reaches: &[Vec<bool>]) {
+        match &mut stmt.kind {
+            StmtKind::Null | StmtKind::Invalid => {}
+            StmtKind::Block(statements) => {
+                for statement in statements {
+                    self.break_recursion(from, statement, reaches);
+                }
+            }
+            StmtKind::Assignment { value, .. } => {
+                self.break_recursion_in(from, value, reaches);
+            }
+            StmtKind::Contribution { value, noise, .. } => {
+                if let Some(value) = value {
+                    self.break_recursion_in(from, value, reaches);
+                }
+                for source in noise {
+                    self.break_recursion_in(from, &mut source.power, reaches);
+                    for part in [&mut source.exponent, &mut source.factor]
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.break_recursion_in(from, part, reaches);
+                    }
+                }
+            }
+            StmtKind::If { arms, otherwise } => {
+                for arm in arms {
+                    self.break_recursion_in(from, &mut arm.condition, reaches);
+                    self.break_recursion(from, &mut arm.statement, reaches);
+                }
+                if let Some(otherwise) = otherwise {
+                    self.break_recursion(from, otherwise, reaches);
+                }
+            }
+            StmtKind::Case {
+                selector, items, ..
+            } => {
+                self.break_recursion_in(from, selector, reaches);
+                for item in items {
+                    match item {
+                        CaseItem::Labels { labels, statement } => {
+                            for label in labels {
+                                self.break_recursion_in(from, label, reaches);
+                            }
+                            self.break_recursion(from, statement, reaches);
+                        }
+                        CaseItem::Default(statement) => {
+                            self.break_recursion(from, statement, reaches)
+                        }
+                    }
+                }
+            }
+            StmtKind::Loop(loop_stmt) => {
+                for part in [&mut loop_stmt.initial, &mut loop_stmt.step]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.break_recursion(from, part, reaches);
+                }
+                self.break_recursion_in(from, &mut loop_stmt.condition, reaches);
+                self.break_recursion(from, &mut loop_stmt.body, reaches);
+            }
+        }
+    }
+
+    fn break_recursion_in(&mut self, from: FunctionId, expr: &mut Expr, reaches: &[Vec<bool>]) {
+        let kind = &mut expr.kind;
+        match kind {
+            ExprKind::Unary { operand, .. } | ExprKind::Convert { operand, .. } => {
+                self.break_recursion_in(from, operand, reaches)
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.break_recursion_in(from, lhs, reaches);
+                self.break_recursion_in(from, rhs, reaches);
+            }
+            ExprKind::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                self.break_recursion_in(from, condition, reaches);
+                self.break_recursion_in(from, then, reaches);
+                self.break_recursion_in(from, otherwise, reaches);
+            }
+            ExprKind::Call { function, args } => {
+                for arg in args {
+                    self.break_recursion_in(from, arg, reaches);
+                }
+                if let Function::User(to) = function {
+                    if reaches[to.0][from.0] {
+                        let me = self.module[from].name.name.clone();
+                        let message = if to.0 == from.0 {
+                            format!(
+                                "the analog function `{me}` calls itself: an analog function shall not call itself, directly or indirectly (4.7.3)"
+                            )
+                        } else {
+                            let other = self.module[*to].name.name.clone();
+                            format!(
+                                "the analog function `{me}` calls `{other}`, which calls `{me}` again, directly or through other analog functions: an analog function shall not call itself, directly or indirectly (4.7.3)"
+                            )
+                        };
+                        let span = expr.span;
+                        self.error(Kind::InvalidCall, span, message);
+                        *expr = Expr::invalid(span);
+                    }
+                }
+            }
+            ExprKind::Const(_)
+            | ExprKind::Param(_)
+            | ExprKind::Var(_)
+            | ExprKind::Probe(_)
+            | ExprKind::Nature(_)
+            | ExprKind::Invalid => {}
+        }
+    }
+
+    /// Replaces every call of an analog function in the analog blocks of
+    /// the module by the statements of the body it stands for (Accellera
+    /// Verilog-AMS LRM, 4.7.3), so that the HIR hands on no call.
+    fn inline_calls(&mut self) {
+        let Analyzer { module, diags, .. } = self;
+        let mut inliner = Inliner {
+            module,
+            diags,
+            expansions: 0,
+            calls: 0,
+        };
+        for index in 0..inliner.module.analog.len() {
+            let vacant = Stmt {
+                kind: StmtKind::Null,
+                span: inliner.module.analog[index].span,
+            };
+            let statement = mem::replace(&mut inliner.module.analog[index].statement, vacant);
+            let span = statement.span;
+            let mut out = Vec::new();
+            inliner.statement(&statement, &HashMap::new(), 0, &mut out);
+            inliner.module.analog[index].statement = match out.len() {
+                1 => out.pop().expect("one statement"),
+                _ => Stmt {
+                    kind: StmtKind::Block(out),
+                    span,
+                },
+            };
+        }
+    }
+
     fn finish_module(&mut self) {
         self.check_grounds();
         self.check_branch_usage();
@@ -2590,6 +3131,27 @@ impl Analyzer {
             ast::StmtKind::Contribution(contribution) => self.contribution(contribution, span),
             ast::StmtKind::If(conditional) => self.conditional_statement(conditional),
             ast::StmtKind::Case(case) => self.case_statement(case),
+            ast::StmtKind::Loop(loop_stmt) => {
+                let initial = loop_stmt
+                    .initial
+                    .as_ref()
+                    .map(|assignment| self.header_assignment(assignment));
+                let condition = self.expr(&loop_stmt.condition);
+                let step = loop_stmt
+                    .step
+                    .as_ref()
+                    .map(|assignment| self.header_assignment(assignment));
+                self.loops += 1;
+                let body = self.statement(&loop_stmt.body);
+                self.loops -= 1;
+                StmtKind::Loop(LoopStmt {
+                    kind: loop_stmt.kind,
+                    initial,
+                    condition,
+                    step,
+                    body: Box::new(body),
+                })
+            }
             ast::StmtKind::Unsupported(what) => {
                 self.error(
                     Kind::Unsupported,
@@ -2606,9 +3168,28 @@ impl Analyzer {
         Stmt { kind, span }
     }
 
+    /// An assignment of the header of a `for` loop (Accellera Verilog-AMS
+    /// LRM, 5.9.2, A.6.2), as the statement it is.
+    fn header_assignment(&mut self, assignment: &ast::Assignment) -> Box<Stmt> {
+        let span = Span::new(assignment.target.span.lo, assignment.value.span.hi);
+        let kind = self.assignment(&assignment.target, &assignment.value);
+        Box::new(Stmt { kind, span })
+    }
+
     /// A sequential block (Accellera Verilog-AMS LRM, 5.3.1): a scope of
-    /// its own for the parameters and variables it declares (5.3.2).
+    /// its own for the parameters and variables it declares (5.3.2). An
+    /// analog function shall not use a named block (4.7.1).
     fn block(&mut self, block: &ast::Block) -> StmtKind {
+        if let (Some(_), Some(name)) = (self.in_function, &block.name) {
+            self.error(
+                Kind::InvalidContext,
+                name.span,
+                format!(
+                    "an analog function shall not use a named block, and `{}` is one (4.7.1)",
+                    name.name
+                ),
+            );
+        }
         self.bindings.push(HashMap::new());
         for declaration in &block.declarations {
             match declaration {
@@ -2635,6 +3216,17 @@ impl Analyzer {
                     target.span,
                     format!(
                         "`{}` is a parameter and cannot be assigned to: only a variable can",
+                        target.name
+                    ),
+                );
+                None
+            }
+            Some(Binding::Function(_)) => {
+                self.error(
+                    Kind::InvalidAssignment,
+                    target.span,
+                    format!(
+                        "`{0}` is an analog function: assign to a variable, and give `{0}` its value inside the function",
                         target.name
                     ),
                 );
@@ -2683,13 +3275,24 @@ impl Analyzer {
     }
 
     /// A contribution to a branch (Accellera Verilog-AMS LRM, 5.6.1): its
-    /// value, and the noise sources it adds to a flow (4.6.4).
+    /// value, and the noise sources it adds to a flow (4.6.4). It stands
+    /// in no `analog initial` block (5.2.1), in no analog function (4.7.1)
+    /// and in no loop (5.9).
     fn contribution(&mut self, contribution: &ast::Contribution, span: Span) -> StmtKind {
-        if self.in_initial {
+        let outside = if self.in_initial {
+            Some("an `analog initial` block")
+        } else if self.in_function.is_some() {
+            Some("an analog function")
+        } else if self.loops > 0 {
+            Some("a loop")
+        } else {
+            None
+        };
+        if let Some(outside) = outside {
             self.error(
                 Kind::InvalidContext,
                 span,
-                "a contribution shall not stand in an `analog initial` block",
+                format!("a contribution shall not stand in {outside}"),
             );
             return StmtKind::Invalid;
         }
@@ -3065,6 +3668,17 @@ impl Analyzer {
                 ty: self.module.vars[id.0].ty,
                 span,
             },
+            Some(Binding::Function(_)) => {
+                self.error(
+                    Kind::InvalidCall,
+                    span,
+                    format!(
+                        "`{0}` is an analog function: call it, as in `{0}(x)`",
+                        name.name
+                    ),
+                );
+                Expr::invalid(span)
+            }
             Some(Binding::Node(_)) => {
                 self.error(
                     Kind::TypeMismatch,
@@ -3089,10 +3703,18 @@ impl Analyzer {
             }
             None => {
                 if self.access_hidden(&name.name) || self.access_function(&name.name).is_empty() {
+                    let scope = if self.in_function.is_some() {
+                        ": an analog function reads its arguments, its own variables and the parameters of the module alone (4.7.1)"
+                    } else {
+                        ""
+                    };
                     self.error(
                         Kind::Undeclared,
                         span,
-                        format!("`{}` is not a declared parameter or variable", name.name),
+                        format!(
+                            "`{}` is not a declared parameter or variable{scope}",
+                            name.name
+                        ),
                     );
                 } else {
                     self.error(
@@ -3327,6 +3949,16 @@ impl Analyzer {
         if !self.access_function(&callee.name).is_empty() && !self.access_hidden(&callee.name) {
             return self.access_call(callee, args, span);
         }
+        // Inside its own body, the name of a function is the variable it
+        // returns through (4.7.2.1), and a call of that name calls the
+        // function itself.
+        let itself = self
+            .in_function
+            .filter(|id| self.signatures[id.0].name.name == callee.name)
+            .map(Binding::Function);
+        if let Some(Binding::Function(id)) = itself.or_else(|| self.lookup(&callee.name)) {
+            return self.user_call(id, args, span);
+        }
         let mut function = None;
         let mut unread = None;
         if let Some(keyword) = Keyword::lookup(&callee.name) {
@@ -3371,19 +4003,91 @@ impl Analyzer {
                 Some(Binding::Var(_)) => "is a variable",
                 Some(Binding::Node(_)) => "is a net",
                 Some(Binding::Branch(_)) => "is a branch",
+                Some(Binding::Function(_)) => "is an analog function",
                 None => "is not a function of the language",
             };
             self.error(
                 Kind::InvalidCall,
                 callee.span,
                 format!(
-                    "`{}` {what}: the analog block calls an access function, a mathematical function, an analog operator or a system function",
+                    "`{}` {what}: the analog block calls an access function, a mathematical function, an analog operator, a system function or an analog function of the module",
                     callee.name
                 ),
             );
             return Expr::invalid(span);
         };
         self.intrinsic(function, args, span)
+    }
+
+    /// Types the call of the analog user-defined function `id` of the
+    /// module (Accellera Verilog-AMS LRM, 4.7.3): one argument for each of
+    /// its arguments, in the order they are declared, and a variable alone
+    /// where the argument it binds is an `output` or an `inout` one, which
+    /// the function assigns to (4.7.2.2, 4.7.2.3).
+    fn user_call(&mut self, id: FunctionId, args: &[ast::Expr], span: Span) -> Expr {
+        let Signature {
+            name,
+            returns,
+            arguments,
+            ..
+        } = self.signatures[id.0].clone();
+        let miscounted = args.len() != arguments.len();
+        if miscounted {
+            let expected = arguments.len();
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`{}` takes {expected} argument{}, found {}",
+                    name.name,
+                    if expected == 1 { "" } else { "s" },
+                    args.len()
+                ),
+            );
+        }
+        let mut checked = Vec::with_capacity(args.len());
+        for (index, ((direction, formal), actual)) in arguments.iter().zip(args).enumerate() {
+            if *direction == Direction::Input {
+                checked.push(self.expr(actual));
+                continue;
+            }
+            let what = match direction {
+                Direction::Output => "output",
+                Direction::Inout => "inout",
+                Direction::Input => unreachable!("an input argument"),
+            };
+            match &actual.kind {
+                ast::ExprKind::Ident(ident)
+                    if matches!(self.lookup(&ident.name), Some(Binding::Var(_))) =>
+                {
+                    checked.push(self.expr(actual));
+                }
+                _ => {
+                    self.error(
+                        Kind::TypeMismatch,
+                        actual.span,
+                        format!(
+                            "argument {} of `{}` is its {what} argument `{}`, which takes a variable alone, as the function assigns to it",
+                            index + 1,
+                            name.name,
+                            formal.name
+                        ),
+                    );
+                    checked.push(Expr::invalid(actual.span));
+                }
+            }
+        }
+        if miscounted || checked.iter().any(Expr::is_invalid) {
+            return Expr::invalid(span);
+        }
+        Expr {
+            kind: ExprKind::Call {
+                function: Function::User(id),
+                args: checked,
+            },
+            ty: returns,
+            span,
+        }
     }
 
     /// Types the arguments of an intrinsic call and the call itself.
@@ -3475,8 +4179,16 @@ impl Analyzer {
             checked.push(arg);
         }
         if let Function::Operator(operator) = function {
+            // An analog operator keeps a state from one evaluation to the
+            // next (4.5.15): it stands in an analog block alone, outside
+            // every loop, and under a constant condition alone, `ddx`
+            // excepted, which keeps no state.
             let context = if self.in_initial {
                 Some("in an `analog initial` block")
+            } else if self.in_function.is_some() {
+                Some("in an analog function")
+            } else if self.loops > 0 {
+                Some("in a loop")
             } else if self.conditional && operator != AnalogOperator::Ddx {
                 Some("under a condition that is not constant")
             } else {
@@ -3649,6 +4361,8 @@ impl Analyzer {
     /// Resolves an access function applied to a branch (Accellera
     /// Verilog-AMS LRM, 5.4.1, 5.5.1): the branch, the nature accessed,
     /// the side it is bound to, and which way round the branch is written.
+    /// An access function stands in no `analog initial` block (5.2.1) and
+    /// in no analog function (4.7.1).
     fn access(
         &mut self,
         function: &Ident,
@@ -3660,6 +4374,14 @@ impl Analyzer {
                 Kind::InvalidContext,
                 span,
                 "an access function shall not be used in an `analog initial` block",
+            );
+            return None;
+        }
+        if self.in_function.is_some() {
+            self.error(
+                Kind::InvalidContext,
+                span,
+                "an access function shall not be used in an analog function (4.7.1)",
             );
             return None;
         }
@@ -3863,6 +4585,638 @@ impl Analyzer {
     }
 }
 
+/// The analog functions a statement calls, in the order it calls them.
+fn called(stmt: &Stmt) -> Vec<FunctionId> {
+    fn expression(expr: &Expr, found: &mut Vec<FunctionId>) {
+        match &expr.kind {
+            ExprKind::Unary { operand, .. } | ExprKind::Convert { operand, .. } => {
+                expression(operand, found)
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                expression(lhs, found);
+                expression(rhs, found);
+            }
+            ExprKind::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                expression(condition, found);
+                expression(then, found);
+                expression(otherwise, found);
+            }
+            ExprKind::Call {
+                function: Function::User(id),
+                ..
+            } => found.push(*id),
+            ExprKind::Call { args, .. } => args.iter().for_each(|arg| expression(arg, found)),
+            ExprKind::Const(_)
+            | ExprKind::Param(_)
+            | ExprKind::Var(_)
+            | ExprKind::Probe(_)
+            | ExprKind::Nature(_)
+            | ExprKind::Invalid => {}
+        }
+    }
+    fn statement(stmt: &Stmt, found: &mut Vec<FunctionId>) {
+        match &stmt.kind {
+            StmtKind::Null | StmtKind::Invalid => {}
+            StmtKind::Block(statements) => {
+                statements.iter().for_each(|stmt| statement(stmt, found))
+            }
+            StmtKind::Assignment { value, .. } => expression(value, found),
+            StmtKind::Contribution { value, noise, .. } => {
+                value.iter().for_each(|value| expression(value, found));
+                for source in noise {
+                    expression(&source.power, found);
+                    for part in [&source.exponent, &source.factor].into_iter().flatten() {
+                        expression(part, found);
+                    }
+                }
+            }
+            StmtKind::If { arms, otherwise } => {
+                for arm in arms {
+                    expression(&arm.condition, found);
+                    statement(&arm.statement, found);
+                }
+                otherwise.iter().for_each(|stmt| statement(stmt, found));
+            }
+            StmtKind::Case {
+                selector, items, ..
+            } => {
+                expression(selector, found);
+                for item in items {
+                    match item {
+                        CaseItem::Labels {
+                            labels,
+                            statement: stmt,
+                        } => {
+                            labels.iter().for_each(|label| expression(label, found));
+                            statement(stmt, found);
+                        }
+                        CaseItem::Default(stmt) => statement(stmt, found),
+                    }
+                }
+            }
+            StmtKind::Loop(loop_stmt) => {
+                for part in [&loop_stmt.initial, &loop_stmt.step].into_iter().flatten() {
+                    statement(part, found);
+                }
+                expression(&loop_stmt.condition, found);
+                statement(&loop_stmt.body, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    statement(stmt, &mut found);
+    found
+}
+
+/// What the variables of an analog function are in one inlined call.
+type Copies = HashMap<VarId, VarId>;
+
+fn copied(copies: &Copies, variable: VarId) -> VarId {
+    copies.get(&variable).copied().unwrap_or(variable)
+}
+
+/// Inlines the calls of the analog functions of a module into the
+/// statements of its analog blocks (Accellera Verilog-AMS LRM, 4.7.3), so
+/// that the HIR hands on no call.
+struct Inliner<'a> {
+    module: &'a mut Module,
+    diags: &'a mut Diagnostics,
+    /// The bodies inlined so far.
+    expansions: usize,
+    /// The calls being inlined, the outermost included.
+    calls: usize,
+}
+
+impl<'a> Inliner<'a> {
+    fn error(&mut self, span: Span, message: impl Into<String>) {
+        self.diags.push(Diagnostic::error(
+            Kind::Unsupported,
+            Some(span),
+            message.into(),
+        ));
+    }
+
+    /// A variable of the module that stands for `from`, a variable of an
+    /// analog function, in one inlined call.
+    fn copy(&mut self, from: VarId, span: Span, depth: usize) -> VarId {
+        let Var { name, ty, .. } = self.module[from].clone();
+        let id = VarId(self.module.vars.len());
+        self.module.vars.push(Var {
+            name,
+            span,
+            ty,
+            depth,
+        });
+        id
+    }
+
+    /// A real variable of the module, named `name`, that holds a value
+    /// where the source names none.
+    fn temp(&mut self, name: &str, span: Span, depth: usize) -> VarId {
+        let id = VarId(self.module.vars.len());
+        self.module.vars.push(Var {
+            name: Ident {
+                name: name.to_owned(),
+                span,
+            },
+            span,
+            ty: Type::Real,
+            depth,
+        });
+        id
+    }
+
+    fn assignment(&mut self, target: VarId, value: Expr, span: Span) -> Stmt {
+        Stmt {
+            kind: StmtKind::Assignment { target, value },
+            span,
+        }
+    }
+
+    /// The statements of `stmts` in order, with every call inlined.
+    fn statements(&mut self, stmts: &[Stmt], copies: &Copies, depth: usize) -> Vec<Stmt> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            self.statement(stmt, copies, depth, &mut out);
+        }
+        out
+    }
+
+    /// `stmt` as one statement with every call inlined: a block where the
+    /// calls in it need statements before it.
+    fn one(&mut self, stmt: &Stmt, copies: &Copies, depth: usize) -> Stmt {
+        let span = stmt.span;
+        let mut out = Vec::new();
+        self.statement(stmt, copies, depth, &mut out);
+        match out.len() {
+            1 => out.pop().expect("one statement"),
+            _ => Stmt {
+                kind: StmtKind::Block(out),
+                span,
+            },
+        }
+    }
+
+    /// Writes `stmt` to `out` with every call inlined, after the
+    /// statements the calls in it need before it.
+    fn statement(&mut self, stmt: &Stmt, copies: &Copies, depth: usize, out: &mut Vec<Stmt>) {
+        let span = stmt.span;
+        match &stmt.kind {
+            StmtKind::Null | StmtKind::Invalid => out.push(stmt.clone()),
+            StmtKind::Block(block) => out.push(Stmt {
+                kind: StmtKind::Block(self.statements(block, copies, depth + 1)),
+                span,
+            }),
+            StmtKind::Assignment { target, value } => {
+                let value = self.expression(value, copies, depth, out);
+                out.push(self.assignment(copied(copies, *target), value, span));
+            }
+            StmtKind::Contribution {
+                target,
+                value,
+                noise,
+            } => {
+                let value = value
+                    .as_ref()
+                    .map(|value| self.expression(value, copies, depth, out));
+                let noise = noise
+                    .iter()
+                    .map(|source| {
+                        let power = self.expression(&source.power, copies, depth, out);
+                        let exponent = source
+                            .exponent
+                            .as_ref()
+                            .map(|part| self.expression(part, copies, depth, out));
+                        let factor = source
+                            .factor
+                            .as_ref()
+                            .map(|part| self.expression(part, copies, depth, out));
+                        NoiseSource {
+                            function: source.function,
+                            name: source.name.clone(),
+                            power,
+                            exponent,
+                            factor,
+                            span: source.span,
+                        }
+                    })
+                    .collect();
+                out.push(Stmt {
+                    kind: StmtKind::Contribution {
+                        target: target.clone(),
+                        value,
+                        noise,
+                    },
+                    span,
+                });
+            }
+            StmtKind::If { arms, otherwise } => {
+                self.conditional(arms, otherwise.as_deref(), copies, depth, span, out)
+            }
+            StmtKind::Case {
+                kind,
+                selector,
+                items,
+            } => {
+                // The selector and every label are read where the statement
+                // stands, and so are the calls in them.
+                let selector = self.expression(selector, copies, depth, out);
+                let items = items
+                    .iter()
+                    .map(|item| match item {
+                        CaseItem::Labels { labels, statement } => CaseItem::Labels {
+                            labels: labels
+                                .iter()
+                                .map(|label| self.expression(label, copies, depth, out))
+                                .collect(),
+                            statement: self.one(statement, copies, depth),
+                        },
+                        CaseItem::Default(statement) => {
+                            CaseItem::Default(self.one(statement, copies, depth))
+                        }
+                    })
+                    .collect();
+                out.push(Stmt {
+                    kind: StmtKind::Case {
+                        kind: *kind,
+                        selector,
+                        items,
+                    },
+                    span,
+                });
+            }
+            StmtKind::Loop(loop_stmt) => self.loop_statement(loop_stmt, copies, depth, span, out),
+        }
+    }
+
+    /// A conditional statement (5.8.1) with every call inlined. The first
+    /// condition is read where the statement stands, and what a call in it
+    /// needs is written before it. A later condition is read where the
+    /// ones before it fail, so what a call in it needs is written under
+    /// them: from there on, the rest of the chain becomes the statement of
+    /// the `else` of the arm before it. The arms are followed from the last
+    /// one back, so a chain of any length is followed without recursion.
+    fn conditional(
+        &mut self,
+        arms: &[IfArm],
+        otherwise: Option<&Stmt>,
+        copies: &Copies,
+        depth: usize,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) {
+        let Some((first, rest)) = arms.split_first() else {
+            out.push(Stmt {
+                kind: StmtKind::Invalid,
+                span,
+            });
+            return;
+        };
+        let mut tail = Vec::new();
+        let mut fallback = otherwise.map(|stmt| Box::new(self.one(stmt, copies, depth)));
+        for arm in rest.iter().rev() {
+            let mut head = Vec::new();
+            let condition = self.expression(&arm.condition, copies, depth, &mut head);
+            let statement = self.one(&arm.statement, copies, depth);
+            let mut arms = vec![IfArm {
+                condition,
+                statement,
+            }];
+            if head.is_empty() {
+                arms.append(&mut tail);
+                tail = arms;
+            } else {
+                head.push(Stmt {
+                    kind: StmtKind::If {
+                        arms: tail,
+                        otherwise: fallback,
+                    },
+                    span,
+                });
+                tail = Vec::new();
+                fallback = Some(Box::new(Stmt {
+                    kind: StmtKind::Block(head),
+                    span,
+                }));
+            }
+        }
+        let condition = self.expression(&first.condition, copies, depth, out);
+        let statement = self.one(&first.statement, copies, depth);
+        let mut arms = vec![IfArm {
+            condition,
+            statement,
+        }];
+        arms.append(&mut tail);
+        out.push(Stmt {
+            kind: StmtKind::If {
+                arms,
+                otherwise: fallback,
+            },
+            span,
+        });
+    }
+
+    /// A loop (5.9) with every call inlined. The count of a `repeat` loop
+    /// is read once, before the loop, and so are the calls in it. The
+    /// condition of a `while` or `for` loop and the last assignment of a
+    /// `for` loop are read at every iteration, so what a call in them
+    /// needs is written wherever they are read: the loop becomes a
+    /// `while` over a variable that holds the condition.
+    fn loop_statement(
+        &mut self,
+        loop_stmt: &LoopStmt,
+        copies: &Copies,
+        depth: usize,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) {
+        let LoopStmt {
+            kind,
+            initial,
+            condition,
+            step,
+            body,
+        } = loop_stmt;
+        let initial = initial
+            .as_ref()
+            .map(|initial| Box::new(self.one(initial, copies, depth)));
+        let mut head = Vec::new();
+        let condition = self.expression(condition, copies, depth, &mut head);
+        let step = step
+            .as_ref()
+            .map(|step| Box::new(self.one(step, copies, depth)));
+        let body = Box::new(self.one(body, copies, depth));
+        if matches!(kind, LoopKind::While | LoopKind::For) && !head.is_empty() {
+            // The condition is read once more before the first iteration
+            // than at the end of each one (5.9.2).
+            out.extend(initial.map(|stmt| *stmt));
+            out.extend(head.iter().cloned());
+            let again = self.temp("again", span, depth);
+            out.push(self.assignment(again, condition.clone(), span));
+            let mut iteration = vec![*body];
+            iteration.extend(step.map(|stmt| *stmt));
+            iteration.extend(head);
+            iteration.push(self.assignment(again, condition, span));
+            out.push(Stmt {
+                kind: StmtKind::Loop(LoopStmt {
+                    kind: LoopKind::While,
+                    initial: None,
+                    condition: Expr {
+                        kind: ExprKind::Var(again),
+                        ty: Type::Real,
+                        span,
+                    },
+                    step: None,
+                    body: Box::new(Stmt {
+                        kind: StmtKind::Block(iteration),
+                        span,
+                    }),
+                }),
+                span,
+            });
+            return;
+        }
+        out.push(Stmt {
+            kind: StmtKind::Loop(LoopStmt {
+                kind: *kind,
+                initial,
+                condition,
+                step,
+                body,
+            }),
+            span,
+        });
+    }
+
+    /// `expr` with every call inlined, after the statements the calls in
+    /// it need before it.
+    fn expression(
+        &mut self,
+        expr: &Expr,
+        copies: &Copies,
+        depth: usize,
+        out: &mut Vec<Stmt>,
+    ) -> Expr {
+        let span = expr.span;
+        let kind = match &expr.kind {
+            ExprKind::Const(_)
+            | ExprKind::Param(_)
+            | ExprKind::Probe(_)
+            | ExprKind::Nature(_)
+            | ExprKind::Invalid => expr.kind.clone(),
+            ExprKind::Var(variable) => ExprKind::Var(copied(copies, *variable)),
+            ExprKind::Unary { op, operand } => ExprKind::Unary {
+                op: *op,
+                operand: Box::new(self.expression(operand, copies, depth, out)),
+            },
+            ExprKind::Convert { to, operand } => ExprKind::Convert {
+                to: *to,
+                operand: Box::new(self.expression(operand, copies, depth, out)),
+            },
+            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(self.expression(lhs, copies, depth, out)),
+                rhs: Box::new(self.expression(rhs, copies, depth, out)),
+            },
+            ExprKind::Conditional { .. } => return self.chosen(expr, copies, depth, out),
+            ExprKind::Call {
+                function: Function::User(id),
+                ..
+            } => return self.inline(*id, expr, copies, depth, out),
+            ExprKind::Call { function, args } => ExprKind::Call {
+                function: *function,
+                args: args
+                    .iter()
+                    .map(|arg| self.expression(arg, copies, depth, out))
+                    .collect(),
+            },
+        };
+        Expr {
+            kind,
+            ty: expr.ty,
+            span,
+        }
+    }
+
+    /// The conditional operator `? :` (4.2) with every call inlined. An
+    /// alternative is read where it is chosen, and so are the calls in
+    /// it: where it holds a call, what the call needs is written under the
+    /// condition, and the value of each alternative is kept in a variable.
+    fn chosen(&mut self, expr: &Expr, copies: &Copies, depth: usize, out: &mut Vec<Stmt>) -> Expr {
+        let (span, ty) = (expr.span, expr.ty);
+        let ExprKind::Conditional {
+            condition,
+            then,
+            otherwise,
+        } = &expr.kind
+        else {
+            unreachable!("a conditional expression: {expr:?}")
+        };
+        let condition = self.expression(condition, copies, depth, out);
+        let mut taken = Vec::new();
+        let then = self.expression(then, copies, depth, &mut taken);
+        let mut skipped = Vec::new();
+        let otherwise = self.expression(otherwise, copies, depth, &mut skipped);
+        if taken.is_empty() && skipped.is_empty() {
+            return Expr {
+                kind: ExprKind::Conditional {
+                    condition: Box::new(condition),
+                    then: Box::new(then),
+                    otherwise: Box::new(otherwise),
+                },
+                ty,
+                span,
+            };
+        }
+        let then_variable = self.temp("then", then.span, depth);
+        taken.push(self.assignment(then_variable, then, span));
+        let otherwise_variable = self.temp("otherwise", otherwise.span, depth);
+        skipped.push(self.assignment(otherwise_variable, otherwise, span));
+        out.push(Stmt {
+            kind: StmtKind::If {
+                arms: vec![IfArm {
+                    condition: condition.clone(),
+                    statement: Stmt {
+                        kind: StmtKind::Block(taken),
+                        span,
+                    },
+                }],
+                otherwise: Some(Box::new(Stmt {
+                    kind: StmtKind::Block(skipped),
+                    span,
+                })),
+            },
+            span,
+        });
+        let variable = |id| Expr {
+            kind: ExprKind::Var(id),
+            ty,
+            span,
+        };
+        Expr {
+            kind: ExprKind::Conditional {
+                condition: Box::new(condition),
+                then: Box::new(variable(then_variable)),
+                otherwise: Box::new(variable(otherwise_variable)),
+            },
+            ty,
+            span,
+        }
+    }
+
+    /// The call of the analog function `id` with the arguments `args`
+    /// (Accellera Verilog-AMS LRM, 4.7.3), written to `out`: a variable of
+    /// the module for each variable of the function; the arguments bound
+    /// to theirs first, in the order they are declared, an `output`
+    /// argument at zero and an `inout` argument at the value of its
+    /// variable (4.7.2.2, 4.7.2.3); then the body; then the `output` and
+    /// `inout` arguments copied back to their variables. The call is the
+    /// variable the function returns through.
+    fn inline(
+        &mut self,
+        id: FunctionId,
+        call: &Expr,
+        copies: &Copies,
+        depth: usize,
+        out: &mut Vec<Stmt>,
+    ) -> Expr {
+        let ExprKind::Call { args, .. } = &call.kind else {
+            unreachable!("a call: {call:?}")
+        };
+        let (args, span, ty) = (args.as_slice(), call.span, call.ty);
+        self.expansions += 1;
+        self.calls += 1;
+        let over = if self.calls > MAX_CALL_DEPTH {
+            Some(format!(
+                "the calls of analog functions nest more than {MAX_CALL_DEPTH} levels deep here, deeper than the stage inlines"
+            ))
+        } else if self.expansions > MAX_INLINED {
+            Some(format!(
+                "the calls of analog functions in the module expand to more than {MAX_INLINED} bodies in all, more than the stage inlines"
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = over {
+            self.error(span, message);
+            self.calls -= 1;
+            return Expr::invalid(span);
+        }
+        let function = self.module[id].clone();
+        let mut inner: Copies = HashMap::new();
+        let result = self.copy(function.result, span, depth);
+        inner.insert(function.result, result);
+        for local in &function.locals {
+            let copy = self.copy(*local, span, depth);
+            inner.insert(*local, copy);
+        }
+        let mut back = Vec::new();
+        for (argument, actual) in function.arguments.iter().zip(args) {
+            let formal = self.copy(argument.variable, span, depth);
+            inner.insert(argument.variable, formal);
+            let at = self.module[argument.variable].ty;
+            let variable = match &actual.kind {
+                ExprKind::Var(variable) if argument.direction != Direction::Input => {
+                    Some(*variable)
+                }
+                _ => None,
+            };
+            let value = match argument.direction {
+                Direction::Input => convert(at, self.expression(actual, copies, depth, out)),
+                Direction::Output => Expr {
+                    kind: ExprKind::Const(match at {
+                        Type::Integer => Number::Int(0),
+                        Type::Real => Number::Real(0.0),
+                    }),
+                    ty: at,
+                    span,
+                },
+                Direction::Inout => convert(
+                    at,
+                    Expr {
+                        kind: actual.kind.clone(),
+                        ty: actual.ty,
+                        span,
+                    },
+                ),
+            };
+            out.push(self.assignment(formal, value, span));
+            if let Some(variable) = variable {
+                back.push((variable, formal));
+            }
+        }
+        match &function.statement.kind {
+            StmtKind::Null => {}
+            StmtKind::Block(statements) => out.extend(self.statements(statements, &inner, depth)),
+            _ => self.statement(&function.statement, &inner, depth, out),
+        }
+        for (variable, formal) in back {
+            let (at, of_formal) = (self.module[variable].ty, self.module[formal].ty);
+            out.push(self.assignment(
+                variable,
+                convert(
+                    at,
+                    Expr {
+                        kind: ExprKind::Var(formal),
+                        ty: of_formal,
+                        span,
+                    },
+                ),
+                span,
+            ));
+        }
+        self.calls -= 1;
+        Expr {
+            kind: ExprKind::Var(result),
+            ty,
+            span,
+        }
+    }
+}
 /// Named blocks introduce identifiers in their enclosing scope. Within a
 /// named block, further declarations belong to that block (5.3.2).
 fn collect_block_names(stmt: &ast::Stmt, names: &mut HashMap<String, ModuleName>) {
@@ -4395,12 +5749,12 @@ fn unary_word(op: UnaryOp) -> &'static str {
 fn unsupported_name(what: ast::Unsupported) -> &'static str {
     use ast::Unsupported::*;
     match what {
-        Loop => "a loop",
+        Forever => "a `forever` loop",
         EventControl => "an analog event control",
         IndirectContribution => "an indirect contribution",
         SystemTask => "a system task",
         ArrayElement => "an access to an element of an array",
-        AnalogFunction => "an analog function declaration",
+        Return => "a `return` statement",
     }
 }
 
