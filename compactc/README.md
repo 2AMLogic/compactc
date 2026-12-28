@@ -51,7 +51,8 @@ that order; every evaluation asks `eval` for what the noise needs (§6.5.5).
 against finite differences at two step sizes. It retries at a larger scale
 when residual rounding obscures the tolerance. An inconclusive result,
 including unresolved rounding or disagreement between one-sided slopes,
-fails the check.
+fails the check. Every evaluation of the check reads the internal state the
+device holds on entry, which the device holds again on return.
 
 The tests compile a synthetic device, `tests/fixtures/synthetic.rs`, from these
 same declarations with `rustc` and a C linker, evaluate it in-process
@@ -601,7 +602,10 @@ buffers differ (§5.10.5). The table is the library's, with the entries of
 each module in one block in module order; the slots are each module's own.
 Each call in a macro expansion gets its own slot. A call in a task
 argument runs in the task's execution phase, including the transient
-phase for `$bound_step` and the first repeated bias for `$strobe`.
+phase for `$bound_step` and the first repeated bias for `$strobe`. A call
+that the noise arguments alone read runs under `CALC_NOISE` alone, its
+arguments included; one that anything else reads too runs as that reader
+needs it, and noise reuses its value.
 A `$limit` in a loop is one call and state slot for the iterations that
 reach it with the same arguments under the same conditions; iterations that
 differ in either have their own.

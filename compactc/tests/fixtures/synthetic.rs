@@ -519,6 +519,13 @@ unsafe extern "C" fn eval(
             slope,
         ];
         inst.jacobian_react = [0.0, 0.0, 0.0, capacitance, -capacitance, -capacitance, capacitance];
+        if cfg!(state_current) {
+            // A current that follows the incoming state, which no entry of
+            // the Jacobian differentiates.
+            let extra = *info.prev_state.add(inst.state_idx as usize);
+            inst.resist_residual[0] += extra;
+            inst.resist_residual[2] -= extra;
+        }
         if cfg!(malformed = "sign") {
             inst.jacobian_react[MN] *= -1.0;
         }

@@ -3528,7 +3528,8 @@ impl Model<'_> {
         // The `$limit` calls run first, each once, and every expression
         // reads what they stored.
         let mut limit_text = String::new();
-        let read = self.write_limits(lim_base, &gradients, &mut limit_text)?;
+        let noise_only = self.noise_only_limits(&roots);
+        let read = self.write_limits(lim_base, &gradients, &noise_only, &mut limit_text)?;
         used.extend(read);
         // The arguments of the noise sources are computed under their flag
         // alone, in a block of their own: a noise analysis alone reads them.
@@ -3797,6 +3798,7 @@ impl Model<'_> {
         &self,
         lim_base: usize,
         gradients: &[Vec<(usize, Residual)>],
+        noise_only: &[bool],
         out: &mut String,
     ) -> Result<Used, Vec<Diagnostic>> {
         let mut used = Used::default();
@@ -3831,13 +3833,21 @@ impl Model<'_> {
             // A guard leaves the block below ahead of its write: carry the
             // slot over first, so that it is defined when the simulator's
             // two state buffers differ (§5.10.5).
-            if !call.conditions.is_empty() {
+            if !call.conditions.is_empty() || noise_only[slot] {
                 let _ = writeln!(
                     out,
                     "    if ((info->flags & OSDI_ENABLE_LIM) != 0u && OSDI_LIM_TABLE[{entry}].func_ptr != 0 && info->prev_state != 0 && info->next_state != 0) {{ info->next_state[in->state_idx[{slot}]] = info->prev_state[in->state_idx[{slot}]]; }}"
                 );
             }
             let _ = writeln!(out, "    do {{ /* $limit({name}), state slot {slot} */");
+            // A call that noise alone reads is part of the noise arguments,
+            // which are computed under their flag (§6.5.5).
+            if noise_only[slot] {
+                let _ = writeln!(
+                    out,
+                    "        if ((info->flags & OSDI_CALC_NOISE) == 0u) break;"
+                );
+            }
             // Short-circuit the path in source order, as the tasks and the
             // step bounds do: the call runs where every condition holds.
             for &(condition, when_true) in &call.conditions {
@@ -3889,6 +3899,60 @@ impl Model<'_> {
             let _ = writeln!(out, "    }} while (0);");
         }
         Ok(used)
+    }
+
+    /// Which `$limit` calls, by state slot, only the noise arguments read:
+    /// those run where noise is computed. A call that `eval` reads anywhere
+    /// else, or nowhere at all, runs without that guard. `roots` are what
+    /// the residuals, the Jacobian and the limiting right-hand side read.
+    fn noise_only_limits(&self, roots: &[NodeId]) -> Vec<bool> {
+        let lowered = self.lowered();
+        let mark = |seen: &mut BTreeSet<NodeId>, roots: Vec<NodeId>| {
+            let mut pending = roots;
+            while let Some(node) = pending.pop() {
+                if seen.insert(node) {
+                    pending.extend(lowered[node].kind.operands());
+                }
+            }
+        };
+        let checks = lowered.checks();
+        let mut elsewhere = roots.to_vec();
+        elsewhere.extend_from_slice(&checks.analog);
+        elsewhere.extend(self.opvars.iter().map(|opvar| opvar.value));
+        for message in lowered.messages() {
+            elsewhere.extend(message.conditions.iter().map(|&(node, _)| node));
+            elsewhere.extend(message.arguments());
+            elsewhere.extend_from_slice(&message.checks);
+        }
+        for step in lowered.bound_steps() {
+            elsewhere.extend(step.conditions.iter().map(|&(node, _)| node));
+            elsewhere.push(step.bound);
+            elsewhere.extend_from_slice(&step.checks);
+        }
+        let mut noise = checks.noise.to_vec();
+        for source in self.noise() {
+            noise.push(source.argument);
+            noise.extend(source.exponent);
+        }
+        let (mut read_elsewhere, mut read_by_noise) = (BTreeSet::new(), BTreeSet::new());
+        mark(&mut read_elsewhere, elsewhere);
+        mark(&mut read_by_noise, noise);
+        // A call reads only calls of earlier slots, so one reverse pass
+        // settles what each call reads in turn.
+        let mut noise_only = vec![false; self.limits().len()];
+        for (slot, call) in self.limits().iter().enumerate().rev() {
+            noise_only[slot] =
+                read_by_noise.contains(&call.node) && !read_elsewhere.contains(&call.node);
+            let mut reads = lowered[call.node].kind.operands();
+            reads.extend(call.conditions.iter().map(|&(node, _)| node));
+            let seen = if noise_only[slot] {
+                &mut read_by_noise
+            } else {
+                &mut read_elsewhere
+            };
+            mark(seen, reads);
+        }
+        noise_only
     }
 
     /// Evaluate a DAG block under its caller's guard. Its inputs are

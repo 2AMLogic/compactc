@@ -647,6 +647,33 @@ fn internal_state_advances_in_dc_and_transient_without_limiting() {
 }
 
 #[test]
+fn a_jacobian_check_holds_the_incoming_state_and_restores_it() {
+    let scratch = Scratch::new("state-check");
+    let path = common::compile(
+        scratch.path(),
+        "state_check",
+        &fixture_source(),
+        &["stateful", "state_current"],
+    );
+    let library = Library::open(&path).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    device.set_state(&[0.75]).unwrap();
+    let report = device
+        .check_jacobian(&[0.5, 0.0], Tolerance::default())
+        .unwrap();
+    assert!(report.passed(), "{report:?}");
+    assert_eq!(device.state(), [0.75]);
+    // The center evaluates and a probe below zero is rejected.
+    assert_eq!(
+        device
+            .check_jacobian(&[0.0, 0.0], Tolerance::default())
+            .err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+    assert_eq!(device.state(), [0.75]);
+}
+
+#[test]
 fn a_malformed_descriptor_is_rejected() {
     for (problem, expected, text) in [
         (

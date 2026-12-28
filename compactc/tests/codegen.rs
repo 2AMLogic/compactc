@@ -8,7 +8,7 @@
 mod common;
 
 use std::cell::{Cell, RefCell};
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{fn_addr_eq, null_mut};
@@ -7225,4 +7225,152 @@ fn an_argument_of_a_limit_may_call_an_analog_function() {
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     drop(device.evaluate_limited(&[0.8, 0.0], false).unwrap());
     assert_eq!(calls()[0].arg1, 0.5);
+}
+
+/// One `eval` through the descriptor of a module over `a` and `c` with one
+/// state slot, at 1 V with a stored value of 0.25: gives the flags it
+/// returned, the value the slot holds after it and the resistive current.
+fn raw_eval(library: &Library, sim_params: &[(&str, f64)], flags: u32) -> (u32, f64, f64) {
+    let raw = library.descriptor(0).unwrap().raw();
+    assert_eq!(raw.num_states, 1);
+    let mut model = zeroed(raw.model_size);
+    let model = model.as_mut_ptr().cast();
+    let mut instance = zeroed(raw.instance_size);
+    let inst = instance.as_mut_ptr().cast::<c_void>();
+    // Setup is given every parameter the modules read; `eval` those of the
+    // caller alone.
+    let threshold = CString::new("noise_threshold").unwrap();
+    let mut end = null_mut();
+    let mut setup_names = [threshold.as_ptr().cast_mut(), null_mut()];
+    let mut setup_values = [0.5];
+    let mut setup_params = OsdiSimParas {
+        names: setup_names.as_mut_ptr(),
+        vals: setup_values.as_mut_ptr(),
+        names_str: &raw mut end,
+        vals_str: null_mut(),
+    };
+    let names: Vec<CString> = sim_params
+        .iter()
+        .map(|(name, _)| CString::new(*name).unwrap())
+        .collect();
+    let mut names: Vec<_> = names.iter().map(|name| name.as_ptr().cast_mut()).collect();
+    names.push(null_mut());
+    let mut values: Vec<f64> = sim_params.iter().map(|&(_, value)| value).collect();
+    let params = OsdiSimParas {
+        names: names.as_mut_ptr(),
+        vals: values.as_mut_ptr(),
+        names_str: &raw mut end,
+        vals_str: null_mut(),
+    };
+    let mut result = OsdiInitInfo {
+        flags: 0,
+        num_errors: 0,
+        errors: null_mut(),
+    };
+    let mut bias = [1.0, 0.0];
+    let (mut previous, mut next, mut current) = ([0.25], [0.25], [0.0; 2]);
+    // SAFETY: the model and instance buffers are aligned, zeroed and sized by
+    // the descriptor, the parameter lists are null-terminated, the mapping
+    // holds the two unknowns and the one state slot indexes one double.
+    let returned = unsafe {
+        raw.setup_model.unwrap()(null_mut(), model, &mut setup_params, &mut result);
+        raw.setup_instance.unwrap()(
+            null_mut(),
+            inst,
+            model,
+            300.15,
+            raw.num_terminals,
+            &mut setup_params,
+            &mut result,
+        );
+        assert_eq!((result.flags, result.num_errors), (0, 0));
+        inst.byte_add(raw.node_mapping_offset as usize)
+            .cast::<[u32; 2]>()
+            .write([0, 1]);
+        inst.byte_add(raw.state_idx_off as usize)
+            .cast::<u32>()
+            .write(0);
+        let mut info = OsdiSimInfo {
+            paras: params,
+            abstime: 0.0,
+            prev_solve: bias.as_mut_ptr(),
+            prev_state: previous.as_mut_ptr(),
+            next_state: next.as_mut_ptr(),
+            flags: calc::RESIST_RESIDUAL | calc::ANALYSIS_DC | calc::ANALYSIS_STATIC | flags,
+        };
+        let returned = raw.eval.unwrap()(null_mut(), inst, model, &mut info);
+        raw.load_residual_resist.unwrap()(inst, model, current.as_mut_ptr());
+        returned
+    };
+    (returned, next[0], current[0])
+}
+
+#[test]
+fn a_limit_in_a_noise_argument_runs_where_noise_is_computed() {
+    let module = |body: &str| {
+        format!(
+            concat!(
+                "`include \"disciplines.vams\"\n",
+                "module noisy(a, c);\n",
+                "  inout a, c;\n",
+                "  electrical a, c;\n",
+                "  real v;\n",
+                "  analog begin\n",
+                "{}",
+                "  end\n",
+                "endmodule\n",
+            ),
+            body
+        )
+    };
+    let limited = calc::ENABLE_LIM;
+    let noisy = calc::ENABLE_LIM | calc::NOISE;
+
+    let (_scratch, library) = compiled(
+        "noise-limit",
+        &module(
+            "    I(a, c) <+ V(a, c) + white_noise($limit(V(a, c), \"fetlim\", 0.5), \"test\");\n",
+        ),
+    );
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(reduce_fet)));
+    step(0.25);
+    calls();
+    assert_eq!(raw_eval(&library, &[], limited), (0, 0.25, 1.0));
+    assert!(calls().is_empty());
+    assert_eq!(raw_eval(&library, &[], noisy), (eval_ret::LIM, 0.625, 1.0));
+    assert_eq!(calls().len(), 1);
+
+    // The arguments of such a call are noise arguments too.
+    let (_scratch, library) = compiled(
+        "noise-limit-simparam",
+        &module(concat!(
+            "    I(a, c) <+ V(a, c) + white_noise(",
+            "$limit(V(a, c), \"fetlim\", $simparam(\"noise_threshold\")), \"test\");\n",
+        )),
+    );
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(reduce_fet)));
+    assert_eq!(raw_eval(&library, &[], 0), (0, 0.25, 1.0));
+    assert_eq!(raw_eval(&library, &[], limited), (0, 0.25, 1.0));
+    assert_eq!(raw_eval(&library, &[], calc::NOISE).0, eval_ret::FATAL);
+    let supplied = [("noise_threshold", 0.5)];
+    assert_eq!(
+        raw_eval(&library, &supplied, noisy),
+        (eval_ret::LIM, 0.625, 1.0)
+    );
+    calls();
+
+    // A call the residual reads too runs either way, once, and noise reuses it.
+    let (_scratch, library) = compiled(
+        "noise-shared-limit",
+        &module(concat!(
+            "    v = $limit(V(a, c), \"fetlim\", 0.5);\n",
+            "    I(a, c) <+ v + white_noise(v, \"test\");\n",
+        )),
+    );
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(reduce_fet)));
+    for flags in [limited, noisy] {
+        let (returned, state, _) = raw_eval(&library, &[], flags);
+        assert_eq!((returned, state), (eval_ret::LIM, 0.625));
+        assert_eq!(calls().len(), 1);
+    }
 }
