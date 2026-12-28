@@ -1538,15 +1538,21 @@ fn what_the_lowering_does_not_take_is_reported_where_it_stands() {
         ),
         (
             "",
-            "V(a, b) <+ 1.0;\n    I(a, b) <+ 2.0;",
-            "I(a, b) <+ 2.0",
-            "to its potential and to its flow",
+            "if (V(a) > 0) V(a, b) <+ 1.0; else I(a, b) <+ 2.0;",
+            "V(a, b) <+ 1.0",
+            "under a bias-dependent condition",
         ),
         (
-            "  branch (a, b) ab;\n  real x;\n",
-            "I(a, b) <+ 1.0;\n    x = I(a, b) * 2.0;\n    I(ab) <+ x;",
-            "I(a, b) * 2.0",
-            "contributed to and read back as its flow",
+            "  parameter integer k = 1;\n",
+            "if (k) begin if (V(a) > 0) V(a, b) <+ 1.0; end else V(a, b) <+ 2.0;",
+            "V(a, b) <+ 1.0",
+            "under a bias-dependent condition",
+        ),
+        (
+            "",
+            "I(a, b) <+ I(<a>);",
+            "I(<a>)",
+            "flow probe through a port",
         ),
     ];
     for (index, (declarations, body, needle, said)) in cases.into_iter().enumerate() {
@@ -2669,7 +2675,7 @@ fn a_linear_conductance_and_a_linear_capacitance_stamp_four_entries_with_the_sig
             .iter()
             .map(|entry| (entry.row, entry.col))
             .collect::<Vec<_>>(),
-        [(a, a), (a, b), (b, a), (b, b)]
+        [(a, a), (a, b), (b, a), (b, b)].map(|(r, c)| (r.into(), c.into()))
     );
     // The current leaves a and enters b: the residual of b is the negation
     // of what the branch accumulates.
@@ -2912,6 +2918,7 @@ fn an_internal_node_is_a_row_and_a_column_as_a_port_is() {
             (nodes[2], nodes[0]),
             (nodes[2], nodes[2])
         ]
+        .map(|(r, c)| (r.into(), c.into()))
     );
     assert_eq!(
         jacobian.residual(nodes[0]).unwrap().static_part,
@@ -3677,103 +3684,70 @@ fn the_slope_of_limexp_is_the_exponential_below_the_limit_and_a_constant_above_i
 }
 
 #[test]
-fn a_contribution_to_a_potential_and_a_reading_of_a_flow_are_reported_and_never_stamped() {
-    // The resistor contributes to the potential of its branch: that is a
-    // branch equation over its flow rather than the residual of a node,
-    // reported where the branch is declared, and nothing is stamped.
-    let (out, analyzed, differentiated) = differentiate("resistor.va", RESISTOR);
-    let jacobian = differentiated.jacobian();
-    let module = last_module(&analyzed);
-    let ab = named(module, "ab");
-    assert_eq!(jacobian.diagnostics().iter().count(), 1);
-    let diagnostic = jacobian.diagnostics().iter().next().unwrap();
-    assert_eq!(diagnostic.kind, Kind::Unsupported);
-    assert!(diagnostic
-        .message
-        .contains("contributed to on its potential"));
-    let declaration = place(RESISTOR, "branch (p, n) ab");
-    assert_eq!(
-        anchored(&out, diagnostic),
-        ("resistor.va", declaration.0, declaration.1)
-    );
-    assert_eq!(module[ab].from, Terminal::Node(circuit_node(module, "p")));
-    assert!(jacobian.has_errors());
-    assert!(jacobian.entries().is_empty());
-    assert!(jacobian.residuals().next().is_none());
-    // The lowering itself is clean, and the DAG still evaluates.
-    assert!(!differentiated.lowered().has_errors());
-    assert_eq!(
-        differentiated.lowered().nodes().len(),
-        lower("resistor.va", RESISTOR).2.nodes().len()
-    );
-
-    // A current that reads the flow of a branch reads an unknown of its own:
-    // reported where it is read, while the rest of the stamp stands.
+fn a_change_of_source_type_discards_the_previously_retained_value() {
     let text = framed(
-        "  branch (a, b) ab;\n  parameter real g = 2.0;\n  parameter real r = 1.0;\n",
+        "  branch (a,b) x;\n  parameter real k = 0;\n",
         concat!(
-            "    V(ab) <+ r * I(ab);\n",
-            "    I(a, b) <+ g * V(a, b) + 0.5 * I(ab);\n",
+            "    V(x) <+ 40 + ddt(I(x));\n",
+            "    I(x) <+ 5;\n",
+            "    if (k > 0) V(x) <+ 3;\n",
+            "    if (k > 1) V(x) <+ 2 + ddt(I(x));\n",
+            "    if (k > 2) I(x) <+ 1;\n",
+            "    if (k > 3) I(x) <+ 4;\n",
         ),
     );
-    let (out, analyzed, differentiated) = differentiate("reads_flow.va", &text);
-    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    let (out, analyzed, differentiated) = differentiate("retention.va", &text);
     let module = last_module(&analyzed);
-    let (a, b) = (circuit_node(module, "a"), circuit_node(module, "b"));
-    let found: Vec<(&str, usize, usize, Kind, &str)> = jacobian
-        .diagnostics()
-        .iter()
-        .map(|diagnostic| {
-            let (file, line, column) = anchored(&out, diagnostic);
+    let x = named(module, "x");
+    let jacobian = differentiated.jacobian();
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let row = jacobian.residual(ad::Unknown::Current(x)).unwrap();
+    // V=12, i=7. A switch discards both the resistive and reactive part,
+    // including for unconditional writes. Successive writes on one side add.
+    for (k, r, q) in [
+        (0., 2., 0.),
+        (1., 9., 0.),
+        (2., 7., -7.),
+        (3., 6., 0.),
+        (4., 2., 0.),
+    ] {
+        let mut inputs = Inputs::new();
+        inputs.set(parameter(module, "k"), k);
+        inputs.set(potential(x), 12.);
+        inputs.set(flow(x), 7.);
+        let evaluated = differentiated.lowered().evaluate(&inputs);
+        assert_eq!(
             (
-                file,
-                line,
-                column,
-                diagnostic.kind,
-                diagnostic.message.as_str(),
-            )
-        })
-        .collect();
-    assert_eq!(found.len(), 2);
-    let declaration = place(&text, "branch (a, b) ab");
-    assert_eq!(
-        (found[0].0, found[0].1, found[0].2, found[0].3),
-        (
-            "reads_flow.va",
-            declaration.0,
-            declaration.1,
-            Kind::Unsupported
-        )
+                stamped(&evaluated, row.static_part),
+                stamped(&evaluated, row.charge)
+            ),
+            (r, q),
+            "k={k}"
+        );
+    }
+}
+
+#[test]
+fn a_conditional_potential_with_no_else_defaults_to_an_open_branch() {
+    let text = framed(
+        "  parameter real k = 0;\n",
+        "    if (k > 0) V(a, b) <+ 2;\n",
     );
-    assert!(found[0].4.contains("contributed to on its potential"));
-    let reading = place(&text, "I(ab)");
-    assert_eq!(
-        (found[1].1, found[1].2, found[1].3),
-        (reading.0, reading.1, Kind::Unsupported)
-    );
-    assert!(found[1].4.contains("flow of a branch is read"));
-    // The current that depends on no flow is stamped as it would be alone.
-    assert_eq!(jacobian.entries().len(), 4);
-    let g = find(lowered, |kind| {
-        *kind == NodeKind::Input(parameter(module, "g"))
-    });
-    assert_eq!(jacobian.entry(a, a).unwrap().static_part, Some(g));
-    assert_eq!(jacobian.entry(b, b).unwrap().static_part, Some(g));
-    let mut inputs = Inputs::new();
-    inputs.set(potential(between(module, "a", "b")), 1.0);
-    inputs.set(flow(ab), 3.0);
-    inputs.set(parameter(module, "g"), G);
-    inputs.set(parameter(module, "r"), 1.0);
-    let evaluated = lowered.evaluate(&inputs);
-    // I(a, b) = g V + 0.5 I(ab) = 2 + 1.5.
-    assert_eq!(
-        residuals(jacobian, &evaluated, &[a, b]),
-        [(3.5, 0.0), (-3.5, 0.0)]
-    );
-    assert_eq!(
-        dense(jacobian, &evaluated, &[a, b]),
-        matrix([[(G, 0.0), (-G, 0.0)], [(-G, 0.0), (G, 0.0)]])
-    );
+    let (_, analyzed, differentiated) = differentiate("implicit_else.va", &text);
+    let module = last_module(&analyzed);
+    let branch = between(module, "a", "b");
+    let row = differentiated
+        .jacobian()
+        .residual(ad::Unknown::Current(branch))
+        .unwrap();
+    for (k, expected) in [(0., -0.25), (1., 3.)] {
+        let mut inputs = Inputs::new();
+        inputs.set(parameter(module, "k"), k);
+        inputs.set(potential(branch), 5.);
+        inputs.set(flow(branch), -0.25);
+        let evaluated = differentiated.lowered().evaluate(&inputs);
+        assert_eq!(evaluated.value(row.static_part.unwrap()), Some(expected));
+    }
 }
 
 #[test]

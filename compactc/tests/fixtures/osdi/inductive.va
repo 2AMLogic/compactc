@@ -1,0 +1,9 @@
+`include "disciplines.vams"
+
+module inductive(p, n);
+  inout p, n;
+  electrical p, n;
+  branch (p, n) coil;
+  parameter real l = 2m;
+  analog V(coil) <+ l * ddt(I(coil));
+endmodule

@@ -136,14 +136,16 @@ leave a variable with is a setup value, which the analog block reads before
 it assigns the variable as an input an instance computes once when it is set
 up, from its parameters and its temperature (`Lowered::setup_values`), and
 which passes through `ddt` as a parameter does. `casex` and `casez`, the
-analog operators other than `ddt`, `ddx` and `limexp`, a
-branch contributed to on both of its sides and a contributed signal read back
+analog operators other than `ddt`, `ddx` and `limexp`, a bias-dependent
+switch of source type and a port flow probe (`I(<p>)`)
 are reported the same way, as is a contribution, an access function or an
 analog operator in an `analog initial` block, which needs the solution the
-block runs before. The tests under `tests/ad.rs`
-lower the models of `tests/fixtures/analog` and evaluate their DAGs at biases
-on both sides of the diode's barrier against values the test computes on its
-own.
+block runs before. For a given parameter setting, the final source type
+must be independent of bias. For example, a bias-controlled voltage write
+can add to an unconditional voltage write in either order. The tests under
+`tests/ad.rs` lower the models of `tests/fixtures/analog` and evaluate their
+DAGs at biases on both sides of the diode's barrier against values the test
+computes on its own.
 
 An integer expression is lowered to the operators over integers of 32 bits,
 `ad::NodeKind::IntUnary` and `IntBinary`, which [the integer
@@ -180,7 +182,7 @@ the bias adds its noise where the arm runs and nothing elsewhere. Nothing of
 the noise reaches the residuals or the Jacobian.
 
 `Lowered::differentiate` takes that DAG and adds the derivative of every
-contribution with respect to every branch potential it reads, by the chain
+contribution with respect to every branch signal it reads, by the chain
 rule over each node and in the same DAG, so a derivative shares its
 subexpressions with the expressions it came from: `d(exp(x))/dx` is the node
 of `exp(x)` itself. The derivative of a selection is the selection of the two
@@ -193,11 +195,21 @@ of two node voltages, so for `I(p, n) = g * V(p, n)` the stamp is
 `[[g, -g], [-g, g]]` in `(p, n)` order, with the ground neither a row nor a
 column. The entries hold the derivative of the static part and of the charge,
 the resistive and the reactive Jacobian, and what every branch meeting two
-nodes contributes to a pair adds. A contribution to the potential of a branch,
-which is a branch equation over its flow, and a contribution reading the flow
-of a branch, whose unknown is a branch current, are reported where they stand
-rather than stamped. The tests under `tests/ad.rs` check every entry of the
-stamp against closed forms, against a dual-number oracle written from the
+nodes contributes to a pair adds.
+
+A potential contribution or a read of a branch current introduces one
+current unknown `i`, oriented from the first terminal to the second. Those
+terminals receive `+i` and `-i`. With retained source value `s + ddt(q)`,
+the extra equation is `V - s - ddt(q) = 0` in potential form and
+`i - s - ddt(q) = 0` in flow form. The flow mismatch is scaled by one ohm.
+An unsourced current probe has the equation `V = 0` (LRM 5.4.2.1).
+Contributions on the same side add, and an executed write to the opposite
+side clears the old value, including its charge or flux (5.6.1.3).
+A parameter can select the source type (5.6.5). If no contribution runs,
+a source has zero flow for that iteration.
+
+The tests under `tests/ad.rs` check every entry of the stamp against closed
+forms, against a dual-number oracle written from the
 formulas of the models at seeded random biases to within 1e-11, and against a
 fourth-order central difference of the residuals.
 
@@ -219,11 +231,14 @@ the `sqrt` of the diode is not evaluated above the barrier where its argument
 is negative. The mathematical functions are those of libm, and `limexp` has
 one helper of its own. The unknowns of the descriptor are the terminals, in
 the order of the module header, then the internal nodes the analog block
-branches to; a net declared as ground is no unknown. The residual of an
-unknown is the current the contributed flows leave it with, plus the charge
-whose time derivative does, and each Jacobian entry is the derivative of that
-with respect to an unknown's voltage (OSDI v0.3 §2.4), as `ad::Jacobian`
-stamps it. `setup_model` and `setup_instance` fill in the default of every
+branches to, then the branch currents in declaration or first-access order.
+A net declared as ground has no unknown. A current node has `is_flow` set
+(OSDI v0.3 §5.4) and takes the units of the flow of its branch's discipline,
+A for an electrical branch and W for a thermal one. Its residual units are
+those of the potential (V, K) for a potential source, a switched source or an
+unsourced probe, and those of the flow for a flow source. Each Jacobian entry
+is the derivative of one residual with respect to an independent voltage or
+current, as `ad::Jacobian` stamps it (§2.4). `setup_model` and `setup_instance` fill in the default of every
 parameter that was not given and report a value outside the ranges of its
 parameter by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
@@ -244,17 +259,18 @@ line gave it. The `desc` and `units` attributes give the description and the
 units of the table (§5.3.3-5.3.4); other attributes are kept in the HIR and
 not written.
 
-What the stamp extraction reports fails the compilation, with the file, line
-and column of the source: the resistor in its potential form, `V(ab) <+ r *
-I(ab)`, is a branch equation over a flow, so the resistor that compiles is
-the one in its current form, `tests/fixtures/osdi/resistor.va`. A port
-declared as ground is reported too, as the interface has no terminal for the
-reference node. No node collapses and no `$limit` function is written, and
-the library uses no state.
+Both forms of the resistor compile. The potential form uses the same
+branch equation as an inductor, whose reactive residual is the negative
+flux. A series resistance that switches to a zero-voltage source at zero
+ohms keeps its branch equation in both modes and needs no node collapse.
+A port declared as ground is reported at its source location, as the
+interface has no terminal for the reference node. No `$limit` function
+is written, and the library uses no state.
 
 A noise source is one entry of the descriptor's table (§5.1.10-5.1.11,
 §5.2): the name given in Verilog-A, or a null pointer, and the two nodes of
-its branch, the first with a positive contribution. `eval` stores the
+its branch, the first with a positive contribution. A flow with its own
+unknown receives the noise in its branch equation. `eval` stores the
 argument of each source when its flags include `CALC_NOISE` (§6.5.5): the
 power times the square of the factor, zero where a conditional statement
 leaves the contribution out; and `load_noise` writes the density of each
@@ -305,6 +321,12 @@ takes the newly expected value; that the C computes the value in
 temperature again; that a model with no instance parameter initializes from
 its model parameters, with the effective default and with the model line;
 and that an empty initial block lowers and compiles to no value.
+
+The `branch_equations` integration tests check the added current rows and
+columns against closed forms and finite differences. With an external ngspice
+they also compare the potential-form resistor at an operating point and the
+inductor in AC and an RL step against the built-in devices, and exercise the
+zero and finite settings of the switched series resistance.
 
 Two fixtures with `ddx` are compiled the same way. `ddx_diode.va`
 contributes the derivative of Shockley's equation with respect to the anode
