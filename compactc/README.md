@@ -714,6 +714,34 @@ library:
 These are observations of what a generated library needs to load, not the
 DC, AC and transient parity checks of #14, which also cover macOS arm64.
 
+### EKV 2.6
+
+`tests/fixtures/osdi/ekv26.va` is the long-channel, n-channel drain current
+of EPFL-EKV 2.6, written from the equations of the EPFL report its header
+cites: pinch-off voltage, slope factor, forward and reverse currents and the
+`E0` mobility reduction. The header lists the equations used, the short-channel,
+charge, noise and extrinsic equations left out, and the temperature
+conditions. `tests/ekv.rs` compares it with a second implementation of those
+equations at stated points in weak, moderate and strong inversion, checks
+that exchanging drain and source negates the current, runs `check_jacobian`
+there in both orientations, and sweeps the gate in ngspice.
+
+Measured on 2026-12-28 on an Intel Core Ultra 7 155H under Ubuntu 24.04:
+the gate sweeps of `ngspice-47` and of the ngspice-42 build of Ubuntu 24.04
+(`42+ds-3build1`) deviate from that implementation by at most 8e-15 relative,
+and in `ngspice-47` the library of OpenVAF-Reloaded v24.0.2mob from the same
+source deviates from the one of compactc by at most 1.3e-15 relative.
+Reproduced with
+
+```sh
+OPENVAF_BIN=/path/to/openvaf-r cargo test -p compactc --test ekv -- --nocapture
+```
+
+where `NGSPICE_BIN` chooses the simulator. The decks set `abstol=1e-18`
+beside `reltol=1e-12`, as the sweeps start below the default `abstol` of
+1e-12 A: with that default, `ngspice-47` gave 5.4e-14 A at a gate voltage of
+0.4 V, where the converged current is 8.0e-14 A.
+
 ### Integer operators
 
 The integers of the language are signed and 32 bits wide (Accellera
