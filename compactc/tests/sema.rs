@@ -1586,7 +1586,7 @@ fn an_invalid_intrinsic_call_is_reported_where_it_is_written() {
         ),
         (
             "x = ddx(x, r);",
-            "argument 2 of `ddx` shall be an access function applied to a branch, as in `V(a, b)`",
+            "argument 2 of `ddx` shall be an access function applied to a branch, as in `V(a)` or `I(ab)`",
         ),
         (
             "x = foo(x);",
@@ -3497,8 +3497,90 @@ fn a_branch_nothing_contributes_to_is_probed_one_way() {
 
 #[test]
 fn intrinsic_arguments_are_what_they_denote() {
-    let across = "real x; analog x = ddx(V(p, n), V(p, n));";
-    assert_eq!(reported(&two_nets(across)), [Kind::TypeMismatch]);
+    // The second argument of `ddx` names one unknown (4.5.6). A potential
+    // across two nets that are not the ground is reported at that access
+    // alone, whichever way round it is written.
+    for (across, second) in [
+        ("real x; analog x = ddx(V(p, n), V(p, n));", "V(p, n));"),
+        ("real x; analog x = ddx(V(p), V(n, p));", "V(n, p));"),
+    ] {
+        let text = two_nets(across);
+        let (found, at, message) = one_diagnostic(&text);
+        assert_eq!(found, Kind::TypeMismatch, "{second}");
+        assert_eq!(at, place(&text, second), "{second}");
+        assert!(message.contains("shall be one unknown"), "{message}");
+    }
+
+    // A voltage to a net declared as ground is the voltage of the net,
+    // whichever way round the branch is written: `V(p, g)` and `V(g, p)`
+    // name the one branch `V(p)` does, the first forward and the second
+    // reverse, and one unknown. A flow is one unknown too.
+    let ground = "electrical g; ground g; real x;\n";
+    for (second, side, same, orientation, ends) in [
+        (
+            "V(p)",
+            Side::Potential,
+            true,
+            Orientation::Forward,
+            ("p", "<ground>"),
+        ),
+        (
+            "V(p, g)",
+            Side::Potential,
+            true,
+            Orientation::Forward,
+            ("p", "<ground>"),
+        ),
+        (
+            "V(g, p)",
+            Side::Potential,
+            true,
+            Orientation::Reverse,
+            ("p", "<ground>"),
+        ),
+        (
+            "I(n)",
+            Side::Flow,
+            false,
+            Orientation::Forward,
+            ("n", "<ground>"),
+        ),
+    ] {
+        let items = format!("{ground}  analog x = ddx(V(p) * V(p), {second});\n");
+        let (out, _, analyzed) = lower("m.va", &two_nets(&items));
+        assert!(
+            !analyzed.has_errors(),
+            "{second}: {}",
+            analyzed.render(&out)
+        );
+        let module = model(&analyzed);
+        let ExprKind::Call {
+            function: Function::Operator(AnalogOperator::Ddx),
+            args,
+        } = &assignments(module)[0].1.kind
+        else {
+            panic!("a call of `ddx`")
+        };
+        assert_eq!(args.len(), 2);
+        let ExprKind::Probe(variable) = &args[1].kind else {
+            panic!("the second argument of `ddx` is an access, {second}")
+        };
+        let ends_of =
+            |probe: &Probe| names(module, (module[probe.branch].from, module[probe.branch].to));
+        assert_eq!(
+            (variable.side, variable.orientation, ends_of(variable)),
+            (side, orientation, ends),
+            "{second}"
+        );
+        // The operand reads the voltage of p, the unknown the variable
+        // names: the same branch, or another that ends at the ground.
+        let ExprKind::Probe(operand) = &all_expressions(module)[2].kind else {
+            panic!("the operand reads a branch, {second}")
+        };
+        assert_eq!(ends_of(operand), ("p", "<ground>"), "{second}");
+        assert_eq!(operand.branch == variable.branch, same, "{second}");
+    }
+
     let fine = "analog I(p) <+ ddx(V(p), V(p)) + ddt(V(p), Voltage) + idt(V(p), 0, 0, Voltage);";
     let (out, _, analyzed) = lower("m.va", &two_nets(fine));
     assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));

@@ -164,12 +164,32 @@ and never moved into a charge. Variables follow their assignments through
 values of the two paths, and a selection evaluates the one alternative it
 chooses and nothing of the other, so the `sqrt` the diode evaluates below its
 built-in potential is not evaluated above it. `analog initial`, `casex` and
-`casez`, the analog operators other than `ddt` and `limexp`, the integer
-operators, a branch contributed to on both of its sides and a contributed
-signal read back are reported the same way. The tests under `tests/ad.rs`
-lower the models of `tests/fixtures/analog` and evaluate their DAGs at biases
-on both sides of the diode's barrier against values the test computes on its
-own.
+`casez`, the analog operators other than `ddt`, `ddx` and `limexp`, the
+integer operators, a branch contributed to on both of its sides and a
+contributed signal read back are reported the same way. The tests under
+`tests/ad.rs` lower the models of `tests/fixtures/analog` and evaluate their
+DAGs at biases on both sides of the diode's barrier against values the test
+computes on its own.
+
+`ddx(e, V(p))` is the derivative of `e` with respect to the voltage of `p`
+(4.5.6), written by the lowering as a node of the same DAG with the rules the
+Jacobian uses below, so that it shares its subexpressions with `e` and with
+the stamp: where `e` reads `V(p, n)` alone, `ddx(e, V(p))` is the node of the
+`(p, p)` entry a contribution of `e` would have. The second argument names
+one unknown, the voltage of a net: `V(p)`, and `V(p, g)` or `V(g, p)` with
+`g` declared as ground, name it whichever way round the branch is written,
+the last as its negative, and a potential across two nets that are not the
+ground is reported by the semantic stage at the access. The first argument
+may read the voltage of `p` through every branch that meets it, and each
+contributes its derivative with the sign of its incidence, so the derivative
+of `k V(p, n) V(p, q)` with respect to `V(p)` is `k (V(p, q) + V(p, n))` and
+with respect to `V(n)` is `-k V(p, q)`; an expression that reads no branch
+meeting `p` gives the number zero, which arithmetic reads as any other (the
+stamp has no entry for it). The second argument reads no value and adds no
+input. The slope of `pow(x, y)` over `x` is zero where an exponent known only
+when the model runs is zero, so that a parameter exponent of zero or one has
+a finite second derivative at a base of zero. A `ddx` with respect to the flow of a branch, and one whose first
+argument holds `ddt`, are reported where they stand.
 
 The noise sources of a module are nodes of the same DAG, apart from its
 contributions: `Lowered::noise_sources` gives each with the branch it is
@@ -330,6 +350,22 @@ computes on its own at biases on both sides of the barrier and at 273.15,
 300.15, 350 and 400 kelvin; `check_jacobian` at those biases; that the
 libraries need only the C runtime and libm; and that a source error and a
 missing or failing compiler leave no file. They need no ngspice.
+
+Two fixtures with `ddx` are compiled the same way. `ddx_diode.va`
+contributes the derivative of Shockley's equation with respect to the anode
+voltage: its current is the conductance `is exp(vd / n vt) / n vt`, which
+the loaded library gives at five biases on the exponential branch to within
+1e-12 relative, and its Jacobian entries are the slope of that conductance
+with the signs of the terminals, within the same tolerance; the finite
+differences of the loaded residuals agree with the stamp within
+`check_jacobian`'s `1e-15 + 1e-6` tolerance. `ddx_probes.va` carries nine
+derivatives on nine branches to the ground: of `V(p, n)^2` with respect to
+`V(p)` and to `V(n)`, the one the negative of the other; of
+`V(p, n) V(p, q)`, which reads the voltage of `p` through two branches, with
+respect to each of the three nets and to a net nothing reads, which gives
+zero; and of `V(p)^2` with respect to `V(p)`, `V(p, g)` and `V(g, p)` for a
+ground `g` declared explicitly, the first two equal and the third their
+negative.
 
 The noise of the two fixtures is checked through `Evaluation::noise_densities`
 against closed forms: the thermal noise 4 k T / r at three temperatures and
