@@ -1358,8 +1358,9 @@ COMPACTC_INLINE double compactc_sim_param(const OsdiSimParas *params, const char
 struct Used {
     /// The local voltages and branch currents the block reads.
     nodes: BTreeSet<usize>,
-    /// The simulation parameters the block reads through `$simparam`, by id.
-    sim_params: BTreeSet<usize>,
+    /// The simulation parameters the block reads without a default, by id:
+    /// those the simulator has to supply for it.
+    required_sim_params: BTreeSet<usize>,
     /// Whether the block reads the data of the model.
     model: bool,
 }
@@ -1368,7 +1369,7 @@ impl Used {
     /// What `other` read, added to what this one read.
     fn extend(&mut self, other: Used) {
         self.nodes.extend(other.nodes);
-        self.sim_params.extend(other.sim_params);
+        self.required_sim_params.extend(other.required_sim_params);
         self.model |= other.model;
     }
 }
@@ -1404,6 +1405,40 @@ fn runs(lowered: &Lowered, schedule: &Schedule, roots: &[NodeId]) -> Vec<Run> {
     runs
 }
 
+/// The simulation parameters that `nodes` and `roots` read without a default.
+/// A read with one is the choice of the supplied value where the simulator
+/// gives it, and shares the node of that value with a read without one: only a
+/// use of the node outside such a choice requires the parameter.
+fn required_reads(lowered: &Lowered, nodes: &[NodeId], roots: &[NodeId]) -> BTreeSet<usize> {
+    let supplied = |node: NodeId| match lowered[node].kind {
+        NodeKind::Input(Input::SimParam(id)) => Some(id),
+        _ => None,
+    };
+    let mut required: BTreeSet<usize> = roots
+        .iter()
+        .filter_map(|&root| supplied(root))
+        .map(|id| id.0)
+        .collect();
+    for &node in nodes {
+        let kind = &lowered[node].kind;
+        let mut operands = kind.operands();
+        if let NodeKind::Select {
+            condition,
+            then,
+            otherwise,
+        } = *kind
+        {
+            if let NodeKind::SimParamGiven(id) = lowered[condition].kind {
+                if supplied(then) == Some(id) {
+                    operands = vec![condition, otherwise];
+                }
+            }
+        }
+        required.extend(operands.into_iter().filter_map(supplied).map(|id| id.0));
+    }
+    required
+}
+
 /// Writes one block of the DAG: the nodes a set of roots reaches, as C.
 struct Block<'a> {
     /// The module.
@@ -1436,6 +1471,9 @@ impl<'a> Block<'a> {
         let lowered = self.model.lowered();
         let roots = [roots, checks].concat();
         let schedule = dag::schedule(lowered, &roots);
+        self.used
+            .required_sim_params
+            .extend(required_reads(lowered, &schedule.nodes, &roots));
         let mut out = String::new();
         for run in runs(lowered, &schedule, &roots) {
             if run.arms.is_empty() {
@@ -1624,7 +1662,6 @@ impl<'a> Block<'a> {
                 )),
             },
             Input::SimParam(id) => {
-                self.used.sim_params.insert(id.0);
                 Ok(format!(
                     "compactc_sim_param({}, {})",
                     self.params,
@@ -1644,14 +1681,11 @@ impl<'a> Block<'a> {
         match kind {
             NodeKind::Const(value) => Ok(literal(*value)),
             NodeKind::Input(input) => self.input(input, span),
-            NodeKind::SimParamGiven(id) => {
-                self.used.sim_params.insert(id.0);
-                Ok(format!(
-                    "(compactc_find_param({}, {}) != 0)",
-                    self.params,
-                    c_string(&self.model.source.sim_params[id.0].param)
-                ))
-            }
+            NodeKind::SimParamGiven(id) => Ok(format!(
+                "(compactc_find_param({}, {}) != 0)",
+                self.params,
+                c_string(&self.model.source.sim_params[id.0].param)
+            )),
             NodeKind::Unary { op, operand } => match op {
                 UnaryOp::Minus => Ok(format!("(-({}))", self.value(*operand)?)),
                 UnaryOp::LogicalNot => Ok(format!("((double)({} == 0.0))", self.value(*operand)?)),
@@ -2700,8 +2734,8 @@ impl Model<'_> {
     }
 
     /// The simulation parameters of the module that a `$simparam` without a
-    /// default reads, among those `used` lists when the block that reads
-    /// them is known, and every one otherwise.
+    /// default reads: those `used` lists when the block that reads them is
+    /// known, and every one otherwise.
     fn required_sim_params<'b>(
         &'b self,
         used: Option<&'b BTreeSet<usize>>,
@@ -2884,7 +2918,7 @@ impl Model<'_> {
         }
         self.write_sim_params(
             "    ",
-            self.required_sim_params(Some(&used.sim_params)),
+            self.required_sim_params(Some(&used.required_sim_params)),
             out,
         );
         let _ = writeln!(out, "}}");
@@ -3104,10 +3138,12 @@ impl Model<'_> {
         }
         // A parameter the output variables alone read is missed only by an
         // evaluation that computes them.
-        let missing: Vec<usize> = self.required_sim_params(Some(&used.sim_params)).collect();
+        let missing: Vec<usize> = self
+            .required_sim_params(Some(&used.required_sim_params))
+            .collect();
         let op_missing: Vec<usize> = self
-            .required_sim_params(Some(&opvar_used.sim_params))
-            .filter(|index| !used.sim_params.contains(index))
+            .required_sim_params(Some(&opvar_used.required_sim_params))
+            .filter(|index| !used.required_sim_params.contains(index))
             .collect();
         used.extend(opvar_used);
         let scaled = self

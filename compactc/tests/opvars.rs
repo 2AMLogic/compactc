@@ -424,9 +424,9 @@ fn escaped_names_of_one_macro_use_have_their_own_values() {
 }
 
 /// Sets up one instance with `meter_scale` supplied, then calls `eval` with
-/// an empty table and `flags`: what it returns, and what the first
-/// operating-point variable then holds.
-fn eval_without_meter_scale(descriptor: Descriptor<'_>, flags: u32) -> (u32, f64) {
+/// an empty table once for each of `calls`, with those flags: what each call
+/// returns, and what the first operating-point variable then holds.
+fn evals_without_meter_scale(descriptor: Descriptor<'_>, calls: &[u32]) -> Vec<(u32, f64)> {
     let raw = descriptor.raw();
     let storage = |bytes: u32| vec![0u128; (bytes as usize).div_ceil(16).max(1)];
     let mut model = storage(raw.model_size);
@@ -460,7 +460,7 @@ fn eval_without_meter_scale(descriptor: Descriptor<'_>, flags: u32) -> (u32, f64
         prev_solve: solve.as_mut_ptr(),
         prev_state: null_mut(),
         next_state: null_mut(),
-        flags,
+        flags: 0,
     };
     // SAFETY: §§3.1-3.4 and 5.10. The buffers have the sizes and alignment
     // the descriptor asks for, the parameter lists are null-terminated, the
@@ -485,9 +485,15 @@ fn eval_without_meter_scale(descriptor: Descriptor<'_>, flags: u32) -> (u32, f64
             .cast::<u32>();
         mapping.write(0);
         mapping.add(1).write(1);
-        let returned = raw.eval.unwrap()(null_mut(), inst, model, &mut info);
-        let value = raw.access.unwrap()(inst, model, raw.num_params, access_flag::INSTANCE);
-        (returned, value.cast::<f64>().read())
+        calls
+            .iter()
+            .map(|&flags| {
+                info.flags = flags;
+                let returned = raw.eval.unwrap()(null_mut(), inst, model, &mut info);
+                let value = raw.access.unwrap()(inst, model, raw.num_params, access_flag::INSTANCE);
+                (returned, value.cast::<f64>().read())
+            })
+            .collect()
     }
 }
 
@@ -509,16 +515,34 @@ fn a_simulation_parameter_of_an_output_alone_is_checked_under_calc_op() {
         let fatal = eval_ret::FATAL;
         let expected = if shared { fatal } else { 0 };
         assert_eq!(
-            eval_without_meter_scale(descriptor, others),
-            (expected, 0.0),
+            evals_without_meter_scale(descriptor, &[others]),
+            [(expected, 0.0)],
             "{statements}"
         );
         assert_eq!(
-            eval_without_meter_scale(descriptor, others | calc::OP).0,
+            evals_without_meter_scale(descriptor, &[others | calc::OP])[0].0,
             fatal,
             "{statements}"
         );
     }
+}
+
+/// A read with a default asks for nothing, though the same parameter is read
+/// without one elsewhere: by `analog initial`, which only setup runs.
+#[test]
+fn a_defaulted_read_does_not_require_a_parameter_that_setup_requires() {
+    let text = module(
+        "real gain; (* desc=\"meter\" *) real report; \
+         analog initial gain = $simparam(\"meter_scale\");",
+        "I(p,n) <+ gain * V(p,n); report = $simparam(\"meter_scale\", 7.0);",
+    );
+    let (_scratch, library) = compiled("dut", &text);
+    let descriptor = library.descriptor(0).unwrap();
+    let residual = calc::RESIST_RESIDUAL;
+    assert_eq!(
+        evals_without_meter_scale(descriptor, &[residual, residual | calc::OP, residual]),
+        [(0, 0.0), (0, 7.0), (0, 7.0)]
+    );
 }
 
 #[test]

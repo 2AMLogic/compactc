@@ -368,8 +368,10 @@ none is written.
 A `real` or `integer` variable declared at module scope with a `desc` or a
 `units` attribute, or both, is an output variable (Accellera Verilog-AMS LRM
 2.4, 3.2.1). The library lists each as a `KIND_OPVAR` entry with its name,
-type, units and description, after all the parameters and in declaration
-order, and counts it in `num_opvars` (OSDI v0.3 §5.1.14-5.1.15, §5.3).
+type, units and description, in declaration order, and counts it in
+`num_opvars` (OSDI v0.3 §5.1.14-5.1.15, §5.3). The entries come after all the
+parameters, which is the order ngspice reads: a compatibility rule, as
+§5.1.15 of the v0.3 draft lists operating-point variables first.
 Parameter ids do not change. A variable with neither attribute, or declared in
 a named block, is not listed. A `desc` or `units` that is not a string is an
 error.
