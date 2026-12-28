@@ -12,22 +12,13 @@ use common::Scratch;
 use compactc::codegen;
 use compactc_harness::{AcScale, Analysis, Deck, Harness};
 
-/// A resistor with the thermal noise of the Accellera Verilog-AMS LRM
-/// (4.6.4.1) and a flicker noise (4.6.4.2) on its branch.
-const MODEL: &str = concat!(
-    "`include \"disciplines.vams\"\n",
-    "`include \"constants.vams\"\n",
-    "module noisy_resistor(p, n);\n",
-    "  inout p, n;\n",
-    "  electrical p, n;\n",
-    "  parameter real r = 1k from (0:inf);\n",
-    "  parameter real kf = 0.0;\n",
-    "  parameter real ef = 1.0;\n",
-    "  analog I(p, n) <+ V(p, n) / r\n",
-    "    + white_noise(4.0 * `P_K * $temperature / r, \"thermal\")\n",
-    "    + flicker_noise(kf, ef, \"flicker\");\n",
-    "endmodule\n",
-);
+/// The resistor fixture the in-process checks of `codegen.rs` compile too:
+/// Ohm's law with the thermal noise of the Accellera Verilog-AMS LRM
+/// (4.6.4.1) and a flicker noise (4.6.4.2) on its branch, and the sources
+/// for scaling, bias and conditional evaluation beside them. Both decks bias
+/// the device at zero volts across its terminals and leave k at one and c
+/// and g at zero, so those add nothing to the spectra here.
+const MODEL: &str = include_str!("fixtures/osdi/noisy_resistor.va");
 
 /// The relative error of `found` from `expected`, which is not zero.
 fn relative(found: f64, expected: f64) -> f64 {
