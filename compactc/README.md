@@ -753,6 +753,38 @@ library:
 These are observations of what a generated library needs to load, not the
 DC, AC and transient parity checks of #14, which also cover macOS arm64.
 
+### EKV 2.6
+
+`tests/fixtures/osdi/ekv26.va` is the long-channel, n-channel drain current
+of EPFL-EKV 2.6, written from the equations of the EPFL report its header
+cites: pinch-off voltage, slope factor, forward and reverse currents and the
+`E0` mobility reduction. The header lists the equations used, the short-channel,
+charge, noise and extrinsic equations left out, and the temperature
+conditions. `tests/ekv.rs` compares it with a second implementation of those
+equations at stated points in weak, moderate and strong inversion and at
+one point in accumulation. It checks that exchanging drain and source
+negates the current, runs `check_jacobian` in the three inversion regions
+in both orientations, and sweeps the gate in ngspice.
+
+On 2026-12-28, on an Intel Xeon Platinum 8488C under Ubuntu 24.04, the gate
+sweeps in ngspice 42 (Ubuntu package `42+ds-3build1`) and ngspice 47 (build
+dated 2026-12-07) deviated from the reference by at most 8e-15 relative. In
+ngspice 47, the sweep with the same source compiled by OpenVAF-Reloaded
+v24.0.2mob differed from the compactc sweep by at most 1.3e-15 relative.
+Run these commands from the repository root.
+
+```sh
+NGSPICE_BIN=/usr/bin/ngspice cargo test -p compactc --test ekv -- --nocapture
+NGSPICE_BIN=/path/to/ngspice-47 OPENVAF_BIN=/path/to/openvaf-r \
+  cargo test -p compactc --test ekv -- --nocapture
+```
+
+The decks set `reltol=1e-12` and `abstol=1e-18`. On the same host, at
+0.35 V in the forward sweep, ngspice 47 gave 1.7e-14 A with the default
+`abstol` of 1e-12 A and 2.5e-14 A with `abstol=1e-18`. To reproduce the
+first mismatch, omit `abstol=1e-18` from the deck in `sweep` and rerun the
+ngspice 47 test.
+
 ### Integer operators
 
 The integers of the language are signed and 32 bits wide (Accellera
