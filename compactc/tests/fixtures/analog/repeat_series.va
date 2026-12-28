@@ -1,0 +1,29 @@
+// compactc test fixture: a geometric series summed by a repeat loop.
+//
+// The loop runs its statement four times and adds one power of half the
+// voltage to a sum at each iteration, so that the current is the first
+// four terms of the geometric series, less two to keep it near zero. The
+// count of the loop is a number, read once before it runs. Written from
+// scratch for the compactc tests from the behaviour the Accellera
+// Verilog-AMS Language Reference Manual defines for repeat loops (5.9.1).
+
+`include "disciplines.vams"
+
+module repeat_series(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real g = 1m from (0:inf);
+
+  real v, sum, term;
+
+  analog begin
+    v = V(p, n);
+    sum = 0.0;
+    term = 1.0;
+    repeat (4) begin
+      sum = sum + term;
+      term = term * v / 2.0;
+    end
+    I(p, n) <+ g * (sum - 2.0);
+  end
+endmodule

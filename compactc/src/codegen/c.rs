@@ -164,6 +164,18 @@ enum Bound {
     },
 }
 
+/// The value and constraints of a parameter, lowered into the model DAG.
+#[derive(Debug)]
+struct ParameterDefault {
+    node: NodeId,
+    /// Checks evaluated only when setup needs the default.
+    checks: Vec<NodeId>,
+    /// Checks for the ranges and exclusions, evaluated even for an override.
+    bound_checks: Vec<NodeId>,
+    /// Its ranges and exclusions, in the order they are written.
+    bounds: Vec<Bound>,
+}
+
 /// A parameter of a module, as the library needs it.
 #[derive(Debug)]
 struct Parameter {
@@ -178,14 +190,8 @@ struct Parameter {
     c_name: String,
     /// Whether it is set on a model line or on an instance line.
     scope: Scope,
-    /// Its default, as a node of the DAG.
-    default: NodeId,
-    /// Checks evaluated only when setup needs the default.
-    default_checks: Vec<NodeId>,
-    /// Checks for the ranges and exclusions, evaluated even for an override.
-    bound_checks: Vec<NodeId>,
-    /// Its ranges and exclusions, in the order they are written.
-    bounds: Vec<Bound>,
+    /// Its initializer and the bounds checked during setup.
+    default: ParameterDefault,
     /// The `desc` attribute, when it has one.
     description: Option<String>,
     /// The `units` attribute, when it has one.
@@ -211,8 +217,10 @@ pub(super) struct Model<'a> {
     source: &'a Module,
     /// Its DAG with the derivatives, the defaults and the bounds.
     dag: Differentiated,
-    /// Its parameters, in the order they are declared.
+    /// Module-scope parameters, in declaration order for defaults.
     params: Vec<Parameter>,
+    /// Local parameters with bounds to check after instance overrides.
+    local_bounds: Vec<ParameterDefault>,
     /// Its parameters in the order of the descriptor's table: the instance
     /// parameters, then the multiplier `m`, then the model parameters (OSDI
     /// v0.3 §5.1.15).
@@ -368,19 +376,15 @@ impl<'a> Model<'a> {
             }
         }
 
-        // The default of every parameter, then the bound of every one of its
-        // ranges: a default or a bound may name the parameters declared
-        // before it, which the setup evaluates first.
+        // Setup needs the public defaults and all range checks. An unbounded
+        // local already has its initializer in the evaluation DAG.
         let mut expressions = Vec::new();
-        let mut scopes = Vec::new();
-        for param in &source.params {
-            scopes.push(match scope(param) {
-                Ok(scope) => scope,
-                Err(diagnostic) => {
-                    reported.push(diagnostic);
-                    Scope::Model
-                }
-            });
+        let setup_params = source
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, param)| param.depth == 0 || !param.ranges.is_empty());
+        for (_, param) in setup_params.clone() {
             expressions.push(&param.default);
             for range in &param.ranges {
                 match range {
@@ -412,63 +416,72 @@ impl<'a> Model<'a> {
         let mut names: BTreeSet<_> = source
             .params
             .iter()
+            .filter(|param| param.depth == 0)
             .map(|param| param.name.name.to_ascii_lowercase())
             .collect();
-        let params: Vec<Parameter> = source
-            .params
-            .iter()
-            .zip(scopes)
-            .enumerate()
-            .map(|(index, (param, scope))| {
-                let (description, units) = attributes(param, &mut reported);
-                let (default, default_checks) = nodes.next().expect("the default");
-                let mut bound_checks = Vec::new();
-                let mut next = || {
-                    let (node, checks) = nodes.next().expect("the bound");
-                    bound_checks.extend(checks);
-                    node
-                };
-                let bounds = param
-                    .ranges
-                    .iter()
-                    .map(|range| match range {
-                        ValueRange::From(range) => Bound::From {
-                            lo: next(),
-                            lo_inclusive: range.lo.inclusive,
-                            hi: next(),
-                            hi_inclusive: range.hi.inclusive,
-                        },
-                        ValueRange::Exclude(Exclusion::Value(_)) => Bound::Value(next()),
-                        ValueRange::Exclude(Exclusion::Range(range)) => Bound::Range {
-                            lo: next(),
-                            lo_inclusive: range.lo.inclusive,
-                            hi: next(),
-                            hi_inclusive: range.hi.inclusive,
-                        },
-                    })
-                    .collect();
-                let mut name = param.name.name.clone();
-                if name.eq_ignore_ascii_case("m") {
-                    name = "va_m".to_owned();
-                    while !names.insert(name.clone()) {
-                        name.push('_');
-                    }
+        let mut params = Vec::new();
+        let mut local_bounds = Vec::new();
+        for (index, param) in setup_params {
+            // The default came first, then the bounds: take them back in
+            // that order.
+            let (node, checks) = nodes.next().expect("the default");
+            let mut bound_checks = Vec::new();
+            let mut next = || {
+                let (node, checks) = nodes.next().expect("the bound");
+                bound_checks.extend(checks);
+                node
+            };
+            let bounds = param
+                .ranges
+                .iter()
+                .map(|range| match range {
+                    ValueRange::From(range) => Bound::From {
+                        lo: next(),
+                        lo_inclusive: range.lo.inclusive,
+                        hi: next(),
+                        hi_inclusive: range.hi.inclusive,
+                    },
+                    ValueRange::Exclude(Exclusion::Value(_)) => Bound::Value(next()),
+                    ValueRange::Exclude(Exclusion::Range(range)) => Bound::Range {
+                        lo: next(),
+                        lo_inclusive: range.lo.inclusive,
+                        hi: next(),
+                        hi_inclusive: range.hi.inclusive,
+                    },
+                })
+                .collect();
+            let default = ParameterDefault {
+                node,
+                checks,
+                bound_checks,
+                bounds,
+            };
+            if param.depth != 0 {
+                local_bounds.push(default);
+                continue;
+            }
+            let (description, units) = attributes(param, &mut reported);
+            let mut name = param.name.name.clone();
+            if name.eq_ignore_ascii_case("m") {
+                name = "va_m".to_owned();
+                while !names.insert(name.clone()) {
+                    name.push('_');
                 }
-                Parameter {
+            }
+            match scope(param) {
+                Ok(scope) => params.push(Parameter {
                     id: ParamId(index),
                     ty: param.ty,
                     c_name: c_name(&name, param.name.span),
                     name,
                     scope,
                     default,
-                    default_checks,
-                    bound_checks,
-                    bounds,
                     description,
                     units,
-                }
-            })
-            .collect();
+                }),
+                Err(diagnostic) => reported.push(diagnostic),
+            }
+        }
         if !reported.is_empty() {
             return Err(reported);
         }
@@ -512,6 +525,7 @@ impl<'a> Model<'a> {
             source,
             dag,
             params,
+            local_bounds,
             table,
             nodes,
             log_noise_density,
@@ -525,7 +539,11 @@ impl<'a> Model<'a> {
 
     /// The parameter of the module.
     fn param(&self, id: ParamId) -> &Parameter {
-        &self.params[id.0]
+        let index = self
+            .params
+            .binary_search_by_key(&id.0, |param| param.id.0)
+            .expect("a module-scope parameter");
+        &self.params[index]
     }
 
     /// The index of the parameter in the descriptor's table (§5.1.15).
@@ -1212,6 +1230,8 @@ COMPACTC_INLINE double compactc_sim_param(const OsdiSimParas *params, const char
 /// What a block of the DAG read while it was written.
 #[derive(Debug, Default)]
 struct Used {
+    /// A task argument reads the fatal latch as it stood at entry to eval.
+    before_fatal: bool,
     /// The local voltages and branch currents the block reads.
     nodes: BTreeSet<usize>,
     /// The simulation parameters the block reads through `$simparam`, by id.
@@ -1226,6 +1246,7 @@ impl Used {
         self.nodes.extend(other.nodes);
         self.sim_params.extend(other.sim_params);
         self.model |= other.model;
+        self.before_fatal |= other.before_fatal;
     }
 }
 
@@ -1391,6 +1412,14 @@ impl<'a> Block<'a> {
     /// The value of an input of the DAG, as C.
     fn input(&mut self, input: &Input, span: Span) -> Result<String, Diagnostic> {
         match input {
+            Input::TaskPhase(phase) => Ok(match phase {
+                ad::TaskPhase::FirstRepeat => "first_repeat",
+                ad::TaskPhase::Transient => "((info->flags & OSDI_ANALYSIS_TRAN) != 0u)",
+                ad::TaskPhase::BeforeFatal => {
+                    self.used.before_fatal = true;
+                    "before_fatal"
+                }
+            }.to_owned()),
             Input::Probe { branch, side } => {
                 if self.scope == Scope::Model {
                     return Err(Diagnostic::error(
@@ -2403,21 +2432,20 @@ impl Model<'_> {
         }
     }
 
-    /// Writes the check of the ranges of `param` against `value`, adding an
-    /// out-of-bounds error for the parameter when it is outside (§5.8, §6.8.1),
-    /// and gives what the bounds read.
+    /// Check the supplied parameter or, for a local, its initializer. Only
+    /// a public parameter has an OSDI ID for an out-of-bounds error (§6.8.1).
     fn write_range(
         &self,
-        param: &Parameter,
+        default: &ParameterDefault,
+        id: Option<ParamId>,
         scope: Scope,
-        prefix: &'static str,
-        indent: &str,
         out: &mut String,
     ) -> Result<Used, Vec<Diagnostic>> {
-        if param.bounds.is_empty() {
+        if default.bounds.is_empty() {
             return Ok(Used::default());
         }
-        let roots = param
+        let (prefix, indent) = ("b", "    ");
+        let mut roots = default
             .bounds
             .iter()
             .flat_map(|bound| match bound {
@@ -2425,6 +2453,19 @@ impl Model<'_> {
                 Bound::Value(value) => vec![*value],
             })
             .collect::<Vec<_>>();
+        let value = match id {
+            Some(id) => self.value_of(id, scope),
+            None => {
+                roots.push(default.node);
+                format!("{prefix}{}", default.node.0)
+            }
+        };
+        // A local is never given, so setting it up always evaluates its
+        // initializer and the checks that go with it.
+        let mut checks = default.bound_checks.clone();
+        if id.is_none() {
+            checks.extend_from_slice(&default.checks);
+        }
         let _ = writeln!(out, "{indent}{{");
         let block = Block {
             model: self,
@@ -2435,20 +2476,19 @@ impl Model<'_> {
             used: Used::default(),
         };
         let (text, used) = block
-            .write(&roots, &param.bound_checks, "bound_failed = 1")
+            .write(&roots, &checks, "bound_failed = 1")
             .map_err(|diagnostic| vec![diagnostic])?;
         // A bound an integer operator of the block has no value for, a
         // remainder by zero, tells nothing of the value: the value is then
         // out of range. The flag is declared before the block reads it.
-        let failed = if !param.bound_checks.is_empty() {
+        let failed = if !checks.is_empty() {
             let _ = writeln!(out, "{indent}    int bound_failed = 0;");
             " || bound_failed"
         } else {
             ""
         };
         out.push_str(&text);
-        let value = self.value_of(param.id, scope);
-        let from = param
+        let from = default
             .bounds
             .iter()
             .any(|bound| matches!(bound, Bound::From { .. }));
@@ -2462,7 +2502,7 @@ impl Model<'_> {
             (true, false) => "<=",
             (false, false) => "<",
         };
-        for bound in &param.bounds {
+        for bound in &default.bounds {
             match bound {
                 Bound::From {
                     lo,
@@ -2504,16 +2544,23 @@ impl Model<'_> {
             }
         }
         let _ = writeln!(out, "{indent}    if (!in_range || excluded{failed}) {{");
-        let _ = writeln!(
-            out,
-            "{indent}        errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
-        );
-        let _ = writeln!(
-            out,
-            "{indent}        errors[count].payload.parameter_id = {}u;",
-            self.table_id(param.id)
-        );
-        let _ = writeln!(out, "{indent}        count++;");
+        if let Some(id) = id {
+            let id = self.table_id(id);
+            let _ = writeln!(
+                out,
+                "{indent}        errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}        errors[count].payload.parameter_id = {id}u;"
+            );
+            let _ = writeln!(out, "{indent}        count++;");
+        } else {
+            // A local parameter has no OSDI parameter ID to report.
+            let _ = writeln!(out, "{indent}        compactc_report(res, errors, count);");
+            let _ = writeln!(out, "{indent}        res->flags |= OSDI_EVAL_FATAL;");
+            let _ = writeln!(out, "{indent}        return;");
+        }
         let _ = writeln!(out, "{indent}    }}");
         let _ = writeln!(out, "{indent}}}");
         Ok(used)
@@ -2625,7 +2672,7 @@ impl Model<'_> {
                 + self
                     .params
                     .iter()
-                    .filter(|param| !param.default_checks.is_empty())
+                    .filter(|param| !param.default.checks.is_empty())
                     .count();
             let _ = writeln!(out, "    OsdiInitError errors[{capacity}];");
             let _ = writeln!(out, "    uint32_t count = 0u;");
@@ -2635,7 +2682,7 @@ impl Model<'_> {
             );
             for param in &self.params {
                 let _ = writeln!(out, "    if (!m->given_{}) {{", param.c_name);
-                if !param.default_checks.is_empty() {
+                if !param.default.checks.is_empty() {
                     let _ = writeln!(out, "        int failed = 0;");
                 }
                 let block = Block {
@@ -2647,7 +2694,7 @@ impl Model<'_> {
                     used: Used::default(),
                 };
                 let (text, read) = block
-                    .write(&[param.default], &param.default_checks, "failed = 1")
+                    .write(&[param.default.node], &param.default.checks, "failed = 1")
                     .map_err(|diagnostic| vec![diagnostic])?;
                 used.extend(read);
                 out.push_str(&text);
@@ -2656,15 +2703,18 @@ impl Model<'_> {
                         let _ = writeln!(
                             out,
                             "        m->p_{} = compactc_to_int(d{});",
-                            param.c_name, param.default.0
+                            param.c_name, param.default.node.0
                         );
                     }
                     Type::Real => {
-                        let _ =
-                            writeln!(out, "        m->p_{} = d{};", param.c_name, param.default.0);
+                        let _ = writeln!(
+                            out,
+                            "        m->p_{} = d{};",
+                            param.c_name, param.default.node.0
+                        );
                     }
                 }
-                if !param.default_checks.is_empty() {
+                if !param.default.checks.is_empty() {
                     let _ = writeln!(out, "        if (failed) {{");
                     let _ = writeln!(
                         out,
@@ -2684,7 +2734,7 @@ impl Model<'_> {
                 "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
             );
             for param in &self.params {
-                let read = self.write_range(param, Scope::Model, "b", "    ", out)?;
+                let read = self.write_range(&param.default, Some(param.id), Scope::Model, out)?;
                 used.extend(read);
             }
             let _ = writeln!(out, "    compactc_report(res, errors, count);");
@@ -2784,9 +2834,15 @@ impl Model<'_> {
                 let _ = writeln!(out, "    in->noise_exponent[{index}] = 0.0;");
             }
         }
-        // The data of the model is read where an instance parameter or a
-        // value of the `analog initial` blocks names a model parameter.
-        if instances.is_empty() && !setup_used.model {
+        // A local parameter's range may be the only use of the model data.
+        let mut local_checks = String::new();
+        let mut uses_model = !instances.is_empty() || setup_used.model;
+        for local in &self.local_bounds {
+            uses_model |= self
+                .write_range(local, None, Scope::Instance, &mut local_checks)?
+                .model;
+        }
+        if !uses_model {
             let _ = writeln!(out, "    (void)model;");
         } else {
             let _ = writeln!(out, "    const {p}Model *m = model;");
@@ -2824,18 +2880,19 @@ impl Model<'_> {
                 let _ = writeln!(out, "    in->s_{name} = s{};", node.0);
             }
         }
-        if instances.is_empty() {
+        if instances.is_empty() && self.local_bounds.is_empty() {
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
         } else {
-            let _ = writeln!(out, "    OsdiInitError errors[{}];", instances.len());
+            let _ = writeln!(out, "    OsdiInitError errors[{}];", instances.len().max(1));
             let _ = writeln!(out, "    uint32_t count = 0u;");
             let _ = writeln!(
                 out,
                 "    /* The ranges of the instance parameters as the instance sets them (3.4.2). */"
             );
             for param in &instances {
-                self.write_range(param, Scope::Instance, "b", "    ", out)?;
+                self.write_range(&param.default, Some(param.id), Scope::Instance, out)?;
             }
+            out.push_str(&local_checks);
             let _ = writeln!(out, "    compactc_report(res, errors, count);");
         }
         if !checks.is_empty() {
@@ -2889,12 +2946,13 @@ impl Model<'_> {
         let (noise_text, noise_used) =
             self.eval_block(&noise_roots, &checks.noise, "z", "        ")?;
         used.extend(noise_used);
-        let mut task_text = String::new();
+        let mut repeat_check = String::new();
         if self.checks_repeat() {
             let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
-            self.write_repeat_check(&unknowns, &mut task_text);
+            self.write_repeat_check(&unknowns, &mut repeat_check);
             used.nodes.extend(unknowns);
         }
+        let mut task_text = String::new();
         for message in messages {
             used.extend(self.write_task(message, &mut task_text)?);
         }
@@ -2949,6 +3007,10 @@ impl Model<'_> {
                     "    const double n{index} = solve[in->node_mapping[{index}]];"
                 );
             }
+        }
+        out.push_str(&repeat_check);
+        if used.before_fatal {
+            let _ = writeln!(out, "    const bool before_fatal = !in->fatal_reported;");
         }
         out.push_str(&text);
         // What a residual or an entry holds, multiplied by the multiplier: m
@@ -3167,11 +3229,11 @@ impl Model<'_> {
             // Lowered to nothing: the interface carries no discontinuity.
             TaskKind::Discontinuity | TaskKind::Finish | TaskKind::Stop => None,
         };
+        let roots: Vec<_> = message.arguments().collect();
+        let (text, read) = self.eval_block(&roots, &message.checks, "a", "        ")?;
+        used.extend(read);
+        out.push_str(&text);
         if let Some(level) = level {
-            let roots: Vec<_> = message.arguments().collect();
-            let (text, read) = self.eval_block(&roots, &message.checks, "a", "        ")?;
-            used.extend(read);
-            out.push_str(&text);
             write_task_text(message, level, "        ", out);
         }
         match message.kind {

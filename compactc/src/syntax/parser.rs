@@ -19,13 +19,14 @@
 //! it can still read: it skips to the end of the declaration or the
 //! statement it is in, or past one it cannot read at all, and reports each
 //! of them once. A construct of the analog language it does not read, such
-//! as a loop, is reported as [`Kind::Unsupported`] where it starts, skipped
-//! whole, and kept in the tree. Nothing it reads makes it panic or loop:
-//! every step either consumes a token or ends a construct. An expression is
-//! not followed when it nests deeper than [`MAX_DEPTH`] or holds more than
-//! [`MAX_OPERATORS`] binary operators, and a statement that nests deeper
-//! than [`MAX_STATEMENT_DEPTH`] is not read; together these bound both the
-//! recursion of the parser and the height of the tree it builds.
+//! as a `forever` loop, is reported as [`Kind::Unsupported`] where it
+//! starts, skipped whole, and kept in the tree. Nothing it reads makes it
+//! panic or loop: every step either consumes a token or ends a construct.
+//! An expression is not followed when it nests deeper than [`MAX_DEPTH`]
+//! or holds more than [`MAX_OPERATORS`] binary operators, and a statement
+//! that nests deeper than [`MAX_STATEMENT_DEPTH`] is not read; together
+//! these bound both the recursion of the parser and the height of the tree
+//! it builds.
 
 use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 
@@ -933,31 +934,112 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// An `analog function` declaration (Accellera Verilog-AMS LRM, 4.7.1,
-    /// A.2.6), which the parser does not read: it is reported where it
-    /// starts and skipped up to its `endfunction`.
+    /// An `analog function` declaration (Accellera Verilog-AMS LRM,
+    /// 4.7.1, A.2.6): `analog function`, the type of the return value when
+    /// it is written, the name of the function and a semicolon; then the
+    /// declarations of the arguments, of the parameters and of the
+    /// variables; then the one statement of the body; then `endfunction`.
+    /// The type of an argument is the one a declaration of the body gives
+    /// its name (4.7.1), which is for resolution to find.
     fn analog_function(&mut self, attributes: Vec<Attribute>) -> ModuleItem {
         let start = self.pos;
         self.bump();
         self.bump();
-        self.error(
-            Kind::Unsupported,
-            self.since(start),
-            "the parser does not read an `analog function` declaration yet, and skips it",
-        );
+        let returns = match scalar_type(self.kind()) {
+            Some(ty) => {
+                self.bump();
+                ty
+            }
+            None => Type::Real,
+        };
+        let name = self.ident("a function name");
+        if !self.expect_punct(Punct::Semi, "`;` after the name of the analog function") {
+            // A list in parentheses is no analog header (A.2.6): it is
+            // skipped with the rest of the header, and the body is read
+            // after it.
+            while self.at_punct(Punct::LParen) {
+                let mut open = 0usize;
+                while !self.at_eof() {
+                    match self.kind() {
+                        TokenKind::Punct(Punct::LParen) => open += 1,
+                        TokenKind::Punct(Punct::RParen) => open -= 1,
+                        _ => {}
+                    }
+                    self.bump();
+                    if open == 0 {
+                        break;
+                    }
+                }
+            }
+            self.synchronize(&[Punct::Semi]);
+            self.eat_punct(Punct::Semi);
+        }
+        let mut arguments = Vec::new();
+        let mut declarations = Vec::new();
+        let mut statement = None;
         while !self.at_eof() && !matches!(self.kind(), TokenKind::Keyword(k) if ends_analog_item(k))
         {
-            self.bump();
+            let attributes = self.attributes();
+            let kind = self.kind();
+            if !(port_direction(kind).is_some()
+                || matches!(kind, TokenKind::Keyword(Keyword::Parameter))
+                || scalar_type(kind).is_some())
+            {
+                statement = Some(self.statement_with_attributes(attributes));
+                break;
+            }
+            match kind {
+                _ if port_direction(kind).is_some() => {
+                    let at = self.pos;
+                    let direction = port_direction(self.bump().kind).unwrap_or(Direction::Inout);
+                    loop {
+                        let name = self.ident("an argument name");
+                        let span = self.since(at);
+                        if name.name.is_empty() {
+                            self.synchronize(&[Punct::Comma]);
+                        } else {
+                            arguments.push(FunctionArgument {
+                                direction,
+                                name,
+                                span,
+                            });
+                        }
+                        if !self.eat_punct(Punct::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_punct(Punct::Semi, "`,` or `;` after the arguments");
+                }
+                TokenKind::Keyword(Keyword::Parameter) => {
+                    declarations.push(BlockItem::Parameter(self.parameter(attributes, false)));
+                }
+                _ => declarations.push(BlockItem::Variable(self.variable(attributes))),
+            }
         }
+        let statement = statement.unwrap_or_else(|| {
+            if !self.at_eof() {
+                self.expected("the statement of the analog function");
+            }
+            let span = self.span();
+            Stmt {
+                kind: StmtKind::Invalid,
+                span: Span::new(span.lo, span.lo),
+                attributes: Vec::new(),
+            }
+        });
         self.expect_keyword(
             Keyword::Endfunction,
             "`endfunction` to close the analog function",
         );
-        ModuleItem::Unsupported {
+        ModuleItem::Function(AnalogFunction {
             attributes,
-            what: Unsupported::AnalogFunction,
+            returns,
+            name,
+            arguments,
+            declarations,
+            statement,
             span: self.since(start),
-        }
+        })
     }
 
     /// An `analog_statement_or_null`: an `analog_statement`, or `;`
@@ -1000,6 +1082,15 @@ impl<'t> Parser<'t> {
             TokenKind::Keyword(Keyword::Case | Keyword::Casex | Keyword::Casez) => {
                 self.case_statement()
             }
+            TokenKind::Keyword(Keyword::For) => self.for_loop(),
+            TokenKind::Keyword(Keyword::While) => self.while_loop(),
+            TokenKind::Keyword(Keyword::Repeat) => self.repeat_loop(),
+            TokenKind::Keyword(Keyword::Forever) => {
+                self.unsupported(Unsupported::Forever, "a `forever` loop")
+            }
+            TokenKind::Keyword(Keyword::Return) => {
+                self.unsupported(Unsupported::Return, "a `return` statement")
+            }
             TokenKind::Ident | TokenKind::Keyword(Keyword::Potential | Keyword::Flow)
                 if self.peek_kind(1) == TokenKind::Punct(Punct::LParen) =>
             {
@@ -1010,9 +1101,6 @@ impl<'t> Parser<'t> {
                 let target = self.ident("a variable");
                 self.assignment(target)
             }
-            TokenKind::Keyword(
-                Keyword::For | Keyword::While | Keyword::Repeat | Keyword::Forever,
-            ) => self.unsupported(Unsupported::Loop, "a loop"),
             TokenKind::Punct(Punct::At) => {
                 self.unsupported(Unsupported::EventControl, "an analog event control")
             }
@@ -1028,6 +1116,180 @@ impl<'t> Parser<'t> {
             kind,
             span: self.since(start),
             attributes,
+        }
+    }
+
+    /// `repeat ( analog_expression ) analog_statement` (Accellera
+    /// Verilog-AMS LRM, 5.9.1, A.6.8): the statement runs as many times as
+    /// the expression says, which is read once, before the loop.
+    fn repeat_loop(&mut self) -> StmtKind {
+        self.bump();
+        let Some(condition) = self.loop_head("repeat") else {
+            return StmtKind::Invalid;
+        };
+        StmtKind::Loop(LoopStmt {
+            kind: LoopKind::Repeat,
+            initial: None,
+            condition,
+            step: None,
+            body: Box::new(self.statement()),
+        })
+    }
+
+    /// `while ( analog_expression ) analog_statement` (Accellera
+    /// Verilog-AMS LRM, 5.9.1, A.6.8): the statement runs again while the
+    /// expression is not zero.
+    fn while_loop(&mut self) -> StmtKind {
+        self.bump();
+        let Some(condition) = self.loop_head("while") else {
+            return StmtKind::Invalid;
+        };
+        StmtKind::Loop(LoopStmt {
+            kind: LoopKind::While,
+            initial: None,
+            condition,
+            step: None,
+            body: Box::new(self.statement()),
+        })
+    }
+
+    /// `for ( analog_variable_assignment ; analog_expression ;
+    /// analog_variable_assignment ) analog_statement` (Accellera
+    /// Verilog-AMS LRM, 5.9.2, A.6.8): the first assignment runs once, then
+    /// the statement and the last assignment run again while the expression
+    /// is not zero.
+    fn for_loop(&mut self) -> StmtKind {
+        self.bump();
+        if !self.expect_punct(Punct::LParen, "`(` after `for`") {
+            self.skip_statement();
+            return StmtKind::Invalid;
+        }
+        let Some((initial, condition, step)) = self.for_head() else {
+            return StmtKind::Invalid;
+        };
+        StmtKind::Loop(LoopStmt {
+            kind: LoopKind::For,
+            initial: Some(initial),
+            condition,
+            step: Some(step),
+            body: Box::new(self.statement()),
+        })
+    }
+
+    /// The parenthesized expression a `repeat` or `while` loop is
+    /// headed by; `None`, with the loop skipped whole, when it cannot be
+    /// read.
+    fn loop_head(&mut self, keyword: &str) -> Option<Expr> {
+        if !self.expect_punct(Punct::LParen, &format!("`(` after `{keyword}`")) {
+            self.skip_statement();
+            return None;
+        }
+        let condition = self.expr(&format!("how many times the `{keyword}` loop runs"));
+        if condition.is_missing() {
+            self.skip_loop_head(0);
+            self.skip_statement();
+            return None;
+        }
+        if !self.expect_punct(
+            Punct::RParen,
+            &format!("`)` after the expression of the `{keyword}` loop"),
+        ) {
+            self.skip_loop_head(0);
+            self.skip_statement();
+            return None;
+        }
+        Some(condition)
+    }
+
+    /// The three clauses of the header of a `for` loop, up to the `)` that
+    /// closes them: `None`, reported and with the loop skipped whole, when
+    /// one of them cannot be read.
+    fn for_head(&mut self) -> Option<(Assignment, Expr, Assignment)> {
+        let initial = match self.header_assignment("the first value of the loop variable") {
+            Some(initial) => initial,
+            None => return self.abandon_loop(2),
+        };
+        if !self.expect_punct(
+            Punct::Semi,
+            "`;` after the first assignment of the `for` loop",
+        ) {
+            return self.abandon_loop(2);
+        }
+        let condition = self.expr("the condition of the `for` loop");
+        if condition.is_missing() {
+            return self.abandon_loop(1);
+        }
+        if !self.expect_punct(Punct::Semi, "`;` after the condition of the `for` loop") {
+            return self.abandon_loop(1);
+        }
+        let step = match self
+            .header_assignment("the value the loop variable takes after each iteration")
+        {
+            Some(step) => step,
+            None => return self.abandon_loop(0),
+        };
+        if !self.expect_punct(
+            Punct::RParen,
+            "`)` after the last assignment of the `for` loop",
+        ) {
+            return self.abandon_loop(0);
+        }
+        Some((initial, condition, step))
+    }
+
+    /// Skips the rest of the header of a `for` loop, past the `separators`
+    /// semicolons it may still hold, up to and including the `)` that
+    /// closes it, or up to a `;` or a keyword that ends the statement,
+    /// which it leaves; then skips the statement of the loop.
+    fn abandon_loop(&mut self, separators: usize) -> Option<(Assignment, Expr, Assignment)> {
+        self.skip_loop_head(separators);
+        self.skip_statement();
+        None
+    }
+
+    /// An `analog_variable_assignment` without its `;` (Accellera
+    /// Verilog-AMS LRM, A.6.2), as the header of a `for` loop holds it:
+    /// `i = 0`. `None`, reported, when none stands here.
+    fn header_assignment(&mut self, what: &str) -> Option<Assignment> {
+        let target = self.ident("a variable");
+        if target.name.is_empty() {
+            return None;
+        }
+        if !self.expect_punct(Punct::Assign, "`=` after the variable") {
+            return None;
+        }
+        let value = self.expr(what);
+        Some(Assignment { target, value })
+    }
+
+    /// Skips the rest of the header of a loop, past the `separators`
+    /// semicolons it may still hold at its outer level, up to and including
+    /// the `)` that closes it, or up to a `;` or a keyword that ends the
+    /// statement, which it leaves: the statement of the loop is what
+    /// follows.
+    fn skip_loop_head(&mut self, mut separators: usize) {
+        let mut open = 0usize;
+        while !self.at_eof() {
+            match self.kind() {
+                TokenKind::Punct(Punct::LParen) => open += 1,
+                TokenKind::Punct(Punct::RParen) => {
+                    self.bump();
+                    if open == 0 {
+                        return;
+                    }
+                    open -= 1;
+                    continue;
+                }
+                TokenKind::Punct(Punct::Semi) if open == 0 && separators == 0 => return,
+                TokenKind::Punct(Punct::Semi) if open == 0 => separators -= 1,
+                TokenKind::Keyword(keyword)
+                    if structures_declarations(keyword) || closes_statements(keyword) =>
+                {
+                    return
+                }
+                _ => {}
+            }
+            self.bump();
         }
     }
 
@@ -2490,6 +2752,19 @@ mod tests {
                     })
                     .collect(),
             }),
+            StmtKind::Loop(loop_stmt) => StmtKind::Loop(LoopStmt {
+                kind: loop_stmt.kind,
+                initial: loop_stmt.initial.as_ref().map(|assignment| Assignment {
+                    target: ident(&assignment.target.name),
+                    value: shape(&assignment.value),
+                }),
+                condition: shape(&loop_stmt.condition),
+                step: loop_stmt.step.as_ref().map(|assignment| Assignment {
+                    target: ident(&assignment.target.name),
+                    value: shape(&assignment.value),
+                }),
+                body: Box::new(stmt_shape(&loop_stmt.body)),
+            }),
         };
         Stmt {
             kind,
@@ -2625,6 +2900,29 @@ mod tests {
         StmtKind::If(IfStmt {
             arms,
             otherwise: otherwise.map(|statement| Box::new(stmt(statement))),
+        })
+    }
+
+    /// A loop without the spans of its nodes: its keyword, the condition,
+    /// the statement of each iteration, and the two assignments of a `for`
+    /// loop when it has them.
+    fn loop_stmt(
+        kind: LoopKind,
+        initial: Option<(&str, Expr)>,
+        condition: Expr,
+        step: Option<(&str, Expr)>,
+        body: StmtKind,
+    ) -> StmtKind {
+        let assignment = |(target, value): (&str, Expr)| Assignment {
+            target: ident(target),
+            value,
+        };
+        StmtKind::Loop(LoopStmt {
+            kind,
+            initial: initial.map(assignment),
+            condition,
+            step: step.map(assignment),
+            body: Box::new(stmt(body)),
         })
     }
 
@@ -4546,13 +4844,14 @@ mod tests {
         assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
         assert!(!value_of(&one_analog(&parsed).statement).is_missing());
 
-        // A pattern inside a statement or a header the parser skips is
-        // skipped with it, its braces counted.
+        // A pattern inside a statement the parser skips is skipped with it,
+        // its braces counted.
+        let parsed = behavior("forever begin x = '{1, 2}; end");
+        assert_eq!(parsed.kinds(), [Kind::Unsupported]);
+        assert_eq!(parsed.anchors(), ["forever"]);
+        // A loop is parsed, and so are the patterns in its header and body.
         let parsed = behavior("for (i = '{1, 2}; i < 2; i = i + 1) x = '{3, 4};");
-        assert_eq!(parsed.kinds(), [Kind::Unsupported]);
-        assert_eq!(parsed.anchors(), ["for"]);
-        let parsed = behavior("for (i = 0; i < 2; i = i + 1) begin x = '{1, 2}; end");
-        assert_eq!(parsed.kinds(), [Kind::Unsupported]);
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
     }
 
     #[test]
@@ -4837,7 +5136,7 @@ mod tests {
             (
                 "analog begin for real y; end",
                 vec![
-                    "the parser does not read a loop yet, and skips it",
+                    "expected `(` after `for`, found `real`",
                     "expected `end` to close the block, found `real`",
                     "expected a declaration, found `end`",
                 ],
@@ -5087,8 +5386,6 @@ mod tests {
     #[test]
     fn skipped_controls_consume_one_complete_statement() {
         for (control, kind) in [
-            ("while (b)", Unsupported::Loop),
-            ("for (i=0; i<n; i=i+1)", Unsupported::Loop),
             ("@(cross(V(clk)))", Unsupported::EventControl),
             ("@clock.rising", Unsupported::EventControl),
             ("@$root.bank[2].tick", Unsupported::EventControl),
@@ -5126,24 +5423,23 @@ mod tests {
 
     #[test]
     fn an_unclosed_delimiter_preserves_the_next_statement_and_module() {
-        for broken in [
-            "x = arr[0;",
-            "$display(x;",
-            "x = arr[g(2);",
-            "$display({1, 2;",
-            "begin x = arr[0 end",
-            "while (b) (* +;",
-            "for (i=0; i<n; i=i+1;",
+        for (broken, kind) in [
+            ("x = arr[0;", Kind::Unsupported),
+            ("$display(x;", Kind::UnexpectedToken),
+            ("x = arr[g(2);", Kind::Unsupported),
+            ("$display({1, 2;", Kind::UnexpectedToken),
+            ("begin x = arr[0 end", Kind::Unsupported),
+            ("while (b) (* +;", Kind::UnterminatedAttribute),
+            ("for (i=0; i<n; i=i+1;", Kind::UnexpectedToken),
+            ("for (i=0; i<n; i=i+1 (* +;", Kind::UnterminatedAttribute),
         ] {
             let parsed = parse(&format!(
                 "module m; analog begin {broken} I(p) <+ 3; end endmodule module next; endmodule"
             ));
-            // A task keeps its arguments, so an unclosed one is a token out
-            // of place; what the parser skips whole is unsupported.
-            let kinds = parsed.kinds();
             assert!(
-                kinds.contains(&Kind::Unsupported) || kinds.contains(&Kind::UnexpectedToken),
-                "{broken}"
+                parsed.kinds().contains(&kind),
+                "{broken}: {:?}",
+                parsed.messages()
             );
             let [Item::Module(first), Item::Module(second)] = parsed.items() else {
                 panic!("lost a module after {broken}")
@@ -5185,32 +5481,403 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_function_owns_its_whole_body() {
+    fn an_analog_function_keeps_its_arguments_its_declarations_and_its_statement() {
         for body in [
             "begin f=a; end",
-            "if (a) f=a; else begin : b real tmp; tmp=1; f=tmp; end",
+            "if (a) f=a; else begin f = 1.0; end",
             "case (a) 1: f=1; default: f=0; endcase",
         ] {
             let function = format!("analog function real f; input a; real a; {body} endfunction");
             let parsed = parse(&format!("module m; {function} analog I(p) <+ 1; endmodule"));
-            assert_eq!(parsed.kinds(), [Kind::Unsupported], "{body}");
+            assert!(
+                parsed.diagnostics().is_empty(),
+                "{body}: {:?}",
+                parsed.messages()
+            );
             let [Item::Module(module)] = parsed.items() else {
                 panic!("expected one module")
             };
-            let [ModuleItem::Unsupported {
-                what: Unsupported::AnalogFunction,
-                span,
-                ..
-            }, ModuleItem::Analog(next)] = &module.items[..]
-            else {
+            let [ModuleItem::Function(decl), ModuleItem::Analog(next)] = &module.items[..] else {
                 panic!("expected the function and the following contribution")
             };
-            assert_eq!(parsed.snippet(*span), function);
+            assert_eq!(parsed.snippet(decl.span), function);
+            assert_eq!((name(&decl.name), decl.returns), ("f", Type::Real));
+            assert_eq!(
+                decl.arguments
+                    .iter()
+                    .map(|argument| name(&argument.name))
+                    .collect::<Vec<_>>(),
+                ["a"]
+            );
+            assert_eq!(decl.arguments[0].direction, Direction::Input);
+            assert_eq!(parsed.snippet(decl.arguments[0].span), "input a");
+            assert!(decl.attributes.is_empty());
             assert_eq!(
                 stmt_shape(&next.statement),
                 stmt(contribute("I", one("p"), int(1)))
             );
         }
+    }
+
+    #[test]
+    fn an_analog_function_keeps_its_type_its_arguments_in_order_and_its_declarations() {
+        let source = concat!(
+            "module m;\n",
+            "  (* desc = \"helper\" *)\n",
+            "  analog function integer geom;\n",
+            "    input l, w;\n",
+            "    output area;\n",
+            "    inout perim;\n",
+            "    (* units = \"m\" *) parameter real k = 2.0;\n",
+            "    integer i;\n",
+            "    real l, w, area, perim;\n",
+            "    begin geom = 3; i = k; end\n",
+            "  endfunction\n",
+            "  analog V(p) <+ 1;\n",
+            "endmodule\n",
+        );
+        let parsed = parse(source);
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("one module")
+        };
+        let [ModuleItem::Function(decl), ModuleItem::Analog(_)] = &module.items[..] else {
+            panic!("the function and the analog block: {:?}", module.items)
+        };
+        assert_eq!(parsed.snippet(decl.span).lines().count(), 9);
+        assert_eq!(name(&decl.name), "geom");
+        assert_eq!(decl.returns, Type::Integer);
+        assert_eq!(attribute_names(&decl.attributes), ["desc"]);
+        let arguments: Vec<(&str, Direction, &str)> = decl
+            .arguments
+            .iter()
+            .map(|argument| {
+                (
+                    name(&argument.name),
+                    argument.direction,
+                    parsed.snippet(argument.span),
+                )
+            })
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                ("l", Direction::Input, "input l"),
+                ("w", Direction::Input, "input l, w"),
+                ("area", Direction::Output, "output area"),
+                ("perim", Direction::Inout, "inout perim"),
+            ]
+        );
+        assert_eq!(decl.declarations.len(), 3);
+        let [BlockItem::Parameter(parameters), BlockItem::Variable(index), BlockItem::Variable(reals)] =
+            &decl.declarations[..]
+        else {
+            panic!("the declarations of the body: {:?}", decl.declarations)
+        };
+        assert_eq!(attribute_names(&parameters.attributes), ["units"]);
+        assert_eq!(shape(&parameters.params[0].default), real(2.0));
+        assert_eq!(index.ty, Type::Integer);
+        assert_eq!(
+            names(
+                &index
+                    .vars
+                    .iter()
+                    .map(|var| var.name.clone())
+                    .collect::<Vec<_>>()
+            ),
+            ["i"]
+        );
+        assert_eq!(reals.ty, Type::Real);
+        assert_eq!(
+            names(
+                &reals
+                    .vars
+                    .iter()
+                    .map(|var| var.name.clone())
+                    .collect::<Vec<_>>()
+            ),
+            ["l", "w", "area", "perim"]
+        );
+        let StmtKind::Block(block) = &decl.statement.kind else {
+            panic!("a block")
+        };
+        assert_eq!(block.statements.len(), 2);
+        assert_eq!(
+            parsed.snippet(block.statements[1].span),
+            "i = k;",
+            "every statement is written in the function"
+        );
+
+        // Without a type, the function returns a real; without a body, the
+        // parser reports where the statement should stand.
+        let parsed = parse("module m; analog function f; input a; real a; endfunction endmodule");
+        assert_eq!(parsed.kinds(), [Kind::UnexpectedToken]);
+        assert_eq!(parsed.anchors(), ["endfunction"]);
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("one module")
+        };
+        let [ModuleItem::Function(decl)] = &module.items[..] else {
+            panic!("the function: {:?}", module.items)
+        };
+        assert_eq!(decl.returns, Type::Real);
+        assert!(matches!(decl.statement.kind, StmtKind::Invalid));
+    }
+
+    #[test]
+    fn an_analog_function_cut_short_leaves_what_follows_it() {
+        for (cut, anchors) in [
+            (
+                "analog function real f; input a; real a; f = a; ",
+                vec!["endmodule"],
+            ),
+            (
+                "analog function real f; input a; real a; ",
+                vec!["endmodule", "endmodule"],
+            ),
+            (
+                "analog function real f; input a; real a; begin f = a; ",
+                vec!["endmodule", "endmodule"],
+            ),
+        ] {
+            let parsed = parse(&format!("module m; {cut}endmodule"));
+            assert_eq!(
+                parsed.kinds(),
+                vec![Kind::UnexpectedToken; anchors.len()],
+                "{cut}: {:?}",
+                parsed.messages()
+            );
+            assert_eq!(parsed.anchors(), anchors, "{cut}");
+            let [Item::Module(module)] = parsed.items() else {
+                panic!("one module")
+            };
+            let [ModuleItem::Function(_)] = &module.items[..] else {
+                panic!("the function alone: {:?}", module.items)
+            };
+        }
+        // The header is not the one of a digital function.
+        let parsed =
+            parse("module m; analog function real f(in real a); f = a; endfunction endmodule");
+        assert_eq!(parsed.kinds(), [Kind::UnexpectedToken]);
+        assert_eq!(parsed.anchors(), ["("]);
+        let [Item::Module(module)] = parsed.items() else {
+            panic!("one module")
+        };
+        let [ModuleItem::Function(decl)] = &module.items[..] else {
+            panic!("the function alone: {:?}", module.items)
+        };
+        assert_eq!(name(&decl.name), "f");
+        assert!(decl.arguments.is_empty(), "{:?}", decl.arguments);
+        assert_eq!(
+            stmt_shape(&decl.statement),
+            stmt(assign("f", id("a"))),
+            "the body is read after the header is skipped"
+        );
+    }
+
+    #[test]
+    fn loops_keep_their_keyword_their_expressions_and_their_statement() {
+        for (text, expected) in [
+            (
+                "repeat (3) x = 1;",
+                loop_stmt(LoopKind::Repeat, None, int(3), None, assign("x", int(1))),
+            ),
+            (
+                "while (x > 0) x = x - 1;",
+                loop_stmt(
+                    LoopKind::While,
+                    None,
+                    bin(BinaryOp::Gt, id("x"), int(0)),
+                    None,
+                    assign("x", bin(BinaryOp::Sub, id("x"), int(1))),
+                ),
+            ),
+            (
+                "for (i = 0; i < n; i = i + 1) begin x = x + 1; y = 2; end",
+                loop_stmt(
+                    LoopKind::For,
+                    Some(("i", int(0))),
+                    bin(BinaryOp::Lt, id("i"), id("n")),
+                    Some(("i", bin(BinaryOp::Add, id("i"), int(1)))),
+                    seq_block(
+                        None,
+                        vec![],
+                        vec![
+                            assign("x", bin(BinaryOp::Add, id("x"), int(1))),
+                            assign("y", int(2)),
+                        ],
+                    ),
+                ),
+            ),
+            (
+                "for (i = 0; i < 2; i = i + 1) for (j = i; j > 0; j = j - 1) ;",
+                loop_stmt(
+                    LoopKind::For,
+                    Some(("i", int(0))),
+                    bin(BinaryOp::Lt, id("i"), int(2)),
+                    Some(("i", bin(BinaryOp::Add, id("i"), int(1)))),
+                    loop_stmt(
+                        LoopKind::For,
+                        Some(("j", id("i"))),
+                        bin(BinaryOp::Gt, id("j"), int(0)),
+                        Some(("j", bin(BinaryOp::Sub, id("j"), int(1)))),
+                        StmtKind::Null,
+                    ),
+                ),
+            ),
+        ] {
+            let parsed = behavior(&format!("begin {text} V(p) <+ 1; end"));
+            assert!(
+                parsed.diagnostics().is_empty(),
+                "{text}: {:?}",
+                parsed.messages()
+            );
+            let shapes = statement_shapes(&parsed);
+            assert_eq!(shapes[0], stmt(expected), "{text}");
+            assert_eq!(shapes[1], stmt(contribute("V", one("p"), int(1))));
+        }
+        let parsed = behavior("for (i = 0; i < 2; i = i + 1) x = i;");
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        assert_eq!(
+            parsed.snippet(one_analog(&parsed).statement.span),
+            "for (i = 0; i < 2; i = i + 1) x = i;"
+        );
+
+        // Attributes before a loop belong to it.
+        let parsed = behavior("(* keep *) repeat (2) x = 1;");
+        assert!(parsed.diagnostics().is_empty(), "{:?}", parsed.messages());
+        let looped = &one_analog(&parsed).statement;
+        assert_eq!(attribute_names(&looped.attributes), ["keep"]);
+        assert!(matches!(looped.kind, StmtKind::Loop(_)));
+    }
+
+    #[test]
+    fn a_loop_the_parser_cannot_read_is_reported_once_and_skipped_whole() {
+        // Without its `(`, or with what follows it unreadable up to a `;`,
+        // the loop takes the statement that follows for the statement it
+        // cannot read, and leaves what comes after it.
+        for (bad, anchor, message) in [
+            (
+                "repeat x = 1; ",
+                "x",
+                "expected `(` after `repeat`, found identifier `x`",
+            ),
+            (
+                "repeat (2 x = 1; ",
+                "x",
+                "expected `)` after the expression of the `repeat` loop, found identifier `x`",
+            ),
+            (
+                "for i = 0; ",
+                "i",
+                "expected `(` after `for`, found identifier `i`",
+            ),
+        ] {
+            let parsed = behavior(&format!("begin {bad}y = 2; end"));
+            assert_eq!(
+                parsed.kinds(),
+                [Kind::UnexpectedToken],
+                "{bad}: {:?}",
+                parsed.messages()
+            );
+            assert_eq!(parsed.anchors(), [anchor], "{bad}");
+            assert_eq!(parsed.messages(), [message], "{bad}");
+            assert_eq!(
+                statement_shapes(&parsed),
+                vec![stmt(StmtKind::Invalid), stmt(assign("y", int(2))),],
+                "{bad}"
+            );
+        }
+        // With a header it cannot read, the loop is skipped with the one
+        // statement that is its body, whatever it holds, and reported once.
+        for (bad, anchor, message) in [
+            (
+                "while () ",
+                ")",
+                "expected how many times the `while` loop runs, found `)`",
+            ),
+            (
+                "for (i 0; i < 2; i = i + 1) ",
+                "0",
+                "expected `=` after the variable, found number `0`",
+            ),
+            (
+                "for (i = 0 i < 2; i = i + 1) ",
+                "i",
+                "expected `;` after the first assignment of the `for` loop, found identifier `i`",
+            ),
+            (
+                "for (i = 0; ; i = i + 1) ",
+                ";",
+                "expected the condition of the `for` loop, found `;`",
+            ),
+            (
+                "for (i = 0; i < 2 i = i + 1) ",
+                "i",
+                "expected `;` after the condition of the `for` loop, found identifier `i`",
+            ),
+            (
+                "for (i = 0; i < 2; i + 1) ",
+                "+",
+                "expected `=` after the variable, found `+`",
+            ),
+            (
+                "for (i = 0; i < 2; i = i + 1 x = 1) ",
+                "x",
+                "expected `)` after the last assignment of the `for` loop, found identifier `x`",
+            ),
+        ] {
+            for body in [
+                "x = 1;",
+                "if (c) x=1; else x=2;",
+                "case (c) 0: x=1; default: begin x=2; end endcase",
+                "begin : nested real x; x = 1; end",
+                "for (j = 0; j < 2; j = j + 1) begin x = 1; end",
+            ] {
+                let parsed = behavior(&format!("begin {bad}{body} y = 2; end"));
+                assert_eq!(
+                    parsed.kinds(),
+                    [Kind::UnexpectedToken],
+                    "{bad}{body}: {:?}",
+                    parsed.messages()
+                );
+                assert_eq!(parsed.anchors(), [anchor], "{bad}{body}");
+                assert_eq!(parsed.messages(), [message], "{bad}{body}");
+                let shapes = statement_shapes(&parsed);
+                assert_eq!(shapes.len(), 2, "{bad}{body}: {shapes:?}");
+                assert_eq!(shapes[0].kind, StmtKind::Invalid, "{bad}{body}");
+                assert_eq!(shapes[1], stmt(assign("y", int(2))), "{bad}{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn forever_and_return_are_reported_and_skipped_as_one_statement() {
+        let parsed = behavior(
+            "begin forever begin x = 1; end if (c) return x; else y = 1; return; V(p) <+ 1; end",
+        );
+        assert_eq!(parsed.kinds(), [Kind::Unsupported; 3]);
+        assert_eq!(
+            parsed.messages(),
+            [
+                "the parser does not read a `forever` loop yet, and skips it",
+                "the parser does not read a `return` statement yet, and skips it",
+                "the parser does not read a `return` statement yet, and skips it",
+            ]
+        );
+        assert_eq!(parsed.anchors(), ["forever", "return", "return"]);
+        let shapes = statement_shapes(&parsed);
+        assert_eq!(
+            shapes,
+            vec![
+                stmt(StmtKind::Unsupported(Unsupported::Forever)),
+                stmt(if_stmt(
+                    vec![arm(id("c"), StmtKind::Unsupported(Unsupported::Return))],
+                    Some(assign("y", int(1)))
+                )),
+                stmt(StmtKind::Unsupported(Unsupported::Return)),
+                stmt(contribute("V", one("p"), int(1))),
+            ]
+        );
     }
 
     #[test]
@@ -5267,9 +5934,7 @@ mod tests {
         let source = concat!(
             "module m;\n",
             "  analog begin\n",
-            "    for (i = 0; i < n; i = i + 1) begin x = x + 1; end\n",
-            "    while (x > 0) x = x - 1;\n",
-            "    repeat (3) x = 1;\n",
+            "    forever x = 1;\n",
             "    @(cross(V(clk) - vth, +1)) begin x = 0; end\n",
             "    V(out): V(in) == 0;\n",
             "    x[0] = 1;\n",
@@ -5279,34 +5944,24 @@ mod tests {
             "endmodule\n",
         );
         let parsed = parse(source);
-        assert_eq!(parsed.kinds(), [Kind::Unsupported; 7]);
+        assert_eq!(parsed.kinds(), [Kind::Unsupported; 5]);
         assert_eq!(
             parsed.messages(),
             [
-                "the parser does not read a loop yet, and skips it",
-                "the parser does not read a loop yet, and skips it",
-                "the parser does not read a loop yet, and skips it",
+                "the parser does not read a `forever` loop yet, and skips it",
                 "the parser does not read an analog event control yet, and skips it",
                 "the parser does not read an indirect contribution yet, and skips it",
                 "the parser does not read the assignment to an element of an array yet, and skips it",
                 "the parser does not read an element of an array yet, and skips it",
             ]
         );
-        assert_eq!(
-            parsed.anchors(),
-            ["for", "while", "repeat", "@", "V(out)", "[", "["]
-        );
-        assert_eq!(
-            parsed.places(),
-            [(3, 5), (4, 5), (5, 5), (6, 5), (7, 5), (8, 6), (9, 10)]
-        );
+        assert_eq!(parsed.anchors(), ["forever", "@", "V(out)", "[", "["]);
+        assert_eq!(parsed.places(), [(3, 5), (4, 5), (5, 5), (6, 6), (7, 10)]);
         let shapes = statement_shapes(&parsed);
         assert_eq!(
             shapes,
             vec![
-                stmt(StmtKind::Unsupported(Unsupported::Loop)),
-                stmt(StmtKind::Unsupported(Unsupported::Loop)),
-                stmt(StmtKind::Unsupported(Unsupported::Loop)),
+                stmt(StmtKind::Unsupported(Unsupported::Forever)),
                 stmt(StmtKind::Unsupported(Unsupported::EventControl)),
                 stmt(StmtKind::Unsupported(Unsupported::IndirectContribution)),
                 stmt(StmtKind::Unsupported(Unsupported::ArrayElement)),
@@ -5328,9 +5983,7 @@ mod tests {
                 .map(|statement| parsed.snippet(statement.span))
                 .collect::<Vec<_>>(),
             [
-                "for (i = 0; i < n; i = i + 1) begin x = x + 1; end",
-                "while (x > 0) x = x - 1;",
-                "repeat (3) x = 1;",
+                "forever x = 1;",
                 "@(cross(V(clk) - vth, +1)) begin x = 0; end",
                 "V(out): V(in) == 0;",
                 "x[0] = 1;",
@@ -5338,41 +5991,6 @@ mod tests {
                 "V(p) <+ 1;",
             ]
         );
-
-        // An analog user-defined function (4.7.1) is a declaration: it is
-        // reported where it starts and skipped whole.
-        let source = concat!(
-            "module m;\n",
-            "  analog function real f(in real a);\n",
-            "    f = a * 2;\n",
-            "  endfunction\n",
-            "  parameter real r = 1;\n",
-            "endmodule\n",
-        );
-        let parsed = parse(source);
-        assert_eq!(parsed.kinds(), [Kind::Unsupported]);
-        assert_eq!(
-            (parsed.anchors(), parsed.places()),
-            (vec!["analog function"], vec![(2, 3)])
-        );
-        assert_eq!(
-            parsed.messages(),
-            ["the parser does not read an `analog function` declaration yet, and skips it"]
-        );
-        let [Item::Module(module)] = parsed.items() else {
-            panic!("one module")
-        };
-        let [ModuleItem::Unsupported { what, span, .. }, ModuleItem::Parameter(parameters)] =
-            &module.items[..]
-        else {
-            panic!("the items of the module: {:?}", module.items)
-        };
-        assert_eq!(*what, Unsupported::AnalogFunction);
-        assert_eq!(
-            parsed.snippet(*span),
-            "analog function real f(in real a);\n    f = a * 2;\n  endfunction"
-        );
-        assert_eq!(name(&parameters.params[0].name), "r");
     }
 
     #[test]
