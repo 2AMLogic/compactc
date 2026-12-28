@@ -108,6 +108,15 @@
 //! default whose parameter the simulator does not supply fails the setup by
 //! the fatal flag (§6.6.2) and a message naming it.
 //!
+//! `$port_connected(p)` (Accellera Verilog-AMS LRM, clause 9) reads the
+//! count of terminals `setup_instance` is given (§3.3): the port at
+//! position `k` of the module header is connected when `k` is below it.
+//! `$bound_step(expr)` (clause 9) is the step bound of §5.1.20, which
+//! `eval` stores into the instance data of a module whose analog block holds
+//! one: no bound at the start of every evaluation, then the smallest step of
+//! the calls whose conditions hold. `$discontinuity` is typed by the
+//! semantic stage and written to nothing.
+//!
 //! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
 //! format their text in C and send it through the message slot of §4.1.1
 //! with the level of their task (§6.7). The interface has no flag that says
@@ -128,8 +137,9 @@
 //! produce located diagnostics. A parameter-controlled switch, including
 //! a series resistance of zero, uses a branch equation in both modes. A
 //! port declared as ground is reported because the interface needs a terminal
-//! for each port. No node collapses, no `$limit` function is written, and
-//! the library uses no state. A noise function anywhere but in
+//! for each port. No node collapses, no `$limit` function is written,
+//! `$discontinuity` is written to nothing, as the interface carries none of
+//! it, and the library uses no state. A noise function anywhere but in
 //! a contribution to a flow, multiplied by factors alone, is reported by the
 //! semantic stage where the call stands, as is a table of `noise_table` or
 //! `noise_table_log` that is not written inline.
