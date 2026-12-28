@@ -106,6 +106,29 @@
 //! the embedded-quote spelling `` `\`" ``. The replacement `` `"n`" ``
 //! reaches the output exactly as written even when the argument is `out`.
 //!
+//! [`Options::defines`] defines macros before the first line of the root
+//! file, as the `-D` of a command line does. Their text is a file of the
+//! source map called [`COMMAND_LINE`], added after the root, so that no line
+//! of the source moves.
+//!
+//! ```
+//! use compactc::preproc::{preprocess_source, Options};
+//!
+//! let options = Options {
+//!     defines: vec![("R".to_owned(), "2k".to_owned())],
+//!     ..Options::default()
+//! };
+//! let out = preprocess_source(
+//!     "model.va",
+//!     "`ifdef R\nparameter real r = `R;\n`endif\n",
+//!     &options,
+//! )
+//! .unwrap();
+//! assert_eq!(out.text(), "\nparameter real r = 2k;\n\n");
+//! let at = out.text().find("parameter").unwrap();
+//! assert_eq!(out.locate(at).unwrap().line, 2);
+//! ```
+//!
 //! `__VAMS_ENABLE__` is predefined with an empty replacement and survives
 //! `undef` (VAMS-2023, 10.4–10.5). Compiler directive names and names
 //! beginning with `__VAMS_` are reserved in macro definitions.
@@ -264,5 +287,5 @@ pub use expand::{
     expand_includes, expand_includes_source, preprocess, preprocess_source, Failure, Preprocessed,
 };
 pub use scan::{scan, Directive, Item};
-pub use search::{bundled_header, Options, BUNDLED_DIR};
+pub use search::{bundled_header, Options, BUNDLED_DIR, COMMAND_LINE};
 pub use source::{BytePos, FileId, Loc, SourceFile, SourceMap, Span};

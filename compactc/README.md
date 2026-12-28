@@ -58,6 +58,45 @@ to check the stored current and charge, their positive voltage derivatives
 The test skips with a message when the variable is unset or the compiler
 emits a different OSDI version.
 
+## Command line
+
+```console
+cargo run -p compactc -- model.va -o model.osdi
+compactc model.va -I include -D NAME=VALUE --cc clang -o model.osdi
+compactc model.va --emit-c -o model.c     # C text only; no C compiler is run
+compactc info model.osdi                  # what a library holds, as JSON
+```
+
+`compactc --help` lists every option. Without `-o` a library is written beside
+the model as `model.osdi`, and `--emit-c` writes to standard output.
+`-D NAME` without `=VALUE` defines `NAME` with an empty text, and errors in the
+text of such a macro are located in `<command-line>`, one line per `-D`.
+Diagnostics go to standard error. A failed run leaves an existing output file
+as it was.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | error in the source, including a missing or unreadable `` `include `` |
+| 2 | usage error |
+| 3 | the C compiler is missing, fails or writes no library |
+| 4 | unreadable input (model or library) or unwritable output |
+| 5 | `info` cannot load the file as an OSDI v0.3 library |
+
+`compactc info` lists each module's terminals, parameters (with kind, type,
+units, description and default) and noise sources (name and node pair; a
+`null` node is ground). The interface carries no defaults, so they are read by
+setting up a device with no overrides at **300.15 K**, or at
+`--temperature <KELVIN>`. A default that cannot be read is `null` with the
+reason in `default_error`; when the setup itself fails, `setup_error` says
+why. A non-finite default is a string such as `"inf"`. Every module of a
+`compactc` library also lists the instance parameter `m`. The interface does
+not say whether a noise source is white, flicker or tabulated, so the listing
+does not either.
+
+**`info` loads the library, which runs its code.** Give it only a file you
+trust.
+
 ## Verilog-A front end
 
 `compactc::preproc` reads the source files, expands `include` directives,

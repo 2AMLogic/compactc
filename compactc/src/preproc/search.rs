@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 /// under, as in `<builtin>/disciplines.vams`.
 pub const BUNDLED_DIR: &str = "<builtin>";
 
+/// The file name diagnostics report the definitions of
+/// [`Options::defines`] under.
+pub const COMMAND_LINE: &str = "<command-line>";
+
 /// Settings of a preprocessing pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -25,6 +29,17 @@ pub struct Options {
     /// The greatest number of macro calls and visits to bound arguments in
     /// one pass, including substitutions during lookahead and in skipped text.
     pub max_expansions: usize,
+    /// Macros defined before the first line of the root file, as pairs of a
+    /// name and its replacement text, which may be empty. Each is read as
+    /// `` `define NAME VALUE `` in a file called
+    /// [`COMMAND_LINE`](super::COMMAND_LINE) would be, on the line of its
+    /// position here, without moving a line of the source. The source may
+    /// define a name again or `undef` it, and a later pair replaces an
+    /// earlier one of the same name. A name must be a simple identifier that
+    /// is not reserved, and a value must be one logical line.
+    /// [`preprocess`](super::preprocess) reads them;
+    /// [`expand_includes`](super::expand_includes) interprets no macro.
+    pub defines: Vec<(String, String)>,
 }
 
 impl Default for Options {
@@ -35,6 +50,7 @@ impl Default for Options {
             max_diagnostics: 100,
             max_output_bytes: 64 * 1024 * 1024,
             max_expansions: 1 << 20,
+            defines: Vec::new(),
         }
     }
 }
