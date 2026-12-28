@@ -400,8 +400,9 @@ three give the same results, which `tests/sema.rs`, `tests/ad.rs` and
   `Evaluated::failed` in-process; from a loaded library, `eval` returns
   `OSDI_EVAL_FATAL` (§6.6.2), `setup_model` reports the parameter whose
   default takes one as out of bounds, and a bound that takes one makes the
-  value out of range. An operand that a selection or a short-circuit `&&` or
-  `||` passes over is not evaluated, and reports nothing.
+  value out of range. An executed assignment reports its error even if a
+  later statement overwrites the variable. A skipped statement, ternary
+  arm or short-circuited operand produces no error.
 - The logical shifts `<<` and `>>` fill with zeros and take their count as
   unsigned: `1 << 31` is `-2147483648`, `-1 >> 1` is `2147483647`, and a
   count at or above the width after that reading gives `0`, so `1 << 32` and
@@ -410,9 +411,9 @@ three give the same results, which `tests/sema.rs`, `tests/ad.rs` and
 - `&`, `|`, `^` and `~^` act on the bits; `===` and `!==` compare the
   integers exactly, as none of them is unknown; the comparisons, `&&`, `||`
   and `!` give `0` or `1` over the signed values.
-- Each operand of an integer operator is read as an integer of 32 bits: a
-  value with none saturates as the conversion of a real to an integer
-  parameter does, toward `2147483647` or `-2147483648`. The arithmetic
+- Conversion from real to integer rounds ties away from zero and saturates
+  at `2147483647` or `-2147483648`. Comparisons, subsequent arithmetic
+  and promotion back to real all read that stored integer. The arithmetic
   shifts `<<<` and `>>>` and the unary reductions stand in no analog block
   (4.2.10, 4.2.11), which the semantic stage reports.
 

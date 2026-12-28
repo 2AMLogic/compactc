@@ -2279,6 +2279,15 @@ fn residuals_by_name(device: &mut Device<'_>, descriptor: Descriptor<'_>) -> Vec
         .collect()
 }
 
+fn strict_c_options() -> Options {
+    Options {
+        c_flags: ["-Wall", "-Wextra", "-Werror", "-Wshadow"]
+            .map(|flag| flag.into())
+            .to_vec(),
+        ..Options::default()
+    }
+}
+
 #[test]
 fn integer_operators_give_the_same_signed_results_in_defaults_and_in_a_loaded_library() {
     let c = codegen::c_source_text("integer_ops.va", INTEGER_OPS, &Options::default()).unwrap();
@@ -2302,14 +2311,7 @@ fn integer_operators_give_the_same_signed_results_in_defaults_and_in_a_loaded_li
 
     let scratch = Scratch::new("codegen-integers");
     let output = scratch.path().join("integer_ops.osdi");
-    // The C is held to no warning the host compiler gives it.
-    let strict = Options {
-        c_flags: ["-Wall", "-Wextra", "-Werror", "-Wshadow"]
-            .map(|flag| flag.into())
-            .to_vec(),
-        ..Options::default()
-    };
-    codegen::compile_source("integer_ops.va", INTEGER_OPS, &output, &strict)
+    codegen::compile_source("integer_ops.va", INTEGER_OPS, &output, &strict_c_options())
         .unwrap_or_else(|err| panic!("integer_ops compiles: {err}"));
     let library = Library::open(&output).unwrap();
     let descriptor = library.descriptor(0).unwrap();
@@ -2370,7 +2372,7 @@ fn integer_operators_give_the_same_signed_results_in_defaults_and_in_a_loaded_li
         ("c29", -3.5),
         ("c30", 3.0),
         // A real no integer of 32 bits holds, rounded into the integer
-        // variable, saturates where an integer operator reads it.
+        // variable, saturates at assignment.
         ("c31", int(1)),
     ] {
         assert_eq!(value(node), expected, "{node}");
@@ -2602,6 +2604,148 @@ fn an_integer_operator_without_a_value_is_reported_at_setup_and_at_evaluation() 
 }
 
 #[test]
+fn a_negative_constant_contribution_has_opposite_terminal_residuals() {
+    let source = r#"`include "disciplines.vams"
+module negative(p,n);
+    inout electrical p,n;
+    analog I(p,n) <+ -1;
+endmodule"#;
+    let scratch = Scratch::new("codegen-negative");
+    let output = scratch.path().join("negative.osdi");
+    codegen::compile_source("negative.va", source, &output, &strict_c_options()).unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    assert_eq!(
+        residuals_by_name(&mut device, descriptor),
+        [("p".to_owned(), -1.0), ("n".to_owned(), 1.0)]
+    );
+}
+
+#[test]
+fn integer_failures_follow_statement_and_expression_execution_in_both_evaluators() {
+    use compactc::{ad, preproc, sema, syntax};
+
+    // Expected failure with en=0 and en=1. The contribution consumes x
+    // only for en=1; the assignment itself may already have failed.
+    for (statement, failures) in [
+        ("x = 7 % d;", [true, true]),
+        ("x = 7 % d; x = 1;", [true, true]),
+        ("if (en) x = 7 % d;", [false, true]),
+        ("x = en && (7 % d);", [false, true]),
+        ("x = en || (7 % d);", [true, false]),
+        ("x = en ? 2 ** (d-1) : 1; x = 0;", [false, true]),
+        ("if (en) x = 1; else if (7 % d) x = 1;", [true, false]),
+        ("if (en) begin if (7 % d) x = 1; end x = 0;", [false, true]),
+        ("case (en) 0, 7 % d: x = 1; endcase", [false, true]),
+    ] {
+        let source = format!(
+            r#"`include "disciplines.vams"
+module assignments(p,n);
+    inout electrical p,n;
+    parameter integer en=0, d=0;
+    integer x;
+    analog begin
+        {statement}
+        I(p,n) <+ en && x;
+    end
+endmodule"#
+        );
+        let out =
+            preproc::preprocess_source("assignments.va", &source, &Default::default()).unwrap();
+        let parsed = syntax::parse(&out, &Default::default());
+        let analyzed = sema::analyze(parsed.items(), &Default::default());
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let module = &analyzed.modules()[0];
+        let lowered = ad::lower(module, &Default::default());
+        assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+        let (_scratch, library) = compiled("assignments", &source);
+        let descriptor = library.descriptor(0).unwrap();
+        for (enable, failed) in [(0.0, failures[0]), (1.0, failures[1])] {
+            let mut inputs = ad::Inputs::new();
+            inputs.set(ad::Input::Param(module.param("en").unwrap()), enable);
+            inputs.set(ad::Input::Param(module.param("d").unwrap()), 0.0);
+            assert_eq!(
+                lowered.evaluate(&inputs).failed(),
+                failed,
+                "{statement} en={enable}"
+            );
+            let mut device = Device::setup(descriptor, 300.15, &[("en", enable)], &[]).unwrap();
+            assert_eq!(
+                device.evaluate(&[0.0, 0.0]).err(),
+                failed.then_some(EvalError::Evaluation(eval_ret::FATAL)),
+                "{statement} en={enable}"
+            );
+        }
+    }
+}
+
+#[test]
+fn integer_checks_run_only_with_the_default_or_bound_that_contains_them() {
+    let source = r#"`include "disciplines.vams"
+module bounds(p,n);
+    inout electrical p,n;
+    parameter integer d=2, use_default=0, use_bound=0;
+    parameter integer q = use_default && (7 % d) from [0:(use_bound ? 7 % d : 4)];
+    analog I(p,n) <+ q;
+endmodule"#;
+    let (_scratch, library) = compiled("bounds", source);
+    let descriptor = library.descriptor(0).unwrap();
+    let d = ("d", 0.0);
+    let default = ("use_default", 1.0);
+    let bound = ("use_bound", 1.0);
+    let given = ("q", 2.0);
+    for (params, expected) in [(vec![d], 0.0), (vec![d, default, given], 2.0)] {
+        let mut device = Device::setup(descriptor, 300.15, &params, &[]).unwrap();
+        let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
+        assert_eq!(point.residuals().unwrap()[0].resistive, expected);
+    }
+    for params in [vec![d, default], vec![d, bound, given]] {
+        assert_eq!(
+            Device::setup(descriptor, 300.15, &params, &[]).err(),
+            Some(out_of_bounds(3))
+        );
+    }
+}
+
+#[test]
+fn integer_failure_checks_stay_shared_through_repeated_selections() {
+    let mut params = String::new();
+    let mut choices = String::new();
+    for i in 0..8 {
+        params.push_str(&format!("parameter integer f{i}=0;\n"));
+        choices.push_str(&format!("x = f{i} ? x+1 : x-1;\n"));
+    }
+    let emit = |op| {
+        let source = format!(
+            r#"`include "disciplines.vams"
+module shared(p,n);
+    inout electrical p,n;
+    parameter integer d=2;
+    {params}
+    integer x;
+    analog begin
+        x = 7 {op} d;
+        {choices}
+        I(p,n) <+ x;
+    end
+endmodule"#
+        );
+        codegen::c_source_text("shared.va", &source, &Options::default())
+            .unwrap()
+            .len()
+    };
+    // The two models need the same choices and parameter setup. Checking
+    // one remainder at its assignment should add only a few lines.
+    let division = emit('/');
+    let remainder = emit('%');
+    assert!(
+        remainder <= division + 1024,
+        "division {division} bytes, remainder {remainder} bytes"
+    );
+}
+
+#[test]
 fn a_real_default_of_an_integer_parameter_rounds_and_saturates_where_no_integer_holds_it() {
     let scratch = Scratch::new("codegen-saturate");
     let output = scratch.path().join("saturate.osdi");
@@ -2614,7 +2758,13 @@ fn a_real_default_of_an_integer_parameter_rounds_and_saturates_where_no_integer_
             "  electrical p, n;\n",
             "  parameter real r = 2.5;\n",
             "  parameter integer x = r;\n",
-            "  analog I(p, n) <+ x;\n",
+            "  integer local_value;\n",
+            "  analog begin\n",
+            "    local_value = r;\n",
+            "    I(p) <+ +local_value + 0.25;\n",
+            "    I(n) <+ (local_value == x) + 2 * (local_value === x)\n",
+            "      + 4 * (local_value > x) + 8 * (local_value < x);\n",
+            "  end\n",
             "endmodule\n",
         ),
         &output,
@@ -2646,7 +2796,9 @@ fn a_real_default_of_an_integer_parameter_rounds_and_saturates_where_no_integer_
             "r = {given}"
         );
         let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
-        assert_eq!(point.residuals().unwrap()[0].resistive, f64::from(expected));
+        let residuals = point.residuals().unwrap();
+        assert_eq!(residuals[0].resistive, f64::from(expected) + 0.25);
+        assert_eq!(residuals[1].resistive, 3.0);
     }
     // Given, the parameter takes no default.
     let mut device = Device::setup(descriptor, 300.15, &[("r", 1e300), ("x", 7.0)], &[]).unwrap();

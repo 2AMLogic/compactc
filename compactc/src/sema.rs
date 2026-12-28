@@ -4043,6 +4043,17 @@ fn integer(value: i64) -> Option<Number> {
         .map(|value| Number::Int(value.into()))
 }
 
+/// Convert a real at an integer assignment or default. Ties round away from
+/// zero and overflow saturates. The runtime uses the lower endpoint for NaN,
+/// matching `compactc_to_int` in generated C.
+pub(crate) fn real_to_integer(value: f64) -> i32 {
+    if value.is_nan() {
+        i32::MIN
+    } else {
+        value.round() as i32
+    }
+}
+
 fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Outside>) -> Option<Number> {
     match &expr.kind {
         ExprKind::Const(Number::Int(value)) => integer(*value),
@@ -4051,14 +4062,16 @@ fn fold(params: &[Param], expr: &Expr, outside: &mut Option<Outside>) -> Option<
         ExprKind::Convert { to, operand } => match (fold(params, operand, outside)?, to) {
             (Number::Int(value), Type::Real) => Some(Number::Real(value as f64)),
             (Number::Real(value), Type::Integer) if value.is_finite() => {
-                integer(value.round() as i64)
+                Some(Number::Int(real_to_integer(value).into()))
             }
             (Number::Real(_), Type::Integer) => None,
             (value, _) => Some(value),
         },
         ExprKind::Unary { op, operand } => match (op, &operand.kind) {
             // The one negative integer whose magnitude is not an integer.
-            (UnaryOp::Minus, ExprKind::Const(Number::Int(value))) => integer(value.checked_neg()?),
+            (UnaryOp::Minus, ExprKind::Const(Number::Int(2_147_483_648))) => {
+                Some(Number::Int(i32::MIN.into()))
+            }
             _ => eval_unary(*op, fold(params, operand, outside)?),
         },
         ExprKind::Binary { op, lhs, rhs } => {

@@ -1668,7 +1668,10 @@ fn integer_expressions_keep_their_division_and_conversion() {
     // i = -2.5 rounds away from zero: the only rounding is the one the
     // assignment makes. i * 0.5 is real, as the integer variable is
     // converted: a real product, and no integer one.
-    assert_eq!(count(lowered, |kind| matches!(kind, NodeKind::Round(_))), 1);
+    assert_eq!(
+        count(lowered, |kind| matches!(kind, NodeKind::ToInteger(_))),
+        1
+    );
     assert_eq!(count(lowered, |kind| is_int_op(kind, BinaryOp::Mul)), 0);
     assert_eq!(
         count(lowered, |kind| matches!(
@@ -1868,30 +1871,32 @@ fn integer_operators_are_taken_over_32_bits_and_wrap() {
 }
 
 #[test]
-fn an_integer_operator_reads_an_operand_that_no_integer_holds_at_the_nearest_end() {
-    // A real no integer of 32 bits holds, rounded into an integer variable,
-    // saturates where an integer operator reads it, as the conversion of a
-    // real to an integer parameter does; a comparison reads the real.
-    let text = framed(
-        "  integer big;\n",
-        concat!(
-            "    big = 1e10;\n",
-            "    I(a, b) <+ (big & 1) + (big >> 31) + (big < 0);\n",
-        ),
-    );
-    let (out, analyzed, lowered) = lower("saturate.va", &text);
-    let lowered = &lowered;
-    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
-    let module = last_module(&analyzed);
-    let evaluated = lowered.evaluate(&Inputs::new());
-    assert!(!evaluated.failed());
-    close(
-        evaluated
-            .contribution(lowered, between(module, "a", "b"))
-            .unwrap()
-            .0,
-        1.0,
-    );
+fn conversion_into_an_integer_variable_sets_the_value_for_every_use() {
+    for (real, expected) in [(1e10, i32::MAX), (-1e10, i32::MIN)] {
+        for (expr, value) in [
+            ("+x".to_owned(), f64::from(expected)),
+            ("x + 0.25".to_owned(), f64::from(expected) + 0.25),
+            (format!("x == {expected}"), 1.0),
+            (format!("x === {expected}"), 1.0),
+            (format!("x > {expected}"), 0.0),
+            (format!("x < {expected}"), 0.0),
+        ] {
+            let text = framed(
+                "  integer x;\n",
+                &format!("    x = {real:e}; I(a, b) <+ {expr};\n"),
+            );
+            let (out, analyzed, lowered) = lower("saturate.va", &text);
+            assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+            let evaluated = lowered.evaluate(&Inputs::new());
+            let branch = between(last_module(&analyzed), "a", "b");
+            assert_eq!(
+                evaluated.contribution(&lowered, branch),
+                Some((Some(value), None)),
+                "x = {real}, {expr}"
+            );
+            assert!(!evaluated.failed());
+        }
+    }
 }
 
 #[test]

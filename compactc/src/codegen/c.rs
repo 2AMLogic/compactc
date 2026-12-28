@@ -21,8 +21,7 @@
 //! prelude, which wrap where a result does not fit through unsigned
 //! arithmetic alone. A remainder by zero and a power by a negative exponent
 //! have no value: the node holds `nan`, and the block that writes it sets a
-//! flag where the evaluation of the DAG reaches the node, under the arms of
-//! a path from a root to it ([`dag::Schedule::paths`]). `eval` returns
+//! flag when a guarded check from the operator's source site holds NaN. `eval` returns
 //! `OSDI_EVAL_FATAL` with the flag set (§6.6.2); `setup_model` reports the
 //! parameter whose default or bound holds such a node as out of bounds
 //! (§5.8, §6.8.1).
@@ -50,7 +49,6 @@
 //! and `load_noise` of a module without a noise source ([`no_ops`]).
 //!
 //! [`crate::ad`]: crate::ad
-//! [`dag::Schedule::paths`]: super::dag::Schedule::paths
 //! [`Options::log_noise_density`]: super::Options::log_noise_density
 //! [`no_ops`]: no_ops
 
@@ -130,6 +128,10 @@ struct Parameter {
     scope: Scope,
     /// Its default, as a node of the DAG.
     default: NodeId,
+    /// Checks evaluated only when setup needs the default.
+    default_checks: Vec<NodeId>,
+    /// Checks for the ranges and exclusions, evaluated even for an override.
+    bound_checks: Vec<NodeId>,
     /// Its ranges and exclusions, in the order they are written.
     bounds: Vec<Bound>,
     /// The `desc` attribute, when it has one.
@@ -308,7 +310,7 @@ impl<'a> Model<'a> {
         if !reported.is_empty() {
             return Err(reported);
         }
-        let (dag, nodes) = dag.with_expressions(source, &expressions);
+        let (dag, nodes) = dag.with_checked_expressions(source, &expressions);
         collect(dag.lowered().diagnostics(), &mut reported);
         if !reported.is_empty() {
             return Err(reported);
@@ -323,10 +325,13 @@ impl<'a> Model<'a> {
             .enumerate()
             .map(|(index, (param, scope))| {
                 let (description, units) = attributes(param, &mut reported);
-                let mut next = || nodes.next().expect("the node of the expression");
-                // The default came first, then the bounds: take them back in
-                // that order.
-                let default = next();
+                let (default, default_checks) = nodes.next().expect("the default");
+                let mut bound_checks = Vec::new();
+                let mut next = || {
+                    let (node, checks) = nodes.next().expect("the bound");
+                    bound_checks.extend(checks);
+                    node
+                };
                 let bounds = param
                     .ranges
                     .iter()
@@ -352,6 +357,8 @@ impl<'a> Model<'a> {
                     c_name: c_name(param),
                     scope,
                     default,
+                    default_checks,
+                    bound_checks,
                     bounds,
                     description,
                     units,
@@ -690,17 +697,24 @@ static void compactc_report(OsdiInitInfo *res, const OsdiInitError *errors, uint
     memcpy(res->errors, errors, (size_t)count * sizeof(OsdiInitError));
 }}
 
+/* A model uses only a subset of these internal inline helpers. */
+#if defined(__GNUC__) || defined(__clang__)
+#define COMPACTC_INLINE static inline __attribute__((__unused__))
+#else
+#define COMPACTC_INLINE static inline
+#endif
+
 /* limexp: the exponential up to the logarithm of the largest finite real,
    and beyond it a line of the slope the exponential has there, so that it
    stays finite where exp overflows (Accellera Verilog-AMS LRM, 4.5.13). */
-static inline double compactc_limexp(double x) {{
+COMPACTC_INLINE double compactc_limexp(double x) {{
     const double limit = {limit};
     return (x < limit) ? exp(x) : (x - limit + 1.0) * {slope};
 }}
 
 /* A real of the language converted to an integer of 32 bits, which saturates
    where the value has no such integer (Accellera Verilog-AMS LRM, 3.2). */
-static inline int32_t compactc_to_int(double value) {{
+COMPACTC_INLINE int32_t compactc_to_int(double value) {{
     if (!(value > -2147483648.5)) {{
         return INT32_MIN;
     }}
@@ -717,14 +731,14 @@ static inline int32_t compactc_to_int(double value) {{
     the implementation, or a shift of a negative value. */
 
 /* The integer whose bits are `bits`. */
-static inline int32_t compactc_bits(uint32_t bits) {{
+COMPACTC_INLINE int32_t compactc_bits(uint32_t bits) {{
     return bits < 0x80000000u ? (int32_t)bits : (int32_t)(bits - 0x80000000u) - 0x7fffffff - 1;
 }}
 
 /* A real that stands for an integer of the language, as 32 bits: truncated
     toward zero, zero where it is not a number, and saturating where no
     integer of 32 bits holds it. */
-static inline int32_t compactc_int(double value) {{
+COMPACTC_INLINE int32_t compactc_int(double value) {{
     if (value != value) {{
         return 0;
     }}
@@ -740,30 +754,30 @@ static inline int32_t compactc_int(double value) {{
 /* The integer operators, over the reals that stand for their operands: the
     sum, the difference, the product, the negation and the bit-wise
     complement, which wrap (4.2). */
-static inline double compactc_neg(double a) {{
+COMPACTC_INLINE double compactc_neg(double a) {{
     return (double)compactc_bits(0u - (uint32_t)compactc_int(a));
 }}
 
-static inline double compactc_not(double a) {{
+COMPACTC_INLINE double compactc_not(double a) {{
     return (double)compactc_bits(~(uint32_t)compactc_int(a));
 }}
 
-static inline double compactc_add(double a, double b) {{
+COMPACTC_INLINE double compactc_add(double a, double b) {{
     return (double)compactc_bits((uint32_t)compactc_int(a) + (uint32_t)compactc_int(b));
 }}
 
-static inline double compactc_sub(double a, double b) {{
+COMPACTC_INLINE double compactc_sub(double a, double b) {{
     return (double)compactc_bits((uint32_t)compactc_int(a) - (uint32_t)compactc_int(b));
 }}
 
-static inline double compactc_mul(double a, double b) {{
+COMPACTC_INLINE double compactc_mul(double a, double b) {{
     return (double)compactc_bits((uint32_t)compactc_int(a) * (uint32_t)compactc_int(b));
 }}
 
 /* The integer quotient truncates toward zero (4.2.4). The one quotient that
     does not fit, -2147483648 / -1, wraps; a quotient by zero, which the
     language gives no result for, is zero. */
-static inline double compactc_div(double a, double b) {{
+COMPACTC_INLINE double compactc_div(double a, double b) {{
     int32_t x = compactc_int(a);
     int32_t y = compactc_int(b);
     if (y == 0) {{
@@ -780,7 +794,7 @@ static inline double compactc_div(double a, double b) {{
     zero. A remainder by zero is an error (4.2.4): the value is `nan`,
     which the block that holds the node reports where the evaluation of the
     DAG reaches it. */
-static inline double compactc_rem(double a, double b) {{
+COMPACTC_INLINE double compactc_rem(double a, double b) {{
     int32_t x = compactc_int(a);
     int32_t y = compactc_int(b);
     if (y == 0) {{
@@ -795,7 +809,7 @@ static inline double compactc_rem(double a, double b) {{
 /* The integer power a ** b, with b not negative, by squaring: the product
     wraps as compactc_mul does. A negative exponent has no integer value, an
     error as a remainder by zero is: the value is `nan`. */
-static inline double compactc_pow(double a, double b) {{
+COMPACTC_INLINE double compactc_pow(double a, double b) {{
     uint32_t base = (uint32_t)compactc_int(a);
     int32_t exponent = compactc_int(b);
     uint32_t result = 1u;
@@ -814,39 +828,39 @@ static inline double compactc_pow(double a, double b) {{
 
 /* The logical shifts (4.2.11): the count is unsigned, and a count at or
     above the width shifts every bit out. */
-static inline double compactc_shl(double a, double b) {{
+COMPACTC_INLINE double compactc_shl(double a, double b) {{
     uint32_t count = (uint32_t)compactc_int(b);
     return count >= 32u ? 0.0 : (double)compactc_bits((uint32_t)compactc_int(a) << count);
 }}
 
-static inline double compactc_shr(double a, double b) {{
+COMPACTC_INLINE double compactc_shr(double a, double b) {{
     uint32_t count = (uint32_t)compactc_int(b);
     return count >= 32u ? 0.0 : (double)compactc_bits((uint32_t)compactc_int(a) >> count);
 }}
 
-static inline double compactc_and(double a, double b) {{
+COMPACTC_INLINE double compactc_and(double a, double b) {{
     return (double)compactc_bits((uint32_t)compactc_int(a) & (uint32_t)compactc_int(b));
 }}
 
-static inline double compactc_or(double a, double b) {{
+COMPACTC_INLINE double compactc_or(double a, double b) {{
     return (double)compactc_bits((uint32_t)compactc_int(a) | (uint32_t)compactc_int(b));
 }}
 
-static inline double compactc_xor(double a, double b) {{
+COMPACTC_INLINE double compactc_xor(double a, double b) {{
     return (double)compactc_bits((uint32_t)compactc_int(a) ^ (uint32_t)compactc_int(b));
 }}
 
-static inline double compactc_xnor(double a, double b) {{
+COMPACTC_INLINE double compactc_xnor(double a, double b) {{
     return (double)compactc_bits(~((uint32_t)compactc_int(a) ^ (uint32_t)compactc_int(b)));
 }}
 
 /* The case equality over integers, which have no unknown value to tell
     from a known one: the exact equality (Accellera Verilog-AMS LRM, 4.2.9). */
-static inline double compactc_eq(double a, double b) {{
+COMPACTC_INLINE double compactc_eq(double a, double b) {{
     return (double)(compactc_int(a) == compactc_int(b));
 }}
 
-static inline double compactc_ne(double a, double b) {{
+COMPACTC_INLINE double compactc_ne(double a, double b) {{
     return (double)(compactc_int(a) != compactc_int(b));
 }}
 "#,
@@ -862,10 +876,6 @@ struct Used {
     nodes: BTreeSet<usize>,
     /// Whether the block reads the data of the model.
     model: bool,
-    /// Whether the block writes an integer operator that may have no value,
-    /// a remainder or a power: it sets the flag the routine declares, which
-    /// the routine reads to report the error.
-    fails: bool,
 }
 
 /// A run of consecutive nodes of a schedule computed under the same arms.
@@ -914,15 +924,19 @@ struct Block<'a> {
 }
 
 impl<'a> Block<'a> {
-    /// The text of the block and what it read. The integer operators that
-    /// may have no value set the flag `flag`, which the routine declares:
-    /// each is reported where the evaluation of the DAG reaches it, a
-    /// remainder by zero or a power by a negative exponent.
-    fn write(mut self, roots: &[NodeId], flag: &str) -> Result<(String, Used), Diagnostic> {
+    /// Schedule the outputs and the guarded checks together so shared operands
+    /// are computed once. A check holding NaN sets the caller's error flag.
+    fn write(
+        mut self,
+        roots: &[NodeId],
+        checks: &[NodeId],
+        flag: &str,
+    ) -> Result<(String, Used), Diagnostic> {
         let lowered = self.model.lowered();
-        let schedule = dag::schedule(lowered, roots);
+        let roots = [roots, checks].concat();
+        let schedule = dag::schedule(lowered, &roots);
         let mut out = String::new();
-        for run in runs(lowered, &schedule, roots) {
+        for run in runs(lowered, &schedule, &roots) {
             if run.arms.is_empty() {
                 for node in run.nodes {
                     let expression = self.expression(node)?;
@@ -955,38 +969,13 @@ impl<'a> Block<'a> {
             }
             let _ = writeln!(out, "{}}}", self.indent);
         }
-        for &node in &schedule.nodes {
-            if !dag::may_have_no_value(&lowered[node].kind) {
-                continue;
-            }
-            self.used.fails = true;
-            let value = self.name(node);
-            let paths = schedule.paths(node);
-            // A node the arms of its `if` do not cover may be computed
-            // where no path reaches it: the flag is set where a path does.
-            let reached = if paths.iter().any(|path| path.is_empty()) {
-                None
-            } else {
-                Some(
-                    paths
-                        .iter()
-                        .map(|path| self.condition(path).map(|held| format!("({held})")))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .join(" || "),
-                )
-            };
-            let indent = &self.indent;
-            match reached {
-                None => {
-                    let _ = writeln!(out, "{indent}{flag} = {flag} || isnan({value});");
-                }
-                Some(reached) => {
-                    let _ = writeln!(
-                        out,
-                        "{indent}{flag} = {flag} || (isnan({value}) && ({reached}));"
-                    );
-                }
-            }
+        for &check in checks {
+            let _ = writeln!(
+                out,
+                "{}{flag} = {flag} || isnan({});",
+                self.indent,
+                self.name(check)
+            );
         }
         Ok((out, self.used))
     }
@@ -1117,7 +1106,7 @@ impl<'a> Block<'a> {
             NodeKind::Const(value) => Ok(literal(*value)),
             NodeKind::Input(input) => self.input(input, span),
             NodeKind::Unary { op, operand } => match op {
-                UnaryOp::Minus => Ok(format!("(-{})", self.value(*operand)?)),
+                UnaryOp::Minus => Ok(format!("(-({}))", self.value(*operand)?)),
                 UnaryOp::LogicalNot => Ok(format!("((double)({} == 0.0))", self.value(*operand)?)),
                 _ => unsupported(format!(
                     "the unary `{}` operator is not written to C",
@@ -1225,6 +1214,10 @@ impl<'a> Block<'a> {
                 ))
             }
             NodeKind::Round(operand) => Ok(format!("round({})", self.value(*operand)?)),
+            NodeKind::ToInteger(operand) => Ok(format!(
+                "(double)compactc_to_int({})",
+                self.value(*operand)?
+            )),
         }
     }
 }
@@ -1794,6 +1787,7 @@ impl Model<'_> {
         if self.params.is_empty() {
             let _ = writeln!(out, "    (void)inst;");
             let _ = writeln!(out, "    (void)model;");
+            let _ = writeln!(out, "    (void)id;");
             let _ = writeln!(out, "    (void)flags;");
             let _ = writeln!(out, "    return 0;");
             let _ = writeln!(out, "}}");
@@ -1887,13 +1881,13 @@ impl Model<'_> {
             indent: format!("{indent}    "),
             used: Used::default(),
         };
-        let (text, used) = block
-            .write(&roots, "bound_failed")
+        let (text, _) = block
+            .write(&roots, &param.bound_checks, "bound_failed")
             .map_err(|diagnostic| vec![diagnostic])?;
         // A bound an integer operator of the block has no value for, a
         // remainder by zero, tells nothing of the value: the value is then
         // out of range. The flag is declared before the block reads it.
-        let failed = if used.fails {
+        let failed = if !param.bound_checks.is_empty() {
             let _ = writeln!(out, "{indent}    int bound_failed = 0;");
             " || bound_failed"
         } else {
@@ -1989,13 +1983,21 @@ impl Model<'_> {
             let _ = writeln!(out, "}}");
             return Ok(());
         }
-        // The defaults are written apart first, so that the routine declares
-        // the flag of the integer operators that may have no value only when
-        // a default holds one, and sizes the errors to what a default and a
-        // range may each report of a parameter.
-        let mut body = String::new();
-        let mut fails = false;
+        // Each parameter can report one range error and each fallible
+        // default can report an additional setup error.
+        let errors = self.params.len()
+            + self
+                .params
+                .iter()
+                .filter(|param| !param.default_checks.is_empty())
+                .count();
+        let _ = writeln!(out, "    OsdiInitError errors[{errors}];");
+        let _ = writeln!(out, "    uint32_t count = 0u;");
         for param in &self.params {
+            let _ = writeln!(out, "    if (!m->given_{}) {{", param.c_name);
+            if !param.default_checks.is_empty() {
+                let _ = writeln!(out, "        int failed = 0;");
+            }
             let block = Block {
                 model: self,
                 scope: Scope::Model,
@@ -2003,64 +2005,42 @@ impl Model<'_> {
                 indent: "        ".to_owned(),
                 used: Used::default(),
             };
-            let (mut text, used) = block
-                .write(&[param.default], "failed")
+            let (text, _) = block
+                .write(&[param.default], &param.default_checks, "failed")
                 .map_err(|diagnostic| vec![diagnostic])?;
-            // The flag is cleared before the default is written: the
-            // default alone says whether it failed.
-            if used.fails {
-                fails = true;
-                text.insert_str(0, "        failed = 0;\n");
-            }
-            let _ = writeln!(body, "    if (!m->given_{}) {{", param.c_name);
-            body.push_str(&text);
+            out.push_str(&text);
             match param.ty {
                 Type::Integer => {
                     let _ = writeln!(
-                        body,
+                        out,
                         "        m->p_{} = compactc_to_int(d{});",
                         param.c_name, param.default.0
                     );
                 }
                 Type::Real => {
-                    let _ = writeln!(
-                        body,
-                        "        m->p_{} = d{};",
-                        param.c_name, param.default.0
-                    );
+                    let _ = writeln!(out, "        m->p_{} = d{};", param.c_name, param.default.0);
                 }
             }
-            if used.fails {
+            if !param.default_checks.is_empty() {
                 // A default an integer operator has no value for, a
                 // remainder by zero, leaves the parameter without a value
                 // the language gives: it is reported as outside its ranges,
                 // the error the interface has for a parameter (§5.8, §6.8).
-                let _ = writeln!(body, "        if (failed) {{");
+                let _ = writeln!(out, "        if (failed) {{");
                 let _ = writeln!(
-                    body,
+                    out,
                     "            errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
                 );
                 let _ = writeln!(
-                    body,
+                    out,
                     "            errors[count].payload.parameter_id = {}u;",
                     self.table_id(param.id)
                 );
-                let _ = writeln!(body, "            count++;");
-                let _ = writeln!(body, "        }}");
+                let _ = writeln!(out, "            count++;");
+                let _ = writeln!(out, "        }}");
             }
-            let _ = writeln!(body, "    }}");
+            let _ = writeln!(out, "    }}");
         }
-        let errors = self.params.len() + usize::from(fails) * self.params.len();
-        let _ = writeln!(out, "    OsdiInitError errors[{errors}];");
-        let _ = writeln!(out, "    uint32_t count = 0u;");
-        if fails {
-            let _ = writeln!(out, "    int failed = 0;");
-        }
-        let _ = writeln!(
-            out,
-            "    /* The defaults, in the order the parameters are declared: a default may name the parameters before it (3.4). */"
-        );
-        out.push_str(&body);
         let _ = writeln!(
             out,
             "    /* The ranges of the parameters as the model sets them (3.4.2): an instance parameter through its default. */"
@@ -2169,8 +2149,10 @@ impl Model<'_> {
             indent: "    ".to_owned(),
             used: Used::default(),
         };
+        let checks = self.lowered().checks();
+        let can_fail = !checks.analog.is_empty() || !checks.noise.is_empty();
         let (text, mut used) = block
-            .write(&roots, "failed")
+            .write(&roots, &checks.analog, "failed")
             .map_err(|diagnostic| vec![diagnostic])?;
         // The arguments of the noise sources are computed under their flag
         // alone, in a block of their own: a noise analysis alone reads them.
@@ -2194,11 +2176,10 @@ impl Model<'_> {
                 used: Used::default(),
             };
             let (text, noise_used) = block
-                .write(&noise_roots, "failed")
+                .write(&noise_roots, &checks.noise, "failed")
                 .map_err(|diagnostic| vec![diagnostic])?;
             used.nodes.extend(noise_used.nodes);
             used.model |= noise_used.model;
-            used.fails |= noise_used.fails;
             text
         };
         let _ = writeln!(out);
@@ -2213,7 +2194,7 @@ impl Model<'_> {
             let _ = writeln!(out, "    (void)model;");
         }
         let _ = writeln!(out, "    (void)handle;");
-        if used.fails {
+        if can_fail {
             // What an integer operator that has no value says: a remainder
             // by zero, or a power by a negative exponent. The error is
             // fatal, as the interface has no other to report from `eval`
@@ -2312,7 +2293,7 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "    }}");
         }
-        if used.fails {
+        if can_fail {
             let _ = writeln!(out, "    return failed != 0 ? OSDI_EVAL_FATAL : 0u;");
         } else {
             let _ = writeln!(out, "    return 0u;");

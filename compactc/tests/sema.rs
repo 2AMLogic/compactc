@@ -3332,6 +3332,16 @@ fn folded_values_have_the_type_and_the_arithmetic_of_the_language() {
             "parameter integer q = -(-2147483648);",
             Number::Int(-2147483648),
         ),
+        (
+            "parameter integer q = -32'sh8000_0000;",
+            Number::Int(i32::MIN.into()),
+        ),
+        (
+            "parameter integer m = 32'sh8000_0000; parameter integer q = -m;",
+            Number::Int(i32::MIN.into()),
+        ),
+        ("parameter integer q = 1e10;", Number::Int(i32::MAX.into())),
+        ("parameter integer q = -1e10;", Number::Int(i32::MIN.into())),
         ("parameter integer q = 1 << 31;", Number::Int(-2147483648)),
         ("parameter integer q = 0 && (1 % 0);", Number::Int(0)),
         ("parameter integer q = 1 || (1 % 0);", Number::Int(1)),
