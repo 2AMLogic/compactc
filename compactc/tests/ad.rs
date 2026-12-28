@@ -288,7 +288,7 @@ fn anchored<'a>(out: &'a Preprocessed, diagnostic: &ad::Diagnostic) -> (&'a str,
 fn message_text(part: &compactc::ad::MessagePart) -> &str {
     match part {
         compactc::ad::MessagePart::Text(text) => text.as_str(),
-        compactc::ad::MessagePart::Argument { .. } => panic!("text"),
+        _ => panic!("text"),
     }
 }
 
@@ -299,7 +299,7 @@ fn argument(part: &compactc::ad::MessagePart) -> (NodeId, &compactc::sema::Forma
             format,
             integer,
         } => (*node, format, *integer),
-        compactc::ad::MessagePart::Text(_) => panic!("an argument"),
+        _ => panic!("an argument"),
     }
 }
 

@@ -3748,6 +3748,80 @@ fn a_fixture_reads_gmin_and_a_parameter_the_simulator_does_not_supply() {
 }
 
 #[test]
+fn the_hierarchical_name_conversion_prints_the_module_name_in_every_message_task() {
+    let scratch = Scratch::new("codegen-module-name");
+    let output = scratch.path().join("named.osdi");
+    // An escaped identifier with percent signs: the name that replaces `%m`
+    // is text, never a format.
+    let source = r#"`include "disciplines.vams"
+module \named%s%n (p, n);
+  inout p, n;
+  electrical p, n;
+  parameter integer stop = 0;
+  analog begin
+    I(p, n) <+ V(p, n);
+    if (stop == 1) $fatal("%m");
+    if (stop == 2) $fatal(0, "%M %g %m %d", 1.25, 7);
+    $strobe("%m");
+    $display("%g %M %d", 1.25, 7);
+    $write("%m%M%m");
+    $info("%%m %%M %%%m");
+    $warning("%M", 3);
+    $error("a %m", " b %M");
+  end
+endmodule
+"#;
+    codegen::compile_source("named.va", source, &output, &Options::default()).unwrap();
+    let library = Library::open(&output).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    device.evaluate(&[1.0, 0.0]).unwrap();
+    device.evaluate(&[1.0, 0.0]).unwrap();
+    let name = "named%s%n";
+    assert_eq!(
+        device.messages(),
+        [
+            (format!("{name}\n"), log::LVL_DISPLAY),
+            (format!("1.25 {name} 7\n"), log::LVL_DISPLAY),
+            (name.repeat(3), log::LVL_DISPLAY),
+            (format!("%m %M %{name}\n"), log::LVL_INFO),
+            (format!("{name}3\n"), log::LVL_WARN),
+            (format!("a {name} b {name}\n"), log::LVL_ERR),
+        ]
+    );
+    for (stop, expected) in [
+        (1.0, format!("{name}\n")),
+        (2.0, format!("{name} 1.25 {name} 7\n")),
+    ] {
+        let mut device = Device::setup(descriptor, 300.15, &[("stop", stop)], &[]).unwrap();
+        assert!(device.evaluate(&[1.0, 0.0]).is_err());
+        assert_eq!(device.messages(), [(expected, log::LVL_FATAL)]);
+    }
+}
+
+#[test]
+fn a_repeated_hierarchical_name_conversion_does_not_repeat_the_module_name() {
+    let name = "a_module_with_a_name_long_enough_to_count";
+    let occurrences = |conversions: usize| {
+        let source = format!(
+            "`include \"disciplines.vams\"\n\
+             module {name}(p, n);\n\
+             inout p, n;\n\
+             electrical p, n;\n\
+             analog begin\n\
+             I(p, n) <+ V(p, n);\n\
+             $strobe(\"{}\");\n\
+             end\n\
+             endmodule\n",
+            "%m".repeat(conversions)
+        );
+        let c = codegen::c_source_text("named.va", &source, &Options::default()).unwrap();
+        c.matches(name).count()
+    };
+    assert_eq!(occurrences(100), occurrences(1));
+}
+
+#[test]
 fn the_message_tasks_report_their_level_and_text_once_the_solution_holds() {
     let scratch = Scratch::new("codegen-messages");
     let output = scratch.path().join("reporter.osdi");
