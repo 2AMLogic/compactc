@@ -46,7 +46,11 @@ and compare operating point, AC and transient results with closed forms
 with its thermal noise and compares the `onoise_spectrum` ngspice gives it
 with the one it gives its built-in resistor, and compiles a resistor whose
 noise is written in a `noise_table` and a `noise_table_log` and compares the
-spectrum with the one the test interpolates by hand. The SPICE right-hand
+spectrum with the one the test interpolates by hand. `tests/ngspice_mosfet.rs`
+compiles the four-terminal MOSFET `tests/fixtures/osdi/mosfet.va` and
+compares its drain current in DC, its terminal currents in AC and the output
+of a CMOS inverter in transient with those of the built-in level 1 MOSFET on
+the same decks. The SPICE right-hand
 side alone cannot establish the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
 `cargo test -p compactc --test osdi_loader an_external_v03 -- --nocapture`
 to check the stored current and charge, their positive voltage derivatives
@@ -464,7 +468,8 @@ and moved into place once it exists.
 
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
 `tests/fixtures/osdi/initialized_resistor.va`, the capacitor under
-`tests/fixtures/analog`, `tests/fixtures/osdi/diode.va` and the three fixtures
+`tests/fixtures/analog`, `tests/fixtures/osdi/diode.va`, the four-terminal MOSFET
+`tests/fixtures/osdi/mosfet.va` and the three fixtures
 with noise, `noisy_resistor.va`, `noisy_diode.va` and `table_resistor.va`,
 with the host compiler.
 That diode has the junction of `diode.va` behind a series resistance that is
@@ -590,6 +595,23 @@ library:
   time with `CALC_OP` in the operating point). An AC analysis and a noise
   analysis evaluated the operating point alone. A DC sweep that leaves the
   device at a fixed voltage illustrates the local reporting rule above.
+- A DC sweep of a compiled device accepts a point while its terminal
+  currents are still the linear extrapolation from the previous point: the
+  MOSFET of `tests/fixtures/osdi/mosfet.va` at `vgs` = 3 V, swept in the
+  drain from 0.5 V in steps of 50 mV, gives 1.2762925e-3 A at 0.6 V, where
+  the converged current is 1.27512e-3 A; the difference, 1.17e-6 A, is
+  below `reltol` times the current at the default `reltol` of 1e-3, and the
+  built-in level 1 MOSFET of the same deck iterates once more and gives the
+  converged value. With `reltol=1e-12` both give the converged value at
+  every point (ngspice 42 and 47, measured 2026-12-28), so the DC decks of
+  `tests/ngspice_mosfet.rs` set it. Reproduced with the library of that
+  test by:
+
+  ```sh
+  printf 'osdi mosfet\n.control\npre_osdi %s/mosfet.osdi\nset filetype=ascii\n.endc\n.option gmin=1e-15\nVd d 0 0\nVg g 0 3\nVs s 0 0\nVb b 0 0\nN1 d g s b m w=10u l=1u\n.model m mosfet type=1 kp=100u vto=0.6 gamma=0.4 phi=0.6 lambda=0.02\n.dc Vd 0.5 0.6 0.05\n.save i(vd)\n.end\n' "$PWD" > mosfet.cir
+  ngspice -n -b -r mosfet.raw mosfet.cir    # ngspice-47: i(vd) at 0.6 V = -1.2762925e-3 A; with .option gmin=1e-15 reltol=1e-12, -1.27512e-3 A
+  ```
+
 - `eval` returning the fatal flag does not stop ngspice 47 at once: it goes
   on iterating, and abandons the run with exit code 1 and `run
   simulation(s) aborted`; the fatal message is printed as many times as the

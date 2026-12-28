@@ -1,0 +1,84 @@
+// compactc test fixture: a four-terminal Shichman-Hodges MOSFET, the square
+// law of the first SPICE MOSFET level.
+//
+// The channel current is the piecewise square law of Shichman and Hodges
+// (IEEE Journal of Solid-State Circuits 3(3), 1968), in the form the ngspice
+// manual states for its level 1 model. With vgs, vds and vbs the gate,
+// drain and bulk voltages taken at the source, beta = kp w / l and the
+// threshold
+//   vth = vto + gamma (sqrt(phi - vbs) - sqrt(phi)),
+// the drain is cut off at vgs <= vth, in the triode region
+//   id = beta (vgs - vth - vds / 2) vds (1 + lambda vds),
+// and in saturation
+//   id = beta / 2 (vgs - vth)^2 (1 + lambda vds),
+// where lambda is the channel-length modulation. The source is whichever of
+// the drain and the source terminals holds the lower potential for an
+// n-channel, the higher for a p-channel, so the device conducts the same
+// with the two exchanged, and the body effect follows that terminal. The
+// parameter type, +1 for an n-channel and -1 for a p-channel, turns every
+// voltage and the current around, and vto keeps the sign of the channel,
+// negative for an enhancement p-channel as in SPICE. The bulk junctions stay
+// reverse-biased or at zero (vbs <= 0). The gate overlaps the source by
+// cgso w, the drain by cgdo w and the bulk by cgbo l, three constant
+// capacitances charged through their voltages, as the level 1 parameters
+// cgso, cgdo and cgbo give them; the channel stores no charge. The tests
+// compile this file to an OSDI library, evaluate it in-process and run it
+// in ngspice beside the built-in level 1 MOSFET. Written from scratch for
+// the compactc tests.
+
+`include "disciplines.vams"
+
+module mosfet(d, g, s, b);
+  inout d, g, s, b;
+  electrical d, g, s, b;
+  (* type = "instance", units = "m" *)
+  parameter real w = 10.0u from (0:inf);
+  (* type = "instance", units = "m" *)
+  parameter real l = 1.0u from (0:inf);
+  (* desc = "+1 for an n-channel, -1 for a p-channel" *)
+  parameter real type = 1.0 from [-1.0:1.0] exclude 0.0;
+  (* units = "V" *) parameter real vto = 0.0;
+  (* units = "A/V^2" *) parameter real kp = 20.0u from (0:inf);
+  (* units = "V^0.5" *) parameter real gamma = 0.0 from [0:inf);
+  (* units = "V" *) parameter real phi = 0.6 from (0:inf);
+  (* units = "1/V" *) parameter real lambda = 0.0;
+  (* units = "F/m" *) parameter real cgso = 0.0 from [0:inf);
+  (* units = "F/m" *) parameter real cgdo = 0.0 from [0:inf);
+  (* units = "F/m" *) parameter real cgbo = 0.0 from [0:inf);
+
+  real pol, dir, vgs, vds, vbs, vth, vov, id;
+
+  analog begin
+    if (type < 0.0) begin
+      pol = -1.0;
+    end else begin
+      pol = 1.0;
+    end
+    // The voltages at the terminal that acts as the source, and the way the
+    // current flows: from the drain to the source, or back.
+    if (pol * V(d, s) >= 0.0) begin
+      dir = 1.0;
+      vgs = pol * V(g, s);
+      vds = pol * V(d, s);
+      vbs = pol * V(b, s);
+    end else begin
+      dir = -1.0;
+      vgs = pol * V(g, d);
+      vds = pol * V(s, d);
+      vbs = pol * V(b, d);
+    end
+    vth = pol * vto + gamma * (sqrt(phi - vbs) - sqrt(phi));
+    vov = vgs - vth;
+    if (vov <= 0.0) begin
+      id = 0.0;
+    end else if (vds < vov) begin
+      id = kp * w / l * (vov - vds / 2.0) * vds * (1.0 + lambda * vds);
+    end else begin
+      id = kp * w / l / 2.0 * vov * vov * (1.0 + lambda * vds);
+    end
+    I(d, s) <+ dir * pol * id;
+    I(g, s) <+ ddt(cgso * w * V(g, s));
+    I(g, d) <+ ddt(cgdo * w * V(g, d));
+    I(g, b) <+ ddt(cgbo * l * V(g, b));
+  end
+endmodule

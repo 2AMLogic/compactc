@@ -22,9 +22,9 @@ below. `WORK_PLAN.md` is a generated snapshot of tracker labels, not direction.
 ## Where it stands
 
 Plan items 1 and 2 are on `main`, and so is the first backend of plan item 3:
-`compactc` compiles two-terminal resistor, capacitor and diode models to
-OSDI v0.3 shared libraries and loads them in-process. No speed or accuracy
-figure exists for the result.
+`compactc` compiles two-terminal resistor, capacitor and diode models and a
+four-terminal MOSFET to OSDI v0.3 shared libraries and loads them
+in-process. No speed or accuracy figure exists for the result.
 
 - **On `main`:**
   - The five-item plan ([`README.md`](README.md)), the clean-room licence
@@ -88,6 +88,17 @@ figure exists for the result.
     ([`compactc/src/ad.rs`](compactc/src/ad.rs),
     [`compactc/src/codegen/c.rs`](compactc/src/codegen/c.rs)); a file name
     or an array as the input is refused.
+  - A four-terminal MOSFET (#92): the square law of Shichman and Hodges
+    with the body effect, the channel-length modulation and three constant
+    gate overlap capacitances, written from scratch as
+    [`compactc/tests/fixtures/osdi/mosfet.va`](compactc/tests/fixtures/osdi/mosfet.va),
+    compiles to a library whose residuals and Jacobians match the closed
+    form and the finite differences in process
+    ([`compactc/tests/codegen.rs`](compactc/tests/codegen.rs)), and which
+    ngspice gives the drain current in DC, the terminal currents in AC and
+    the output of a CMOS inverter in transient of its built-in level 1
+    MOSFET
+    ([`compactc/tests/ngspice_mosfet.rs`](compactc/tests/ngspice_mosfet.rs)).
   - Setup-time initialization (#79): the assignments of the `analog
     initial` blocks are lowered to values the analog block reads before it
     assigns their variables
