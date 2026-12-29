@@ -5,7 +5,10 @@
 #   NGSPICE_BIN=/path/to/ngspice-47 scripts/bsimcmg-dc.sh
 #
 # Downloads stay in a temporary directory, which is removed on exit.
+# scripts/bsimcmg-ring.sh runs this with BSIMCMG_TEST=bsimcmg_ring.
 set -eu
+
+TEST=${BSIMCMG_TEST:-bsimcmg}
 
 MODEL_REV=548cc7aec3fabcc6765b38eaa8ecef1b2630607a
 MODEL_URL=https://codeload.github.com/CedarEDA/CMC.jl/tar.gz/$MODEL_REV
@@ -45,16 +48,19 @@ export BSIMCMG_SOURCE OPENVAF_BIN NGSPICE_BIN
 
 echo "compactc revision: $(git -C "$root" describe --always --dirty)"
 echo "C compiler: $("${CC:-cc}" --version | head -n 1)"
+sed -n 's/^model name[^:]*: /CPU: /p' /proc/cpuinfo | head -n 1
+echo "logical CPUs: $(nproc)"
+"$OPENVAF_BIN" --version
 sha256sum "$OPENVAF_BIN" "$NGSPICE_BIN"
 "$NGSPICE_BIN" -v | grep -E 'ngspice-|Creation Date'
 
 cd "$root"
 # The test binary holds the compactc compiler; record its hash too.
-cargo test --release -p compactc --test bsimcmg --no-run >"$work/build.log" 2>&1 || {
+cargo test --release -p compactc --test "$TEST" --no-run >"$work/build.log" 2>&1 || {
     cat "$work/build.log" >&2
     fail "the test did not build"
 }
 binary=$(sed -n 's/.*Executable .*(\(.*\))$/\1/p' "$work/build.log")
 [ -n "$binary" ] || fail "cargo named no test executable"
 sha256sum "$binary"
-cargo test --release -p compactc --test bsimcmg -- --ignored --nocapture
+cargo test --release -p compactc --test "$TEST" -- --ignored --nocapture

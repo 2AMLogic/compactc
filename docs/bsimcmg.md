@@ -1,13 +1,13 @@
-# BSIM-CMG 107 in ngspice: the DC smoke comparison
+# BSIM-CMG 107 in ngspice: comparisons with OpenVAF
 
 An opt-in check that the unmodified BSIM-CMG 107.0.0 source, compiled by
 `compactc` and by OpenVAF, gives the same default-parameter DC gate sweep in
 one ngspice. It is not part of `cargo test`: the inputs are external
 downloads and neither they nor any binary is committed.
 
-It covers DC at default parameters and 27 °C only. AC, noise, transient,
-other parameter sets and the Jacobian qualification are tracked in #139,
-#140 and #141.
+The DC check and the [ring oscillator](#ring-oscillator) both use default
+model parameters and 27 °C. AC, noise, single-device transient, other
+parameter sets and the Jacobian qualification are tracked in #139 and #140.
 
 ## Run it
 
@@ -70,3 +70,48 @@ without 17 points or with a non-finite sample, and on any point where
 
 The limits are constants in the test. It prints the worst deviation of each
 polarity.
+
+## Ring oscillator
+
+A circuit-level transient check: a nine-stage CMOS ring oscillator, run with
+each library on the same ngspice.
+
+```sh
+NGSPICE_BIN=/absolute/path/to/ngspice scripts/bsimcmg-ring.sh
+```
+
+It takes the same downloads and prints the same hashes as the DC command, and
+runs `compactc/tests/bsimcmg_ring.rs`.
+
+### Circuit and solver settings
+
+One function builds both decks; only the `pre_osdi` path differs.
+
+- Nine inverters of one n-type (`devtype=1`) and one p-type (`devtype=0`)
+  device, bulk tied to the source, default geometry and model parameters.
+- `VDD` = 0.7 V, 1 fF from each stage output to ground, `.temp 27`.
+- Startup: `.ic v(n1)=0`, applied to the operating point (no `uic`).
+- `.tran 1e-12 6e-9` with `.option interp`; the 1 ps step is also the largest
+  internal step. Other ngspice options keep their defaults, and the harness
+  sets `OMP_THREAD_LIMIT=1` unless the caller sets it.
+
+### Measurement and pass rules
+
+- **Window:** 1.5 ns to 6 ns. The start-up before it is discarded.
+- **Frequency:** the rising crossings of `v(n1)` through `VDD/2` in the window,
+  each placed by linear interpolation; the frequency is the number of periods
+  between the first and last crossing divided by the time they span.
+- **Steady oscillation**, required of each build:
+  - at least 5 full periods in the window;
+  - every period within 0.5 % of the mean period;
+  - every cycle reaching above 0.63 V and below 0.07 V (90 % and 10 % of
+    `VDD`);
+  - every peak-to-peak amplitude within 1 % of the mean amplitude;
+  - no more than 1.005 mean periods after the last rising crossing.
+- **Frequency limit:**
+  `|f compactc - f openvaf| / f openvaf <= 1e-3`.
+
+The command fails on a library that does not load, a run that aborts, stops
+early or exceeds the harness's 600 s timeout, a non-finite sample, a build
+that is not in steady oscillation, or a frequency difference above the limit.
+A failure prints the deck. Wall time is printed but never fails the command.
