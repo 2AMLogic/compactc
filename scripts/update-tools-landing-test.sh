@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Regression for the local patch to the update-tools landing guides (PR #76):
-# two interleaved landings must each commit exactly their own files. Runs the
+# two interleaved landings must each commit exactly their own files, a
+# hook-staged index must survive, and a landing checkout switched to another
+# branch must not be written to. Runs the
 # bash blocks of the installed guides in disposable repositories, and checks
 # that both guides stay pinned against a resync.
 #
@@ -76,6 +78,63 @@ interleave() { # $1 = guide
   done
 }
 
+# $1 = fixture name: a tooling branch beside a staging worktree that holds an
+# update of `metadata`, with its own landing directory in $dir.
+fixture() {
+  git init -q -b tooling "$SCRATCH/$1"
+  echo old > "$SCRATCH/$1/metadata"
+  git -C "$SCRATCH/$1" add metadata
+  git -C "$SCRATCH/$1" commit -qm base
+  git -C "$SCRATCH/$1" worktree add -q --detach "$SCRATCH/$1-stage"
+  echo new > "$SCRATCH/$1-stage/metadata"
+  dir="$(mktemp -d "$SCRATCH/dir.XXXXXXXX")"
+  base="$(git -C "$SCRATCH/$1" rev-parse HEAD)"
+}
+
+refusals() { # $1 = guide
+  local snapshot stage land shim dir base
+  snapshot="$(block "$1" 'comm -13')"
+  stage="$(block "$1" 'git -C "$APPLY" add --')"
+  land="$(block "$1" '"$LAND_SHAPE" = "tooling"')"
+  rm -rf "$SCRATCH"/staged* "$SCRATCH"/switched* "$SCRATCH"/midway*
+
+  # A hook staged its own version of a path the update also writes.
+  fixture staged
+  echo hook > "$SCRATCH/staged-stage/metadata"
+  git -C "$SCRATCH/staged-stage" add metadata
+  echo new > "$SCRATCH/staged-stage/metadata"
+  run_block "$snapshot" staged "$dir"
+  if run_block "$stage" staged "$dir" 2>/dev/null; then
+    fail "$1: staged over a hook-staged index"
+  fi
+  [[ "$(git -C "$SCRATCH/staged-stage" show :metadata)" == hook ]] ||
+    fail "$1: the hook-staged version was replaced"
+
+  # The landing checkout left the selected branch before the landing block.
+  fixture switched
+  run_block "$snapshot" switched "$dir"
+  run_block "$stage" switched "$dir"
+  git -C "$SCRATCH/switched" switch -q -c other
+  if run_block "$land" switched "$dir" 2>/dev/null; then
+    fail "$1: landed with the checkout on another branch"
+  fi
+  [[ "$(git -C "$SCRATCH/switched" rev-parse other)" == "$base" ]] ||
+    fail "$1: the other branch moved"
+  [[ "$(git -C "$SCRATCH/switched-stage" diff --cached --name-only)" == metadata ]] ||
+    fail "$1: the staged update was not kept"
+
+  # It left between the on-branch check and the fast-forward.
+  fixture midway
+  run_block "$snapshot" midway "$dir"
+  run_block "$stage" midway "$dir"
+  git -C "$SCRATCH/midway" branch other
+  shim='git() { if [[ " $* " == *" merge --ff-only "* ]]; then command git -C "$LAND" switch -q other; fi; command git "$@"; }'
+  if run_block "$shim"$'\n'"$land" midway "$dir" 2>/dev/null; then
+    fail "$1: claimed a landing the branch does not hold"
+  fi
+  [[ -d "$SCRATCH/midway-stage" ]] || fail "$1: removed the staging worktree"
+}
+
 for tool_root in .claude .agents; do
   rel="$tool_root/$GUIDE"
   grep -qxF -- "$rel" "$ROOT/.repo/resync-ignore" ||
@@ -84,5 +143,6 @@ for tool_root in .claude .agents; do
     fail "$rel writes a shared file list"
   fi
   interleave "$ROOT/$rel"
+  refusals "$ROOT/$rel"
   echo "ok: $rel"
 done
