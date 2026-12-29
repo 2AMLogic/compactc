@@ -1137,6 +1137,7 @@ impl<'t> Parser<'t> {
                 let target = self.ident("a variable");
                 self.assignment(target)
             }
+            TokenKind::Punct(Punct::At) if self.at_initial_step() => self.initial_step(),
             TokenKind::Punct(Punct::At) => {
                 self.unsupported(Unsupported::EventControl, "an analog event control")
             }
@@ -1153,6 +1154,59 @@ impl<'t> Parser<'t> {
             span: self.since(start),
             attributes,
         }
+    }
+
+    /// Whether `@ ( initial_step )` or `@ ( initial_step ( ... ) )` follows:
+    /// the one analog event control the parser reads. An event expression
+    /// that combines it with another event is not one of them.
+    fn at_initial_step(&self) -> bool {
+        self.peek_kind(1) == TokenKind::Punct(Punct::LParen)
+            && self.peek_kind(2) == TokenKind::Keyword(Keyword::InitialStep)
+            && matches!(
+                self.peek_kind(3),
+                TokenKind::Punct(Punct::LParen | Punct::RParen)
+            )
+    }
+
+    /// `@ ( initial_step [ ( "analysis" { , "analysis" } ) ] )
+    /// analog_statement` (Accellera Verilog-AMS LRM, 5.10.2, A.6.5).
+    fn initial_step(&mut self) -> StmtKind {
+        let start = self.pos;
+        // `@`, `(` and `initial_step`.
+        self.bump();
+        self.bump();
+        self.bump();
+        let mut analyses = Vec::new();
+        let mut list = None;
+        if self.eat_punct(Punct::LParen) {
+            loop {
+                if self.kind() != TokenKind::Str {
+                    self.expected("the name of an analysis, as a string");
+                    self.skip_statement();
+                    return StmtKind::Invalid;
+                }
+                analyses.push(unescape(self.token().text));
+                self.bump();
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+            if !self.expect_punct(Punct::RParen, "`)` after the analysis names") {
+                self.skip_statement();
+                return StmtKind::Invalid;
+            }
+            list = Some(analyses);
+        }
+        if !self.expect_punct(Punct::RParen, "`)` after the event") {
+            self.skip_statement();
+            return StmtKind::Invalid;
+        }
+        let control = self.since(start);
+        StmtKind::InitialStep(InitialStep {
+            analyses: list,
+            control,
+            statement: Box::new(self.statement()),
+        })
     }
 
     /// `repeat ( analog_expression ) analog_statement` (Accellera
@@ -2708,6 +2762,11 @@ mod tests {
         let kind = match &statement.kind {
             StmtKind::Null | StmtKind::Invalid => statement.kind.clone(),
             StmtKind::Unsupported(what) => StmtKind::Unsupported(*what),
+            StmtKind::InitialStep(event) => StmtKind::InitialStep(InitialStep {
+                analyses: event.analyses.clone(),
+                control: zero(),
+                statement: Box::new(stmt_shape(&event.statement)),
+            }),
             StmtKind::SystemTask(task) => StmtKind::SystemTask(SystemTask {
                 name: ident(&task.name.name),
                 args: task.args.iter().map(shape).collect(),

@@ -146,7 +146,10 @@ invoke system tasks such as `$strobe("x is %g", x);` and `$finish;`. An
 assignment pattern `'{a, b, ...}` is read as an expression that holds its
 entries as a list: the inline table `noise_table` and `noise_table_log` read
 (4.6.4.3). Name resolution follows parsing, as does the check of where a
-pattern may stand. `forever` loops, `return` statements, event controls,
+pattern may stand. Of the event controls, `@(initial_step)` is read, with or
+without a list of analyses. `forever` loops, `return` statements, the other
+event controls (`cross`, `timer`, `above`, `final_step` and events combined
+with `or`),
 indirect contributions and elements of arrays are reported as unsupported and
 kept in the tree. Both stages are written from
 the published Accellera Verilog-AMS Language Reference Manual and cite its
@@ -503,6 +506,27 @@ To use a changed
 parameter or temperature, set up a fresh instance (§3.3). The semantic stage
 reports contributions, access functions and analog operators in initial
 blocks at their source locations (5.2.1).
+
+A statement under `@(initial_step)` (5.10.2) is computed the same way, after
+the `analog initial` blocks, and the values it assigns hold for every analysis
+of that setup. A simulator that sweeps the temperature sets the instance up
+again, and the block is computed again. `$simparam` in the block reads the
+table given to setup, not one the simulator changes later as it iterates.
+
+- **Analysis lists.** Setup does not know which analysis will run. A list is
+  accepted only when it names all of `"dc"`, `"ac"`, `"noise"` and `"tran"`,
+  and then means the same as no list. A list that omits one is an error at the
+  event control.
+- **Reading the circuit.** An access function, a contribution or an analog
+  operator in the block is an error where it stands.
+- **System tasks.** `$strobe` and the other system tasks, and `$bound_step`,
+  are errors, including ones reached through an analog function.
+- **Order and placement.** These are errors: the block reads a variable the
+  analog block assigns outside such blocks; a variable is assigned both inside
+  and outside them; a variable is read before a block that assigns it; the
+  event control stands under `if` or `case`, in a loop, in another event
+  block, in `analog initial` or in an analog function.
+
 Only module-scope parameters declared with `parameter` appear in the OSDI
 parameter table. A `localparam` of the module (LRM 3.4.5), which shall be typed
 `real` or `integer`, and a function or
