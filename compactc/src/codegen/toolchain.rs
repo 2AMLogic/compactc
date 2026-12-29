@@ -5,7 +5,8 @@
 //! names, else the first of `cc`, `gcc` and `clang` that runs. It is asked
 //! for a C99 shared library with the strict floating-point semantics the
 //! emitted code is written for: no contraction of expressions, so that every
-//! operation rounds as the DAG's evaluation does.
+//! operation rounds as the DAG's evaluation does, and with the math
+//! functions setting `errno`, so that none runs ahead of its condition.
 //!
 //! [`Options::compiler`]: super::Options::compiler
 
@@ -19,7 +20,17 @@ const CANDIDATES: [&str; 3] = ["cc", "gcc", "clang"];
 
 /// The flags every compilation is given: a C99 shared library, with
 /// expression contraction off and nothing else that would change a value.
-const FLAGS: [&str; 5] = ["-std=c99", "-O2", "-fPIC", "-shared", "-ffp-contract=off"];
+const FLAGS: [&str; 6] = [
+    "-std=c99",
+    "-O2",
+    "-fPIC",
+    "-shared",
+    "-ffp-contract=off",
+    // Apple's clang leaves `errno` out by default, which lets it run a `sqrt`
+    // ahead of the condition that guards it and raise the invalid-operation
+    // exception where the model computes nothing.
+    "-fmath-errno",
+];
 
 /// The libraries to link. They follow the source: a linker that keeps only
 /// the libraries needed so far would drop one named ahead of it.

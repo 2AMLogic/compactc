@@ -784,7 +784,7 @@ through that pointer crashes ngspice 47 and hangs 42.
 
 A diagnostic of any stage is `Error::Source`. The host toolchain is the C compiler `Options::compiler`
 names, else the one `CC` names, else the first of `cc`, `gcc` and `clang`
-that runs, given `-std=c99 -O2 -fPIC -shared -ffp-contract=off -lm`; a
+that runs, given `-std=c99 -O2 -fPIC -shared -ffp-contract=off -fmath-errno -lm`; a
 compiler that is missing or fails is `Error::Toolchain`. A failed
 compilation leaves nothing at the output path: the library is made beside it
 and moved into place once it exists.

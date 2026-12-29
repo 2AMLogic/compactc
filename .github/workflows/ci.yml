@@ -74,7 +74,7 @@ jobs:
       - name: Check the runner is arm64
         run: test "$(uname -m)" = arm64
       - run: rustup show active-toolchain
-      - run: cargo test --workspace -- --show-output
+      - run: cargo test --workspace --no-fail-fast -- --show-output
 
   licence:
     name: licence
