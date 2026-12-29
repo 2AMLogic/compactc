@@ -1,6 +1,6 @@
 //! Bias-point checks of the assembled Jacobian against the loaded residuals.
 
-use super::{Device, EvalError, Values};
+use super::{Device, EvalError, Evaluation, Values};
 
 /// Acceptance bound `absolute + relative * max(|stamp|, |difference|)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,8 +106,20 @@ fn compare(
     (comparison, fine, bound)
 }
 
+/// Evaluate with `state` as the incoming internal state: every evaluation
+/// advances it, and the samples of a difference shall read the same one.
+fn evaluate_from<'dev, 'lib>(
+    device: &'dev mut Device<'lib>,
+    state: &[f64],
+    bias: &[f64],
+) -> Result<Evaluation<'dev, 'lib>, EvalError> {
+    device.set_state(state)?;
+    device.evaluate(bias)
+}
+
 fn sample_residuals(
     device: &mut Device<'_>,
+    state: &[f64],
     probe: &mut [f64],
     col: usize,
     h: f64,
@@ -115,7 +127,7 @@ fn sample_residuals(
     let v = probe[col];
     let mut sample = |delta| {
         probe[col] = v + delta;
-        device.evaluate(probe)?.residuals()
+        evaluate_from(device, state, probe)?.residuals()
     };
     let samples = [sample(-h)?, sample(-h / 2.0)?, sample(h / 2.0)?, sample(h)?];
     probe[col] = v;
@@ -140,6 +152,10 @@ impl Device<'_> {
     /// that step and check one-sided slopes too, since even two identical
     /// centered differences can straddle a kink. If residual rounding makes
     /// the tolerance undecidable, retry that comparison at a larger scale.
+    ///
+    /// Every evaluation of the check reads the internal state the device
+    /// holds on entry ([`Device::state`]), and the device holds it again on
+    /// return, whether the check succeeds or not.
     pub fn check_jacobian(
         &mut self,
         bias: &[f64],
@@ -151,7 +167,19 @@ impl Device<'_> {
         {
             return Err(EvalError::InvalidTolerance);
         }
-        let mut center = self.evaluate(bias)?;
+        let state = self.state().to_vec();
+        let check = self.compare_jacobian(&state, bias, tolerance);
+        self.set_state(&state)?;
+        check
+    }
+
+    fn compare_jacobian(
+        &mut self,
+        state: &[f64],
+        bias: &[f64],
+        tolerance: Tolerance,
+    ) -> Result<Check, EvalError> {
+        let mut center = evaluate_from(self, state, bias)?;
         let matrix = center.jacobian()?;
         let residual = center.residuals()?;
         let nodes: Vec<_> = self.descriptor.nodes().collect();
@@ -166,7 +194,7 @@ impl Device<'_> {
         let mut probe = bias.to_vec();
         for (col, &v) in bias.iter().enumerate() {
             let h = f64::EPSILON.cbrt() * v.abs().max(1.0);
-            let samples = sample_residuals(self, &mut probe, col, h)?;
+            let samples = sample_residuals(self, state, &mut probe, col, h)?;
             // A single larger probe can resolve small derivatives riding
             // on a large DC residual. Share its samples within this column.
             let larger_h = 1024.0 * h;
@@ -189,7 +217,7 @@ impl Device<'_> {
                         let larger = match &mut larger_samples {
                             Some(samples) => samples,
                             None => larger_samples
-                                .insert(sample_residuals(self, &mut probe, col, larger_h)?),
+                                .insert(sample_residuals(self, state, &mut probe, col, larger_h)?),
                         };
                         (comparison, difference, bound) = slopes(larger, larger_h);
                     }

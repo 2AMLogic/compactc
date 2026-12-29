@@ -37,6 +37,10 @@
 //! items form a cyclic [`Group`], which the writer repeats until none of
 //! them changes.
 //!
+//! A `$limit` call is a leaf here: the block that calls the limiting
+//! function computes its access function and its arguments itself, ahead of
+//! every block that reads the value it stored ([`super::c`]).
+//!
 //! [`Lowered::evaluate`]: crate::ad::Lowered::evaluate
 
 use std::collections::BTreeMap;
@@ -107,13 +111,8 @@ impl Schedule {
 }
 
 /// The arms every path from one of `roots` to each node passes through, and
-/// the order of the statements. `demanded` names the nodes whose demand the
-/// caller reads, besides those the schedule itself needs.
-pub(super) fn schedule(
-    lowered: &Lowered,
-    roots: &[NodeId],
-    demanded: impl Fn(NodeId) -> bool,
-) -> Schedule {
+/// the order of the statements.
+pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
     let count = lowered.nodes().len();
     let mut reached = vec![false; count];
     let mut is_root = vec![false; count];
@@ -131,7 +130,7 @@ pub(super) fn schedule(
         reached[node.0] = true;
         // A selection reaches all three of its operands: the condition, and
         // each arm as the `if` of the nodes under it names it.
-        stack.extend(lowered[node].kind.operands());
+        stack.extend(operands(&lowered[node].kind));
     }
 
     // The users of a node, and the arm of a selection an edge to it enters.
@@ -153,7 +152,7 @@ pub(super) fn schedule(
                 users[otherwise.0].push((node, arm(false)));
             }
             ref kind => {
-                for operand in kind.operands() {
+                for operand in operands(kind) {
                     users[operand.0].push((node, None));
                 }
             }
@@ -221,10 +220,7 @@ pub(super) fn schedule(
         readers: users,
         exact,
     };
-    let starts = reached_nodes(&reached).flat_map(|node| {
-        let demand = (!schedule.exact[node.0] && demanded(node)).then_some(Item::Demand(node));
-        demand.into_iter().chain([Item::Value(node)])
-    });
+    let starts = reached_nodes(&reached).map(Item::Value);
     schedule.groups = ordered(lowered, &schedule, roots, starts);
     schedule
 }
@@ -236,16 +232,10 @@ fn needs(lowered: &Lowered, schedule: &Schedule, roots: &[NodeId], item: Item) -
         arms.map(|arm| Item::Value(arm.condition))
     };
     match item {
-        // A constant or an input that is not a root is written where it is
-        // read, so its value waits for nothing.
-        Item::Value(node)
-            if matches!(lowered[node].kind, NodeKind::Const(_) | NodeKind::Input(_))
-                && !roots.contains(&node) =>
-        {
-            Vec::new()
-        }
+        // An inline value that is not a root waits for nothing in this block.
+        Item::Value(node) if inline(&lowered[node].kind) && !roots.contains(&node) => Vec::new(),
         Item::Value(node) => {
-            let operands = lowered[node].kind.operands().into_iter().map(Item::Value);
+            let operands = operands(&lowered[node].kind).into_iter().map(Item::Value);
             if schedule.is_exact(node) {
                 operands.chain(conditions(node)).collect()
             } else {
@@ -332,6 +322,26 @@ fn ordered(
         }
     }
     groups
+}
+
+/// The operands the current block must compute for a node. A
+/// `$limit` call reads none here: the block that calls the limiting function
+/// reaches its access function and its arguments itself, and every other
+/// block reads the value the call stored ([`super::c`]).
+pub(super) fn operands(kind: &NodeKind) -> Vec<NodeId> {
+    match kind {
+        NodeKind::Limit { .. } => Vec::new(),
+        kind => kind.operands(),
+    }
+}
+
+/// Whether a non-root value can be read directly at its use site.
+/// The limiting callback has already stored its result in an eval local.
+pub(super) fn inline(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Const(_) | NodeKind::Input(_) | NodeKind::Limit { .. }
+    )
 }
 
 /// The reached nodes, in the order of the DAG.

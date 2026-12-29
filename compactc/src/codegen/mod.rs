@@ -122,6 +122,19 @@
 //! the calls whose conditions hold. `$discontinuity` is typed by the
 //! semantic stage and written to nothing.
 //!
+//! `$limit(access, "name", args)` (Accellera Verilog-AMS LRM, 9.17.3) is
+//! one entry of the library's `OSDI_LIM_TABLE` (OSDI v0.3 §4.2, §5.12) and
+//! one state slot of the instance (§5.1.18-§5.1.19): the simulator writes
+//! the callback into the entry and keeps the value of the access function
+//! from the iteration before in the slot. `eval` computes each call once,
+//! where the conditions that lead to it hold; with `ENABLE_LIM` (§6.5.9)
+//! and a callback, what the callback returns is what the model is evaluated
+//! at and goes back into the slot, and the flag of §6.6.1 is added when the
+//! callback says it limited. Without the flag or without a callback the
+//! call gives the value of the access function. The model is evaluated at
+//! the limited value, and the SPICE right-hand side of §2.4 adds the terms
+//! that move the linearization there (`c` says how).
+//!
 //! The tasks that report a message (Accellera Verilog-AMS LRM, 9.4, 9.7)
 //! format their text in C and send it through the message slot of §4.1.1
 //! with the level of their task (§6.7). The interface has no flag that says
@@ -136,15 +149,37 @@
 //! did in that simulator is recorded in `compactc/README.md`; the parity
 //! checks of ngspice are #14 and not here.
 //!
+//! # Zero-volt branches
+//!
+//! A series resistance that switches to `V(a, b) <+ 0.0` at zero ohms, or a
+//! branch that is always that source, is declared as a collapsible node pair
+//! (OSDI v0.3 §5.1.7-5.1.9) with no current unknown, and `setup_instance`
+//! says whether this instance merges the two nodes. [`crate::ad::Collapsible`]
+//! gives the branches that qualify. The others, among them every branch
+//! between two terminals and one switched by what `$simparam` reads, keep a
+//! branch equation in both modes.
+//!
+//! # The shape of `eval`
+//!
+//! A large model in one C function takes a C compiler minutes to optimize,
+//! so no function `eval` calls grows with the analog block. Each value of the
+//! DAG has one place in an array, whichever block of the evaluation reads
+//! it. The values every evaluation reads are computed in the order of the
+//! DAG by functions of a bounded number of values each. Every other value
+//! has a function of its own, which computes it the first time a reader
+//! asks, so that nothing runs under an arm that was not chosen. The array is
+//! on the stack of `eval`: it takes nine bytes for each value of the model,
+//! and concurrent evaluations share none of it.
+//! The C compiler may inline these functions into one another in a module of
+//! few values, to spare the calls in every evaluation.
+//!
 //! # What is not compiled
 //!
 //! A bias-dependent switch between source types and a port-current probe
-//! produce located diagnostics. A parameter-controlled switch, including
-//! a series resistance of zero, uses a branch equation in both modes. A
-//! port declared as ground is reported because the interface needs a terminal
-//! for each port. No node collapses, no `$limit` function is written,
-//! `$discontinuity` is written to nothing, as the interface carries none of
-//! it, and the library uses no state. A noise function anywhere but in
+//! produce located diagnostics. A port declared as ground is reported
+//! because the interface needs a terminal for each port. `$discontinuity` is
+//! written to nothing, as the interface carries none of it. A noise function anywhere
+//! but in
 //! a contribution to a flow, multiplied by factors alone, is reported by the
 //! semantic stage where the call stands, as is a table of `noise_table` or
 //! `noise_table_log` that is not written inline.

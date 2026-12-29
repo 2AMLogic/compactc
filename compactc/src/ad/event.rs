@@ -8,7 +8,7 @@
 //! block stands, and where no condition or loop decides whether the event
 //! control is reached. Every other case is reported.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::sema::{CaseItem, Expr, ExprKind, Module, Stmt, StmtKind, VarId};
 use crate::syntax::Span;
@@ -46,9 +46,15 @@ pub(super) fn initial_steps(module: &Module) -> (Vec<&Stmt>, Vec<(Span, String)>
             }
         });
     }
-    let mut passed = HashSet::new();
+    // How many of the event blocks still ahead assign each variable.
+    let mut ahead = HashMap::new();
+    for event in &scan.events {
+        for var in writes(event) {
+            *ahead.entry(var).or_insert(0) += 1;
+        }
+    }
     for block in module.analog() {
-        scan.order(&block.statement, &mut passed, &mut reported);
+        scan.order(&block.statement, &mut ahead, &mut reported);
     }
     (scan.events, scan.errors)
 }
@@ -76,11 +82,7 @@ impl<'a> Scan<'a> {
                     ));
                 }
                 self.events.push(body);
-                visit(body, &mut |access| {
-                    if let Access::Write(var, _) = access {
-                        self.assigned.insert(var);
-                    }
-                });
+                self.assigned.extend(writes(body));
             }
             StmtKind::Block(statements) => {
                 for statement in statements {
@@ -120,30 +122,35 @@ impl<'a> Scan<'a> {
     }
 
     /// Walks the statements outside the event blocks in the order they are
-    /// written, `passed` the variables of the blocks already behind.
-    fn order(&mut self, stmt: &Stmt, passed: &mut HashSet<VarId>, reported: &mut HashSet<VarId>) {
+    /// written. Setup keeps only what the last block leaves in a variable,
+    /// so a read with a block `ahead` that assigns it is reported.
+    fn order(
+        &mut self,
+        stmt: &Stmt,
+        ahead: &mut HashMap<VarId, usize>,
+        reported: &mut HashSet<VarId>,
+    ) {
         match &stmt.kind {
-            StmtKind::InitialStep(body) => visit(body, &mut |access| {
-                if let Access::Write(var, _) = access {
-                    passed.insert(var);
+            StmtKind::InitialStep(body) => {
+                for var in writes(body) {
+                    if let Some(count) = ahead.get_mut(&var) {
+                        *count -= 1;
+                    }
                 }
-            }),
+            }
             StmtKind::Block(statements) => {
                 for statement in statements {
-                    self.order(statement, passed, reported);
+                    self.order(statement, ahead, reported);
                 }
             }
             // An event block nested in a statement is reported above.
             _ => visit(stmt, &mut |access| match access {
                 Access::Read(var, span) => {
-                    if self.assigned.contains(&var)
-                        && !passed.contains(&var)
-                        && reported.insert(var)
-                    {
+                    if ahead.get(&var).is_some_and(|&count| count > 0) && reported.insert(var) {
                         self.errors.push((
                             span,
                             format!(
-                                "`{}` is read before the `@(initial_step)` block that assigns it, which is not supported",
+                                "`{}` is read before an `@(initial_step)` block that assigns it, which is not supported",
                                 self.module.vars[var.0].name.name
                             ),
                         ));
@@ -163,6 +170,17 @@ impl<'a> Scan<'a> {
             }),
         }
     }
+}
+
+/// The variables `stmt` assigns, each once.
+fn writes(stmt: &Stmt) -> HashSet<VarId> {
+    let mut vars = HashSet::new();
+    visit(stmt, &mut |access| {
+        if let Access::Write(var, _) = access {
+            vars.insert(var);
+        }
+    });
+    vars
 }
 
 enum Access {
@@ -280,6 +298,11 @@ fn read(expr: &Expr, found: &mut impl FnMut(Access)) {
         }
         ExprKind::Call { args, .. } => {
             for arg in args {
+                read(arg, found);
+            }
+        }
+        ExprKind::Limit(limit) => {
+            for arg in &limit.args {
                 read(arg, found);
             }
         }

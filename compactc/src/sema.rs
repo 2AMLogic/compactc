@@ -134,7 +134,17 @@
 //! that reads it; a condition that reads `$simparam` is not constant, as the
 //! simulator may change its parameters as it iterates. A call of another
 //! number of arguments, or
-//! of no function of the language, is reported. The other analog operators,
+//! of no function of the language, is reported.
+//! `$limit(access, "name", args)` (9.17.3) takes an access function applied
+//! to a branch, the name of a built-in limiting function of the simulator as
+//! a string, and the arguments that function takes: two for `"pnjlim"`, the
+//! step size and the critical voltage, and one for `"fetlim"`, the threshold
+//! voltage; it gives a real. The call is [`ExprKind::Limit`], which the
+//! lowering writes as a node of its own, as the value it gives may depend on
+//! the previous iteration. A first argument that is not an access function,
+//! a name that is an identifier (a user-defined analog function), a name
+//! other than `"pnjlim"` and `"fetlim"`, another number of arguments, and
+//! the form with no name are reported where they stand. The other analog operators,
 //! which take arrays of coefficients, are reported as
 //! [`Kind::Unsupported`] where they stand. `casex` and `casez` compare bits,
 //! so what they compare shall be integers (5.8.3). An `analog initial` block
@@ -479,6 +489,14 @@ pub struct Node {
     pub discipline: Option<DisciplineId>,
 }
 
+impl Node {
+    /// Whether the terminal is a ground (Accellera Verilog-AMS LRM, 3.6.4),
+    /// which no unknown stands for.
+    pub(crate) fn is_ground(&self) -> bool {
+        self.ground.is_some() || matches!(self.kind, NodeKind::Ground)
+    }
+}
+
 /// Which kind of terminal a [`Node`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeKind {
@@ -546,6 +564,11 @@ pub struct Param {
     pub ty: Type,
     /// How many blocks the parameter is declared in: 0 in the module itself.
     pub depth: usize,
+    /// Whether the parameter is declared with `localparam` (3.4.5).
+    pub local: bool,
+    /// The other names an `aliasparam` gives the parameter (3.4.7), in the
+    /// order they are declared. The module reads it by its own name alone.
+    pub aliases: Vec<Ident>,
     /// The default value, typed and converted to the type of the parameter.
     pub default: Expr,
     /// The default value evaluated, when it is a constant the stage can
@@ -558,6 +581,15 @@ pub struct Param {
     /// as they are written (Accellera Verilog-AMS LRM, 2.9), for the stages
     /// after this one.
     pub attributes: Vec<ast::Attribute>,
+}
+
+impl Param {
+    /// Whether the parameter can be set from outside the module: declared at
+    /// module scope, and not with `localparam`. Any other takes the value of
+    /// its expression.
+    pub fn is_public(&self) -> bool {
+        self.depth == 0 && !self.local
+    }
 }
 
 /// A variable of a module (Accellera Verilog-AMS LRM, 3.2).
@@ -717,6 +749,10 @@ pub enum ExprKind {
         /// The arguments, in order.
         args: Vec<Expr>,
     },
+    /// `$limit(access, "name", args)` (Accellera Verilog-AMS LRM, 9.17.3):
+    /// the value of an access function, limited from iteration to iteration
+    /// by a built-in function of the simulator.
+    Limit(Limit),
     /// A nature given where a tolerance is taken, as the last argument of
     /// `ddt` and `idt` (Accellera Verilog-AMS LRM, 4.5.3, 4.5.4).
     Nature(NatureId),
@@ -903,7 +939,7 @@ impl Task {
             .as_deref()
             .into_iter()
             .chain(self.parts.iter().filter_map(|part| match part {
-                Part::Text(_) => None,
+                Part::Text(_) | Part::ModuleName => None,
                 Part::Argument { value, .. } => Some(value),
             }))
     }
@@ -913,7 +949,7 @@ impl Task {
             .as_deref_mut()
             .into_iter()
             .chain(self.parts.iter_mut().filter_map(|part| match part {
-                Part::Text(_) => None,
+                Part::Text(_) | Part::ModuleName => None,
                 Part::Argument { value, .. } => Some(value),
             }))
     }
@@ -993,6 +1029,9 @@ impl TaskKind {
 pub enum Part {
     /// Literal text, with its escape sequences resolved (9.4.2).
     Text(String),
+    /// The name of the module, which `%m` prints (9.4.3). It is a part of
+    /// its own so that the name is not copied for each conversion.
+    ModuleName,
     /// An expression argument, and the format it is displayed with (9.4.3).
     Argument { value: Expr, format: Format },
 }
@@ -1456,6 +1495,58 @@ pub struct NoiseSource {
     pub span: Span,
 }
 
+/// A `$limit` call (Accellera Verilog-AMS LRM, 9.17.3): the simulator limits
+/// the change of an access function's value from one iteration to the next
+/// with a built-in function of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limit {
+    /// Call identity after preprocessing and function expansion. Separate
+    /// calls can share the diagnostic span of one macro invocation.
+    pub site: usize,
+    /// The built-in limiting function of the simulator the string names.
+    pub function: LimitFunction,
+    /// The access function whose value is limited, in the orientation it is
+    /// written in.
+    pub probe: Probe,
+    /// The arguments the limiting function takes after its name, converted to
+    /// reals: the step size `vte` and the critical voltage `vcrit` for
+    /// `pnjlim`, the threshold voltage for `fetlim`.
+    pub args: Vec<Expr>,
+    /// From the name of the function to the closing parenthesis.
+    pub span: Span,
+}
+
+/// A built-in limiting function of the simulator that `$limit` names
+/// (Accellera Verilog-AMS LRM, 9.17.3), by its string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LimitFunction {
+    /// `"pnjlim"`: limiting the argument of an exponential, as the junction
+    /// of a diode; it takes a step size and a critical voltage.
+    Pnjlim,
+    /// `"fetlim"`: limiting the potential across the oxide of a MOS
+    /// transistor; it takes a threshold voltage.
+    Fetlim,
+}
+
+impl LimitFunction {
+    /// The string that names the function in `$limit`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pnjlim => "pnjlim",
+            Self::Fetlim => "fetlim",
+        }
+    }
+
+    /// How many arguments the function takes after its name, and what the
+    /// language calls them.
+    pub fn arity(self) -> (usize, &'static str) {
+        match self {
+            Self::Pnjlim => (2, "the step size vte and the critical voltage vcrit"),
+            Self::Fetlim => (1, "the threshold voltage"),
+        }
+    }
+}
+
 /// What type an argument of an intrinsic function takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Argument {
@@ -1749,6 +1840,7 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         loops: 0,
         signatures: Vec::new(),
         module_names: HashMap::new(),
+        aliases: HashMap::new(),
         usage: HashMap::new(),
         without_discipline: Vec::new(),
     };
@@ -1972,6 +2064,9 @@ struct Analyzer {
     /// Module identifiers exclude same-named global accessors even before
     /// the ordinary binding is visible (3.13.2).
     module_names: HashMap<String, ModuleName>,
+    /// The `aliasparam` declarations of the module that clash with no other
+    /// name, by the name each one gives.
+    aliases: HashMap<String, ast::AliasDecl>,
     /// How each branch of the module is used.
     usage: HashMap<BranchId, Usage>,
     /// The terminals already reported to have no discipline, so that the
@@ -2534,6 +2629,7 @@ impl Analyzer {
         self.loops = 0;
         self.usage.clear();
         self.module_names.clear();
+        self.aliases.clear();
         self.signatures.clear();
         self.collect_module_declarations(decl);
         for port in &decl.ports {
@@ -2575,8 +2671,14 @@ impl Analyzer {
                 // a call in it stands inline.
                 ast::ModuleItem::Analog(block) => analogs.push((block, self.bindings.clone())),
                 ast::ModuleItem::Port(_)
+                | ast::ModuleItem::Alias(_)
                 | ast::ModuleItem::Function(_)
                 | ast::ModuleItem::Unsupported { .. } => {}
+            }
+        }
+        for item in &decl.items {
+            if let ast::ModuleItem::Alias(alias) = item {
+                self.alias(alias);
             }
         }
         // The parameters of the module are declared by now, wherever they
@@ -2643,9 +2745,67 @@ impl Analyzer {
                 ast::ModuleItem::Analog(block) => {
                     collect_block_names(&block.statement, &mut self.module_names)
                 }
-                ast::ModuleItem::Unsupported { .. } => {}
+                // Checked below, against every other name.
+                ast::ModuleItem::Alias(_) | ast::ModuleItem::Unsupported { .. } => {}
             }
         }
+        for item in &decl.items {
+            let ast::ModuleItem::Alias(alias) = item else {
+                continue;
+            };
+            let name = &alias.name.name;
+            if name.is_empty() {
+                continue;
+            }
+            if self.module_names.contains_key(name) || self.aliases.contains_key(name) {
+                self.error(
+                    Kind::Redeclared,
+                    alias.name.span,
+                    format!("`{name}` is declared a second time"),
+                );
+            } else {
+                self.aliases.insert(name.clone(), alias.clone());
+            }
+        }
+    }
+
+    /// Gives a parameter of the module another name (Accellera Verilog-AMS
+    /// LRM, 3.4.7), once every declaration of the module is in scope.
+    fn alias(&mut self, decl: &ast::AliasDecl) {
+        let (name, target) = (&decl.name.name, &decl.target.name);
+        if name.is_empty() || target.is_empty() {
+            return;
+        }
+        let problem = if self.aliases.contains_key(target) {
+            format!("`{target}` is itself an alias: an alias names a parameter")
+        } else {
+            match self.bindings[0].get(target).copied() {
+                Some(Binding::Param(id)) if self.module.params[id.0].local => format!(
+                    "`{target}` is a local parameter, which cannot be set under another name"
+                ),
+                Some(Binding::Param(id)) => {
+                    // A clashing name was reported where the names were
+                    // collected, and names nothing.
+                    if self.aliases.get(name) == Some(decl) {
+                        self.module.params[id.0].aliases.push(decl.name.clone());
+                    }
+                    return;
+                }
+                _ => format!("`{target}` is not a parameter of the module"),
+            }
+        };
+        self.error(Kind::Undeclared, decl.target.span, problem);
+    }
+
+    /// What to say of a name that no declaration in scope holds, when it is
+    /// an alias: the module shall use the parameter's own name (3.4.7).
+    fn alias_use(&self, name: &str) -> Option<String> {
+        self.aliases.get(name).map(|decl| {
+            let target = &decl.target.name;
+            format!(
+                "`{name}` is an alias of `{target}`, which the module reads by its own name alone"
+            )
+        })
     }
 
     fn reserve_names<'a>(&mut self, names: impl IntoIterator<Item = &'a Ident>) {
@@ -2935,6 +3095,8 @@ impl Analyzer {
                 span: param.span,
                 ty: decl.ty,
                 depth,
+                local: decl.local,
+                aliases: Vec::new(),
                 default,
                 value,
                 ranges,
@@ -3497,6 +3659,11 @@ impl Analyzer {
                     }
                 }
             }
+            ExprKind::Limit(limit) => {
+                for arg in &mut limit.args {
+                    self.break_recursion_in(from, arg, reaches);
+                }
+            }
             ExprKind::Const(_)
             | ExprKind::Param(_)
             | ExprKind::SimParamGiven(_)
@@ -3539,6 +3706,8 @@ impl Analyzer {
             sim_params: &mut module.sim_params,
             body_heights,
             call_depths,
+            limit_sites: 0,
+            task_argument: false,
             nesting: 1, // `one` may group the analog statement and its calls in a block.
             diags: &mut self.diags,
             expansions: 0,
@@ -3758,6 +3927,14 @@ impl Analyzer {
         let name = task.name.name.as_str();
         if name == "$bound_step" {
             return self.bound_step(&task.args, span);
+        }
+        if name == "$limit" {
+            self.error(
+                Kind::InvalidCall,
+                task.name.span,
+                "`$limit` is a system function and stands in an expression, as in `vd = $limit(V(a, c), \"pnjlim\", vte, vcrit);`",
+            );
+            return StmtKind::Invalid;
         }
         let Some(kind) = TaskKind::from_name(name) else {
             self.error(
@@ -4012,6 +4189,17 @@ impl Analyzer {
                 rest = after;
                 continue;
             }
+            // `%m` takes no argument (Accellera Verilog-AMS LRM, 9.4.3,
+            // Table 9-22). OSDI v0.3 gives a library no way to ask for the
+            // name of an instance, so the module's name stands for it.
+            if let Some(after) = spec.strip_prefix(['m', 'M']) {
+                if !literal.is_empty() {
+                    parts.push(Part::Text(std::mem::take(&mut literal)));
+                }
+                parts.push(Part::ModuleName);
+                rest = after;
+                continue;
+            }
             let flags = spec
                 .chars()
                 .take_while(|c| matches!(c, '-' | '+' | ' ' | '#' | '0'))
@@ -4059,7 +4247,7 @@ impl Analyzer {
                         Kind::Unsupported,
                         span,
                         format!(
-                            "the semantic stage does not write the format specification `%{conversion}` yet: `%d`, `%h`, `%o`, `%e`, `%f` and `%g` are written, in either case, with the flags, width and precision of C"
+                            "the semantic stage does not write the format specification `%{conversion}` yet: `%d`, `%h`, `%o`, `%e`, `%f` and `%g` are written, in either case, with the flags, width and precision of C, and a bare `%m`"
                         ),
                     );
                     return false;
@@ -4116,12 +4304,17 @@ impl Analyzer {
     fn assignment(&mut self, target: &Ident, value: &ast::Expr) -> StmtKind {
         let variable = match self.lookup(&target.name) {
             Some(Binding::Var(id)) => Some(id),
-            Some(Binding::Param(_)) => {
+            Some(Binding::Param(id)) => {
+                let what = if self.module.params[id.0].local {
+                    "local parameter"
+                } else {
+                    "parameter"
+                };
                 self.error(
                     Kind::InvalidAssignment,
                     target.span,
                     format!(
-                        "`{}` is a parameter and cannot be assigned to: only a variable can",
+                        "`{}` is a {what} and cannot be assigned to: only a variable can",
                         target.name
                     ),
                 );
@@ -4161,11 +4354,10 @@ impl Analyzer {
                 None
             }
             None => {
-                self.error(
-                    Kind::Undeclared,
-                    target.span,
-                    format!("`{}` is not a declared variable", target.name),
-                );
+                let message = self
+                    .alias_use(&target.name)
+                    .unwrap_or_else(|| format!("`{}` is not a declared variable", target.name));
+                self.error(Kind::Undeclared, target.span, message);
                 None
             }
         };
@@ -4840,7 +5032,11 @@ impl Analyzer {
                 Expr::invalid(span)
             }
             None => {
-                if self.access_hidden(&name.name) || self.access_function(&name.name).is_empty() {
+                if let Some(message) = self.alias_use(&name.name) {
+                    self.error(Kind::Undeclared, span, message);
+                } else if self.access_hidden(&name.name)
+                    || self.access_function(&name.name).is_empty()
+                {
                     let scope = if self.in_function.is_some() {
                         ": an analog function reads its arguments, its own variables and the parameters of the module alone (4.7.1)"
                     } else {
@@ -4914,6 +5110,10 @@ impl Analyzer {
                 }
                 "$bound_step" => {
                     "`$bound_step` is a system task and stands as a statement, as in `$bound_step(1e-6);`"
+                        .to_owned()
+                }
+                "$limit" => {
+                    "`$limit` takes its arguments in parentheses, as in `$limit(V(a, c), \"pnjlim\", vte, vcrit)`"
                         .to_owned()
                 }
                 "$discontinuity" => {
@@ -5164,6 +5364,7 @@ impl Analyzer {
                 "$simparam" => return self.sim_param(args, span),
                 "$mfactor" => function = Some(Function::Mfactor),
                 "$port_connected" => return self.port_connected(args, span),
+                "$limit" => return self.limit(args, span),
                 other => unread = Some(other),
             }
         }
@@ -5473,11 +5674,10 @@ impl Analyzer {
                 None
             }
             None => {
-                self.error(
-                    Kind::Undeclared,
-                    name.span,
-                    format!("`{}` is not a declared parameter", name.name),
-                );
+                let message = self
+                    .alias_use(&name.name)
+                    .unwrap_or_else(|| format!("`{}` is not a declared parameter", name.name));
+                self.error(Kind::Undeclared, name.span, message);
                 None
             }
         };
@@ -5560,6 +5760,116 @@ impl Analyzer {
                 args: Vec::new(),
             },
             ty: Type::Integer,
+            span,
+        }
+    }
+
+    /// `$limit(access, "name" [, args])` (Accellera Verilog-AMS LRM,
+    /// 9.17.3): the value of an access function, limited from iteration to
+    /// iteration by the built-in function of the simulator the string names.
+    /// The compiler writes `"pnjlim"`, with its step size and critical
+    /// voltage, and `"fetlim"`, with its threshold voltage. The language
+    /// leaves the choice to the simulator where no name is given, or a name
+    /// it does not know, and lets the name be a user-defined analog
+    /// function; OSDI v0.3 identifies a built-in by name and arity,
+    /// so those calls are reported rather than written to something the
+    /// simulator would not recognise.
+    fn limit(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+        let Some(access) = args.first() else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                "`$limit` takes an access function, the name of a limiting function of the simulator and its arguments, as in `$limit(V(a, c), \"pnjlim\", vte, vcrit)`",
+            );
+            return Expr::invalid(span);
+        };
+        let access = self.expr(access);
+        if access.is_invalid() {
+            return Expr::invalid(span);
+        }
+        let ExprKind::Probe(probe) = access.kind else {
+            self.error(
+                Kind::TypeMismatch,
+                args[0].span,
+                "the first argument of `$limit` shall be an access function applied to a branch, as in `V(a, c)`",
+            );
+            return Expr::invalid(span);
+        };
+        let Some(name) = args.get(1) else {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                "`$limit` names the limiting function of the simulator as a string after the access function, as in `$limit(V(a, c), \"pnjlim\", vte, vcrit)`: the language leaves the choice to the simulator where no name is given, and OSDI v0.3 has no entry for a call that names none",
+            );
+            return Expr::invalid(span);
+        };
+        let written = name.span;
+        let function = match &name.kind {
+            ast::ExprKind::Str(name) => match name.as_str() {
+                "pnjlim" => LimitFunction::Pnjlim,
+                "fetlim" => LimitFunction::Fetlim,
+                other => {
+                    self.error(
+                        Kind::Unsupported,
+                        written,
+                        format!(
+                            "`$limit` names the limiting function `{other}` of the simulator, which the compiler does not write: `\"pnjlim\"` and `\"fetlim\"` are the ones it names"
+                        ),
+                    );
+                    return Expr::invalid(span);
+                }
+            },
+            ast::ExprKind::Ident(_) => {
+                self.error(
+                    Kind::Unsupported,
+                    written,
+                    "`$limit` names a built-in limiting function of the simulator as a string, `\"pnjlim\"` or `\"fetlim\"`; a user-defined analog function as the limiting function is not compiled",
+                );
+                return Expr::invalid(span);
+            }
+            _ => {
+                self.error(
+                    Kind::TypeMismatch,
+                    written,
+                    "`$limit` names a built-in limiting function of the simulator as a string, as in `\"pnjlim\"`",
+                );
+                return Expr::invalid(span);
+            }
+        };
+        let (expected, what) = function.arity();
+        let rest = &args[2..];
+        if rest.len() != expected {
+            self.error(
+                Kind::InvalidCall,
+                span,
+                format!(
+                    "`$limit` with `\"{}\"` takes {expected} argument{} after the name, {what}, found {}",
+                    function.as_str(),
+                    if expected == 1 { "" } else { "s" },
+                    rest.len()
+                ),
+            );
+        }
+        let mut checked = Vec::with_capacity(rest.len());
+        for arg in rest {
+            let arg = convert(Type::Real, self.expr(arg));
+            if arg.is_invalid() {
+                return Expr::invalid(span);
+            }
+            checked.push(arg);
+        }
+        if rest.len() != expected {
+            return Expr::invalid(span);
+        }
+        Expr {
+            kind: ExprKind::Limit(Limit {
+                site: 0, // Assigned during inlining, before loops are unrolled.
+                function,
+                probe,
+                args: checked,
+                span,
+            }),
+            ty: Type::Real,
             span,
         }
     }
@@ -5963,6 +6273,9 @@ impl InlineNode<'_> {
                         };
                         pending.extend(args.iter().map(|arg| (Expression(arg), arg_depth)));
                     }
+                    ExprKind::Limit(limit) => {
+                        pending.extend(limit.args.iter().map(|arg| (Expression(arg), child)));
+                    }
                     ExprKind::Const(_)
                     | ExprKind::Param(_)
                     | ExprKind::SimParamGiven(_)
@@ -6087,6 +6400,10 @@ struct Inliner<'a> {
     body_heights: Vec<usize>,
     /// Depth at each call site in its original, immutably borrowed tree.
     call_depths: HashMap<*const Expr, usize>,
+    /// Number of distinct limiting calls in the expanded module so far.
+    limit_sites: usize,
+    /// Capture stateful calls in the task's phase-guarded argument steps.
+    task_argument: bool,
     /// Depth at which the current body's statements are being inserted.
     nesting: usize,
     diags: &'a mut Diagnostics,
@@ -6263,12 +6580,14 @@ impl<'a> Inliner<'a> {
             StmtKind::Task(source) => {
                 let mut task = source.clone();
                 task.argument_steps.caller_variables = self.vars.len();
+                let outer = std::mem::replace(&mut self.task_argument, true);
                 let arguments = self.eager_operands(
                     source.arguments(),
                     copies,
                     depth,
                     &mut task.argument_steps.statements,
                 );
+                self.task_argument = outer;
                 for (argument, value) in task.arguments_mut().zip(arguments) {
                     *argument = value;
                 }
@@ -6279,7 +6598,9 @@ impl<'a> Inliner<'a> {
             }
             StmtKind::BoundStep { value, .. } => {
                 let caller_variables = self.vars.len();
+                let outer = std::mem::replace(&mut self.task_argument, true);
                 let (statements, value) = self.operand(value, copies, depth);
+                self.task_argument = outer;
                 out.push(Stmt {
                     kind: StmtKind::BoundStep {
                         argument_steps: ArgumentSteps {
@@ -6639,6 +6960,26 @@ impl<'a> Inliner<'a> {
                 function: *function,
                 args: self.eager_operands(args, copies, depth, out),
             },
+            ExprKind::Limit(limit) => {
+                let args = self.eager_operands(&limit.args, copies, depth, out);
+                self.limit_sites += 1;
+                let kind = ExprKind::Limit(Limit {
+                    site: self.limit_sites,
+                    function: limit.function,
+                    probe: limit.probe.clone(),
+                    args,
+                    span: limit.span,
+                });
+                if self.task_argument {
+                    let value = Expr {
+                        kind,
+                        ty: expr.ty,
+                        span,
+                    };
+                    return self.capture("limited", value, depth, out);
+                }
+                kind
+            }
         };
         Expr {
             kind,

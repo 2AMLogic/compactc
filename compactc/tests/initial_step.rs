@@ -95,6 +95,11 @@ fn what_setup_cannot_reproduce_is_reported_where_it_stands() {
         ("@(initial_step)\nI(a, b) <+ p;", 11, "contribution"),
         ("@(initial_step)\nx = ddt(p);", 11, "analog operator"),
         (
+            "@(initial_step)\nx = $limit(V(a, b), \"pnjlim\", p, p);",
+            11,
+            "access function",
+        ),
+        (
             "@(initial_step)\n$strobe(\"hi\");",
             11,
             "`$strobe` in an `@(initial_step)` block",
@@ -119,6 +124,12 @@ fn what_setup_cannot_reproduce_is_reported_where_it_stands() {
             "assigned both",
         ),
         ("y = x;\n@(initial_step)\nx = p;", 10, "read before"),
+        // Setup would leave the last block's value for the first read.
+        (
+            "@(initial_step) x = 1.0;\nI(a, b) <+ x;\n@(initial_step) x = 2.0;\nI(a, b) <+ x;",
+            11,
+            "read before",
+        ),
         (
             "@(initial_step)\nx = p;\nwhile (half(0, x) > 0) y = 1;",
             12,

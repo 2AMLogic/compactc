@@ -281,6 +281,64 @@ endmodule"#;
     );
 }
 
+#[test]
+fn ngspice_prints_the_module_name_for_the_hierarchical_name_conversion() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-module-name");
+    let library = scratch.path().join("format_probe.osdi");
+    let model = r#"`include "disciplines.vams"
+module format_probe(p,n);
+  inout p,n; electrical p,n;
+  analog begin
+    I(p,n) <+ V(p,n);
+    $strobe("%m");
+    $warning("%g %M %d", V(p,n), 7);
+    $display("twice %m and %M, escaped %%m %%M");
+  end
+endmodule"#;
+    codegen::compile_source(
+        "format_probe.va",
+        model,
+        &library,
+        &codegen::Options::default(),
+    )
+    .unwrap();
+    let deck = Deck::new("module name in messages")
+        .pre_osdi(&library)
+        .line("V1 p 0 1.25")
+        .line("V2 q 0 2.5")
+        .line("Nfirst p 0 probe")
+        .line("Nsecond q 0 probe")
+        .line(".model probe format_probe")
+        .saves(["i(v1)"]);
+    let (status, output) = run_output(&harness, &scratch, "name.cir", &deck, &Analysis::Op);
+    assert!(status.success(), "{output}");
+    // Each line is `OSDI(level) instance: payload`, where all before the
+    // payload is the simulator's own.
+    let mut found: Vec<(&str, &str)> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("OSDI("))
+        .map(|line| {
+            line.split_once(") ")
+                .and_then(|(_, rest)| rest.split_once(": "))
+                .unwrap_or_else(|| panic!("an unexpected log line: {line}"))
+        })
+        .collect();
+    found.sort_unstable();
+    let display = "twice format_probe and format_probe, escaped %m %M";
+    let expected = [
+        ("nfirst", "1.25 format_probe 7"),
+        ("nfirst", "format_probe"),
+        ("nfirst", display),
+        ("nsecond", "2.5 format_probe 7"),
+        ("nsecond", "format_probe"),
+        ("nsecond", display),
+    ];
+    assert_eq!(found, expected, "{output}");
+}
+
 /// Run the analysis and retain both its plot and the simulator's console output.
 fn run_output(
     harness: &Harness,
@@ -292,10 +350,18 @@ fn run_output(
     let text = deck.render(analysis, RawFormat::Ascii).unwrap();
     let path = scratch.write(name, &text);
     let output = std::process::Command::new(harness.ngspice().path())
+        // ngspice 42 can interleave a message's prefix and payload with
+        // those of another instance when it evaluates them in parallel.
+        .env("OMP_THREAD_LIMIT", "1")
         .args(["-n", "-b", "-r"])
         .arg(path.with_extension("raw"))
         .arg(&path)
         .current_dir(scratch.path())
+        // ngspice evaluates device instances on OpenMP threads, whose
+        // `OSDI(level) instance: ` prefixes and messages can interleave on
+        // one line. One thread keeps each instance's lines whole.
+        // `OMP_NUM_THREADS` does not do this: ngspice sets its own count.
+        .env("OMP_THREAD_LIMIT", "1")
         .output()
         .expect("run ngspice");
     let log = format!(

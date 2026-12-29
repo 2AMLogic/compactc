@@ -14,13 +14,17 @@ use std::ptr::NonNull;
 use libloading::Library as DynamicLibrary;
 
 use super::abi::{
-    self, symbol, OsdiDescriptor, OsdiJacobianEntry, OsdiLimFunction, OsdiLogFn, OsdiNode,
-    OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, Version,
+    self, symbol, LimitCallback, OsdiDescriptor, OsdiJacobianEntry, OsdiLimFunction, OsdiLogFn,
+    OsdiNode, OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, Version,
 };
 
 // Multiple opens of the same file can share a single §4.1.1 callback slot.
 // Exclude writes to that slot while a device can call through it.
 pub(super) static LOG_SLOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+// The same holds for the §4.2.2 table of `$limit` functions: an
+// installation excludes an evaluation that reads the table, and the other
+// way round.
+pub(super) static LIM_SLOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// A loaded OSDI device library.
 ///
@@ -602,13 +606,8 @@ unsafe fn read(handle: &DynamicLibrary, path: &Path) -> Result<Exports, LoadErro
             None
         } else {
             // SAFETY: `OSDI_LIM_TABLE` is the array of entries itself (§4.2.2).
-            let table = address(handle, path, symbol::LIM_TABLE)?
-                .cast::<OsdiLimFunction>()
-                .as_ptr();
-            Some(NonNull::from(std::slice::from_raw_parts(
-                table,
-                count as usize,
-            )))
+            let table = address(handle, path, symbol::LIM_TABLE)?.cast::<OsdiLimFunction>();
+            Some(NonNull::slice_from_raw_parts(table, count as usize))
         };
         Ok(Exports {
             version: found,
@@ -693,13 +692,44 @@ impl Library {
     /// The library's built-in `$limit` functions, in the order of
     /// `OSDI_LIM_TABLE` (§4.2.2); empty when it uses none.
     ///
-    /// Their `func_ptr` fields are what the simulator writes.
-    pub fn lim_functions(&self) -> &[OsdiLimFunction] {
-        // SAFETY: the table stays mapped while `self` lives.
-        self.lim_functions.map_or(&[], |pointer| unsafe {
-            // SAFETY: the table stays mapped while `self` lives.
-            pointer.as_ref()
+    /// This snapshot retains the callback pointers as they were when copied.
+    /// The names point into the library and may only be read while it is mapped.
+    pub fn lim_functions(&self) -> Vec<OsdiLimFunction> {
+        let _guard = LIM_SLOT.read().unwrap();
+        self.lim_functions.map_or_else(Vec::new, |table| {
+            // SAFETY: the table stays mapped while self lives and the read
+            // lock excludes writes for the duration of the copy.
+            unsafe { table.as_ref() }.to_vec()
         })
+    }
+
+    /// Installs a callback for every entry matching both the name and the
+    /// number of trailing arguments (§5.12.2). Returns false if none match.
+    /// Callbacks must not reenter the loader while the slot is in use.
+    pub fn set_limit_function(&self, name: &str, function: LimitCallback) -> bool {
+        let Some(mut table) = self.lim_functions else {
+            return false;
+        };
+        let (arity, pointer) = match function {
+            LimitCallback::One(f) => (1, f as *mut c_void),
+            LimitCallback::Two(f) => (2, f as *mut c_void),
+        };
+        let _guard = LIM_SLOT.write().unwrap();
+        // SAFETY: the writable symbol spans the declared entries (§4.2.2).
+        // The lock excludes readers and writers across all library handles.
+        let entries = unsafe { table.as_mut() };
+        let mut installed = false;
+        for entry in entries {
+            // SAFETY: each non-null name is a mapped C string (§5.12.1).
+            if entry.num_args == arity
+                && !entry.name.is_null()
+                && unsafe { CStr::from_ptr(entry.name) }.to_bytes() == name.as_bytes()
+            {
+                entry.func_ptr = pointer;
+                installed = true;
+            }
+        }
+        installed
     }
 
     /// Installs `log` as the library's `osdi_log` callback (§4.1), through
