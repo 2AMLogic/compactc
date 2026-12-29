@@ -210,6 +210,12 @@ When comparing BSIM-CMG results, record any change to the model spelling or
 card value. For example, report a run with `eotacc=1.000000000000001e-10`
 as a modified card alongside the result at the published `1e-010`.
 
+## Single-device transient
+
+The reduced `devtype=1 pvag=0` pulse test records the original drain-current
+failure, the attempted steps where the two runs separate, and a comparison
+at two internal step caps. [Experiment and reproducing command](bsimcmg-transient.md)
+
 ## Jacobian
 
 The analytical Jacobian of the `compactc` build against finite differences of

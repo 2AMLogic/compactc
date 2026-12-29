@@ -365,18 +365,43 @@ fn read_ascii(
 ) -> Result<Vec<f64>, ParseError> {
     let mut data = Vec::new();
     for point in 0..points {
-        for _ in 0..variables {
-            let raw = lines.next().ok_or_else(|| {
+        for variable in 0..variables {
+            // The interactive `write` command puts a blank line between points.
+            let raw = if point > 0 && variable == 0 {
+                lines.find(|raw| !raw.iter().all(u8::is_ascii_whitespace))
+            } else {
+                lines.next()
+            }
+            .ok_or_else(|| {
                 ParseError::new(
                     lines.line + 1,
                     format!("Values section ends early at point {point}"),
                 )
             })?;
             let text = utf8(raw, lines.line)?;
-            let token = text
-                .split_whitespace()
-                .next_back()
+            let mut fields = text.split_whitespace();
+            let first = fields
+                .next()
                 .ok_or_else(|| ParseError::new(lines.line, "blank line in the Values section"))?;
+            let token = if variable == 0 {
+                if first.parse::<usize>() != Ok(point) {
+                    return Err(ParseError::new(
+                        lines.line,
+                        format!("expected point index {point}, found '{first}'"),
+                    ));
+                }
+                fields.next().ok_or_else(|| {
+                    ParseError::new(
+                        lines.line,
+                        format!("missing value after point index {point}"),
+                    )
+                })?
+            } else {
+                first
+            };
+            if fields.next().is_some() {
+                return Err(ParseError::new(lines.line, "extra field after ASCII value"));
+            }
             let kind = if complex { "complex value" } else { "value" };
             let invalid = || ParseError::new(lines.line, format!("invalid {kind} '{token}'"));
             if complex {
@@ -886,6 +911,62 @@ mod tests {
         let err = parse_error(&binary(&few, &REAL_VALUES));
         assert_eq!(err.line, REAL_HEADER.len());
         assert!(err.message.contains("malformed variable line"), "{err}");
+    }
+
+    #[test]
+    fn ascii_write_separates_complete_points_with_blank_lines() {
+        let mut bytes = text(REAL_HEADER);
+        bytes.extend_from_slice(
+            b"Values:\n 0\t0.0\n\t1.0\n\t0.0\n\n 1\t0.001\n\t0.63\n\t-0.00037\n\n",
+        );
+        let plot = RawData::parse(&bytes).unwrap();
+        assert_eq!(plot.sample(2, 1), Some(Sample::real(-0.00037)));
+
+        let mut missing = text(REAL_HEADER);
+        missing.extend_from_slice(b"Values:\n 0\t0.0\n\t1.0\n\n 1\t0.001\n\t0.63\n\t-0.00037\n");
+        assert_eq!(
+            parse_error(&missing).message,
+            "blank line in the Values section"
+        );
+    }
+
+    #[test]
+    fn an_index_without_a_value_does_not_supply_the_initial_time() {
+        let bytes = ascii(
+            REAL_HEADER,
+            &[&["", "1.0", "0.0"], &["0.001", "0.63", "-0.00037"]],
+        );
+        let err = parse_error(&bytes);
+        assert_eq!(err.line, REAL_HEADER.len() + 2);
+        assert_eq!(err.message, "missing value after point index 0");
+    }
+
+    #[test]
+    fn ascii_points_have_one_index_and_one_value_per_variable() {
+        for (row, line, expected) in [
+            (
+                "0 0.001\n 1.0\n 2.0",
+                0,
+                "expected point index 1, found '0'",
+            ),
+            (
+                "1 0.001 2.0\n 1.0\n 2.0",
+                0,
+                "extra field after ASCII value",
+            ),
+            (
+                "1 0.001\n 1.0 2.0\n 2.0",
+                1,
+                "extra field after ASCII value",
+            ),
+        ] {
+            let mut bytes = ascii(REAL_HEADER, &[&["0.0", "1.0", "2.0"]]);
+            bytes.push(b'\n');
+            bytes.extend_from_slice(row.as_bytes());
+            let err = parse_error(&bytes);
+            assert_eq!(err.line, REAL_HEADER.len() + 6 + line);
+            assert_eq!(err.message, expected);
+        }
     }
 
     #[test]
