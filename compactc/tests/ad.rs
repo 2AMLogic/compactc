@@ -7054,3 +7054,49 @@ fn differentiated_value(lowered: &ad::Lowered, call: NodeId) -> NodeId {
         other => panic!("a $limit: {other:?}"),
     }
 }
+
+#[test]
+fn a_loop_run_at_setup_is_evaluated_with_its_slope_and_its_limit() {
+    let text = concat!(
+        "`include \"disciplines.vams\"\n",
+        "module m(p, n);\n",
+        "  inout p, n;\n",
+        "  electrical p, n;\n",
+        "  parameter integer nf = 1;\n",
+        "  integer i, j;\n",
+        "  real s;\n",
+        "  analog begin\n",
+        "    s = 0.0;\n",
+        "    if (nf > 0) for (i = 0; i < nf; i = i + 1) begin\n",
+        "      j = 0;\n",
+        "      while (j <= i) begin s = s + 1.0 / (1.0 + j); j = j + 1; end\n",
+        "    end\n",
+        "    I(p, n) <+ s * V(p, n) * V(p, n);\n",
+        "  end\n",
+        "endmodule\n",
+    )
+    .to_owned();
+    let (out, analyzed, differentiated) = differentiate("runtime.va", &text);
+    let (lowered, jacobian) = (differentiated.lowered(), differentiated.jacobian());
+    assert!(!jacobian.has_errors(), "{}", jacobian.render(&out));
+    let module = last_module(&analyzed);
+    let (p, n) = (circuit_node(module, "p"), circuit_node(module, "n"));
+    let v = 1.5;
+    for nf in [0, 1, 2, 7] {
+        let sum: f64 = (0..nf)
+            .flat_map(|i| (0..=i).map(|j| 1.0 / (1.0 + f64::from(j))))
+            .sum();
+        let mut inputs = fixture_inputs(module, v);
+        inputs.set(Input::Param(ParamId(0)), f64::from(nf));
+        let evaluated = lowered.evaluate(&inputs);
+        assert!(!evaluated.failed(), "nf = {nf}");
+        let residual = residuals(jacobian, &evaluated, &[p, n]);
+        let stamp = dense(jacobian, &evaluated, &[p, n]);
+        near(Some(residual[0].0), sum * v * v, &format!("nf = {nf}"));
+        near(Some(stamp[0][0].0), 2.0 * sum * v, &format!("nf = {nf}"));
+    }
+    // 2000 turns of the outer loop take more than the limit in all.
+    let mut inputs = fixture_inputs(module, v);
+    inputs.set(Input::Param(ParamId(0)), 2000.0);
+    assert!(lowered.evaluate(&inputs).failed());
+}
