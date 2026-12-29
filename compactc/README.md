@@ -678,8 +678,34 @@ the instance returns the fatal flag on that and every subsequent evaluation.
 
 Both forms of the resistor compile. The potential form uses the same
 branch equation as an inductor, whose reactive residual is the negative
-flux. A series resistance that switches to a zero-voltage source at zero
-ohms keeps its branch equation in both modes and needs no node collapse.
+flux.
+
+A series resistance that switches to a zero-voltage source at zero ohms,
+`if (r > 0) I(a, b) <+ V(a, b) / r; else V(a, b) <+ 0.0;`, is declared as a
+collapsible node pair (§5.1.7-5.1.9): the descriptor holds no branch current
+for it, and at zero ohms the simulator merges the two nodes. So is a branch
+that is always `V(a, b) <+ 0.0`. A branch qualifies when
+
+- at least one end is an internal node (the other may be a node, a port or
+  ground);
+- every potential contribution to it is the literal zero, or a variable
+  the compiler can see is that zero;
+- its current is never read; and
+- what switches it is fixed once the instance is set up, which excludes a
+  condition that calls `$simparam` outside `analog initial`.
+
+The pairs are further limited to what ngspice 47 merges correctly (measured,
+2026-12-29, by black-box runs; `cargo test -p compactc --test collapse`):
+
+- the collapsible branches form no loop and never join two ports through
+  internal nodes;
+- a branch to ground collapses only when its internal node is in no other
+  pair, as ngspice loses nodes merged into one that merges into ground.
+
+A branch left out by these, taken in the order of the branches with those to
+ground last, keeps its current. So does every other zero-volt source,
+including every branch between two ports.
+
 A port declared as ground is reported at its source location, as the
 interface has no terminal for the reference node. `$discontinuity` is
 written to nothing, as the interface carries none of it.

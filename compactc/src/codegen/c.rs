@@ -462,12 +462,6 @@ fn c_name(name: &str, span: Span) -> String {
     }
 }
 
-/// Whether the terminal is a ground (Accellera Verilog-AMS LRM, 3.6.4),
-/// which no unknown stands for.
-fn is_ground(node: &crate::sema::Node) -> bool {
-    node.ground.is_some() || matches!(node.kind, CircuitNodeKind::Ground)
-}
-
 /// The units of the flow and of the potential of `branch`, which its
 /// discipline gives (Accellera Verilog-AMS LRM, 3.6.2.1); empty where it
 /// gives none.
@@ -680,7 +674,7 @@ impl<'a> Model<'a> {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| !is_ground(node))
+            .filter(|(_, node)| !node.is_ground())
             .map(|(index, _)| Unknown::Voltage(CircuitNode(index)));
         let currents = dag
             .jacobian()
@@ -883,7 +877,7 @@ impl<'a> Model<'a> {
     /// The node of a noise source a terminal of its branch stands for
     /// (§5.2.2): the index of the unknown, and `UINT32_MAX` for the
     /// reference node, which is no unknown.
-    fn noise_node(&self, terminal: &Terminal) -> u32 {
+    fn descriptor_node(&self, terminal: &Terminal) -> u32 {
         match terminal {
             Terminal::Ground => u32::MAX,
             Terminal::Node(node) => self.unknown(*node).map_or(u32::MAX, |index| index as u32),
@@ -2464,10 +2458,18 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
             "        {}, /* §5.1.6 */",
             list("jacobian", entries, "OsdiJacobianEntry")
         );
-        let _ = writeln!(
-            out,
-            "        0u, (const OsdiNodePair *)0, OSDI_NO_OFFSET, /* §5.1.7-5.1.9: no pair collapses */"
-        );
+        let pairs = model.lowered().collapsible().len();
+        if pairs == 0 {
+            let _ = writeln!(
+                out,
+                "        0u, (const OsdiNodePair *)0, OSDI_NO_OFFSET, /* §5.1.7-5.1.9: no pair collapses */"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "        {pairs}u, {p}collapsible, (uint32_t)offsetof({p}Instance, collapsed), /* §5.1.7-5.1.9 */"
+            );
+        }
         let _ = writeln!(
             out,
             "        {}, {noise}u, /* §5.1.10, §5.1.11 */",
@@ -2656,6 +2658,13 @@ impl Model<'_> {
                 "    double bound_step; /* §5.1.20: the step $bound_step allows */"
             );
         }
+        let pairs = self.lowered().collapsible().len();
+        if pairs > 0 {
+            let _ = writeln!(
+                out,
+                "    bool collapsed[{pairs}]; /* §5.1.9: whether each collapsible pair is one node */"
+            );
+        }
         if self.checks_repeat() {
             if nodes > 0 {
                 let _ = writeln!(out, "    double last_solve[{nodes}];");
@@ -2831,6 +2840,31 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "}};");
         }
+        let pairs = self.lowered().collapsible();
+        if !pairs.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "/* The pairs of nodes `setup_instance` may collapse (§5.1.8): the first merges into the second, and a ground is UINT32_MAX. */"
+            );
+            let _ = writeln!(
+                out,
+                "static const OsdiNodePair {p}collapsible[{}] = {{",
+                pairs.len()
+            );
+            for pair in pairs {
+                let first = self.descriptor_node(&Terminal::Node(pair.node));
+                let into = pair.into.map_or(Terminal::Ground, Terminal::Node);
+                let _ = writeln!(
+                    out,
+                    "    {{ {first}u, {}u }}, /* ({}, {}) */",
+                    self.descriptor_node(&into),
+                    c_comment(self.terminal_name(&Terminal::Node(pair.node))),
+                    c_comment(self.terminal_name(&into)),
+                );
+            }
+            let _ = writeln!(out, "}};");
+        }
         let noise = self.noise();
         if !noise.is_empty() {
             let _ = writeln!(out);
@@ -2856,7 +2890,7 @@ impl Model<'_> {
                 // instead would bypass an expression sensing that current.
                 let pair = match self.unknown(Unknown::Current(source.branch)) {
                     Some(index) => (index as u32, u32::MAX),
-                    None => (self.noise_node(from), self.noise_node(to)),
+                    None => (self.descriptor_node(from), self.descriptor_node(to)),
                 };
                 let name = source
                     .name
@@ -3443,9 +3477,21 @@ impl Model<'_> {
                 let _ = writeln!(out, "    in->noise_exponent[{index}] = 0.0;");
             }
         }
+        // Which pairs are one node, from conditions fixed from here on.
+        let pairs = self.lowered().collapsible();
+        let conditions: Vec<NodeId> = pairs.iter().filter_map(|pair| pair.when).collect();
+        let (collapse_text, collapse_used) = Block {
+            model: self,
+            callback: Callback::Setup(Scope::Instance),
+            prefix: "c",
+            indent: "    ".to_owned(),
+            used: Used::default(),
+        }
+        .write(&conditions, &[], "")
+        .map_err(|diagnostic| vec![diagnostic])?;
         // A local parameter's range may be the only use of the model data.
         let mut local_checks = String::new();
-        let mut uses_model = !instances.is_empty() || setup_used.model;
+        let mut uses_model = !instances.is_empty() || setup_used.model || collapse_used.model;
         for local in &self.local_bounds {
             uses_model |= self
                 .write_range(local, None, Scope::Instance, &mut local_checks)?
@@ -3487,6 +3533,20 @@ impl Model<'_> {
             out.push_str(&setup_text);
             for (node, name) in &setup {
                 let _ = writeln!(out, "    in->s_{name} = s{};", node.0);
+            }
+        }
+        if !pairs.is_empty() {
+            let _ = writeln!(
+                out,
+                "    /* A pair is one node where its branch is the zero potential source (§5.1.9). */"
+            );
+            out.push_str(&collapse_text);
+            for (index, pair) in pairs.iter().enumerate() {
+                let collapsed = match pair.when {
+                    Some(condition) => format!("(c{} != 0.0)", condition.0),
+                    None => "true".to_owned(),
+                };
+                let _ = writeln!(out, "    in->collapsed[{index}] = {collapsed};");
             }
         }
         if instances.is_empty() && self.local_bounds.is_empty() {
