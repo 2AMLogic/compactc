@@ -152,9 +152,10 @@ struct Run {
     failures: Vec<Failure>,
 }
 
-/// The sample grid an analysis must produce.
-fn grid(analysis: &Analysis) -> Vec<f64> {
-    match *analysis {
+/// The sample grid an analysis must produce. An analysis without a fixed grid
+/// cannot be compared point by point and is refused.
+fn grid(analysis: &Analysis) -> Result<Vec<f64>, String> {
+    let points = match *analysis {
         Analysis::Dc {
             start, stop, step, ..
         } => {
@@ -183,7 +184,14 @@ fn grid(analysis: &Analysis) -> Vec<f64> {
             (0..=n).map(|i| i as f64 * step).collect()
         }
         Analysis::Op => Vec::new(),
-    }
+        Analysis::TranUic { .. } => {
+            return Err(format!(
+                "{} reports the simulator's own time steps, not a fixed grid",
+                analysis.card()
+            ));
+        }
+    };
+    Ok(points)
 }
 
 /// The samples of `name`, checked against the expected grid.
@@ -264,7 +272,10 @@ impl Run {
         let [Some(reference), Some(candidate)] = plots else {
             return;
         };
-        let expected = grid(analysis);
+        let expected = match grid(analysis) {
+            Ok(expected) => expected,
+            Err(err) => return self.fail(case, err),
+        };
         for &(name, limit) in vectors {
             let pair = (
                 samples(&reference, name, &expected),
@@ -812,6 +823,15 @@ mod tests {
             let error = samples(&noise_plot(&actual), "onoise_spectrum", &expected).unwrap_err();
             assert!(error.contains("point 0"), "{error}");
         }
+    }
+
+    #[test]
+    fn grid_refuses_an_analysis_on_the_simulator_time_steps() {
+        let analysis = Analysis::TranUic {
+            step: 1e-9,
+            stop: 1e-6,
+        };
+        assert!(grid(&analysis).unwrap_err().contains("fixed grid"));
     }
 
     #[test]
