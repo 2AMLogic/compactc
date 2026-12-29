@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -139,6 +139,24 @@ impl Harness {
         &self.ngspice
     }
 
+    /// Renders the same netlist that [`Self::run`] would give ngspice,
+    /// including the run's raw format and absolute OSDI paths.
+    pub fn render_deck(&self, deck: &Deck, analysis: &Analysis) -> Result<String, Error> {
+        let (_, text) = self.prepare_deck(deck, analysis)?;
+        Ok(text)
+    }
+
+    fn prepare_deck(&self, deck: &Deck, analysis: &Analysis) -> Result<(PathBuf, String), Error> {
+        let format = match analysis {
+            Analysis::Tran { .. } | Analysis::TranUic { .. } => RawFormat::Ascii,
+            _ => self.format,
+        };
+        let caller = std::env::current_dir()
+            .map_err(|source| io_error("resolve the caller directory", source))?;
+        let text = deck.render_with_base(analysis, format, Some(&caller))?;
+        Ok((caller, text))
+    }
+
     /// Runs `analysis` on `deck` and parses the `.raw` file it writes.
     pub fn run(&self, deck: &Deck, analysis: &Analysis) -> Result<RawData, Error> {
         self.run_with_output(deck, analysis).map(|(plot, _)| plot)
@@ -151,13 +169,7 @@ impl Harness {
         deck: &Deck,
         analysis: &Analysis,
     ) -> Result<(RawData, String), Error> {
-        let format = match analysis {
-            Analysis::Tran { .. } | Analysis::TranUic { .. } => RawFormat::Ascii,
-            _ => self.format,
-        };
-        let caller = std::env::current_dir()
-            .map_err(|source| io_error("resolve the caller directory", source))?;
-        let text = deck.render_with_base(analysis, format, Some(&caller))?;
+        let (caller, text) = self.prepare_deck(deck, analysis)?;
         let dir = WorkDir::new("ngspice")
             .map_err(|source| io_error("create the work directory", source))?;
         let deck_path = dir.path().join("deck.cir");
@@ -321,6 +333,61 @@ mod tests {
             .run(&Deck::new("two\nlines"), &Analysis::Op)
             .unwrap_err();
         assert!(matches!(err, Error::Deck(DeckError::Newline("title"))));
+    }
+
+    #[test]
+    fn a_rendered_run_deck_uses_the_run_format_and_osdi_path() {
+        let deck = Deck::new("t").pre_osdi("model.osdi");
+        let harness = harness();
+        let tran = Analysis::Tran {
+            step: 1e-12,
+            stop: 1e-9,
+        };
+        let transient = harness.render_deck(&deck, &tran).unwrap();
+        assert!(transient.contains("set filetype=ascii\n"));
+        assert!(transient.contains(".option interp\n"));
+        let model = std::env::current_dir().unwrap().join("model.osdi");
+        assert!(transient.contains(&format!("pre_osdi {}\n", model.display())));
+
+        let dc = Analysis::Dc {
+            source: "V1".to_owned(),
+            start: 0.0,
+            stop: 1.0,
+            step: 0.1,
+        };
+        assert!(!harness
+            .render_deck(&deck, &dc)
+            .unwrap()
+            .contains("set filetype=ascii\n"));
+        assert!(harness
+            .raw_format(RawFormat::Ascii)
+            .render_deck(&deck, &dc)
+            .unwrap()
+            .contains("set filetype=ascii\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_output_receives_the_printed_transient_deck() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = WorkDir::new("echo-deck").unwrap();
+        let echo_deck = dir.path().join("ngspice");
+        // Echo the input deck and leave the raw file absent.
+        fs::write(&echo_deck, "#!/bin/sh\ncat \"$5\"\n").unwrap();
+        fs::set_permissions(&echo_deck, fs::Permissions::from_mode(0o755)).unwrap();
+        let harness = Harness::new(Ngspice::new(echo_deck));
+        let deck = Deck::new("transient").pre_osdi("model.osdi");
+        let tran = Analysis::Tran {
+            step: 1e-12,
+            stop: 1e-9,
+        };
+        let printed = harness.render_deck(&deck, &tran).unwrap();
+        let err = harness.run_with_output(&deck, &tran).unwrap_err();
+        let Error::NoRawFile { output } = err else {
+            panic!("{err}");
+        };
+        assert_eq!(output, printed);
     }
 
     #[test]

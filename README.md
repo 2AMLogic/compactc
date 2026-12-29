@@ -39,12 +39,13 @@ answers and differentially checked against ngspice and OpenVAF run strictly as e
 oracle source code. The opt-in PSP103 comparison on the IHP SG13G2
 transistors, with its recorded run, is in
 [`docs/psp103-verification.md`](docs/psp103-verification.md).
+The [strict DC sweep report](docs/psp103-strict-dc.md) explains why the gate
+sweep of the IHP SG13G2 PMOS stalls in ngspice's transient operating point
+fallback.
 
-The opt-in BSIM-CMG 107 DC and ring-oscillator comparisons are described in
-[`docs/bsimcmg.md`](docs/bsimcmg.md).
-[`docs/psp103-strict-dc.md`](docs/psp103-strict-dc.md) explains why the opt-in
-strict DC gate sweep of the IHP SG13G2 PMOS through PSP103 stalls in ngspice's
-transient operating point fallback.
+The [BSIM-CMG 107 comparisons](docs/bsimcmg.md) cover a standalone DC smoke
+check, a ring oscillator, an in-process Jacobian check and a DC, AC, noise
+and transient matrix. Two ASAP7 nMOS matrix cells fail.
 
 ## Licence
 
