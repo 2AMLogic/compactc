@@ -1,0 +1,11 @@
+# Repo-owned exceptions to the installed Repo Skills (PR #76).
+#
+# Both landing guides carry a local patch: each update-tools run keeps its file
+# lists in a private directory, where v0.31.11 uses fixed /tmp paths that
+# concurrent runs overwrite. A resync or reinstall would undo the patch.
+#
+# Remove both pins once an upstream release carries the fix, then refresh the
+# guides. While pinned, they receive no upstream changes.
+# Regression: scripts/update-tools-landing-test.sh
+.claude/skills/repo/references/update-tools-landing.md
+.agents/skills/repo/references/update-tools-landing.md
