@@ -1,4 +1,4 @@
-# BSIM-CMG 107 in ngspice: comparisons with OpenVAF
+# BSIM-CMG 107: comparisons with OpenVAF and the Jacobian check
 
 An opt-in check that the unmodified BSIM-CMG 107.0.0 source, compiled by
 `compactc` and by OpenVAF, gives the same default-parameter DC gate sweep in
@@ -7,7 +7,8 @@ downloads and neither they nor any binary is committed.
 
 The DC check and the [ring oscillator](#ring-oscillator) both use default
 model parameters and 27 °C. AC, noise, single-device transient, other
-parameter sets and the Jacobian qualification are tracked in #139 and #140.
+parameter sets are tracked in #139. The [Jacobian check](#jacobian) is
+in-process and needs neither ngspice nor OpenVAF; it does not pass yet (#161).
 
 ## Run it
 
@@ -214,3 +215,79 @@ as a modified card alongside the result at the published `1e-010`.
 The reduced `devtype=1 pvag=0` pulse test records the original drain-current
 failure, the attempted steps where the two runs separate, and a comparison
 at two internal step caps. [Experiment and reproducing command](bsimcmg-transient.md)
+
+## Jacobian
+
+The analytical Jacobian of the `compactc` build against finite differences of
+its own residuals (`Device::check_jacobian_by_part`), for `dI/dV` and `dQ/dV`,
+at ten bias points. It takes the same pinned model, a Rust toolchain, a C
+compiler and `curl`:
+
+```sh
+scripts/bsimcmg-jacobian.sh
+```
+
+It runs `compactc/tests/bsimcmg_jacobian.rs`.
+
+### Points
+
+Temperature is 300.15 K. Every point sets `DEVTYPE` (1 n-type, 0 p-type),
+`NRS=1`, `NRD=1` and `RSHS=1000`, that is 1 kOhm of source and drain diffusion
+resistance, and leaves every other parameter at its default. The default
+resistance is 1 mOhm, which would drive amperes at these `di` and `si` and put
+1e3 S on their diagonal entries, hiding the channel from a relative bound.
+Voltages are in V. The bias is prescribed, not a solved operating point. The
+channel current is that printed by the command.
+
+| Point | `DEVTYPE` | `d` | `g` | `s` | `e` | `di` | `si` | Channel current (A) | Inconclusive of 72 |
+|---|---|---|---|---|---|---|---|---|---|
+| n subthreshold forward | 1 | 0.7 | 0.05 | 0 | 0 | 0.699 | 0.001 | 1.103e-12 | **4** |
+| n near-threshold forward | 1 | 0.7 | 0.35 | 0 | 0 | 0.698 | 0.002 | 4.204e-8 | 0 |
+| n saturation forward | 1 | 0.8 | 0.8 | 0 | 0 | 0.78 | 0.02 | 3.240e-5 | 0 |
+| n linear reverse | 1 | 0 | 0.8 | 0.05 | 0 | 0.004 | 0.046 | -1.081e-5 | 0 |
+| n subthreshold reverse | 1 | 0.1 | 0.15 | 0.6 | -0.2 | 0.101 | 0.599 | -8.078e-13 | **4** |
+| p subthreshold forward | 0 | -0.7 | -0.05 | 0 | 0 | -0.699 | -0.001 | -5.400e-12 | **4** |
+| p near-threshold reverse | 0 | 0 | -0.35 | -0.7 | 0 | -0.002 | -0.698 | 1.906e-7 | 0 |
+| p saturation forward | 0 | -0.8 | -0.8 | 0 | 0 | -0.78 | -0.02 | -3.946e-5 | 0 |
+| p linear forward | 0 | -0.05 | -0.8 | 0 | 0 | -0.046 | -0.004 | -1.229e-5 | 0 |
+| p saturation reverse | 0 | 0 | -0.6 | -0.6 | 0.2 | -0.01 | -0.59 | 1.295e-5 | 0 |
+
+### Tolerances, step and pass rule
+
+A comparison is bounded by `absolute + relative * max(|stamp|, |difference|)`.
+The values are constants in the test, committed before its first run and not
+changed since:
+
+| Part | `absolute` | `relative` |
+|---|---|---|
+| `dI/dV` | 1e-15 S | 1e-6 |
+| `dQ/dV` | 1e-24 F | 1e-6 |
+
+The `dQ/dV` term is its own because the largest capacitance at these points is
+below 1e-16 F: the 1e-15 of `dI/dV` would accept any value.
+
+The step of a column is `cbrt(EPSILON) * max(|v|, 1)`, about 6.1e-6 V here,
+with a second sample at half of it. A comparison that the rounding estimate
+leaves undecided is repeated at 1024 times that step.
+
+Each point reports checked, mismatch and inconclusive counts. The command
+exits non-zero unless every point has a nonzero checked count, no mismatch and
+no inconclusive entry.
+
+### Record (2026-12-29)
+
+**Does not pass.** No point has a mismatch and every `dQ/dV` comparison passes.
+The three subthreshold points each have 4 inconclusive `dI/dV` entries in the
+rows `di` and `si`. The residual noise there is comparable to the tolerance at
+the fixed step; #161 has the measurements and blocks #140.
+
+The first run, with the default 1 mOhm resistances and the same bias vectors,
+had no mismatch but inconclusive entries at all ten points.
+
+| Item | Value |
+|---|---|
+| Command | `scripts/bsimcmg-jacobian.sh` |
+| compactc revision | `9891092` |
+| Test executable | SHA-256 `85ce68cd8bb6f4462f2d0514f7214c9cb3663efc30be8a7471fa7f3713982766` |
+| C compiler | `cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` |
+| Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, virtual machine, Linux x86_64 |

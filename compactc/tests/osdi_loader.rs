@@ -832,6 +832,51 @@ fn finite_differences_cover_both_parts_including_unlisted_pairs() {
 }
 
 #[test]
+fn each_part_of_the_jacobian_is_held_to_its_own_tolerance() {
+    let library = Library::open(fixture()).unwrap();
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(
+        descriptor,
+        300.15,
+        &[("gm", 2e-3), ("beta", 1e-2), ("c", 3e-6), ("cj", 4e-7)],
+        &[("rser", 500.0)],
+    )
+    .unwrap();
+    let bias = [1.1, 0.2, 0.7];
+    // Nothing but an exact quotient meets a zero bound, and anything meets a
+    // huge one.
+    let exact = Tolerance {
+        absolute: 0.0,
+        relative: 0.0,
+    };
+    let any = Tolerance {
+        absolute: 1e30,
+        relative: 0.0,
+    };
+    for (resistive, reactive, part) in [(exact, any, Part::Resistive), (any, exact, Part::Reactive)]
+    {
+        let report = device
+            .check_jacobian_by_part(&bias, resistive, reactive)
+            .unwrap();
+        assert_eq!(report.tolerance, resistive);
+        assert_eq!(report.reactive_tolerance, reactive);
+        assert!(!report.details.is_empty(), "{report:?}");
+        assert!(
+            report.details.iter().all(|detail| detail.part == part),
+            "{report:?}"
+        );
+    }
+    let negative = Tolerance {
+        absolute: -1.0,
+        relative: 0.0,
+    };
+    assert_eq!(
+        device.check_jacobian_by_part(&bias, any, negative).err(),
+        Some(EvalError::InvalidTolerance)
+    );
+}
+
+#[test]
 fn current_and_charge_can_share_an_output_slot() {
     let scratch = Scratch::new("shared-output");
     let path = common::compile(
