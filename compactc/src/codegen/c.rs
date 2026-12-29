@@ -1006,6 +1006,14 @@ fn prelude() -> String {
 #include <stdlib.h>
 #include <string.h>
 
+/* An operation the model guards must not run ahead of its guard, where it
+   could raise a floating-point exception the model does not. Clang otherwise
+   may compute a guarded division and then select the result, as it does on
+   arm64. */
+#if defined(__clang__)
+#pragma clang fp exceptions(maytrap)
+#endif
+
 /* §6.1 */
 #define OSDI_VERSION_MAJOR_CURR 0u
 #define OSDI_VERSION_MINOR_CURR 3u

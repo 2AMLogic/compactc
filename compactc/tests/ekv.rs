@@ -298,10 +298,10 @@ mod fenv {
 /// division ahead of the guard divides by zero where the model computes
 /// nothing (Apple clang on arm64 does).
 ///
-/// That value is an element of an array on the stack, so what a speculated
-/// division divides by is whatever the stack holds, and whether it raises
-/// `FE_DIVBYZERO` depends on the caller. The second library has such storage
-/// zeroed, which makes the exception certain where the division is run.
+/// The operands are elements of an array on the stack, so what a speculated
+/// division computes is whatever the stack holds, and whether it raises an
+/// exception depends on the caller. The second library has such storage
+/// zeroed: a division that is run is then 0/0, which raises `FE_INVALID`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn evaluation_raises_no_exception_on_either_side_of_the_interpolation_guard() {

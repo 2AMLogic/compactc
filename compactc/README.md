@@ -199,10 +199,8 @@ bits including signed zero. Other outputs must be finite and satisfy
 `abs(batch - scalar) <= 1e-24 + 1e-12 * abs(scalar)`. Identical lane inputs
 must give identical output bits. The diode batch straddles `phi` with nonzero
 `cjo` and `tt`. The test samples floating-point exceptions around each
-scalar and batch sweep. Both paths must leave `FE_INVALID` clear, and
-both must also leave `FE_DIVBYZERO` clear for the diode. For the other
-fixtures the divide-by-zero flags must agree, since a C compiler can
-speculate a guarded division in the shared EKV evaluator.
+scalar and batch sweep. Both paths must leave `FE_INVALID` and
+`FE_DIVBYZERO` clear.
 
 The benchmark times the generated libraries through C function pointers.
 Both paths read the same SoA bias and write the same four groups of output
@@ -964,6 +962,11 @@ that runs, given `-std=c99 -O2 -fPIC -shared -ffp-contract=off -fmath-errno -lm`
 compiler that is missing or fails is `Error::Toolchain`. A failed
 compilation leaves nothing at the output path: the library is made beside it
 and moved into place once it exists.
+
+Under clang the emitted C also sets `#pragma clang fp exceptions(maytrap)`,
+so that a guarded operation is not run ahead of its guard, where it could
+raise a floating-point exception the model does not. The pragma is in the
+source, so it applies to `--emit-c` output built with another command too.
 
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
 `tests/fixtures/osdi/initialized_resistor.va`, the capacitor under
