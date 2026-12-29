@@ -157,10 +157,13 @@ fn exchanged([d, g, s, b]: [f64; 4]) -> [f64; 4] {
 }
 
 fn compiled() -> (Scratch, PathBuf) {
+    compiled_with(&codegen::Options::default())
+}
+
+fn compiled_with(options: &codegen::Options) -> (Scratch, PathBuf) {
     let scratch = Scratch::new("ekv");
     let library = scratch.path().join("ekv26.osdi");
-    let result =
-        codegen::compile_source("ekv26.va", MODEL, &library, &codegen::Options::default()).unwrap();
+    let result = codegen::compile_source("ekv26.va", MODEL, &library, options).unwrap();
     assert_eq!(result.modules, ["ekv26"]);
     (scratch, library)
 }
@@ -294,12 +297,28 @@ mod fenv {
 /// a value that is only assigned under the guard. A compiler that runs the
 /// division ahead of the guard divides by zero where the model computes
 /// nothing (Apple clang on arm64 does).
+///
+/// That value is an element of an array on the stack, so what a speculated
+/// division divides by is whatever the stack holds, and whether it raises
+/// `FE_DIVBYZERO` depends on the caller. The second library has such storage
+/// zeroed, which makes the exception certain where the division is run.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn evaluation_raises_no_exception_on_either_side_of_the_interpolation_guard() {
+    for flags in [&[][..], &["-ftrivial-auto-var-init=zero"]] {
+        check_exceptions(&codegen::Options {
+            c_flags: flags.iter().map(Into::into).collect(),
+            ..codegen::Options::default()
+        });
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn check_exceptions(options: &codegen::Options) {
     const KELVIN: f64 = 285.0;
     const CARD_VTO: f64 = 0.42;
-    let (_scratch, path) = compiled();
+    let flags = &options.c_flags;
+    let (_scratch, path) = compiled_with(options);
     let library = Library::open(path).unwrap();
     let mut device = Device::setup(
         library.descriptor(0).unwrap(),
@@ -334,8 +353,12 @@ fn evaluation_raises_no_exception_on_either_side_of_the_interpolation_guard() {
         let jacobian = point.jacobian().unwrap();
         // SAFETY: as above.
         let raised = unsafe { fenv::fetestexcept(fenv::INVALID | fenv::DIVBYZERO) };
-        assert_eq!(raised & fenv::DIVBYZERO, 0, "{bias:?}: FE_DIVBYZERO");
-        assert_eq!(raised & fenv::INVALID, 0, "{bias:?}: FE_INVALID");
+        assert_eq!(
+            raised & fenv::DIVBYZERO,
+            0,
+            "{flags:?} {bias:?}: FE_DIVBYZERO"
+        );
+        assert_eq!(raised & fenv::INVALID, 0, "{flags:?} {bias:?}: FE_INVALID");
 
         for residual in &residuals {
             assert!(residual.resistive.is_finite(), "{bias:?}");
