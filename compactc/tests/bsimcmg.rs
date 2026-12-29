@@ -5,7 +5,7 @@
 //! The model, the reference compiler and the model cards are external
 //! downloads, so the test is ignored by default. `scripts/bsimcmg.sh` fetches
 //! them, checks their hashes and runs it; `docs/bsimcmg.md` describes the
-//! matrix.
+//! matrix and the standalone DC smoke check.
 
 mod common;
 
@@ -15,8 +15,7 @@ use common::Scratch;
 use compactc::codegen;
 use compactc::osdi::Library;
 use compactc_harness::{
-    compile_openvaf, AcScale, Analysis, Compare, Deck, Harness, Ngspice, RawData, RawFormat,
-    Tolerance,
+    compile_openvaf, AcScale, Analysis, Compare, Deck, Harness, Ngspice, RawData, Tolerance,
 };
 
 // The limits and grids below were committed before the matrix was first run.
@@ -31,8 +30,9 @@ const AC_LIMIT: Tolerance = Tolerance::new(1e-15, 1e-6);
 const NOISE_LIMIT: Tolerance = Tolerance::new(1e-15, 1e-6);
 /// Transient terminal currents, in A.
 const TRAN_LIMIT: Tolerance = Tolerance::new(1e-9, 1e-4);
+const DC_POINTS: usize = 17;
 
-/// Temperature and solver options of every deck. Nothing sets an initial
+/// Temperature and solver options of every matrix deck. Nothing sets an initial
 /// condition: every analysis starts from the DC operating point.
 const OPTIONS: [&str; 2] = [
     ".temp 27",
@@ -50,8 +50,15 @@ struct Case {
     quantities: &'static [&'static str],
     limit: Tolerance,
     points: usize,
-    /// The first and last sweep value.
-    grid: (f64, f64),
+}
+
+fn dc_analysis(source: &str, sign: f64) -> Analysis {
+    Analysis::Dc {
+        source: source.to_owned(),
+        start: 0.0,
+        stop: 0.8 * sign,
+        step: 0.05 * sign,
+    }
 }
 
 /// The analyses of one polarity, `sign` being 1 for n and -1 for p.
@@ -63,20 +70,14 @@ fn cases(sign: f64) -> Vec<Case> {
     };
     let dc = |name, source: &str, drain: f64, gate: f64| Case {
         name,
-        analysis: Analysis::Dc {
-            source: source.to_owned(),
-            start: 0.0,
-            stop: v(0.8),
-            step: v(0.05),
-        },
+        analysis: dc_analysis(source, sign),
         sources: sources(
             format!("VD d 0 {}", v(drain)),
             format!("VG g 0 {}", v(gate)),
         ),
         quantities: &CURRENTS,
         limit: DC_LIMIT,
-        points: 17,
-        grid: (0.0, v(0.8)),
+        points: DC_POINTS,
     };
     let ac = |name, drain_ac: u8, gate_ac: u8| Case {
         name,
@@ -93,7 +94,6 @@ fn cases(sign: f64) -> Vec<Case> {
         quantities: &CURRENTS,
         limit: AC_LIMIT,
         points: 41,
-        grid: (1e3, 1e11),
     };
     // The drain has a noiseless load, so the output noise is the device's.
     let mut noise_sources = sources(
@@ -120,7 +120,6 @@ fn cases(sign: f64) -> Vec<Case> {
             quantities: &NOISE,
             limit: NOISE_LIMIT,
             points: 101,
-            grid: (1.0, 1e10),
         },
         Case {
             name: "tran",
@@ -136,7 +135,6 @@ fn cases(sign: f64) -> Vec<Case> {
             quantities: &CURRENTS,
             limit: TRAN_LIMIT,
             points: 201,
-            grid: (0.0, 1e-9),
         },
     ]
 }
@@ -146,6 +144,19 @@ fn required(name: &str) -> PathBuf {
     std::env::var_os(name)
         .map(PathBuf::from)
         .unwrap_or_else(|| panic!("set {name}; see docs/bsimcmg.md"))
+}
+
+fn compile_libraries(dir: &Path) -> (PathBuf, PathBuf) {
+    let source = required("BSIMCMG_SOURCE");
+    let openvaf = required("OPENVAF_BIN");
+    let candidate = dir.join("compactc.osdi");
+    let reference = dir.join("openvaf.osdi");
+    let text = std::fs::read_to_string(&source).expect("read the model");
+    let name = source.to_str().expect("a UTF-8 path");
+    codegen::compile_source(name, &text, &candidate, &codegen::Options::default())
+        .unwrap_or_else(|err| panic!("compactc: {err:?}"));
+    compile_openvaf(&openvaf, &source, &reference).expect("OpenVAF compiles the model");
+    (candidate, reference)
 }
 
 /// The `name=value` pairs of one `.model` card of an ASAP7 file, without
@@ -238,38 +249,91 @@ fn deck(case: &Case, devtype: i32, parameters: &[(String, String)]) -> Deck {
     deck.saves(case.quantities.iter().copied())
 }
 
-/// Runs a case and rejects a failed load, an aborted or incomplete run and a
-/// missing or non-finite sample.
-fn run(harness: &Harness, case: &Case, deck: Deck, library: &Path) -> Result<RawData, String> {
-    let plot = harness
-        .run(&deck.pre_osdi(library), &case.analysis)
-        .map_err(|err| err.to_string())?;
-    if plot.points() != case.points {
+fn sweep_coordinate(analysis: &Analysis, index: usize) -> f64 {
+    let index = index as f64;
+    match analysis {
+        Analysis::Dc { start, step, .. } => start + step * index,
+        Analysis::Tran { step, .. } => step * index,
+        Analysis::Ac {
+            scale: AcScale::Dec,
+            start,
+            points,
+            ..
+        }
+        | Analysis::Noise {
+            scale: AcScale::Dec,
+            start,
+            points,
+            ..
+        } => start * 10_f64.powf(index / f64::from(*points)),
+        _ => unreachable!("the BSIM-CMG checks use only DC, transient and decade sweeps"),
+    }
+}
+
+fn requires_complex(analysis: &Analysis) -> bool {
+    matches!(analysis, Analysis::Ac { .. })
+}
+
+/// Check one plot against the declared analysis before comparing the two builds.
+fn validate_plot(
+    plot: &RawData,
+    analysis: &Analysis,
+    points: usize,
+    quantities: &[&str],
+) -> Result<(), String> {
+    if plot.points() != points {
         return Err(format!(
-            "incomplete: {} points, expected {}",
-            plot.points(),
-            case.points
+            "incomplete: {} points, expected {points}",
+            plot.points()
         ));
+    }
+    let complex = requires_complex(analysis);
+    if plot.is_complex() != complex {
+        let expected = if complex { "complex" } else { "real" };
+        return Err(format!("expected a {expected} plot"));
     }
     let sweep = plot.sweep().ok_or("the plot has no sweep")?;
-    let close =
-        |got: f64, want: f64| (got - want).abs() <= 1e-9 * want.abs().max(f64::MIN_POSITIVE);
-    let (first, last) = (sweep[0], sweep[sweep.len() - 1]);
-    if !close(first, case.grid.0) || !close(last, case.grid.1) {
-        return Err(format!(
-            "incomplete: sweep from {first} to {last}, expected {:?}",
-            case.grid
-        ));
+    // Allow rounding of coordinates independently of the signal error limits.
+    let grid_tolerance = Tolerance::new(0.0, 1e-9);
+    for (index, &got) in sweep.iter().enumerate() {
+        let expected = sweep_coordinate(analysis, index);
+        if !grid_tolerance.allows(got, expected) {
+            return Err(format!(
+                "sweep point {index}: got {got:.12e}, expected {expected:.12e}"
+            ));
+        }
     }
-    for name in case.quantities {
-        let signal = plot.signal(name).ok_or(format!("no vector {name}"))?;
+    for name in quantities {
+        let signal = plot
+            .signal(name)
+            .ok_or_else(|| format!("no vector {name}"))?;
         for (index, sample) in signal.samples.iter().enumerate() {
-            if !sample.re.is_finite() || !sample.im.is_finite() || !sweep[index].is_finite() {
+            if !sample.re.is_finite() || !sample.im.is_finite() {
                 return Err(format!("{name}: non-finite sample at point {index}"));
             }
         }
     }
+    Ok(())
+}
+
+fn run(harness: &Harness, case: &Case, deck: &Deck, library: &Path) -> Result<RawData, String> {
+    let plot = harness
+        .run(&deck.clone().pre_osdi(library), &case.analysis)
+        .map_err(|err| err.to_string())?;
+    validate_plot(&plot, &case.analysis, case.points, case.quantities)?;
     Ok(plot)
+}
+
+fn print_deck(harness: &Harness, device: &str, case: &Case, deck: &Deck) {
+    if std::env::var_os("BSIMCMG_PRINT_DECKS").is_some() {
+        let text = harness
+            .render_deck(
+                &deck.clone().pre_osdi("/path/to/bsimcmg.osdi"),
+                &case.analysis,
+            )
+            .expect("renders");
+        println!("{device} {}:\n{text}", case.name);
+    }
 }
 
 /// Prints one row per quantity and part, and returns how many rows failed.
@@ -282,15 +346,14 @@ fn report(device: &str, case: &Case, expected: &RawData, actual: &RawData) -> us
 
     let sweep = expected.sweep().expect("checked by run");
     let mut failed = 0;
+    let parts: &[&str] = if requires_complex(&case.analysis) {
+        &["re", "im"]
+    } else {
+        &["re"]
+    };
     for name in case.quantities {
         let want = expected.signal(name).expect("checked by run");
         let got = actual.signal(name).expect("checked by run");
-        let parts: &[&str] =
-            if expected.is_complex() && *name != "frequency" && name.starts_with("i(") {
-                &["re", "im"]
-            } else {
-                &["re"]
-            };
         for part in parts {
             let value = |re: f64, im: f64| if *part == "re" { re } else { im };
             let samples: Vec<(f64, f64)> = got
@@ -339,19 +402,11 @@ fn report(device: &str, case: &Case, expected: &RawData, actual: &RawData) -> us
 #[test]
 #[ignore = "needs external downloads; run scripts/bsimcmg.sh"]
 fn compactc_agrees_with_openvaf() {
-    let source = required("BSIMCMG_SOURCE");
-    let openvaf = required("OPENVAF_BIN");
     let cards = std::fs::read_to_string(required("ASAP7_MODELCARD")).expect("read the cards");
     let harness = Harness::new(Ngspice::new(required("NGSPICE_BIN")));
 
     let scratch = Scratch::new("bsimcmg");
-    let candidate = scratch.path().join("compactc.osdi");
-    let reference = scratch.path().join("openvaf.osdi");
-    let text = std::fs::read_to_string(&source).expect("read the model");
-    let name = source.to_str().expect("a UTF-8 path");
-    codegen::compile_source(name, &text, &candidate, &codegen::Options::default())
-        .unwrap_or_else(|err| panic!("compactc: {err:?}"));
-    compile_openvaf(&openvaf, &source, &reference).expect("OpenVAF compiles the model");
+    let (candidate, reference) = compile_libraries(scratch.path());
 
     let devices = [
         ("default-n", 1.0, Vec::new()),
@@ -367,8 +422,10 @@ fn compactc_agrees_with_openvaf() {
     // The nMOS card as published, without the adjustment: one load cell.
     let published = card(&cards, "nmos_rvt");
     let case = cases(1.0).swap_remove(0);
+    let published_deck = deck(&case, 1, &published);
+    print_deck(&harness, "asap7-n published card", &case, &published_deck);
     let outcomes = [("openvaf", &reference), ("compactc", &candidate)].map(|(build, library)| {
-        match run(&harness, &case, deck(&case, 1, &published), library) {
+        match run(&harness, &case, &published_deck, library) {
             Ok(_) => (true, format!("{build} ran")),
             Err(err) => {
                 let reason = err
@@ -395,15 +452,11 @@ fn compactc_agrees_with_openvaf() {
         let devtype = i32::from(*sign > 0.0);
         for case in cases(*sign) {
             let deck = deck(&case, devtype, parameters);
-            // Printed without the library, the only line that differs.
-            if std::env::var_os("BSIMCMG_PRINT_DECKS").is_some() {
-                let text = deck.render(&case.analysis, RawFormat::Binary);
-                println!("{device} {}:\n{}", case.name, text.expect("renders"));
-            }
-            let plots = run(&harness, &case, deck.clone(), &reference)
+            print_deck(&harness, device, &case, &deck);
+            let plots = run(&harness, &case, &deck, &reference)
                 .map_err(|err| format!("openvaf: {err}"))
                 .and_then(|expected| {
-                    run(&harness, &case, deck, &candidate)
+                    run(&harness, &case, &deck, &candidate)
                         .map(|actual| (expected, actual))
                         .map_err(|err| format!("compactc: {err}"))
                 });
@@ -426,4 +479,138 @@ fn compactc_agrees_with_openvaf() {
         if failures.is_empty() { "PASS" } else { "FAIL" }
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+#[ignore = "needs external downloads; run scripts/bsimcmg-dc.sh"]
+fn default_dc_sweeps_agree_with_openvaf() {
+    let harness = Harness::new(Ngspice::new(required("NGSPICE_BIN")));
+    let scratch = Scratch::new("bsimcmg-dc");
+    let (candidate, reference) = compile_libraries(scratch.path());
+    let mut failures = Vec::new();
+    for (polarity, sign) in [("n", 1.0), ("p", -1.0)] {
+        let devtype = i32::from(sign > 0.0);
+        let quantities = ["i(vd)"];
+        let deck = Deck::new("BSIM-CMG 107 default DC smoke check")
+            .line(".temp 27")
+            .line(format!(".model cmg bsimcmg devtype={devtype}"))
+            .line("N1 d g 0 0 cmg")
+            .line(format!("VD d 0 {}", 0.7 * sign))
+            .line("VG g 0 0")
+            .saves(quantities);
+        let analysis = dc_analysis("VG", sign);
+        let run = |library: &Path| {
+            let plot = harness
+                .run(&deck.clone().pre_osdi(library), &analysis)
+                .unwrap_or_else(|err| panic!("{} {polarity}-type: {err}", library.display()));
+            validate_plot(&plot, &analysis, DC_POINTS, &quantities)
+                .unwrap_or_else(|err| panic!("{} {polarity}-type: {err}", library.display()));
+            plot
+        };
+        let expected = run(&reference);
+        let actual = run(&candidate);
+        let comparison = Compare::new(DC_LIMIT)
+            .plots(&expected, &actual)
+            .expect("the plots have the same vectors and grid");
+        let signal = &comparison.signals[0];
+        let want = expected.signal("i(vd)").unwrap();
+        let got = actual.signal("i(vd)").unwrap();
+        let (worst_point, worst_relative) = want
+            .samples
+            .iter()
+            .zip(&got.samples)
+            .map(|(want, got)| (got.re - want.re).abs() / want.re.abs())
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("17 points");
+        println!(
+            "{polarity}-type: {} points, max |a-b| = {:.3e} A, worst relative {worst_relative:.3e} at point {worst_point}",
+            signal.points, signal.max_abs_diff
+        );
+        if !comparison.passes() {
+            failures.push(format!("{polarity}-type:\n{comparison}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn synthetic_plot(case: &Case, sweep: &[f64], complex: bool, drain_imaginary: f64) -> RawData {
+    use std::fmt::Write;
+
+    let flags = if complex { "complex" } else { "real" };
+    let mut raw = format!(
+        "Flags: {flags}\nNo. Variables: {}\nNo. Points: {}\nVariables:\n0 sweep scale\n",
+        case.quantities.len() + 1,
+        sweep.len()
+    );
+    for (index, name) in case.quantities.iter().enumerate() {
+        writeln!(raw, "{} {name} current", index + 1).unwrap();
+    }
+    raw.push_str("Values:\n");
+    for (index, coordinate) in sweep.iter().enumerate() {
+        writeln!(
+            raw,
+            "{index} {coordinate:.15e}{}",
+            if complex { ",0" } else { "" }
+        )
+        .unwrap();
+        for name in case.quantities {
+            if complex {
+                let imaginary = if *name == "i(vd)" {
+                    drain_imaginary
+                } else {
+                    0.0
+                };
+                writeln!(raw, "0,{imaginary}").unwrap();
+            } else {
+                raw.push_str("0\n");
+            }
+        }
+    }
+    RawData::parse(raw.as_bytes()).unwrap()
+}
+
+#[test]
+fn a_duplicate_transient_coordinate_fails_with_the_declared_count_and_endpoints() {
+    let case = cases(1.0)
+        .into_iter()
+        .find(|case| case.name == "tran")
+        .unwrap();
+    let mut sweep: Vec<_> = (0..201).map(|index| f64::from(index) * 5e-12).collect();
+    sweep[113] *= 1.0 + 1e-11;
+    let validate = |sweep: &[f64]| {
+        let plot = synthetic_plot(&case, sweep, false, 0.0);
+        validate_plot(&plot, &case.analysis, case.points, case.quantities)
+    };
+    assert_eq!(validate(&sweep), Ok(()));
+    sweep[113] = sweep[112];
+    assert!(validate(&sweep)
+        .unwrap_err()
+        .starts_with("sweep point 113:"));
+}
+
+#[test]
+fn ac_requires_complex_samples_on_the_declared_decade_grid() {
+    let case = cases(1.0)
+        .into_iter()
+        .find(|case| case.name == "ac-gate")
+        .unwrap();
+    let mut sweep: Vec<_> = (0..41)
+        .map(|index| 1e3 * 10_f64.powf(f64::from(index) * 0.2))
+        .collect();
+    let validate = |plot| validate_plot(plot, &case.analysis, case.points, case.quantities);
+    let real = synthetic_plot(&case, &sweep, false, 0.0);
+    assert_eq!(validate(&real).unwrap_err(), "expected a complex plot");
+
+    let expected = synthetic_plot(&case, &sweep, true, 0.0);
+    let actual = synthetic_plot(&case, &sweep, true, 2e-15);
+    assert_eq!(validate(&expected), Ok(()));
+    assert_eq!(validate(&actual), Ok(()));
+    assert_eq!(report("default-n", &case, &expected, &actual), 1);
+
+    sweep[10] = sweep[9];
+    let duplicate = synthetic_plot(&case, &sweep, true, 0.0);
+    assert!(validate(&duplicate)
+        .unwrap_err()
+        .starts_with("sweep point 10:"));
 }

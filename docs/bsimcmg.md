@@ -23,9 +23,15 @@ The script downloads and hash-checks the three inputs below, prints the hashes
 of the OpenVAF, ngspice and test executables (the test executable contains the
 `compactc` compiler), and runs `compactc/tests/bsimcmg.rs`, which prints one
 report row per device, analysis and quantity. It exits non-zero while any cell
-fails. Set `BSIMCMG_PRINT_DECKS=1` to print every deck. Give `NGSPICE_BIN` the
-ngspice executable itself rather than a wrapper script, so that the recorded
-hash identifies the simulator.
+fails. Give `NGSPICE_BIN` the ngspice executable itself so the recorded hash
+identifies the simulator.
+
+Set `BSIMCMG_PRINT_DECKS=1` to print every matrix deck, including the
+published-card check. To replay a deck, save its netlist to `deck.cir`,
+replace `/path/to/bsimcmg.osdi` on the `pre_osdi` line with the path to
+either compiled library, and run `"$NGSPICE_BIN" -n -b -r plot.raw deck.cir`.
+The printed transient decks select ASCII and include `.option interp`, as
+in the matrix run.
 
 | Input | Source | SHA-256 |
 |---|---|---|
@@ -62,7 +68,7 @@ pinned here.
 
 ## Setup
 
-Every deck has `.temp 27` and
+Every matrix deck has `.temp 27` and
 `.option reltol=1e-6 abstol=1e-15 vntol=1e-9 chgtol=1e-18`. Other options are
 ngspice defaults. No initial condition is set: every analysis starts from the
 DC operating point.
@@ -104,9 +110,10 @@ were committed before the matrix was first run.
 | Noise spectrum | V/√Hz | 1e-15 | 1e-6 |
 | Transient terminal current | A | 1e-9 | 1e-4 |
 
-A library that does not load, a run that aborts, a sweep with the wrong point
-count or end points, a missing vector, a non-finite sample and two plots on
-different grids all fail.
+A library that does not load, a run that aborts, a missing vector and a
+non-finite sample all fail the cell. Both plots must have the declared
+point count and match every declared sweep coordinate within a relative
+tolerance of 1e-9. Each AC plot must contain complex samples.
 
 ## Results
 
@@ -155,6 +162,22 @@ failing deck found has one non-default parameter, `pvag=0`; it and the
 comparison at default tolerances are in #155. The declared options were not
 changed after seeing this.
 
+## Standalone DC smoke check
+
+```sh
+NGSPICE_BIN=/absolute/path/to/ngspice scripts/bsimcmg-dc.sh
+```
+
+This runs the default-parameter gate sweep from #138 at 27 °C with the
+source and body grounded. It downloads the model and OpenVAF and reports
+its own result. The 17 drain-current samples per polarity use the DC limit
+above and ngspice's default solver options.
+
+| Polarity | `devtype` | `VD` | `.dc VG` |
+|---|---|---|---|
+| n | 1 | 0.7 | `0 0.8 0.05` |
+| p | 0 | -0.7 | `0 -0.8 -0.05` |
+
 ## Ring oscillator
 
 A circuit-level transient check: a nine-stage CMOS ring oscillator, run with
@@ -164,9 +187,8 @@ each library on the same ngspice.
 NGSPICE_BIN=/absolute/path/to/ngspice scripts/bsimcmg-ring.sh
 ```
 
-It runs `scripts/bsimcmg.sh`, so it takes the same downloads and prints the
-same hashes as the matrix command, and runs `compactc/tests/bsimcmg_ring.rs`.
-Its result is separate from the matrix above.
+It uses the same model and OpenVAF downloads as the standalone DC check,
+prints the hashes, and runs `compactc/tests/bsimcmg_ring.rs`.
 
 ### Circuit and solver settings
 

@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -129,8 +129,14 @@ impl Harness {
         &self.ngspice
     }
 
-    /// Runs `analysis` on `deck` and parses the `.raw` file it writes.
-    pub fn run(&self, deck: &Deck, analysis: &Analysis) -> Result<RawData, Error> {
+    /// Renders the same netlist that [`Self::run`] would give ngspice,
+    /// including the run's raw format and absolute OSDI paths.
+    pub fn render_deck(&self, deck: &Deck, analysis: &Analysis) -> Result<String, Error> {
+        let (_, text) = self.prepare_deck(deck, analysis)?;
+        Ok(text)
+    }
+
+    fn prepare_deck(&self, deck: &Deck, analysis: &Analysis) -> Result<(PathBuf, String), Error> {
         let format = match analysis {
             Analysis::Tran { .. } => RawFormat::Ascii,
             _ => self.format,
@@ -138,6 +144,12 @@ impl Harness {
         let caller = std::env::current_dir()
             .map_err(|source| io_error("resolve the caller directory", source))?;
         let text = deck.render_with_base(analysis, format, Some(&caller))?;
+        Ok((caller, text))
+    }
+
+    /// Runs `analysis` on `deck` and parses the `.raw` file it writes.
+    pub fn run(&self, deck: &Deck, analysis: &Analysis) -> Result<RawData, Error> {
+        let (caller, text) = self.prepare_deck(deck, analysis)?;
         let dir = WorkDir::new("ngspice")
             .map_err(|source| io_error("create the work directory", source))?;
         let deck_path = dir.path().join("deck.cir");
@@ -266,6 +278,37 @@ mod tests {
             .run(&Deck::new("two\nlines"), &Analysis::Op)
             .unwrap_err();
         assert!(matches!(err, Error::Deck(DeckError::Newline("title"))));
+    }
+
+    #[test]
+    fn a_rendered_run_deck_uses_the_run_format_and_osdi_path() {
+        let deck = Deck::new("t").pre_osdi("model.osdi");
+        let harness = harness();
+        let tran = Analysis::Tran {
+            step: 1e-12,
+            stop: 1e-9,
+        };
+        let transient = harness.render_deck(&deck, &tran).unwrap();
+        assert!(transient.contains("set filetype=ascii\n"));
+        assert!(transient.contains(".option interp\n"));
+        let model = std::env::current_dir().unwrap().join("model.osdi");
+        assert!(transient.contains(&format!("pre_osdi {}\n", model.display())));
+
+        let dc = Analysis::Dc {
+            source: "V1".to_owned(),
+            start: 0.0,
+            stop: 1.0,
+            step: 0.1,
+        };
+        assert!(!harness
+            .render_deck(&deck, &dc)
+            .unwrap()
+            .contains("set filetype=ascii\n"));
+        assert!(harness
+            .raw_format(RawFormat::Ascii)
+            .render_deck(&deck, &dc)
+            .unwrap()
+            .contains("set filetype=ascii\n"));
     }
 
     #[test]
