@@ -66,8 +66,8 @@ jobs:
   # installed, so the external differential checks skip with a notice; the
   # Linux `test` job requires them.
   test-macos:
-    name: test (macos-14)
-    runs-on: macos-14
+    name: test (macos-15)
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
