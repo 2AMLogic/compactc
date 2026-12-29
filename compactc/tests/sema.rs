@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{crate_dir, shown, Scratch, Sequence};
+use common::{crate_dir, place, shown, Scratch, Sequence};
 use compactc::preproc::preprocess;
 use compactc::preproc::{preprocess_source, Options as SourceOptions, Preprocessed};
 use compactc::sema::{
@@ -51,18 +51,6 @@ fn model(analyzed: &Analyzed) -> &Module {
         panic!("a module comes last: {} modules", analyzed.modules().len())
     };
     module
-}
-
-/// The one-based line and column of the first place `needle` is in `text`.
-fn place(text: &str, needle: &str) -> (usize, usize) {
-    let at = text
-        .find(needle)
-        .unwrap_or_else(|| panic!("{needle:?} is in the text"));
-    let before = &text[..at];
-    (
-        before.matches('\n').count() + 1,
-        before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
-    )
 }
 
 /// Where a diagnostic is anchored: the name of the file, the line and the

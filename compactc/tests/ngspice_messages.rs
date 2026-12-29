@@ -11,7 +11,7 @@ mod common;
 
 use std::f64::consts::TAU;
 
-use common::Scratch;
+use common::{relative, Scratch};
 use compactc::codegen;
 use compactc_harness::{AcScale, Analysis, Deck, Harness, RawData, RawFormat};
 
@@ -32,11 +32,6 @@ const PARALLEL_RC: &str = concat!(
     "    + c * ddt(V(p, n));\n",
     "endmodule\n",
 );
-
-/// The relative error of `found` from `expected`, which is not zero.
-fn relative(found: f64, expected: f64) -> f64 {
-    (found - expected).abs() / expected.abs()
-}
 
 #[test]
 fn ngspice_gives_an_instance_with_m_3_the_response_of_three_in_parallel() {

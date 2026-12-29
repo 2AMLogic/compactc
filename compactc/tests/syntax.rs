@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{shown, Scratch, Sequence};
+use common::{place, shown, Scratch, Sequence};
 use compactc::preproc::{
     bundled_header, expand_includes, expand_includes_source, preprocess, preprocess_source,
     Options as SourceOptions,
@@ -68,18 +68,6 @@ fn parse(
         expand_includes_source("model.va", text, &SourceOptions::default()).expect("no include");
     let parsed = syntax::parse(&out, options);
     (out, parsed)
-}
-
-/// The one-based line and column of the first place `needle` is in `text`.
-fn place(text: &str, needle: &str) -> (usize, usize) {
-    let at = text
-        .find(needle)
-        .unwrap_or_else(|| panic!("{needle:?} is in the text"));
-    let before = &text[..at];
-    (
-        before.lines().count() + 1,
-        before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
-    )
 }
 
 fn messages(parsed: &syntax::Parsed) -> Vec<String> {
