@@ -34,6 +34,7 @@ const NOISY_DIODE: &str = include_str!("fixtures/osdi/noisy_diode.va");
 const MIXED_NOISE: &str = include_str!("fixtures/osdi/mixed_noise.va");
 const TABLE_RESISTOR: &str = include_str!("fixtures/osdi/table_resistor.va");
 const MOSFET: &str = include_str!("fixtures/osdi/mosfet.va");
+const EKV: &str = include_str!("fixtures/osdi/ekv26.va");
 const DDX_DIODE: &str = include_str!("fixtures/osdi/ddx_diode.va");
 const DDX_PROBES: &str = include_str!("fixtures/osdi/ddx_probes.va");
 const LIMITED_DIODE: &str = include_str!("fixtures/osdi/limited_diode.va");
@@ -2931,12 +2932,21 @@ fn the_c_source_alone_names_the_model_and_its_routines() {
         assert!(c.contains(text), "{text:?} is not in the C:\n{c}");
     }
     assert!(!c.contains("sqrt("), "the resistor calls no function:\n{c}");
-    // The diode keeps its selection as an if over the arm that runs.
+    // The diode computes what stands under an arm only when the arm runs:
+    // each `sqrt` is in the function of a value that its reader calls, none
+    // in what every evaluation computes, and the selections are ternaries.
     let c = codegen::c_source_text("diode.va", DIODE, &Options::default()).unwrap();
-    let guard = c.find("if ((").expect("a guard");
-    let sqrt = c.find("sqrt(").expect("the sqrt");
-    assert!(guard < sqrt, "the sqrt stands under an arm:\n{c}");
-    assert!(c.contains("? v"), "the selections are ternaries:\n{c}");
+    let sqrts: Vec<_> = c.match_indices("sqrt(").collect();
+    assert!(!sqrts.is_empty(), "the diode takes a square root:\n{c}");
+    for (at, _) in sqrts {
+        let function = c[..at].rfind("\nstatic ").expect("a function");
+        let header = c[function + 1..].lines().next().unwrap();
+        assert!(
+            header.contains(" double m0_v"),
+            "the sqrt stands in the function of its value:\n{c}"
+        );
+    }
+    assert!(c.contains("? m0_v"), "an arm calls its value:\n{c}");
 }
 
 /// The shared libraries the generated library needs, as the platform's
@@ -5516,7 +5526,7 @@ fn port_connected_reads_the_terminals_the_simulator_connected() {
     for written in [
         "bool connected_n;",
         "in->connected_n = (1u < num_terminals);",
-        "(double)(in->connected_n)",
+        "(double)(c->in->connected_n)",
     ] {
         assert!(c.contains(written), "{written:?} is not in the C:\n{c}");
     }
@@ -6159,6 +6169,141 @@ fn the_mosfet_matches_the_square_law_and_its_jacobian_the_finite_differences() {
     }
 }
 
+/// The number of lines of the longest function body of `c`, from the line
+/// that opens it to the brace that closes it.
+fn longest_function(c: &str) -> usize {
+    let (mut longest, mut open) = (0, None);
+    for (number, line) in c.lines().enumerate() {
+        if line.starts_with("static ") && line.ends_with(") {") {
+            open = Some(number);
+        } else if line == "}" {
+            if let Some(start) = open.take() {
+                longest = longest.max(number - start + 1);
+            }
+        }
+    }
+    longest
+}
+
+/// The C of the EKV 2.6 fixture was 85,493 bytes in 2,304 lines when these
+/// bounds were set. A change that passes them makes every large model slower
+/// to build, so raise them only for a reason.
+#[test]
+fn the_generated_c_of_the_ekv_model_stays_within_its_size() {
+    let c = codegen::c_source_text("ekv26.va", EKV, &Options::default()).unwrap();
+    assert!(c.len() <= 100_000, "{} bytes of C", c.len());
+    assert!(c.lines().count() <= 2_700, "{} lines", c.lines().count());
+}
+
+#[test]
+fn no_function_of_the_generated_c_grows_with_the_analog_block() {
+    let scratch = Scratch::new("codegen-long-block");
+    // A chain that every evaluation computes, and one under a condition,
+    // each longer than one function holds.
+    let model = |steps: usize| {
+        let chain =
+            |name: &str, factor: f64| format!("{name} = {factor}*{name} + V(p,n);\n").repeat(steps);
+        format!(
+            "x = 0; y = 0;\n{}if (V(p,n) > 0) begin\n{}end\nI(p,n) <+ x + y;",
+            chain("x", 0.5),
+            chain("y", 0.75)
+        )
+    };
+    let c = |steps| {
+        let text = format!(
+            "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
+             real x, y;\nanalog begin\n{}\nend\nendmodule\n",
+            model(steps)
+        );
+        codegen::c_source_text("dut.va", &text, &Options::default()).unwrap()
+    };
+    let source = c(1_000);
+    assert_eq!(
+        longest_function(&source),
+        longest_function(&c(3_000)),
+        "lines of the longest function"
+    );
+    // Both schedules must be exercised, even when the DAG shares values.
+    assert!(source.contains("\nstatic COMPACTC_NOINLINE void m0_values_0("));
+    assert!(
+        source
+            .matches("static COMPACTC_NOINLINE double m0_v")
+            .count()
+            >= 1_000
+    );
+
+    let library = inline_model(&scratch, "real x, y;", &model(1_000), &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // The chains converge to twice and four times the voltage. Only the
+    // first contributes at negative bias.
+    for (voltage, expected) in [(1.0, 6.0), (-1.0, -2.0), (3.0, 18.0)] {
+        let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            expected,
+            "the current",
+        );
+    }
+}
+
+#[test]
+fn repeated_checks_and_step_bounds_stay_in_bounded_functions() {
+    let declarations = "parameter integer modulus = 7; integer acc;";
+    let checks = |count| "acc = (acc + 3) % modulus;\n".repeat(count);
+    let bounds = |count| {
+        (1..=count)
+            .rev()
+            .map(|i| format!("if (V(p,n) > 0) $bound_step({i} + V(p,n));\n"))
+            .collect::<String>()
+    };
+    for count in [128, 384] {
+        for (name, body) in [("checks", checks(count)), ("bounds", bounds(count))] {
+            let model = format!(
+                "`include \"disciplines.vams\"\nmodule dut(p,n); inout electrical p,n;
+                 {declarations}
+                 analog begin acc = 0;\n{body}I(p,n) <+ acc; end endmodule"
+            );
+            let c = codegen::c_source_text("dut.va", &model, &Options::default()).unwrap();
+            let eval = c.split_once("static uint32_t m0_eval(").unwrap().1;
+            let lines = eval.split_once("\n}").unwrap().0.lines().count() + 1;
+            assert!(lines <= 64, "{count} {name}: {lines} lines in eval");
+            assert!(longest_function(&c) <= 270, "{count} {name}");
+        }
+    }
+
+    // A failing check in the last helper must reach the caller.
+    let scratch = Scratch::new("chunked-checks");
+    let body = format!(
+        "acc = 0; {} acc = 7 % (V(p,n) > 0); I(p,n) <+ 1;",
+        checks(128)
+    );
+    let library = inline_model(&scratch, declarations, &body, &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    device.evaluate(&[1.0, 0.0]).unwrap();
+    assert_eq!(
+        device.evaluate(&[-1.0, 0.0]).err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+
+    // The tightest bound is in the last helper and only applies in transient.
+    let scratch = Scratch::new("chunked-bounds");
+    let library = inline_model(&scratch, "", &bounds(128), &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    assert_eq!(
+        device.evaluate(&[1.0, 0.0]).unwrap().bound_step(),
+        Some(f64::INFINITY)
+    );
+    for (bias, bound) in [(1.0, 2.0), (-1.0, f64::INFINITY), (3.0, 4.0)] {
+        assert_eq!(
+            device
+                .evaluate_transient(&[bias, 0.0])
+                .unwrap()
+                .bound_step(),
+            Some(bound)
+        );
+    }
+}
+
 // ---- `$limit` ----
 
 /// The thermal voltage of the junction fixtures at 300.15 K, `$vt`.
@@ -6438,7 +6583,7 @@ fn limit_compiles_to_the_limiting_table_with_a_state_slot_per_call() {
         "    if ((info->flags & OSDI_CALC_RESIST_LIM_RHS) != 0u) {",
         "    if ((info->flags & OSDI_CALC_REACT_LIM_RHS) != 0u) {",
         "            if (limited) { flags |= OSDI_EVAL_LIM; } /* §6.6.1 */",
-        "            info->next_state[in->state_idx[0]] = lim",
+        "            info->next_state[in->state_idx[0]] = c->lim",
     ] {
         assert!(c.contains(written), "{written:?} is not in the C:\n{c}");
     }
@@ -6960,6 +7105,29 @@ fn a_newton_iteration_with_limiting_reaches_the_point_the_equations_satisfy() {
         "the current at the operating point",
     );
     assert!(iterations > 5, "{iterations}");
+}
+
+#[test]
+fn a_lazy_limit_argument_can_read_a_shared_residual_value() {
+    let scratch = Scratch::new("shared-limit-argument");
+    let library = inline_model(
+        &scratch,
+        "real x, arg, v;",
+        r#"x = V(p,n) * V(p,n);
+           arg = x + 4.0;
+           v = $limit(V(p,n), "fetlim", arg);
+           I(p,n) <+ x + v + (V(p,n) > 0.0 ? arg : 0.0);"#,
+        &strict_c_options(),
+    );
+    assert!(library.set_limit_function("fetlim", LimitCallback::One(fetlim)));
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let bias = [2.0, 0.0];
+    let mut point = device.evaluate(&bias).unwrap();
+    near(point.residuals().unwrap()[0].resistive, 14.0, "the current");
+    device.evaluate_limited(&bias, false).unwrap();
+    let recorded = calls();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].arg1, 8.0);
 }
 
 #[test]
