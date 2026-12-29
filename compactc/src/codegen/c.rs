@@ -143,7 +143,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ad::{
-    self, Differentiated, Input, Lowered, Message, MessagePart, NodeId, NodeKind, Residual, Unknown,
+    self, Differentiated, Input, LoopTest, Lowered, Message, MessagePart, NodeId, NodeKind,
+    Residual, Unknown,
 };
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
@@ -1901,6 +1902,15 @@ impl<'a> Block<'a> {
                     "a value the `analog initial` blocks give is read where the model is set up, which no constant expression does",
                 )),
             },
+            Input::LoopStart { id, var } => Ok(format!("lv{id}_{}", var.0)),
+            Input::LoopValue { id, var } => match self.callback.scope() {
+                Scope::Instance => Ok(format!("in->loop_{id}_{}", var.0)),
+                Scope::Model => Err(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(span),
+                    "the value a loop computes is read where the model is set up, which no constant expression does",
+                )),
+            },
             Input::Temperature => match self.callback.scope() {
                 Scope::Instance => Ok("in->temperature".to_owned()),
                 Scope::Model => Err(Diagnostic::error(
@@ -2644,6 +2654,16 @@ impl Model<'_> {
         }
         if self.logs_fatal_once() {
             let _ = writeln!(out, "    bool fatal_reported;");
+        }
+        for (id, entry) in self.lowered().loops().all.iter().enumerate() {
+            for var in &entry.vars {
+                let _ = writeln!(
+                    out,
+                    "    double loop_{id}_{}; /* the value a loop left `{}` with at setup (5.9) */",
+                    var.var.0,
+                    c_comment(&self.source[var.var].name.name),
+                );
+            }
         }
         for (_, name) in self.setup() {
             let _ = writeln!(
@@ -3417,9 +3437,20 @@ impl Model<'_> {
                 let _ = writeln!(out, "    in->noise_exponent[{index}] = 0.0;");
             }
         }
+        let loops = self.lowered().loops();
+        let mut loop_used = Used::default();
+        let mut initial_loops = String::new();
+        self.write_loops(&loops.initial, "    ", &mut loop_used, &mut initial_loops)?;
+        let mut analog_loops = String::new();
+        self.write_loops(&loops.analog, "    ", &mut loop_used, &mut analog_loops)?;
+        let loop_checks = loops
+            .all
+            .iter()
+            .any(|entry| !entry.head.checks.is_empty() || !entry.body.checks.is_empty());
+        let fallible = !checks.is_empty() || loop_checks;
         // A local parameter's range may be the only use of the model data.
         let mut local_checks = String::new();
-        let mut uses_model = !instances.is_empty() || setup_used.model;
+        let mut uses_model = !instances.is_empty() || setup_used.model || loop_used.model;
         for local in &self.local_bounds {
             uses_model |= self
                 .write_range(local, None, Scope::Instance, &mut local_checks)?
@@ -3450,8 +3481,17 @@ impl Model<'_> {
                 );
             }
         }
-        if !checks.is_empty() {
+        if fallible {
             let _ = writeln!(out, "    int failed = 0;");
+        }
+        if !loops.all.is_empty() {
+            let _ = writeln!(
+                out,
+                "    /* The loops that run at setup, and the iterations they took (5.9). */"
+            );
+            let _ = writeln!(out, "    uint32_t loop_iterations = 0u;");
+            let _ = writeln!(out, "    bool loop_overrun = false;");
+            out.push_str(&initial_loops);
         }
         if !setup_text.is_empty() {
             let _ = writeln!(
@@ -3463,6 +3503,7 @@ impl Model<'_> {
                 let _ = writeln!(out, "    in->s_{name} = s{};", node.0);
             }
         }
+        out.push_str(&analog_loops);
         if instances.is_empty() && self.local_bounds.is_empty() {
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
         } else {
@@ -3478,8 +3519,22 @@ impl Model<'_> {
             out.push_str(&local_checks);
             let _ = writeln!(out, "    compactc_report(res, errors, count);");
         }
-        if !checks.is_empty() {
+        if fallible {
             let _ = writeln!(out, "    if (failed) res->flags |= OSDI_EVAL_FATAL;");
+        }
+        if !loops.all.is_empty() {
+            let message = format!(
+                "a loop of the model did not end within {} iterations\n",
+                ad::MAX_RUNTIME_ITERATIONS
+            );
+            let _ = writeln!(out, "    if (loop_overrun) {{");
+            let _ = writeln!(
+                out,
+                "        compactc_log(handle, compactc_text({}), OSDI_LOG_LVL_FATAL, \"compactc: a loop of the model did not end\\n\");",
+                c_string(&message)
+            );
+            let _ = writeln!(out, "        res->flags |= OSDI_EVAL_FATAL;");
+            let _ = writeln!(out, "    }}");
         }
         let required = self
             .source
@@ -3489,6 +3544,124 @@ impl Model<'_> {
             .filter_map(|(index, param)| param.required.then_some(index));
         self.write_sim_param_checks(Callback::Setup(Scope::Instance), required, out);
         let _ = writeln!(out, "}}");
+        Ok(())
+    }
+
+    /// Writes `loops` as C loops of `setup_instance`. Each iteration reads
+    /// the state `lv` of the variables the loop assigns, and replaces it.
+    fn write_loops(
+        &self,
+        loops: &[usize],
+        indent: &str,
+        used: &mut Used,
+        out: &mut String,
+    ) -> Result<(), Vec<Diagnostic>> {
+        for &id in loops {
+            let entry = &self.lowered().loops().all[id];
+            let Some(test) = entry.test else { continue };
+            let inner = format!("{indent}    ");
+            let deeper = format!("{inner}    ");
+            let block = |indent: &str, used: &mut Used, roots: &[NodeId], checks: &[NodeId]| {
+                let (text, read) = Block {
+                    model: self,
+                    callback: Callback::Setup(Scope::Instance),
+                    prefix: "s",
+                    indent: indent.to_owned(),
+                    used: Used::default(),
+                }
+                .write(roots, checks, "failed = 1")
+                .map_err(|diagnostic| vec![diagnostic])?;
+                used.extend(read);
+                Ok::<_, Vec<Diagnostic>>(text)
+            };
+            let _ = writeln!(out, "{indent}{{");
+            for var in &entry.vars {
+                let _ = writeln!(out, "{inner}double lv{id}_{};", var.var.0);
+            }
+            let _ = writeln!(out, "{inner}bool run{id};");
+            let count = matches!(test, LoopTest::Repeat(_)).then(|| test.node());
+            if count.is_some() {
+                let _ = writeln!(out, "{inner}double count{id};");
+                let _ = writeln!(out, "{inner}double turn{id} = 1.0;");
+            }
+            let roots: Vec<NodeId> = entry
+                .vars
+                .iter()
+                .map(|var| var.entry)
+                .chain(entry.guards.iter().map(|&(node, _)| node))
+                .chain(count)
+                .collect();
+            let _ = writeln!(out, "{inner}{{");
+            out.push_str(&block(&deeper, used, &roots, &[])?);
+            for var in &entry.vars {
+                let _ = writeln!(out, "{deeper}lv{id}_{} = s{};", var.var.0, var.entry.0);
+            }
+            let guards: Vec<String> = entry
+                .guards
+                .iter()
+                .map(|&(node, when_true)| {
+                    format!("(s{} {} 0.0)", node.0, if when_true { "!=" } else { "==" })
+                })
+                .collect();
+            let guards = if guards.is_empty() {
+                "true".to_owned()
+            } else {
+                guards.join(" && ")
+            };
+            let _ = writeln!(out, "{deeper}run{id} = {guards};");
+            if let Some(count) = count {
+                let _ = writeln!(out, "{deeper}count{id} = s{};", count.0);
+            }
+            let _ = writeln!(out, "{inner}}}");
+            let more = if count.is_some() {
+                format!(" && turn{id} <= count{id}")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "{inner}while (run{id} && !loop_overrun{more}) {{");
+            self.write_loops(&entry.head.loops, &deeper, used, out)?;
+            let _ = writeln!(out, "{deeper}if (loop_overrun) break;");
+            let condition = matches!(test, LoopTest::While(_)).then(|| test.node());
+            if let Some(condition) = condition {
+                let roots: Vec<NodeId> = std::iter::once(condition)
+                    .chain(entry.vars.iter().map(|var| var.tested))
+                    .collect();
+                let nested = format!("{deeper}    ");
+                let _ = writeln!(out, "{deeper}{{");
+                out.push_str(&block(&nested, used, &roots, &entry.head.checks)?);
+                let _ = writeln!(out, "{nested}if (s{} == 0.0) {{", condition.0);
+                for var in &entry.vars {
+                    let _ = writeln!(out, "{nested}    lv{id}_{} = s{};", var.var.0, var.tested.0);
+                }
+                let _ = writeln!(out, "{nested}    break;");
+                let _ = writeln!(out, "{nested}}}");
+                let _ = writeln!(out, "{deeper}}}");
+            }
+            let _ = writeln!(
+                out,
+                "{deeper}if (loop_iterations == {}u) {{ loop_overrun = true; break; }}",
+                ad::MAX_RUNTIME_ITERATIONS
+            );
+            let _ = writeln!(out, "{deeper}loop_iterations++;");
+            self.write_loops(&entry.body.loops, &deeper, used, out)?;
+            let _ = writeln!(out, "{deeper}if (loop_overrun) break;");
+            let roots: Vec<NodeId> = entry.vars.iter().map(|var| var.next).collect();
+            let nested = format!("{deeper}    ");
+            let _ = writeln!(out, "{deeper}{{");
+            out.push_str(&block(&nested, used, &roots, &entry.body.checks)?);
+            for var in &entry.vars {
+                let _ = writeln!(out, "{nested}lv{id}_{} = s{};", var.var.0, var.next.0);
+            }
+            let _ = writeln!(out, "{deeper}}}");
+            if count.is_some() {
+                let _ = writeln!(out, "{deeper}turn{id} += 1.0;");
+            }
+            let _ = writeln!(out, "{inner}}}");
+            for var in &entry.vars {
+                let _ = writeln!(out, "{inner}in->loop_{id}_{0} = lv{id}_{0};", var.var.0);
+            }
+            let _ = writeln!(out, "{indent}}}");
+        }
         Ok(())
     }
 
