@@ -1,6 +1,7 @@
 /* Compiled after the emitted C so this experiment uses the generator's
    OSDI declarations and the platform's floating-point exception macros. */
 #include <fenv.h>
+#include <stdbool.h>
 
 typedef uint32_t (*BatchEval)(size_t, const double *, const double *,
                               const OsdiSimParas *, double *);
@@ -14,10 +15,22 @@ typedef struct {
     void *const *models;
 } Workload;
 
-int checked_batch(BatchEval eval, const Workload *w, uint32_t *status) {
+typedef struct {
+    uint32_t status;
+    bool invalid;
+    bool div_by_zero;
+} CheckedEval;
+
+static CheckedEval read_exceptions(uint32_t status) {
+    const int flags = fetestexcept(FE_INVALID | FE_DIVBYZERO);
+    return (CheckedEval){status, (flags & FE_INVALID) != 0, (flags & FE_DIVBYZERO) != 0};
+}
+
+int checked_batch(BatchEval eval, const Workload *w, CheckedEval *result) {
     if (feclearexcept(FE_ALL_EXCEPT) != 0) return -1;
-    *status = eval(w->n, w->setup, w->bias, NULL, w->dst);
-    return fetestexcept(FE_INVALID | FE_DIVBYZERO);
+    const uint32_t status = eval(w->n, w->setup, w->bias, NULL, w->dst);
+    *result = read_exceptions(status);
+    return 0;
 }
 
 uint32_t repeat_batch(BatchEval eval, const Workload *w, size_t repeats) {
@@ -76,4 +89,11 @@ uint32_t repeat_scalar(const OsdiDescriptor *d, const Workload *w, size_t repeat
         }
     }
     return flags;
+}
+
+int checked_scalar(const OsdiDescriptor *d, const Workload *w, CheckedEval *result) {
+    if (feclearexcept(FE_ALL_EXCEPT) != 0) return -1;
+    const uint32_t status = repeat_scalar(d, w, 1);
+    *result = read_exceptions(status);
+    return 0;
 }

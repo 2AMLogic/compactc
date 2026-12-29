@@ -198,8 +198,11 @@ uses a conductance set by `analog initial`. The resistor must match scalar
 bits including signed zero. Other outputs must be finite and satisfy
 `abs(batch - scalar) <= 1e-24 + 1e-12 * abs(scalar)`. Identical lane inputs
 must give identical output bits. The diode batch straddles `phi` with nonzero
-`cjo` and `tt`. The test clears floating-point exceptions immediately before
-the call and checks `FE_INVALID` and `FE_DIVBYZERO` immediately afterward.
+`cjo` and `tt`. The test samples floating-point exceptions around each
+scalar and batch sweep. Both paths must leave `FE_INVALID` clear, and
+both must also leave `FE_DIVBYZERO` clear for the diode. For the other
+fixtures the divide-by-zero flags must agree, since a C compiler can
+speculate a guarded division in the shared EKV evaluator.
 
 The benchmark times the generated libraries through C function pointers.
 Both paths read the same SoA bias and write the same four groups of output

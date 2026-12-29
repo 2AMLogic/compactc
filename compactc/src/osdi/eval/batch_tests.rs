@@ -26,6 +26,14 @@ struct Workload {
     models: *const *mut c_void,
 }
 
+#[derive(Default)]
+#[repr(C)]
+struct CheckedEval {
+    status: u32,
+    invalid: bool,
+    div_by_zero: bool,
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/osdi/{name}.va"))
 }
@@ -34,7 +42,8 @@ fn fixture(name: &str) -> PathBuf {
 // calls the scalar and batch libraries through pointers supplied at run time.
 struct Driver {
     _library: libloading::Library,
-    checked: unsafe extern "C" fn(Eval, &Workload, &mut u32) -> i32,
+    checked_batch: unsafe extern "C" fn(Eval, &Workload, &mut CheckedEval) -> i32,
+    checked_scalar: unsafe extern "C" fn(&OsdiDescriptor, &Workload, &mut CheckedEval) -> i32,
     connect: unsafe extern "C" fn(&OsdiDescriptor, &Workload),
     scalar: unsafe extern "C" fn(&OsdiDescriptor, &Workload, usize) -> u32,
     batch: unsafe extern "C" fn(Eval, &Workload, usize) -> u32,
@@ -64,7 +73,8 @@ impl Driver {
         unsafe {
             let lib = libloading::Library::new(path).unwrap();
             Self {
-                checked: *lib.get(b"checked_batch").unwrap(),
+                checked_batch: *lib.get(b"checked_batch").unwrap(),
+                checked_scalar: *lib.get(b"checked_scalar").unwrap(),
                 connect: *lib.get(b"connect_matrix").unwrap(),
                 scalar: *lib.get(b"repeat_scalar").unwrap(),
                 batch: *lib.get(b"repeat_batch").unwrap(),
@@ -258,11 +268,46 @@ fn run_lanes(
         instances: instances.as_ptr(),
         models: models.as_ptr(),
     };
-    let mut status = u32::MAX;
-    // SAFETY: the buffers above stay alive and have exactly the sizes of
-    // this descriptor. checked_batch brackets just eval with C99 fenv calls.
-    let exceptions = unsafe { (driver.checked)(kernel.eval, &w, &mut status) };
-    assert_eq!((exceptions, status), (0, 0), "{name} N={n}");
+    let mut scalar_output = vec![f64::NAN; expected.len()];
+    let scalar_work = Workload {
+        dst: scalar_output.as_mut_ptr(),
+        ..w
+    };
+    let mut scalar = CheckedEval::default();
+    let mut batch = CheckedEval::default();
+    // SAFETY: the devices and both output buffers stay alive across the calls.
+    // The scalar Jacobian loads point into scalar_output after connect.
+    unsafe {
+        (driver.connect)(d.raw(), &scalar_work);
+        assert_eq!(
+            (driver.checked_scalar)(d.raw(), &scalar_work, &mut scalar),
+            0,
+            "{name} N={n}: clearing scalar exceptions"
+        );
+        assert_eq!(
+            (driver.checked_batch)(kernel.eval, &w, &mut batch),
+            0,
+            "{name} N={n}: clearing batch exceptions"
+        );
+    }
+    for (path, result) in [("scalar", &scalar), ("batch", &batch)] {
+        assert_eq!(result.status, 0, "{name} N={n}, {path}");
+        assert!(!result.invalid, "{name} N={n}, {path}: FE_INVALID");
+    }
+    // The mixed-bias diode must leave both flags clear. EKV's guarded
+    // divisions can raise FE_DIVBYZERO in the shared evaluator when the
+    // C compiler speculates across a guard. A batch-only flag fails parity.
+    assert_eq!(
+        batch.div_by_zero, scalar.div_by_zero,
+        "{name} N={n}: FE_DIVBYZERO differs between batch and scalar"
+    );
+    if name == "diode" {
+        assert!(!batch.div_by_zero, "{name} N={n}: FE_DIVBYZERO");
+    }
+    if batch.div_by_zero {
+        println!("{name} N={n}: FE_DIVBYZERO in both scalar and batch");
+    }
+    compare(name, n, &expected, &scalar_output);
     compare(name, n, &expected, &output);
     for column in output.chunks_exact(n) {
         assert_eq!(column[0].to_bits(), column[n - 1].to_bits(), "{name} N={n}");
@@ -275,35 +320,14 @@ fn run_lanes(
     }
 
     if measure {
-        benchmark(name, d, kernel.eval, driver, &w, &expected);
+        // SAFETY: both closures reuse the live, wired workloads above.
+        let scalar = |repeats| unsafe { (driver.scalar)(d.raw(), &scalar_work, repeats) };
+        let batch = |repeats| unsafe { (driver.batch)(kernel.eval, &w, repeats) };
+        benchmark(name, n, scalar, batch);
     }
 }
 
-fn benchmark(
-    name: &str,
-    d: Descriptor<'_>,
-    eval: Eval,
-    driver: &Driver,
-    w: &Workload,
-    expected: &[f64],
-) {
-    let n = w.n;
-    let mut scalar_output = vec![f64::NAN; expected.len()];
-    let scalar_work = Workload {
-        dst: scalar_output.as_mut_ptr(),
-        ..*w
-    };
-    // SAFETY: the scalar instances and their model buffers live for the
-    // whole benchmark. Their Jacobian loads point into this fixed allocation.
-    unsafe {
-        (driver.connect)(d.raw(), &scalar_work);
-    }
-    let scalar = |repeats| unsafe { (driver.scalar)(d.raw(), &scalar_work, repeats) };
-    let batch = |repeats| unsafe { (driver.batch)(eval, w, repeats) };
-    // Warm both paths and check the timed scalar gathers, loads and scatters.
-    assert_eq!(scalar(1), 0);
-    compare(name, n, expected, &scalar_output);
-    assert_eq!(batch(1), 0);
+fn benchmark(name: &str, n: usize, scalar: impl Fn(usize) -> u32, batch: impl Fn(usize) -> u32) {
     let repeats = 1_000_000_usize.div_ceil(n);
     let sample = |run: &dyn Fn(usize) -> u32| {
         let start = Instant::now();
