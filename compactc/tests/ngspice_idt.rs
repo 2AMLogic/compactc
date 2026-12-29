@@ -146,8 +146,8 @@ fn ngspice_solves_the_integrator_without_an_initial_value_in_its_loop() {
     }
 }
 
-/// The input steps at 2 us, when `k` times the time is already 2: an
-/// integrator that ran only while its operand was read would start there.
+/// Both integrands are 1e6. When the enable steps at 2 us, each integral
+/// should already be 2, including the one whose input passes through `$limit`.
 #[test]
 fn ngspice_integrates_in_operands_that_are_not_read() {
     let Some(harness) = Harness::for_test() else {
@@ -161,8 +161,9 @@ fn ngspice_integrates_in_operands_that_are_not_read() {
     );
     let deck = [
         ".model m va_operands",
-        "N1 i o p m",
-        "Vi i 0 PULSE(0 1 2u 1n 1n 10u 20u)",
+        "N1 i e o p m",
+        "Vi i 0 DC 0.1",
+        "Ve e 0 PULSE(0 1 2u 1n 1n 10u 20u)",
         ".options reltol=1e-6",
     ]
     .iter()

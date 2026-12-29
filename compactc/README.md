@@ -471,12 +471,14 @@ ngspice 47 flags the operating point of its transient analysis
 singular and the simulator reports it (ngspice 47 then falls back to its
 pseudo-transient operating point, which gives a value). In an arm of an `if`
 or a `case` that a parameter does not select, the equation is `y = 0`. The
-operands of `&&`, `||` and `? :` are all evaluated when the expression holds
-an analog operator (4.2.3), so an `idt` in one integrates whether or not the
-operand is read. A transient with `uic` skips the
-operating point and does not start from `ic`. `tests/idt.rs` checks the
-Jacobian against finite differences, and `tests/ngspice_idt.rs` DC, AC and
-transient against closed forms, with the tolerances it states.
+same equation holds for an integral in a `$simparam` default when the
+simulator supplies the parameter, or in a `$bound_step` argument outside
+transient analysis. Logical and conditional expressions containing an analog
+operator evaluate every operand (4.2.3), including the integrand and any
+`$limit` call in it. A transient with `uic` skips the operating point and
+does not start from `ic`. `tests/idt.rs` checks the Jacobian against finite
+differences, and `tests/ngspice_idt.rs` checks DC, AC and transient against
+closed forms, with the tolerances it states.
 
 The tests under `tests/ad.rs` check every entry of the stamp against closed
 forms, against a dual-number oracle written from the

@@ -6847,6 +6847,20 @@ impl<'a> Inliner<'a> {
         (steps, value)
     }
 
+    /// Evaluate an operand before selecting the result. In a logical or
+    /// conditional expression containing an analog operator (4.2.3), this
+    /// also puts state updates and integer checks on the enclosing path.
+    fn capture_operand(
+        &mut self,
+        expr: &Expr,
+        copies: &Copies,
+        depth: usize,
+        out: &mut Vec<Stmt>,
+    ) -> Box<Expr> {
+        let value = self.expression(expr, copies, depth, out);
+        Box::new(self.capture("operand", value, depth, out))
+    }
+
     /// Evaluate the operands in order, saving earlier values before later
     /// calls can change their variables. After the last call, the remaining
     /// expressions can be read directly by the enclosing operation.
@@ -6905,15 +6919,20 @@ impl<'a> Inliner<'a> {
                 to: *to,
                 operand: Box::new(self.expression(operand, copies, depth, out)),
             },
+            ExprKind::Binary {
+                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
+                lhs,
+                rhs,
+            } if expr.has_analog_operator() => ExprKind::Binary {
+                op: *op,
+                lhs: self.capture_operand(lhs, copies, depth, out),
+                rhs: self.capture_operand(rhs, copies, depth, out),
+            },
             ExprKind::Binary { op, lhs, rhs } => {
                 let mut lhs = self.expression(lhs, copies, depth, out);
                 let (steps, rhs) = self.operand(rhs, copies, depth);
                 if !steps.is_empty() {
-                    // 4.2.3 requires both operands when the original expression
-                    // contains an analog operator, including in call arguments.
-                    if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr)
-                        && !expr.has_analog_operator()
-                    {
+                    if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
                         let zero = Expr::zero(rhs.ty, rhs.span);
                         let rhs = (steps, Expr::comparison(BinaryOp::Ne, rhs, zero));
                         let short = (
@@ -6940,24 +6959,20 @@ impl<'a> Inliner<'a> {
                 condition,
                 then,
                 otherwise,
+            } if expr.has_analog_operator() => ExprKind::Conditional {
+                condition: self.capture_operand(condition, copies, depth, out),
+                then: self.capture_operand(then, copies, depth, out),
+                otherwise: self.capture_operand(otherwise, copies, depth, out),
+            },
+            ExprKind::Conditional {
+                condition,
+                then,
+                otherwise,
             } => {
-                if expr.has_analog_operator() {
-                    let operands = [condition.as_ref(), then.as_ref(), otherwise.as_ref()];
-                    let [condition, then, otherwise] = self
-                        .eager_operands(operands, copies, depth, out)
-                        .try_into()
-                        .expect("three conditional operands");
-                    ExprKind::Conditional {
-                        condition: Box::new(condition),
-                        then: Box::new(then),
-                        otherwise: Box::new(otherwise),
-                    }
-                } else {
-                    let condition = self.expression(condition, copies, depth, out);
-                    let taken = self.operand(then, copies, depth);
-                    let skipped = self.operand(otherwise, copies, depth);
-                    return self.select_value(condition, taken, skipped, depth, span, out);
-                }
+                let condition = self.expression(condition, copies, depth, out);
+                let taken = self.operand(then, copies, depth);
+                let skipped = self.operand(otherwise, copies, depth);
+                return self.select_value(condition, taken, skipped, depth, span, out);
             }
             ExprKind::Call {
                 function: Function::User(id),
@@ -6994,29 +7009,35 @@ impl<'a> Inliner<'a> {
             ExprKind::Limit(limit) => {
                 let args = self.eager_operands(&limit.args, copies, depth, out);
                 self.limit_sites += 1;
-                let kind = ExprKind::Limit(Limit {
+                ExprKind::Limit(Limit {
                     site: self.limit_sites,
                     function: limit.function,
                     probe: limit.probe.clone(),
                     args,
                     span: limit.span,
-                });
-                if self.task_argument {
-                    let value = Expr {
-                        kind,
-                        ty: expr.ty,
-                        span,
-                    };
-                    return self.capture("limited", value, depth, out);
-                }
-                kind
+                })
             }
         };
-        Expr {
+        let value = Expr {
             kind,
             ty: expr.ty,
             span,
+        };
+        // A task's argument steps carry its phase guard. Both the limiting
+        // callback and the integrator equation must run in that phase.
+        if self.task_argument {
+            match value.kind {
+                ExprKind::Limit(_) => return self.capture("limited", value, depth, out),
+                ExprKind::Call {
+                    function: Function::Operator(AnalogOperator::Idt),
+                    ..
+                } => {
+                    return self.capture("integral", value, depth, out);
+                }
+                _ => {}
+            }
         }
+        value
     }
 
     /// Test the condition once, before either alternative can change it.
