@@ -69,6 +69,14 @@ pub enum Analysis {
         /// Stop time in seconds.
         stop: f64,
     },
+    /// `.tran step stop uic`, reporting the actual time steps from the first
+    /// solved point after skipping the operating point.
+    TranUic {
+        /// Output step in seconds.
+        step: f64,
+        /// Stop time in seconds.
+        stop: f64,
+    },
 }
 
 impl Analysis {
@@ -111,6 +119,7 @@ impl Analysis {
                 format!(".noise {output} {source} {scale} {points} {start} {stop}")
             }
             Self::Tran { step, stop } => format!(".tran {step} {stop}"),
+            Self::TranUic { step, stop } => format!(".tran {step} {stop} uic"),
         }
     }
 
@@ -191,7 +200,7 @@ impl Analysis {
                 }
                 sweep(".noise", *points, *start, *stop)
             }
-            Self::Tran { step, stop } => {
+            Self::Tran { step, stop } | Self::TranUic { step, stop } => {
                 positive(".tran", "step", *step)?;
                 positive(".tran", "stop", *stop)
             }
