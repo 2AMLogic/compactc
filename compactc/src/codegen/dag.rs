@@ -232,6 +232,12 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
 /// The most conjunctions [`guards`] keeps for one node.
 const MAX_TERMS: usize = 32;
 
+/// The most arms the conjunctions of one node may hold between them. A guard
+/// is written out in full, so without a bound a sequence of conditional
+/// assignments, each of whose values is read under all the conditions after
+/// it, would generate code quadratic in its length.
+const MAX_ARMS: usize = 32;
+
 /// When a node is read: under any of these conjunctions of arms, each listed
 /// from the outermost selection in, so that testing it in order computes no
 /// condition that the arms before it do not lead to. One empty conjunction
@@ -239,8 +245,8 @@ const MAX_TERMS: usize = 32;
 pub(super) type Guard = Vec<Vec<Arm>>;
 
 /// For each node `roots` reach, indexed by its id, exactly when it is read;
-/// `None` for a node not reached, or read under more conjunctions than are
-/// kept.
+/// `None` for a node not reached, or whose guard or that of a reader is
+/// larger than is kept.
 pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> {
     let count = lowered.nodes().len();
     let mut terms: Vec<Guard> = vec![Vec::new(); count];
@@ -251,13 +257,14 @@ pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> 
     let mut guards = vec![None; count];
     // The readers of a node come after it.
     for index in (0..count).rev() {
-        if terms[index].is_empty() {
+        if terms[index].is_empty() && complete[index] {
             continue;
         }
         let own = std::mem::take(&mut terms[index]);
         // A node read in every evaluation is exactly known, whatever else
         // reads it.
-        let known = complete[index] || own.iter().any(Vec::is_empty);
+        let known = own.iter().any(Vec::is_empty)
+            || complete[index] && own.iter().map(Vec::len).sum::<usize>() <= MAX_ARMS;
         let kind = &lowered[NodeId(index)].kind;
         let edges = match *kind {
             NodeKind::Select {
@@ -279,6 +286,11 @@ pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> 
         };
         for (operand, arm) in edges {
             complete[operand.0] &= known;
+            // What reads an operand is all that is lost with an unknown
+            // guard, so it is not extended further.
+            if !known {
+                continue;
+            }
             for term in &own {
                 let mut path = term.clone();
                 if let Some(arm) = arm {
@@ -305,35 +317,38 @@ pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> 
 }
 
 /// Adds the conjunction `term` to `terms`: one that another already covers is
-/// dropped, and two that differ in the way of one condition only are replaced
-/// by what they share, as the alternatives of `if (c) x = f(x);` leave the
-/// earlier `x` read either way. Whether nothing had to be left out.
+/// dropped, and two that differ in the way of their last condition only are
+/// replaced by what they share, as the alternatives of `if (c) x = f(x);`
+/// leave the earlier `x` read either way. Whether nothing had to be left out.
+///
+/// Only the last arm is ever removed. The condition of an arm may be computed
+/// only where the arms before it lead to it, so without an earlier one a
+/// later condition would be tested where the source does not read it.
 fn add_term(terms: &mut Guard, mut term: Vec<Arm>) -> bool {
     let within = |small: &[Arm], large: &[Arm]| small.iter().all(|arm| large.contains(arm));
     loop {
         if terms.iter().any(|held| within(held, &term)) {
             return true;
         }
-        // An arm of `term` whose opposite a held term has, the rest of that
-        // term being within `term`, can be dropped from `term`.
-        let resolved = (0..term.len()).find(|&at| {
-            let opposite = Arm {
-                then: !term[at].then,
-                ..term[at]
-            };
-            terms.iter().any(|held| {
-                held.contains(&opposite)
-                    && held
-                        .iter()
-                        .all(|arm| *arm == opposite || term.contains(arm))
-            })
+        // The last arm can be dropped if a held term has its opposite, the
+        // rest of that term being within what stays.
+        let Some((last, rest)) = term.split_last() else {
+            break;
+        };
+        let opposite = Arm {
+            then: !last.then,
+            ..*last
+        };
+        let resolved = terms.iter().any(|held| {
+            held.contains(&opposite)
+                && held
+                    .iter()
+                    .all(|arm| *arm == opposite || rest.contains(arm))
         });
-        match resolved {
-            Some(at) => {
-                term.remove(at);
-            }
-            None => break,
+        if !resolved {
+            break;
         }
+        term.pop();
     }
     terms.retain(|held| !within(&term, held));
     if terms.len() == MAX_TERMS {

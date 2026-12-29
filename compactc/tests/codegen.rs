@@ -6289,6 +6289,89 @@ fn values_updated_under_conditions_are_computed_in_order() {
     }
 }
 
+/// A guard shared by two readers may be shortened only where every condition
+/// left in it is still read where the source reads it: here the square root is
+/// reached only under `a`.
+#[test]
+fn a_shortened_guard_tests_no_condition_the_source_does_not_read() {
+    let scratch = Scratch::new("guard-reachability");
+    let library = inline_model(
+        &scratch,
+        "integer a, b; real x;",
+        "a = V(p,n) > 1;
+         b = V(p,n) > 2;
+         x = 1.0 + V(p,n)*V(p,n);
+         I(p,n) <+ a ? ((sqrt(V(p,n)) > 0) ? (b ? 2*x : 5) : 6) : (b ? 3*x : 7);",
+        &strict_c_options(),
+    );
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // SAFETY: `feclearexcept` and `fetestexcept` only touch the
+    // floating-point flags of this thread.
+    unsafe { feclearexcept(FE_INVALID) };
+    let mut point = device.evaluate(&[-1.0, 0.0]).unwrap();
+    assert_eq!(unsafe { fetestexcept(FE_INVALID) }, 0, "sqrt(-1) ran");
+    near(point.residuals().unwrap()[0].resistive, 7.0, "the current");
+}
+
+/// `FE_INVALID` of `<fenv.h>`: bit 0 on both x86-64 and AArch64.
+const FE_INVALID: std::ffi::c_int = 0x01;
+
+extern "C" {
+    fn feclearexcept(excepts: std::ffi::c_int) -> std::ffi::c_int;
+    fn fetestexcept(excepts: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+/// A constant contribution leaves nothing to compute in order, and so no
+/// function that would not use its argument.
+#[test]
+fn a_constant_current_writes_no_empty_function() {
+    let scratch = Scratch::new("constant-current");
+    let text = "`include \"disciplines.vams\"\nmodule dut(p);\ninout p; electrical p;\n\
+                analog I(p) <+ 1.0;\nendmodule\n";
+    let path = scratch.path().join("dut.osdi");
+    codegen::compile_source("dut.va", text, &path, &strict_c_options()).unwrap();
+    let library = Library::open(&path).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0]).unwrap();
+    near(point.residuals().unwrap()[0].resistive, 1.0, "the current");
+}
+
+/// Each value of a sequence of overrides is read under every condition after
+/// it. Writing all those guards out would grow with the square of the length.
+#[test]
+fn successive_overrides_generate_code_linear_in_their_number() {
+    let scratch = Scratch::new("successive-overrides");
+    let body = |steps: usize| {
+        let overrides: String = (1..=steps)
+            .map(|k| format!("if (V(p,n) > {k}) x = {k};\n"))
+            .collect();
+        format!("x = 0;\n{overrides}I(p,n) <+ x;")
+    };
+    let length = |steps| {
+        let text = format!(
+            "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
+             real x;\nanalog begin\n{}\nend\nendmodule\n",
+            body(steps)
+        );
+        codegen::c_source_text("dut.va", &text, &Options::default())
+            .unwrap()
+            .len()
+    };
+    let (short, long) = (length(128), length(256));
+    assert!(long < 5 * short / 2, "{short} bytes, then {long}");
+
+    let library = inline_model(&scratch, "real x;", &body(128), &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for (voltage, current) in [(-1.0, 0.0), (3.5, 3.0), (100.5, 100.0), (500.0, 128.0)] {
+        let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            "the current",
+        );
+    }
+}
+
 #[test]
 fn repeated_checks_and_step_bounds_stay_in_bounded_functions() {
     let declarations = "parameter integer modulus = 7; integer acc;";

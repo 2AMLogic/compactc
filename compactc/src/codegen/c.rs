@@ -2021,7 +2021,8 @@ impl<'a> Block<'a> {
         }
         self.before = 0;
         let mut calls = String::new();
-        for (chunk, (_, body)) in chunks.iter().enumerate() {
+        let written = chunks.iter().filter(|(_, body)| !body.is_empty());
+        for (chunk, (_, body)) in written.enumerate() {
             let _ = writeln!(out);
             let _ = writeln!(out, "{linkage} void {p}values_{chunk}({p}Eval *c) {{");
             out.push_str(body);
@@ -2044,24 +2045,38 @@ impl<'a> Block<'a> {
             Some((_, guard)) => guard.as_slice(),
             None => return Ok(()),
         };
+        // A constant or an input is read where it stands.
+        if run.iter().all(|(node, _)| !layout.slots.contains_key(node)) {
+            return Ok(());
+        }
         let guarded = !guard.iter().any(Vec::is_empty);
         let mut indent = "    ";
         if guarded {
             self.before = first;
+            // Parentheses only where they group: compilers warn of a
+            // comparison in two pairs of them.
+            let alone = guard.len() == 1;
             let mut terms = Vec::with_capacity(guard.len());
             for term in guard {
                 let mut arms = Vec::with_capacity(term.len());
                 for (at, arm) in term.iter().enumerate() {
                     let relation = if arm.then { "!=" } else { "==" };
                     let value = self.tested(layout, first, &term[..at], arm.condition)?;
-                    arms.push(format!("({value} {relation} 0.0)"));
+                    let comparison = format!("{value} {relation} 0.0");
+                    arms.push(if term.len() == 1 {
+                        comparison
+                    } else {
+                        format!("({comparison})")
+                    });
                 }
-                terms.push(arms.join(" && "));
+                let conjunction = arms.join(" && ");
+                terms.push(if alone || term.len() == 1 {
+                    conjunction
+                } else {
+                    format!("({conjunction})")
+                });
             }
-            let condition = match terms.as_slice() {
-                [only] => only.clone(),
-                _ => format!("({})", terms.join(") || (")),
-            };
+            let condition = terms.join(" || ");
             let _ = writeln!(out, "    if ({condition}) {{");
             indent = "        ";
         }
