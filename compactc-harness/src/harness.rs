@@ -162,6 +162,14 @@ impl Harness {
             .arg(&raw_path)
             .arg(&deck_path)
             .current_dir(dir.path());
+        // An ngspice built with OpenMP evaluates OSDI devices on the thread
+        // count its `spinit` sets, and the waiting threads spin. On a busy
+        // host that costs tens of milliseconds per model load, and the decks
+        // the harness runs are far too small to gain from threads. A caller
+        // that sets the variable keeps their value.
+        if std::env::var_os("OMP_THREAD_LIMIT").is_none() {
+            command.env("OMP_THREAD_LIMIT", "1");
+        }
         let output = run_process(&mut command, self.timeout).map_err(|err| match err {
             ProcessError::Spawn(source) => io_error("start ngspice", source),
             ProcessError::Wait(source) => io_error("wait for ngspice", source),
@@ -187,8 +195,10 @@ impl Harness {
         if let Some(diagnostic) = loader_error {
             return Err(Error::Failed {
                 status: format!(
-                    "OSDI load failure: {diagnostic} ({})",
-                    status_text(&output.status)
+                    "OSDI load failure: {diagnostic} ({}); check the library path, and that \
+                     {} was built with OSDI v0.3 support, or set NGSPICE_BIN to one that was",
+                    status_text(&output.status),
+                    self.ngspice.path().display()
                 ),
                 output: output_text,
             });

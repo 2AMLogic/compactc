@@ -371,6 +371,7 @@ fn a_missing_osdi_library_is_a_failure_not_a_hang() {
     assert!(matches!(err, Error::Failed { .. }), "{err}");
     assert!(err.to_string().contains("OSDI load failure"), "{err}");
     assert!(err.to_string().contains("Error opening osdi lib"), "{err}");
+    assert!(err.to_string().contains("set NGSPICE_BIN"), "{err}");
     assert!(err.to_string().contains("exit code 0"), "{err}");
     assert!(err.to_string().contains("output tail:"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(30));

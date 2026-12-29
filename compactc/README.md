@@ -67,8 +67,12 @@ spectrum with the one the test interpolates by hand. `tests/ngspice_mosfet.rs`
 compiles the four-terminal MOSFET `tests/fixtures/osdi/mosfet.va` and
 compares its drain current in DC, its terminal currents in AC and the output
 of a CMOS inverter in transient with those of the built-in level 1 MOSFET on
-the same decks. The SPICE right-hand
-side alone cannot establish the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
+the same decks. `tests/ngspice_primitives.rs`
+compiles the resistor, capacitor and diode fixtures and holds their node
+voltages and source current to 1e-9 V and 1e-9 A of the built-in primitives in
+a DC sweep, AC and a transient; its module documentation records the circuit,
+the solver settings, the sweeps and how the two diodes are matched. The SPICE
+right-hand side alone cannot establish the sign of a stored current. Set `OPENVAF_BIN` to a v0.3 compiler and run
 `cargo test -p compactc --test osdi_loader an_external_v03 -- --nocapture`
 to check the stored current and charge, their positive voltage derivatives
 (OSDI §2.4), and the finite differences on an independent nonlinear RC.

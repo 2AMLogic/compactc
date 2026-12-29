@@ -62,6 +62,20 @@ jobs:
           NGSPICE_BIN: /usr/bin/ngspice
           COMPACTC_REQUIRE_NGSPICE: "1"
 
+  # Native compilation and in-process loading on macOS. ngspice is not
+  # installed, so the external differential checks skip with a notice; the
+  # Linux `test` job requires them.
+  test-macos:
+    name: test (macos-14)
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the runner is arm64
+        run: test "$(uname -m)" = arm64
+      - run: rustup show active-toolchain
+      - run: cargo test --workspace -- --show-output
+
   licence:
     name: licence
     runs-on: ubuntu-24.04
