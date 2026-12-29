@@ -149,6 +149,20 @@
 //! did in that simulator is recorded in `compactc/README.md`; the parity
 //! checks of ngspice are #14 and not here.
 //!
+//! # The shape of `eval`
+//!
+//! A large model in one C function takes a C compiler minutes to optimize,
+//! so no function `eval` calls grows with the analog block. Each value of the
+//! DAG has one place in an array, whichever block of the evaluation reads
+//! it. The values every evaluation reads are computed in the order of the
+//! DAG by functions of a bounded number of values each. Every other value
+//! has a function of its own, which computes it the first time a reader
+//! asks, so that nothing runs under an arm that was not chosen. The array is
+//! on the stack of `eval`: it takes nine bytes for each value of the model,
+//! and concurrent evaluations share none of it.
+//! The C compiler may inline these functions into one another in a module of
+//! few values, to spare the calls in every evaluation.
+//!
 //! # What is not compiled
 //!
 //! A bias-dependent switch between source types and a port-current probe
