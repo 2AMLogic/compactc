@@ -129,9 +129,14 @@
 //! assert_eq!(out.locate(at).unwrap().line, 2);
 //! ```
 //!
-//! `__VAMS_ENABLE__` is predefined with an empty replacement and survives
-//! `undef` (VAMS-2023, 10.4–10.5). Compiler directive names and names
-//! beginning with `__VAMS_` are reserved in macro definitions.
+//! `__VAMS_ENABLE__` and `__VAMS_COMPACT_MODELING__` are predefined with an
+//! empty replacement and survive `undef` (VAMS-2023, 10.4–10.5). Compiler
+//! directive names and names beginning with `__VAMS_` are reserved in macro
+//! definitions. 10.5 defines `__VAMS_COMPACT_MODELING__` only where all the
+//! compact modeling extensions are supported. compactc does not support all
+//! of them and defines it regardless: compact models select their intended
+//! branches with it, and the other branches compile to a numerically
+//! different model without a diagnostic.
 //!
 //! A `define`, an `undef`, a conditional directive or an `include` that an
 //! expansion produces takes effect like one written in the file that uses the

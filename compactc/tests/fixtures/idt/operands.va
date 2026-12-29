@@ -1,0 +1,13 @@
+`include "disciplines.vams"
+
+// `idt` in an operand that is not always read. An expression that holds an
+// analog operator evaluates every operand (Accellera Verilog-AMS LRM,
+// 4.2.3), so both integrators run from the start of a transient.
+module va_operands(i, e, o, p);
+  inout i, e, o, p;
+  electrical i, e, o, p;
+  analog begin
+    V(o) <+ (V(e) > 0.5) && (idt(1e7 * $limit(V(i), "pnjlim", 0.025, 0.6), 0) > 1.0);
+    V(p) <+ (V(e) < 0.5) || (idt(1e6, 0) > 1.0);
+  end
+endmodule

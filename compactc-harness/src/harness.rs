@@ -142,7 +142,7 @@ impl Harness {
         analysis: &Analysis,
     ) -> Result<(RawData, String), Error> {
         let format = match analysis {
-            Analysis::Tran { .. } => RawFormat::Ascii,
+            Analysis::Tran { .. } | Analysis::TranUic { .. } => RawFormat::Ascii,
             _ => self.format,
         };
         let caller = std::env::current_dir()

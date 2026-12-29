@@ -38,11 +38,11 @@ Every module is tested against analytical / synthetic cases with known exact
 answers and differentially checked against ngspice and OpenVAF run strictly as external black-box binaries — sharing zero
 oracle source code.
 
-The opt-in BSIM-CMG 107 DC comparison is described in
-[`docs/bsimcmg.md`](docs/bsimcmg.md), and the opt-in strict DC gate sweep of
-the IHP SG13G2 PMOS through PSP103, which records why the sweep stalls in
-ngspice's transient operating point fallback, in
-[`docs/psp103-strict-dc.md`](docs/psp103-strict-dc.md).
+The opt-in BSIM-CMG 107 DC and ring-oscillator comparisons are described in
+[`docs/bsimcmg.md`](docs/bsimcmg.md).
+[`docs/psp103-strict-dc.md`](docs/psp103-strict-dc.md) explains why the opt-in
+strict DC gate sweep of the IHP SG13G2 PMOS through PSP103 stalls in ngspice's
+transient operating point fallback.
 
 ## Licence
 

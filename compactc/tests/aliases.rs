@@ -256,3 +256,40 @@ fn a_system_parameter_alias_and_an_untyped_local_parameter_are_located_errors() 
         assert!(rendered.contains("m.va:2:"), "{body}: {rendered}");
     }
 }
+
+/// A module whose two branches differ in the parameter table and in the
+/// current: an instance attribute, an alias and a `$param_given` choice are
+/// in the compact branch alone.
+const GATED: &str = r#"
+`include "disciplines.vams"
+
+module gated(p, n);
+  inout p, n;
+  electrical p, n;
+  parameter real g = 1.0;
+  parameter real gc = 2.0;
+`ifdef __VAMS_COMPACT_MODELING__
+  (* type = "instance" *) parameter real trise = 0.0;
+  aliasparam dtemp = trise;
+  analog I(p, n) <+ V(p, n) * (1.0 + trise) * ($param_given(gc) ? gc : g);
+`else
+  parameter real trise = 0.0;
+  analog I(p, n) <+ V(p, n) * (1.0 + trise) * gc;
+`endif
+endmodule
+"#;
+
+#[test]
+fn a_compiled_module_holds_the_compact_modeling_branch() {
+    let (_scratch, library) = common::compiled("aliases", "gated", GATED);
+    let descriptor = library.descriptor(0).unwrap();
+    let trise = descriptor
+        .param_opvar()
+        .find(|entry| entry.names().next().unwrap().unwrap() == "trise")
+        .unwrap();
+    let names: Vec<_> = trise.names().map(|name| name.unwrap()).collect();
+    assert_eq!(names, ["trise", "dtemp"]);
+    // `gc` is not given, so the compact branch takes `g`.
+    assert_eq!(current(descriptor, &[], &[]), 1.0);
+    assert_eq!(current(descriptor, &[("gc", 3.0)], &[("dtemp", 1.0)]), 6.0);
+}

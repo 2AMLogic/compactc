@@ -90,6 +90,16 @@ compactc info model.osdi                  # what a library holds, as JSON
 
 `compactc --help` lists every option. Without `-o` a library is written beside
 the model as `model.osdi`, and `--emit-c` writes to standard output.
+`__VAMS_ENABLE__` and `__VAMS_COMPACT_MODELING__` are always predefined:
+there is no option to turn them off, `` `undef `` has no effect on them, and
+`-D` refuses them as reserved names. Compact models such as the CMC ones use
+the second to select type="instance" attributes, `aliasparam`, `$param_given`
+and `$simparam`. VAMS-2023 10.5 defines it only for a simulator that supports
+all the compact modeling extensions; compactc supports a subset (see
+[Verilog-A front end](#verilog-a-front-end)) and defines it regardless, so a
+branch that needs a missing extension is reported as an error rather than
+replaced by the generic one.
+
 `-D NAME` without `=VALUE` defines `NAME` with an empty text, and errors in the
 text of such a macro are located in `<command-line>`, one line per `-D`.
 Diagnostics go to standard error. A failed run leaves an existing output file
@@ -338,7 +348,8 @@ leave a variable with is a setup value, which the analog block reads before
 it assigns the variable as an input an instance computes once when it is set
 up, from its parameters and its temperature (`Lowered::setup_values`), and
 which passes through `ddt` as a parameter does. `casex` and `casez`, the
-analog operators other than `ddt`, `ddx` and `limexp`, a bias-dependent
+analog operators other than `ddt`, `ddx`, `idt` and `limexp`, the reset and
+the tolerance of `idt` (its third and fourth arguments), a bias-dependent
 switch of source type and a port flow probe (`I(<p>)`)
 are reported the same way, as is a contribution, an access function or an
 analog operator in an `analog initial` block, which needs the solution the
@@ -458,6 +469,32 @@ side clears the old value, including its charge or flux (5.6.1.3).
 A parameter can select the source type (5.6.5). If no contribution runs,
 a source has zero flow for that iteration.
 
+`idt(x)` and `idt(x, ic)` (4.5.4) each add one unknown `y`, the value of the
+call, after the branch currents, with the equation `ddt(y) - x = 0`. For
+`x = s + ddt(q)` the row has static term `-s` and charge `y - q`. With an
+initial value the equation is `y - ic = 0` at an operating point, the
+derivatives through a bias-dependent `ic` included. The generated library
+takes an evaluation for one when it has neither `ANALYSIS_AC` nor
+`ANALYSIS_NOISE` and either lacks `ANALYSIS_TRAN` or stands at time zero, as
+ngspice 47 flags the operating point of its transient analysis
+`ANALYSIS_TRAN` alone. Without an initial value an operating point has
+`x = 0`, which needs a feedback path to give `y`; with none the matrix is
+singular and the simulator reports it (ngspice 47 then falls back to its
+pseudo-transient operating point, which gives a value). In an arm of an `if`
+or a `case` that a parameter does not select, the equation is `y = 0`. The
+same equation holds for an integral in a `$simparam` default when the
+simulator supplies the parameter, or in a `$bound_step` argument outside
+transient analysis. Logical and conditional expressions containing an analog
+operator evaluate every operand (4.2.3), including the integrand and any
+`$limit` call in it. An integral in a message argument runs between reports.
+
+With `tran ... uic`, ngspice skips the operating-point solve. The first
+transient step establishes the initial charge from `ic` and the starting
+bias. Later steps integrate from that history, even when a voltage used by
+`ic` changes. `tests/idt.rs` checks the Jacobian against finite differences.
+`tests/ngspice_idt.rs` checks DC, AC and transient against closed forms and
+covers startup with and without the operating point.
+
 The tests under `tests/ad.rs` check every entry of the stamp against closed
 forms, against a dual-number oracle written from the
 formulas of the models at seeded random biases to within 1e-11, and against a
@@ -481,7 +518,9 @@ the `sqrt` of the diode is not evaluated above the barrier where its argument
 is negative. The mathematical functions are those of libm, and `limexp` has
 one helper of its own. The unknowns of the descriptor are the terminals, in
 the order of the module header, then the internal nodes the analog block
-branches to, then the branch currents in declaration or first-access order.
+branches to, then the branch currents in declaration or first-access order,
+then the values of the `idt` calls, named `idt(0)` and so on, with a suffix
+(`idt(0)_1`) where a net of the module already has that name.
 A net declared as ground has no unknown. A current node has `is_flow` set
 (OSDI v0.3 §5.4) and takes the units of the flow of its branch's discipline,
 A for an electrical branch and W for a thermal one. Its residual units are
@@ -1088,6 +1127,25 @@ The decks set `reltol=1e-12` and `abstol=1e-18`. On the same host, at
 `abstol` of 1e-12 A and 2.5e-14 A with `abstol=1e-18`. To reproduce the
 first mismatch, omit `abstol=1e-18` from the deck in `sweep` and rerun the
 ngspice 47 test.
+
+### IHP SG13G2 models
+
+`tests/pdk_sg13g2.rs` is an opt-in comparison of three models of the open
+IHP SG13G2 PDK, each compiled by `compactc` and by OpenVAF-Reloaded from the
+same unmodified Verilog-A and run on the PDK's own cards in one ngspice
+build: VBIC 1.3 (Gummel and output curves, current gain, `fT`, noise, a
+switching and a thermal transient, over temperature, self-heating, excess
+phase and zero parasitic resistances), R3_CMC (DC over bias, size and
+temperature, and noise) and MOSVAR (capacitance against voltage at three
+frequencies and three temperatures). The test fetches the PDK files at a
+pinned revision and checks their hashes; nothing of the PDK is committed,
+and the normal test run skips it. The inputs, limits, decks, results and
+the reproducing command are in
+[`docs/pdk-comparisons/ihp-sg13g2.md`](../docs/pdk-comparisons/ihp-sg13g2.md).
+Its main finding is #147: compactc does not predefine
+`__VAMS_COMPACT_MODELING__`, so a CMC model compiled with default settings
+takes the generic branches of the CMC macros, and VBIC 1.3 then differs
+from the OpenVAF build off the nominal temperature.
 
 ### Integer operators
 
