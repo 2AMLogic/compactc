@@ -38,6 +38,9 @@ Every module is tested against analytical / synthetic cases with known exact
 answers and differentially checked against ngspice and OpenVAF run strictly as external black-box binaries — sharing zero
 oracle source code.
 
+The opt-in BSIM-CMG 107 DC comparison is described in
+[`docs/bsimcmg.md`](docs/bsimcmg.md).
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
