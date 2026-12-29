@@ -1,11 +1,15 @@
-# IHP SG13G2: VBIC 1.3, R3_CMC and MOSVAR compiled by compactc and by OpenVAF-Reloaded
+# IHP SG13G2: VBIC 1.3, R3_CMC, MOSVAR and MoM capacitors compiled by compactc and by OpenVAF-Reloaded
 
-Three models of the open IHP SG13G2 PDK, each compiled from the same
+Five models of the open IHP SG13G2 PDK, each compiled from the same
 unmodified Verilog-A by `compactc` and by OpenVAF-Reloaded, run in one
 ngspice build on the PDK's own cards, and compared. The comparison is the
 opt-in test [`compactc/tests/pdk_sg13g2.rs`](../../compactc/tests/pdk_sg13g2.rs);
-this page records its inputs, limits, cases and the results of one run.
-Every number below is from that run; the command at the end reproduces it.
+this page records its inputs, limits, cases and the results of a run; the
+command at the end reproduces it. The PDK's two MoM capacitor models were
+added later and have [their own section](#mom-capacitors-cap_cmomi-and-cap_cmomf)
+with its own run and tool record. Numbers outside that section are from the
+first run, made before the fix for #147 and before the change to the
+transient load described there.
 
 ## Result
 
@@ -209,6 +213,114 @@ The aligned decks run the same circuits to the limits above.
   (`model type mismatch`); the PDK card names `mosvar` with `version = 1.3`
   for the OSDI library.
 
+## MoM capacitors: `cap_cmomi` and `cap_cmomf`
+
+The interdigitated capacitor `cap_cmomi` (series resistance, skin-effect and
+series inductance branches, substrate shunt) and the fringe capacitor
+`cap_cmomf` (a capacitance and a 1e-12 S leak), each in its unmodified PDK
+subcircuit, `ngspice/models/cap_cmomi.lib` or `cap_cmomf.lib`. All 72 cases
+are within the suite's current limit, 1e-15 A + 1e-6 relative, on both ports.
+
+### Run
+
+| Input | Identity |
+|---|---|
+| PDK | the revision above |
+| `verilog-a/cap_cmomi/cap_cmomi.va` | SHA-256 `f8618465b9aa74d596983ded0e10780a9bccba3103b3a2daf58a44243ab5c210` |
+| `verilog-a/cap_cmomf/cap_cmomf.va` | SHA-256 `f0f8c3c3c31a6b553c365f36ec04e6f1a5870d3ff06b6eba90ddefbc2f48cc6e` |
+| Reference compiler | OpenVAF-Reloaded `v24.0.2mob`, the archive above |
+| Candidate compiler | `compactc` at the commit of this section, debug build, default options; C compiler GCC 13.3.0, rustc 1.100.0 |
+| Simulator | `ngspice-47`, build of Fri Nov 13 23:19:32 UTC 2026, `OMP_THREAD_LIMIT=1` |
+| Host | Linux x86_64 |
+
+Tool prerequisites: `curl`, `sha256sum`, `tar`, a C compiler and an ngspice
+that loads OSDI 0.3 and 0.4. The 72 cases took 5 s of simulation.
+
+```sh
+COMPACTC_PDK_SG13G2=1 COMPACTC_PDK_ONLY=cmom NGSPICE_BIN=/path/to/ngspice \
+  cargo test -p compactc --test pdk_sg13g2 -- --nocapture
+```
+
+### Decks
+
+Matrix: {`cap_cmomi`, `cap_cmomf`} × four geometry and stack settings ×
+{−40, 27, 125 °C} × {DC, AC, transient}.
+
+| w, l (µm) | `mmin`–`mmax` | `feed` (`cap_cmomi` only) |
+|---|---|---|
+| 5, 5 | 1–5 | `double` |
+| 30, 30 | 1–5 | `double` |
+| 10, 60 | 3–5 | `double` |
+| 20, 10 | 2–3 | `same` |
+
+`MINUS` is held at 0.5 V, so that both ports carry a DC current. The wrapper
+of `cap_cmomi` ties `SUB` to ground. Both port currents, `i(v1)` and `i(v2)`,
+are compared, both parts in AC.
+
+| Family | Drive on `PLUS` | Analysis | Solver settings |
+|---|---|---|---|
+| `dc` | voltage source | `.dc V1 -3 3 0.25` | the DC settings above |
+| `ac` | 0 V, AC 1 V | `.ac dec 40 1e6 1e11` | the DC settings above |
+| `tran` | `PULSE(0 1 100p 300p 300p 1n 3n)` behind 50 Ω | `.tran 0.5p 2n` with `.option interp` | `reltol=1e-5 abstol=1e-15 vntol=1e-12`, default (trapezoidal) integration |
+
+The limit is the suite's limit for currents; no MoM-specific tolerance is
+needed. The transient settings are MoM-specific. The 0.5 ps output step is
+also ngspice's largest internal step, and `reltol=1e-5` leaves that limit,
+not the truncation-error estimate, in charge of the steps, so that both
+libraries solve on one time grid. At `reltol=1e-8`, the setting of the other
+transient decks, the estimate is made of rounding noise at some settings, the
+two builds take different steps, and the interpolated currents differ by up
+to about 1e-8 A: a difference of time grids, not of the models. The source
+resistance damps the ringing of the inductive branches. Each build's plot is
+checked by itself: a DC, AC or noise sweep must have every point of the grid
+its analysis declares, an AC plot must be complex, every transient must reach
+its stop time (2 ns here) and every value must be finite. The two plots must
+also be on one sweep grid. These checks apply to the whole suite.
+
+### Resonance
+
+With `feed=double`, two geometries resonate below 100 GHz. The test requires
+`imag i(v1)` to be negative (capacitive; `i(v1)` is the port current negated)
+at the first frequency and positive at the second, for each library by
+itself. The values are the same from both and at all three temperatures (the
+model has no temperature dependence).
+
+| Geometry | Bracket (GHz) | `imag i(v1)` at the ends (A per V) | Estimate, linear interpolation |
+|---|---|---|---|
+| 30 × 30 µm, 1–5 | 42.17 – 44.67 | −0.6397, +0.1445 | 44.2 GHz |
+| 10 × 60 µm, 3–5 | 37.58 – 39.81 | −0.0693, +0.1515 | 38.3 GHz |
+
+The PDK's own note says that the two-sided series inductance has not been
+validated against a measured resonance; this is agreement between compilers,
+not with silicon. `cap_cmomf` is capacitive (`imag i(v1) < 0`) at all 201
+frequencies on every geometry.
+
+### Largest discrepancies
+
+Largest absolute difference over both ports, all geometries and temperatures.
+
+| Model | Analysis | Largest absolute difference | At |
+|---|---|---|---|
+| `cap_cmomi` | DC | 8.9e-16 A | on the 1.25e-12 A leak current, 5 × 5 µm, V = −1.25 V (8.9e-4 relative, held by the 1e-15 A floor) |
+| `cap_cmomi` | AC | 0 | |
+| `cap_cmomi` | transient | 1.05e-15 A | on 3.8 mA, 30 × 30 µm, 0.40 ns (the largest relative difference, 0.125, is on a current near zero) |
+| `cap_cmomf` | DC, AC, transient | 0 | |
+
+### The defect the transient found
+
+`compactc`'s `load_spice_rhs_tran` scaled each charge derivative by `alpha`
+(the reciprocal of the time step, times a constant) before adding it, mixed
+with the conductances. The two terms of a branch charge nearly cancel, so at
+a small step the right-hand side carried a rounding error of order
+`alpha·C·v·ε`, above `abstol`, and ngspice stopped with `Timestep too small`.
+With `cap_cmomi` behind 50 Ω, over output steps 0.2, 0.25, 0.4, 0.5, 0.7, 1, 2
+and 5 ps × `reltol` 2e-7, 5e-7, 1e-6 and 2e-6 × the four geometries (with
+`feed=double`, 27 °C), 32 of the 128 `compactc` runs stopped early and none
+of the OpenVAF runs did; after the fix none of either does. The load now sums
+the charge terms of a row and scales the sum once. A test without the PDK,
+`the_transient_load_scales_the_sum_of_the_charge_terms_once` in
+`compactc/tests/codegen.rs`, fails on the previous code.
+
 ## Reproduce
 
 Needs `curl`, `sha256sum`, `tar` and an ngspice build that loads both OSDI
@@ -223,6 +335,7 @@ COMPACTC_PDK_SG13G2=1 NGSPICE_BIN=/path/to/ngspice \
 `COMPACTC_OPENVAF_ARCHIVE` a copy of the pinned archive on disk;
 `COMPACTC_PDK_CACHE` the download directory; `COMPACTC_PDK_ONLY=<text>`
 runs the cases whose name contains `<text>`, for example
-`COMPACTC_PDK_ONLY=thermal-node-5t` for the reproducer of #147. The
+`COMPACTC_PDK_ONLY=thermal-node-5t` for the reproducer of #147 and
+`COMPACTC_PDK_ONLY=cmom` for the MoM capacitors. The
 report, with one deck per family and every case's widest deviations, goes
 to the test's output.

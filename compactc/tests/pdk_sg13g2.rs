@@ -1,9 +1,11 @@
-//! Opt-in comparison of three IHP SG13G2 models, each compiled by compactc
+//! Opt-in comparison of five IHP SG13G2 models, each compiled by compactc
 //! and by OpenVAF-Reloaded from the same unmodified Verilog-A and run in one
 //! ngspice build: VBIC 1.3 on the PDK's `npn13G2` card, R3_CMC on `rsil`,
-//! `rppd` and `rhigh`, and MOSVAR on `sg13_hv_svaricap`. The PDK files are
+//! `rppd` and `rhigh`, MOSVAR on `sg13_hv_svaricap`, and the MoM capacitors
+//! `cap_cmomi` and `cap_cmomf` in their own subcircuits. The PDK files are
 //! fetched at a pinned revision and checked against pinned SHA-256 hashes;
-//! nothing of the PDK is committed, and the normal test run skips this file.
+//! nothing of the PDK is committed, and the normal test run skips the
+//! comparison, running only the tests of its plot validation.
 //!
 //! ```sh
 //! COMPACTC_PDK_SG13G2=1 NGSPICE_BIN=/path/to/ngspice \
@@ -197,6 +199,14 @@ const FILES: &[(&str, &str)] = &[
         "064e1c751508149f2674914c1791c418195c55fff7d82236d20c2c79f49030fe",
     ),
     (
+        "verilog-a/cap_cmomf/cap_cmomf.va",
+        "f0f8c3c3c31a6b553c365f36ec04e6f1a5870d3ff06b6eba90ddefbc2f48cc6e",
+    ),
+    (
+        "verilog-a/cap_cmomi/cap_cmomi.va",
+        "f8618465b9aa74d596983ded0e10780a9bccba3103b3a2daf58a44243ab5c210",
+    ),
+    (
         "verilog-a/mosvar/discipline.h",
         "c57d71f2da4fe1dcd8212259cdfed8d5ec9846db93b9cc83ab3f5ca64cfda330",
     ),
@@ -283,6 +293,31 @@ const DC_OPTIONS: &str = ".option reltol=1e-9 abstol=1e-15 vntol=1e-12";
 /// The solver settings of every transient deck.
 const TRAN_OPTIONS: &str = ".option reltol=1e-8 abstol=1e-15 vntol=1e-12";
 
+/// The solver settings of the MoM capacitor transient decks, whose output
+/// step, 0.5 ps, is also ngspice's largest internal step. The error control
+/// is loose enough that this limit, not the estimate of the truncation
+/// error, sets the steps: both libraries then solve on one time grid. At
+/// `reltol=1e-8` the estimate is made of rounding noise at some settings,
+/// the two grids part, and currents differ by up to about 1e-8 A.
+const MOM_TRAN_OPTIONS: &str = ".option reltol=1e-5 abstol=1e-15 vntol=1e-12";
+
+/// The geometry and metal stack of the MoM capacitor cases, and the feed
+/// that `cap_cmomi` has in addition.
+const MOM_SIZES: [(&str, &str); 4] = [
+    ("w=5u l=5u mmin=1 mmax=5", "double"),
+    ("w=30u l=30u mmin=1 mmax=5", "double"),
+    ("w=10u l=60u mmin=3 mmax=5", "double"),
+    ("w=20u l=10u mmin=2 mmax=3", "same"),
+];
+
+/// The neighbouring frequencies of the AC grid, in Hz, between which the
+/// imaginary part of the driven-port current of `cap_cmomi` changes sign, at
+/// the geometries of [`MOM_SIZES`] that resonate below 100 GHz.
+const MOM_RESONANCES: [(&str, f64, f64); 2] = [
+    ("w=30u l=30u mmin=1 mmax=5", 4.216965e10, 4.466836e10),
+    ("w=10u l=60u mmin=3 mmax=5", 3.758374e10, 3.981072e10),
+];
+
 /// Why the as-compiled decks are excused off nominal temperature and with
 /// self-heating: compactc's default build evaluates `TESTGIVEN` to 1, so
 /// the parasitic resistances lose the temperature dependence the card's
@@ -293,7 +328,7 @@ const VARIANT_CAUSE: &str =
     "compactc's default build takes the TESTGIVEN branches of the CMC macros";
 
 #[test]
-fn the_sg13g2_vbic_r3_cmc_and_mosvar_models_match_openvaf_in_ngspice() {
+fn the_sg13g2_models_match_openvaf_in_ngspice() {
     if std::env::var_os("COMPACTC_PDK_SG13G2").is_none() {
         eprintln!("skipping: set COMPACTC_PDK_SG13G2=1 to fetch the IHP SG13G2 inputs and compare");
         return;
@@ -313,6 +348,8 @@ fn the_sg13g2_vbic_r3_cmc_and_mosvar_models_match_openvaf_in_ngspice() {
         ("vbic13_5t", &built[1]),
         ("r3_cmc", &built[2]),
         ("mosvar", &built[3]),
+        ("cap_cmomi", &built[4]),
+        ("cap_cmomf", &built[5]),
     ] {
         check_load(&harness, module, pair, &mut report);
     }
@@ -331,6 +368,8 @@ fn the_sg13g2_vbic_r3_cmc_and_mosvar_models_match_openvaf_in_ngspice() {
     five_terminal_cases(&mut cases, &context, &built[1]);
     resistor_cases(&mut cases, &pdk, &built[2]);
     varactor_cases(&mut cases, &pdk, &built[3]);
+    mom_cases(&mut cases, &pdk, "cmomi", &built[4]);
+    mom_cases(&mut cases, &pdk, "cmomf", &built[5]);
     report.decks(&cases);
 
     let only = std::env::var("COMPACTC_PDK_ONLY").ok();
@@ -401,6 +440,20 @@ struct Case {
     /// Whether the deck sets the parasitic resistances to zero, which
     /// moves the current floor to [`CURRENT_ZERO`].
     zero_resistors: bool,
+    /// What the driven-port current of an AC case must show on both sides.
+    shape: Option<Shape>,
+}
+
+/// A property of `i(v1)` over frequency, required of each library by
+/// itself. The source current is the port current negated, so a negative
+/// imaginary part is capacitive.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// Capacitive at every frequency.
+    Capacitive,
+    /// Capacitive at the grid point `below` and inductive at the grid point
+    /// `above`, in Hz.
+    Resonance { below: f64, above: f64 },
 }
 
 /// A quantity computed from a plot rather than read from it.
@@ -444,6 +497,8 @@ struct Outcome {
     excused: bool,
     vectors: Vec<VectorStat>,
     failures: Vec<String>,
+    /// The samples that showed the [`Shape`] of the case.
+    notes: String,
 }
 
 // ---------------------------------------------------------------- inputs ---
@@ -604,7 +659,7 @@ fn ngspice_version(binary: &Path) -> String {
 
 // ----------------------------------------------------------------- build ---
 
-/// Compiles the four sources with both compilers and records the wall
+/// Compiles the sources with both compilers and records the wall
 /// times and the library sizes.
 fn build(pdk: &Path, openvaf: &OsString, scratch: &Path, report: &mut Report) -> Vec<Pair> {
     /// The name of a library, its source under `PREFIX`, and the macros it
@@ -633,6 +688,16 @@ fn build(pdk: &Path, openvaf: &OsString, scratch: &Path, report: &mut Report) ->
         Source {
             name: "mosvar",
             file: "verilog-a/mosvar/mosvar.va",
+            defines: &[],
+        },
+        Source {
+            name: "cap_cmomi",
+            file: "verilog-a/cap_cmomi/cap_cmomi.va",
+            defines: &[],
+        },
+        Source {
+            name: "cap_cmomf",
+            file: "verilog-a/cap_cmomf/cap_cmomf.va",
             defines: &[],
         },
     ];
@@ -734,7 +799,8 @@ fn check_load(harness: &Harness, module: &str, pair: &Pair, report: &mut Report)
     let terminals = match module {
         "vbic13_4t" | "r3_cmc" => 4,
         "vbic13_5t" => 5,
-        "mosvar" => 3,
+        "mosvar" | "cap_cmomi" => 3,
+        "cap_cmomf" => 2,
         _ => unreachable!(),
     };
     let nodes = (0..terminals)
@@ -1150,6 +1216,7 @@ fn hbt_cases(cases: &mut Vec<Case>, context: &HbtContext, pair: &Pair) {
                                     derived,
                                     excused,
                                     zero_resistors: zero,
+                                    shape: None,
                                 });
                             };
                         if nqs == 0 {
@@ -1294,6 +1361,7 @@ fn five_terminal_cases(cases: &mut Vec<Case>, context: &HbtContext, pair: &Pair)
                 derived: vec![],
                 excused: settings.excused(),
                 zero_resistors: false,
+                shape: None,
             });
         }
     }
@@ -1335,6 +1403,7 @@ fn resistor_cases(cases: &mut Vec<Case>, pdk: &Path, pair: &Pair) {
                     derived: vec![],
                     excused: None,
                     zero_resistors: false,
+                    shape: None,
                 });
             }
         }
@@ -1366,6 +1435,7 @@ fn resistor_cases(cases: &mut Vec<Case>, pdk: &Path, pair: &Pair) {
             derived: vec![],
             excused: None,
             zero_resistors: false,
+            shape: None,
         });
     }
 }
@@ -1406,7 +1476,95 @@ fn varactor_cases(cases: &mut Vec<Case>, pdk: &Path, pair: &Pair) {
                 derived: vec![Derived::Capacitance("i(vg1)")],
                 excused: None,
                 zero_resistors: false,
+                shape: None,
             });
+        }
+    }
+}
+
+// ------------------------------------------------- MoM capacitor decks ---
+
+/// Adds the cases of `cap_<kind>` in its PDK subcircuit: at each geometry and
+/// temperature, the currents of both ports over a DC sweep of the voltage on
+/// PLUS, an AC sweep from 1 MHz to 100 GHz and a pulse through 50 Ohm. MINUS
+/// is held at 0.5 V, and the substrate of `cap_cmomi` is the ground of the
+/// subcircuit.
+fn mom_cases(cases: &mut Vec<Case>, pdk: &Path, kind: &'static str, pair: &Pair) {
+    let wrapper = pdk.join(format!("ngspice/models/cap_{kind}.lib"));
+    let analyses = [
+        (
+            "dc",
+            DC_OPTIONS,
+            &["V1 p 0 0"][..],
+            Analysis::Dc {
+                source: "V1".to_owned(),
+                start: -3.0,
+                stop: 3.0,
+                step: 0.25,
+            },
+        ),
+        (
+            "ac",
+            DC_OPTIONS,
+            &["V1 p 0 0 ac 1"][..],
+            Analysis::Ac {
+                scale: AcScale::Dec,
+                points: 40,
+                start: 1.0e6,
+                stop: 1.0e11,
+            },
+        ),
+        (
+            "tran",
+            MOM_TRAN_OPTIONS,
+            &["V1 s 0 PULSE(0 1 100p 300p 300p 1n 3n)", "R1 s p 50"][..],
+            Analysis::Tran {
+                step: 0.5e-12,
+                stop: 2.0e-9,
+            },
+        ),
+    ];
+    for (family, options, drive, analysis) in analyses {
+        for (geometry, feed) in MOM_SIZES {
+            let device = if kind == "cmomi" {
+                format!("{geometry} feed={feed}")
+            } else {
+                geometry.to_owned()
+            };
+            let resonance = MOM_RESONANCES
+                .iter()
+                .find(|(resonant, ..)| kind == "cmomi" && *resonant == geometry);
+            let shape = match resonance {
+                _ if family != "ac" => None,
+                Some(&(_, below, above)) => Some(Shape::Resonance { below, above }),
+                None => (kind == "cmomf").then_some(Shape::Capacitive),
+            };
+            for temperature in TEMPERATURES {
+                let (wrapper, instance) = (wrapper.clone(), format!("X1 p m cap_{kind} {device}"));
+                cases.push(Case {
+                    name: format!("cmom/{kind}/{family}/{device} temp={temperature}"),
+                    compactc: pair.compactc.clone(),
+                    openvaf: pair.openvaf.clone(),
+                    deck: Rc::new(move |library| {
+                        let mut deck = Deck::new(format!("cap_{kind} {family}"))
+                            .pre_osdi(library)
+                            .line(format!(".option temp={temperature}"))
+                            .line(options)
+                            .line(format!(".include {}", wrapper.display()));
+                        for line in drive {
+                            deck = deck.line(*line);
+                        }
+                        deck.line("V2 m 0 0.5")
+                            .line(instance.clone())
+                            .saves(["i(v1)", "i(v2)"])
+                    }),
+                    analysis: analysis.clone(),
+                    derived: vec![],
+                    excused: None,
+                    zero_resistors: false,
+                    shape,
+                });
+            }
         }
     }
 }
@@ -1421,13 +1579,26 @@ fn run_case(harness: &Harness, case: &Case) -> Result<Outcome, Error> {
     let sweep = reference
         .sweep_variable()
         .map(|variable| variable.name.as_str());
+    if reference.sweep() != candidate.sweep() {
+        return Err(failed(case, "the two plots are on different sweep grids"));
+    }
+    let notes = match case.shape {
+        Some(shape) => format!(
+            " | OpenVAF {}; compactc {}",
+            check_shape(case, shape, &reference)?,
+            check_shape(case, shape, &candidate)?
+        ),
+        None => String::new(),
+    };
     let mut vectors = Vec::new();
     for variable in reference.variables() {
         if Some(variable.name.as_str()) == sweep {
             continue;
         }
         let expected = reference.signal(&variable.name).expect("the vector");
-        let found = candidate.signal(&variable.name).expect("the vector");
+        let found = candidate
+            .signal(&variable.name)
+            .ok_or_else(|| failed(case, &format!("compactc has no {}", variable.name)))?;
         let limit = tolerance_for(&variable.name);
         let limit = if case.zero_resistors && limit.abs_tol == CURRENT.abs_tol {
             CURRENT_ZERO
@@ -1485,7 +1656,50 @@ fn run_case(harness: &Harness, case: &Case) -> Result<Outcome, Error> {
         excused: case.excused.is_some() && vectors.iter().any(|vector| vector.mismatches > 0),
         vectors,
         failures,
+        notes,
     })
+}
+
+fn failed(case: &Case, what: &str) -> Error {
+    Error::Failed {
+        status: case.name.clone(),
+        output: what.to_owned(),
+    }
+}
+
+/// Requires `shape` of `i(v1)` in one plot and describes the samples read.
+fn check_shape(case: &Case, shape: Shape, plot: &RawData) -> Result<String, Error> {
+    let current = plot
+        .signal("i(v1)")
+        .ok_or_else(|| failed(case, "no i(v1)"))?;
+    match shape {
+        Shape::Capacitive => {
+            if current.samples.iter().any(|sample| sample.im >= 0.0) {
+                return Err(failed(case, "i(v1) is not capacitive at every frequency"));
+            }
+            Ok(format!("capacitive at {} points", current.samples.len()))
+        }
+        Shape::Resonance { below, above } => {
+            let at = |frequency: f64| {
+                current
+                    .sweep
+                    .iter()
+                    .position(|found| (found / frequency - 1.0).abs() < 1e-5)
+                    .map(|index| current.samples[index].im)
+                    .ok_or_else(|| failed(case, &format!("no sample at {frequency:e} Hz")))
+            };
+            let (low, high) = (at(below)?, at(above)?);
+            if !(low < 0.0 && high > 0.0) {
+                return Err(failed(
+                    case,
+                    &format!("no resonance: im i(v1) is {low:e} at {below:e} Hz, {high:e} at {above:e} Hz"),
+                ));
+            }
+            Ok(format!(
+                "resonates: im i(v1) {low:.6e} A at {below:.6e} Hz, {high:.6e} A at {above:.6e} Hz"
+            ))
+        }
+    }
 }
 
 /// Runs one library and names the side and the deck when ngspice fails.
@@ -1494,12 +1708,110 @@ fn run_side(harness: &Harness, case: &Case, library: &Path, side: &str) -> Resul
     let text = deck
         .render(&case.analysis, compactc_harness::RawFormat::Ascii)
         .unwrap_or_default();
-    harness
+    let plot = harness
         .run(&deck, &case.analysis)
         .map_err(|err| Error::Failed {
             status: format!("{side} library {}", library.display()),
             output: format!("{err}\ndeck:\n{text}"),
-        })
+        })?;
+    check_plot(&case.analysis, &plot).map_err(|what| failed(case, &format!("{side} {what}")))?;
+    Ok(plot)
+}
+
+/// Requires one plot to be what `analysis` declares, whatever the other
+/// library's plot holds: ngspice can exit 0 with a plot that ends early or
+/// lacks its imaginary parts. A transient chooses its own points and has to
+/// reach its stop time; every other analysis has a declared grid, and only
+/// an AC plot is complex. Every value has to be finite.
+fn check_plot(analysis: &Analysis, plot: &RawData) -> Result<(), String> {
+    let complex = matches!(analysis, Analysis::Ac { .. });
+    if plot.is_complex() != complex {
+        let expected = if complex { "complex" } else { "real" };
+        return Err(format!("plot is not {expected}"));
+    }
+    if let Analysis::Tran { stop, .. } | Analysis::TranUic { stop, .. } = *analysis {
+        let last = plot.sweep().and_then(|sweep| sweep.last().copied());
+        if !last.is_some_and(|last| last >= stop * (1.0 - 1e-9)) {
+            return Err(format!("stopped at {last:?} s, before {stop} s"));
+        }
+    } else if let Some(grid) = declared_grid(analysis) {
+        let sweep = plot.sweep().ok_or("plot has no sweep")?;
+        if sweep.len() != grid.len() {
+            return Err(format!(
+                "plot has {} points, expected {}",
+                sweep.len(),
+                grid.len()
+            ));
+        }
+        // Rounding of coordinates, apart from the limits on the values.
+        let rounding = Tolerance::new(1e-12, 1e-9);
+        for (index, (&got, &expected)) in sweep.iter().zip(&grid).enumerate() {
+            if !rounding.allows(got, expected) {
+                return Err(format!(
+                    "sweep point {index} is {got:.12e}, expected {expected:.12e}"
+                ));
+            }
+        }
+    } else if plot.points() != 1 {
+        return Err(format!("plot has {} points, expected 1", plot.points()));
+    }
+    for variable in plot.variables() {
+        let finite = plot.signal(&variable.name).is_some_and(|signal| {
+            signal
+                .samples
+                .iter()
+                .all(|sample| sample.re.is_finite() && sample.im.is_finite())
+        });
+        if !finite {
+            return Err(format!("{} is not finite", variable.name));
+        }
+    }
+    Ok(())
+}
+
+/// The sweep coordinates of a DC, AC or noise analysis; `None` for the
+/// others.
+fn declared_grid(analysis: &Analysis) -> Option<Vec<f64>> {
+    // The steps from the first coordinate to the last one not past the end.
+    let steps = |span: f64| (span + 1e-6).floor() as u32;
+    Some(match *analysis {
+        Analysis::Dc {
+            start, stop, step, ..
+        } => (0..=steps((stop - start) / step))
+            .map(|index| start + step * f64::from(index))
+            .collect(),
+        Analysis::Ac {
+            scale,
+            points,
+            start,
+            stop,
+        }
+        | Analysis::Noise {
+            scale,
+            points,
+            start,
+            stop,
+            ..
+        } => {
+            let base: f64 = match scale {
+                AcScale::Dec => 10.0,
+                AcScale::Oct => 2.0,
+                AcScale::Lin => {
+                    let step = (stop - start) / f64::from(points.max(2) - 1);
+                    return Some(
+                        (0..points)
+                            .map(|index| start + step * f64::from(index))
+                            .collect(),
+                    );
+                }
+            };
+            let points = f64::from(points);
+            (0..=steps(points * (stop / start).log(base)))
+                .map(|index| start * base.powf(f64::from(index) / points))
+                .collect()
+        }
+        Analysis::Op | Analysis::Tran { .. } | Analysis::TranUic { .. } => return None,
+    })
 }
 
 fn tolerance_for(name: &str) -> Tolerance {
@@ -1529,14 +1841,6 @@ fn compare_vector(
     limit: Tolerance,
     vectors: &mut Vec<VectorStat>,
 ) {
-    assert_eq!(
-        expected.samples.len(),
-        found.samples.len(),
-        "{} has {} points in the reference and {} in the candidate",
-        expected.name,
-        expected.samples.len(),
-        found.samples.len()
-    );
     let mut stat = VectorStat {
         name: expected.name.clone(),
         points: expected.samples.len(),
@@ -1571,6 +1875,14 @@ fn compare_vector(
                 }
             }
         }
+    }
+    if expected.samples.len() != found.samples.len() {
+        stat.mismatches += 1;
+        stat.first = format!(
+            "{} points in the reference and {} in the candidate",
+            expected.samples.len(),
+            found.samples.len()
+        );
     }
     vectors.push(stat);
 }
@@ -1692,6 +2004,73 @@ fn derive_one(derived: Derived, plot: &RawData) -> Option<Signal> {
     }
 }
 
+// ------------------------------------------------------- plot validation ---
+
+/// A plot of one current over `sweep`, as ngspice would write it.
+fn fixture(complex: bool, sweep: &[f64]) -> RawData {
+    let (flags, zero) = if complex {
+        ("complex", ",0")
+    } else {
+        ("real", "")
+    };
+    let mut text = format!(
+        "Flags: {flags}\nNo. Variables: 2\nNo. Points: {}\nVariables:\n\
+         \t0\tsweep\tnotype\n\t1\ti(v1)\tcurrent\nValues:\n",
+        sweep.len()
+    );
+    for (index, at) in sweep.iter().enumerate() {
+        text.push_str(&format!("{index}\t{at:e}{zero}\n\t-1e-3{zero}\n"));
+    }
+    RawData::parse(text.as_bytes()).expect("the fixture parses")
+}
+
+/// The DC and AC analyses of the MoM capacitor cases.
+fn mom_analyses() -> (Analysis, Analysis) {
+    let dc = Analysis::Dc {
+        source: "V1".to_owned(),
+        start: -3.0,
+        stop: 3.0,
+        step: 0.25,
+    };
+    let ac = Analysis::Ac {
+        scale: AcScale::Dec,
+        points: 40,
+        start: 1.0e6,
+        stop: 1.0e11,
+    };
+    (dc, ac)
+}
+
+#[test]
+fn a_plot_that_ends_early_is_rejected() {
+    let (dc, ac) = mom_analyses();
+    for (analysis, complex, points, kept) in [(dc, false, 25, 13), (ac, true, 201, 193)] {
+        let grid = declared_grid(&analysis).expect("a declared grid");
+        assert_eq!(grid.len(), points);
+        assert_eq!(check_plot(&analysis, &fixture(complex, &grid)), Ok(()));
+        // Both libraries stopping at the same point gives equal grids, so
+        // each plot has to be rejected by itself.
+        let short = fixture(complex, &grid[..kept]);
+        assert_eq!(
+            check_plot(&analysis, &short),
+            Err(format!("plot has {kept} points, expected {points}"))
+        );
+        let mut moved = grid.clone();
+        moved[points - 1] *= 0.99;
+        assert!(check_plot(&analysis, &fixture(complex, &moved)).is_err());
+    }
+}
+
+#[test]
+fn a_real_ac_plot_is_rejected() {
+    let (_, ac) = mom_analyses();
+    let grid = declared_grid(&ac).expect("a declared grid");
+    assert_eq!(
+        check_plot(&ac, &fixture(false, &grid)),
+        Err("plot is not complex".to_owned())
+    );
+}
+
 // ---------------------------------------------------------------- report ---
 
 /// The record of the run, printed at the end.
@@ -1712,7 +2091,7 @@ impl Report {
                 format!("ngspice: {ngspice}"),
                 format!("OpenVAF: {openvaf}"),
                 format!("limits: currents {}; voltages and thermal nodes {}; noise spectra {}; gain, fT and capacitance {}", show(CURRENT), show(VOLTAGE), show(NOISE), show(DERIVED)),
-                format!("solver: DC, AC and noise '{DC_OPTIONS}'; transient '{TRAN_OPTIONS}'"),
+                format!("solver: DC, AC and noise '{DC_OPTIONS}'; transient '{TRAN_OPTIONS}', of the MoM capacitors '{MOM_TRAN_OPTIONS}'"),
             ],
             builds: Vec::new(),
             loaded: Vec::new(),
@@ -1792,6 +2171,7 @@ impl Report {
                 }
             ));
         }
+        line.push_str(&outcome.notes);
         self.cases.push(line);
         for failure in &outcome.failures {
             self.details.push(failure.clone());

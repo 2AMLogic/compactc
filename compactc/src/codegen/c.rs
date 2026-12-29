@@ -5250,23 +5250,22 @@ impl Model<'_> {
                 for (index, residual) in rows {
                     let static_residual =
                         residual.as_ref().is_some_and(|r| r.static_part.is_some());
+                    // The conductances and the charges are summed apart, and
+                    // the sum of the charge terms is scaled once: alpha is
+                    // 1/h and more, and terms scaled one by one, or mixed
+                    // with the conductances, leave rounding errors that keep
+                    // Newton above its limits at a small step h (#172).
                     let mut terms = Vec::new();
+                    let mut charges = Vec::new();
                     for (position, entry) in row(*index) {
                         let column = self.unknown(entry.col).expect("a column is an unknown");
                         let solve = format!("prev_solve[in->node_mapping[{column}]]");
-                        let term = match (entry.static_part, entry.charge, transient) {
-                            (Some(_), Some(_), true) => {
-                                format!("(in->jacobian_resist[{position}] + alpha * in->jacobian_react[{position}]) * {solve}")
-                            }
-                            (Some(_), _, _) => {
-                                format!("in->jacobian_resist[{position}] * {solve}")
-                            }
-                            (None, Some(_), true) => {
-                                format!("alpha * in->jacobian_react[{position}] * {solve}")
-                            }
-                            (None, _, _) => continue,
-                        };
-                        terms.push(term);
+                        if entry.static_part.is_some() {
+                            terms.push(format!("in->jacobian_resist[{position}] * {solve}"));
+                        }
+                        if entry.charge.is_some() && transient {
+                            charges.push(format!("in->jacobian_react[{position}] * {solve}"));
+                        }
                     }
                     let product = if terms.is_empty() {
                         "0.0".to_owned()
@@ -5285,7 +5284,10 @@ impl Model<'_> {
                         limit.push_str(&format!(" + in->resist_limit_rhs[{index}]"));
                     }
                     if transient && reads_limit(*index, true) {
-                        limit.push_str(&format!(" + alpha * in->react_limit_rhs[{index}]"));
+                        charges.push(format!("in->react_limit_rhs[{index}]"));
+                    }
+                    if !charges.is_empty() {
+                        limit.push_str(&format!(" + alpha * ({})", charges.join(" + ")));
                     }
                     let _ = writeln!(
                         out,
