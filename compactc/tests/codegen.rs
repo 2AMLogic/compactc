@@ -2927,20 +2927,29 @@ fn the_c_source_alone_names_the_model_and_its_routines() {
     }
     assert!(!c.contains("sqrt("), "the resistor calls no function:\n{c}");
     // The diode computes what stands under an arm only when the arm runs:
-    // each `sqrt` is in the function of a value that its reader calls, none
-    // in what every evaluation computes, and the selections are ternaries.
+    // each `sqrt` is under an `if` of the values computed in order, or in the
+    // function of a value that its reader calls, and the selections are
+    // ternaries.
     let c = codegen::c_source_text("diode.va", DIODE, &Options::default()).unwrap();
     let sqrts: Vec<_> = c.match_indices("sqrt(").collect();
     assert!(!sqrts.is_empty(), "the diode takes a square root:\n{c}");
     for (at, _) in sqrts {
         let function = c[..at].rfind("\nstatic ").expect("a function");
-        let header = c[function + 1..].lines().next().unwrap();
+        let body = &c[function + 1..at];
+        let header = body.lines().next().unwrap();
+        // The line that opens the block the `sqrt` stands in.
+        let statement = body.lines().last().unwrap();
+        let guarded = statement.starts_with("        ")
+            && body
+                .lines()
+                .rfind(|line| line.starts_with("    ") && !line.starts_with("     "))
+                .is_some_and(|line| line.starts_with("    if ("));
         assert!(
-            header.contains(" double m0_v"),
-            "the sqrt stands in the function of its value:\n{c}"
+            header.contains(" double m0_v") || guarded,
+            "the sqrt is computed only when its arm runs:\n{c}"
         );
     }
-    assert!(c.contains("? m0_v"), "an arm calls its value:\n{c}");
+    assert!(c.contains(" ? "), "an arm is chosen by a ternary:\n{c}");
 }
 
 /// The shared libraries the generated library needs, as the platform's
@@ -6192,21 +6201,23 @@ fn the_generated_c_of_the_ekv_model_stays_within_its_size() {
 #[test]
 fn no_function_of_the_generated_c_grows_with_the_analog_block() {
     let scratch = Scratch::new("codegen-long-block");
-    // A chain that every evaluation computes, and one under a condition,
-    // each longer than one function holds.
+    // A chain that every evaluation computes, one under a condition and one
+    // that only an operating-point output reads, each longer than one
+    // function holds.
     let model = |steps: usize| {
         let chain =
             |name: &str, factor: f64| format!("{name} = {factor}*{name} + V(p,n);\n").repeat(steps);
         format!(
-            "x = 0; y = 0;\n{}if (V(p,n) > 0) begin\n{}end\nI(p,n) <+ x + y;",
+            "x = 0; y = 0; z = 0;\n{}if (V(p,n) > 0) begin\n{}end\n{}I(p,n) <+ x + y;",
             chain("x", 0.5),
-            chain("y", 0.75)
+            chain("y", 0.75),
+            chain("z", 0.25)
         )
     };
     let c = |steps| {
         let text = format!(
             "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
-             real x, y;\nanalog begin\n{}\nend\nendmodule\n",
+             real x, y; (* desc = \"z\" *) real z;\nanalog begin\n{}\nend\nendmodule\n",
             model(steps)
         );
         codegen::c_source_text("dut.va", &text, &Options::default()).unwrap()
@@ -6226,7 +6237,8 @@ fn no_function_of_the_generated_c_grows_with_the_analog_block() {
             >= 1_000
     );
 
-    let library = inline_model(&scratch, "real x, y;", &model(1_000), &strict_c_options());
+    let declarations = "real x, y; (* desc = \"z\" *) real z;";
+    let library = inline_model(&scratch, declarations, &model(1_000), &strict_c_options());
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     // The chains converge to twice and four times the voltage. Only the
     // first contributes at negative bias.
@@ -6237,6 +6249,43 @@ fn no_function_of_the_generated_c_grows_with_the_analog_block() {
             expected,
             "the current",
         );
+    }
+}
+
+/// `if (c) x = f(x);` reads the earlier `x` whichever way `c` goes, so the
+/// values before it are computed in order, as those without a condition are,
+/// and not each by a function its reader calls.
+#[test]
+fn values_updated_under_conditions_are_computed_in_order() {
+    let scratch = Scratch::new("conditional-updates");
+    let body = "x = V(p,n);\n\
+                x = 3.0*x + 1.0;\n\
+                if (V(p,n) > 0) x = 2.0*x;\n\
+                if (V(p,n) > 1) begin if (V(p,n) > 2) x = x + 5.0; else x = x - 1.0; end\n\
+                I(p,n) <+ x;";
+    let text = format!(
+        "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
+         real x;\nanalog begin\n{body}\nend\nendmodule\n"
+    );
+    let c = codegen::c_source_text("dut.va", &text, &Options::default()).unwrap();
+    assert!(!c.contains(" double m0_v"), "a value has a function:\n{c}");
+
+    let library = inline_model(&scratch, "real x;", body, &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for (voltage, current, conductance) in [
+        (-1.0, -2.0, 3.0),
+        (0.5, 5.0, 6.0),
+        (1.5, 10.0, 6.0),
+        (3.0, 25.0, 6.0),
+    ] {
+        let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            "the current",
+        );
+        let entries = point.jacobian().unwrap();
+        near(entries[&(0, 0)].resistive, conductance, "the conductance");
     }
 }
 
