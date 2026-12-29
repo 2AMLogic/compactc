@@ -556,6 +556,11 @@ pub struct Param {
     pub ty: Type,
     /// How many blocks the parameter is declared in: 0 in the module itself.
     pub depth: usize,
+    /// Whether the parameter is declared with `localparam` (3.4.5).
+    pub local: bool,
+    /// The other names an `aliasparam` gives the parameter (3.4.7), in the
+    /// order they are declared. The module reads it by its own name alone.
+    pub aliases: Vec<Ident>,
     /// The default value, typed and converted to the type of the parameter.
     pub default: Expr,
     /// The default value evaluated, when it is a constant the stage can
@@ -568,6 +573,15 @@ pub struct Param {
     /// as they are written (Accellera Verilog-AMS LRM, 2.9), for the stages
     /// after this one.
     pub attributes: Vec<ast::Attribute>,
+}
+
+impl Param {
+    /// Whether the parameter can be set from outside the module: declared at
+    /// module scope, and not with `localparam`. Any other takes the value of
+    /// its expression.
+    pub fn is_public(&self) -> bool {
+        self.depth == 0 && !self.local
+    }
 }
 
 /// A variable of a module (Accellera Verilog-AMS LRM, 3.2).
@@ -912,7 +926,7 @@ impl Task {
             .as_deref()
             .into_iter()
             .chain(self.parts.iter().filter_map(|part| match part {
-                Part::Text(_) => None,
+                Part::Text(_) | Part::ModuleName => None,
                 Part::Argument { value, .. } => Some(value),
             }))
     }
@@ -922,7 +936,7 @@ impl Task {
             .as_deref_mut()
             .into_iter()
             .chain(self.parts.iter_mut().filter_map(|part| match part {
-                Part::Text(_) => None,
+                Part::Text(_) | Part::ModuleName => None,
                 Part::Argument { value, .. } => Some(value),
             }))
     }
@@ -1002,6 +1016,9 @@ impl TaskKind {
 pub enum Part {
     /// Literal text, with its escape sequences resolved (9.4.2).
     Text(String),
+    /// The name of the module, which `%m` prints (9.4.3). It is a part of
+    /// its own so that the name is not copied for each conversion.
+    ModuleName,
     /// An expression argument, and the format it is displayed with (9.4.3).
     Argument { value: Expr, format: Format },
 }
@@ -1809,6 +1826,7 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         loops: 0,
         signatures: Vec::new(),
         module_names: HashMap::new(),
+        aliases: HashMap::new(),
         usage: HashMap::new(),
         without_discipline: Vec::new(),
     };
@@ -2030,6 +2048,9 @@ struct Analyzer {
     /// Module identifiers exclude same-named global accessors even before
     /// the ordinary binding is visible (3.13.2).
     module_names: HashMap<String, ModuleName>,
+    /// The `aliasparam` declarations of the module that clash with no other
+    /// name, by the name each one gives.
+    aliases: HashMap<String, ast::AliasDecl>,
     /// How each branch of the module is used.
     usage: HashMap<BranchId, Usage>,
     /// The terminals already reported to have no discipline, so that the
@@ -2589,6 +2610,7 @@ impl Analyzer {
         self.loops = 0;
         self.usage.clear();
         self.module_names.clear();
+        self.aliases.clear();
         self.signatures.clear();
         self.collect_module_declarations(decl);
         for port in &decl.ports {
@@ -2630,8 +2652,14 @@ impl Analyzer {
                 // a call in it stands inline.
                 ast::ModuleItem::Analog(block) => analogs.push((block, self.bindings.clone())),
                 ast::ModuleItem::Port(_)
+                | ast::ModuleItem::Alias(_)
                 | ast::ModuleItem::Function(_)
                 | ast::ModuleItem::Unsupported { .. } => {}
+            }
+        }
+        for item in &decl.items {
+            if let ast::ModuleItem::Alias(alias) = item {
+                self.alias(alias);
             }
         }
         // The parameters of the module are declared by now, wherever they
@@ -2698,9 +2726,67 @@ impl Analyzer {
                 ast::ModuleItem::Analog(block) => {
                     collect_block_names(&block.statement, &mut self.module_names)
                 }
-                ast::ModuleItem::Unsupported { .. } => {}
+                // Checked below, against every other name.
+                ast::ModuleItem::Alias(_) | ast::ModuleItem::Unsupported { .. } => {}
             }
         }
+        for item in &decl.items {
+            let ast::ModuleItem::Alias(alias) = item else {
+                continue;
+            };
+            let name = &alias.name.name;
+            if name.is_empty() {
+                continue;
+            }
+            if self.module_names.contains_key(name) || self.aliases.contains_key(name) {
+                self.error(
+                    Kind::Redeclared,
+                    alias.name.span,
+                    format!("`{name}` is declared a second time"),
+                );
+            } else {
+                self.aliases.insert(name.clone(), alias.clone());
+            }
+        }
+    }
+
+    /// Gives a parameter of the module another name (Accellera Verilog-AMS
+    /// LRM, 3.4.7), once every declaration of the module is in scope.
+    fn alias(&mut self, decl: &ast::AliasDecl) {
+        let (name, target) = (&decl.name.name, &decl.target.name);
+        if name.is_empty() || target.is_empty() {
+            return;
+        }
+        let problem = if self.aliases.contains_key(target) {
+            format!("`{target}` is itself an alias: an alias names a parameter")
+        } else {
+            match self.bindings[0].get(target).copied() {
+                Some(Binding::Param(id)) if self.module.params[id.0].local => format!(
+                    "`{target}` is a local parameter, which cannot be set under another name"
+                ),
+                Some(Binding::Param(id)) => {
+                    // A clashing name was reported where the names were
+                    // collected, and names nothing.
+                    if self.aliases.get(name) == Some(decl) {
+                        self.module.params[id.0].aliases.push(decl.name.clone());
+                    }
+                    return;
+                }
+                _ => format!("`{target}` is not a parameter of the module"),
+            }
+        };
+        self.error(Kind::Undeclared, decl.target.span, problem);
+    }
+
+    /// What to say of a name that no declaration in scope holds, when it is
+    /// an alias: the module shall use the parameter's own name (3.4.7).
+    fn alias_use(&self, name: &str) -> Option<String> {
+        self.aliases.get(name).map(|decl| {
+            let target = &decl.target.name;
+            format!(
+                "`{name}` is an alias of `{target}`, which the module reads by its own name alone"
+            )
+        })
     }
 
     fn reserve_names<'a>(&mut self, names: impl IntoIterator<Item = &'a Ident>) {
@@ -2990,6 +3076,8 @@ impl Analyzer {
                 span: param.span,
                 ty: decl.ty,
                 depth,
+                local: decl.local,
+                aliases: Vec::new(),
                 default,
                 value,
                 ranges,
@@ -4034,6 +4122,17 @@ impl Analyzer {
                 rest = after;
                 continue;
             }
+            // `%m` takes no argument (Accellera Verilog-AMS LRM, 9.4.3,
+            // Table 9-22). OSDI v0.3 gives a library no way to ask for the
+            // name of an instance, so the module's name stands for it.
+            if let Some(after) = spec.strip_prefix(['m', 'M']) {
+                if !literal.is_empty() {
+                    parts.push(Part::Text(std::mem::take(&mut literal)));
+                }
+                parts.push(Part::ModuleName);
+                rest = after;
+                continue;
+            }
             let flags = spec
                 .chars()
                 .take_while(|c| matches!(c, '-' | '+' | ' ' | '#' | '0'))
@@ -4081,7 +4180,7 @@ impl Analyzer {
                         Kind::Unsupported,
                         span,
                         format!(
-                            "the semantic stage does not write the format specification `%{conversion}` yet: `%d`, `%h`, `%o`, `%e`, `%f` and `%g` are written, in either case, with the flags, width and precision of C"
+                            "the semantic stage does not write the format specification `%{conversion}` yet: `%d`, `%h`, `%o`, `%e`, `%f` and `%g` are written, in either case, with the flags, width and precision of C, and a bare `%m`"
                         ),
                     );
                     return false;
@@ -4138,12 +4237,17 @@ impl Analyzer {
     fn assignment(&mut self, target: &Ident, value: &ast::Expr) -> StmtKind {
         let variable = match self.lookup(&target.name) {
             Some(Binding::Var(id)) => Some(id),
-            Some(Binding::Param(_)) => {
+            Some(Binding::Param(id)) => {
+                let what = if self.module.params[id.0].local {
+                    "local parameter"
+                } else {
+                    "parameter"
+                };
                 self.error(
                     Kind::InvalidAssignment,
                     target.span,
                     format!(
-                        "`{}` is a parameter and cannot be assigned to: only a variable can",
+                        "`{}` is a {what} and cannot be assigned to: only a variable can",
                         target.name
                     ),
                 );
@@ -4183,11 +4287,10 @@ impl Analyzer {
                 None
             }
             None => {
-                self.error(
-                    Kind::Undeclared,
-                    target.span,
-                    format!("`{}` is not a declared variable", target.name),
-                );
+                let message = self
+                    .alias_use(&target.name)
+                    .unwrap_or_else(|| format!("`{}` is not a declared variable", target.name));
+                self.error(Kind::Undeclared, target.span, message);
                 None
             }
         };
@@ -4860,7 +4963,11 @@ impl Analyzer {
                 Expr::invalid(span)
             }
             None => {
-                if self.access_hidden(&name.name) || self.access_function(&name.name).is_empty() {
+                if let Some(message) = self.alias_use(&name.name) {
+                    self.error(Kind::Undeclared, span, message);
+                } else if self.access_hidden(&name.name)
+                    || self.access_function(&name.name).is_empty()
+                {
                     let scope = if self.in_function.is_some() {
                         ": an analog function reads its arguments, its own variables and the parameters of the module alone (4.7.1)"
                     } else {
@@ -5498,11 +5605,10 @@ impl Analyzer {
                 None
             }
             None => {
-                self.error(
-                    Kind::Undeclared,
-                    name.span,
-                    format!("`{}` is not a declared parameter", name.name),
-                );
+                let message = self
+                    .alias_use(&name.name)
+                    .unwrap_or_else(|| format!("`{}` is not a declared parameter", name.name));
+                self.error(Kind::Undeclared, name.span, message);
                 None
             }
         };

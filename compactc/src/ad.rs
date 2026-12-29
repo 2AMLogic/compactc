@@ -800,7 +800,7 @@ impl Message {
     pub(crate) fn arguments(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.parts.iter().filter_map(|part| match part {
             MessagePart::Argument { node, .. } => Some(*node),
-            MessagePart::Text(_) => None,
+            MessagePart::Text(_) | MessagePart::ModuleName => None,
         })
     }
 }
@@ -810,6 +810,8 @@ impl Message {
 pub enum MessagePart {
     /// Literal text.
     Text(String),
+    /// The name of the module, which `%m` prints.
+    ModuleName,
     /// An argument of the task, with the format it is displayed with and
     /// whether the language gives it the type integer.
     Argument {
@@ -1806,8 +1808,8 @@ struct Builder<'a> {
     guards: Vec<Guard>,
     /// Whether a preceding `$fatal` has already run on this evaluation path.
     fatal_reached: Option<NodeId>,
-    /// Defaults of scoped parameters, indexed by their lexical binding.
-    /// Only module parameters are independent inputs to the device.
+    /// Defaults of scoped and local parameters, indexed by their lexical
+    /// binding. Only public parameters are independent inputs to the device.
     local_params: HashMap<ParamId, Form>,
     /// The iterations of loops unrolled so far.
     unrolled: usize,
@@ -2669,6 +2671,7 @@ impl<'a> Builder<'a> {
         for part in &task.parts {
             match part {
                 Part::Text(text) => parts.push(MessagePart::Text(text.clone())),
+                Part::ModuleName => parts.push(MessagePart::ModuleName),
                 Part::Argument { value, format } => {
                     let form = self.expr(value, env);
                     let Some(node) =
@@ -3097,7 +3100,7 @@ impl<'a> Builder<'a> {
     /// to earlier locals without recursively expanding their expressions.
     fn bind_local_params(&mut self, env: &Env) {
         for (index, param) in self.module.params.iter().enumerate() {
-            if param.depth != 0 {
+            if !param.is_public() {
                 let value = self.expr(&param.default, env);
                 self.local_params.insert(ParamId(index), value);
             }

@@ -225,6 +225,8 @@ struct Parameter {
     ty: Type,
     /// The name exposed by the OSDI descriptor.
     name: String,
+    /// The other names it is exposed by, one per `aliasparam`.
+    aliases: Vec<String>,
     /// The base of its C name: `p_<base>` holds the value, `given_<base>`
     /// whether it was set from outside the module.
     c_name: String,
@@ -536,7 +538,7 @@ impl<'a> Model<'a> {
             .params
             .iter()
             .enumerate()
-            .filter(|(_, param)| param.depth == 0 || !param.ranges.is_empty());
+            .filter(|(_, param)| param.is_public() || !param.ranges.is_empty());
         for (_, param) in setup_params.clone() {
             expressions.push(&param.default);
             for range in &param.ranges {
@@ -569,8 +571,9 @@ impl<'a> Model<'a> {
         let mut names: BTreeSet<_> = source
             .params
             .iter()
-            .filter(|param| param.depth == 0)
-            .map(|param| param.name.name.to_ascii_lowercase())
+            .filter(|param| param.is_public())
+            .flat_map(|param| std::iter::once(&param.name).chain(&param.aliases))
+            .map(|name| name.name.to_ascii_lowercase())
             .collect();
         let mut params = Vec::new();
         let mut local_bounds = Vec::new();
@@ -609,7 +612,7 @@ impl<'a> Model<'a> {
                 bound_checks,
                 bounds,
             };
-            if param.depth != 0 {
+            if !param.is_public() {
                 local_bounds.push(default);
                 continue;
             }
@@ -623,19 +626,29 @@ impl<'a> Model<'a> {
                 )
             };
             let (description, units) = (text("desc"), text("units"));
-            let mut name = param.name.name.clone();
-            if name.eq_ignore_ascii_case("m") {
-                name = "va_m".to_owned();
-                while !names.insert(name.clone()) {
-                    name.push('_');
+            let mut exported = |declared: &str| {
+                let mut name = declared.to_owned();
+                if name.eq_ignore_ascii_case("m") {
+                    name = "va_m".to_owned();
+                    while !names.insert(name.clone()) {
+                        name.push('_');
+                    }
                 }
-            }
+                name
+            };
+            let name = exported(&param.name.name);
+            let aliases = param
+                .aliases
+                .iter()
+                .map(|alias| exported(&alias.name))
+                .collect();
             match scope(param) {
                 Ok(scope) => params.push(Parameter {
                     id: ParamId(index),
                     ty: param.ty,
                     c_name: c_name(&name, param.name.span),
                     name,
+                    aliases,
                     scope,
                     default,
                     description,
@@ -738,6 +751,14 @@ impl<'a> Model<'a> {
             TableEntry::Param(id) => &self.param(*id).name,
             TableEntry::Multiplier => "m",
             TableEntry::Opvar(index) => &self.opvars[*index].name,
+        }
+    }
+
+    /// The other names of an entry of the table.
+    fn entry_aliases(&self, entry: &TableEntry) -> &[String] {
+        match entry {
+            TableEntry::Param(id) => &self.param(*id).aliases,
+            TableEntry::Multiplier | TableEntry::Opvar(_) => &[],
         }
     }
 
@@ -2281,7 +2302,7 @@ fn c_function(function: MathFunction) -> &'static str {
 }
 
 /// Formats arguments already evaluated inside the task's execution guard.
-fn write_task_text(message: &Message, level: &str, indent: &str, out: &mut String) {
+fn write_task_text(message: &Message, level: &str, p: &str, indent: &str, out: &mut String) {
     let (first, remaining) = match message.parts.as_slice() {
         [MessagePart::Text(text), rest @ ..] => (text.as_str(), rest),
         parts => ("", parts),
@@ -2295,6 +2316,9 @@ fn write_task_text(message: &Message, level: &str, indent: &str, out: &mut Strin
         match part {
             MessagePart::Text(text) => {
                 let _ = writeln!(out, "{indent}msg = compactc_more(msg, {});", c_string(text));
+            }
+            MessagePart::ModuleName => {
+                let _ = writeln!(out, "{indent}msg = compactc_more(msg, {p}module_name);");
             }
             MessagePart::Argument {
                 node,
@@ -2760,6 +2784,7 @@ impl Model<'_> {
         self.write_structs(index, &layout, out);
         self.write_tables(&prefix, out);
         self.write_access(&prefix, out);
+        self.write_module_name(&prefix, out);
         self.write_setup_model(&prefix, out)
             .and_then(|()| self.write_setup_instance(&prefix, out))
             .and_then(|()| {
@@ -2768,6 +2793,23 @@ impl Model<'_> {
             })?;
         self.write_loads(&prefix, out);
         Ok(())
+    }
+
+    /// Writes the module's name once, for every `%m` of its messages to
+    /// refer to, and nothing when none does.
+    fn write_module_name(&self, p: &str, out: &mut String) {
+        let used = self
+            .lowered()
+            .messages()
+            .iter()
+            .any(|message| message.parts.contains(&MessagePart::ModuleName));
+        if used {
+            let _ = writeln!(
+                out,
+                "static const char {p}module_name[] = {};",
+                c_string(self.name())
+            );
+        }
     }
 
     /// Writes the data of the module: what the simulator allocates for a
@@ -3111,10 +3153,14 @@ impl Model<'_> {
         }
         let _ = writeln!(out);
         for (index, entry) in self.table.iter().enumerate() {
+            let names: Vec<_> = std::iter::once(self.entry_name(entry))
+                .chain(self.entry_aliases(entry).iter().map(String::as_str))
+                .map(c_string)
+                .collect();
             let _ = writeln!(
                 out,
                 "static const char *const {p}names_{index}[] = {{ {} }};",
-                c_string(self.entry_name(entry))
+                names.join(", ")
             );
         }
         let _ = writeln!(
@@ -3166,7 +3212,8 @@ impl Model<'_> {
             };
             let _ = writeln!(
                 out,
-                "    {{ {p}names_{index}, 0u, {description}, {units}, OSDI_PARAM_KIND_{kind} | OSDI_PARAM_TY_{ty}, 0u }},"
+                "    {{ {p}names_{index}, {}u, {description}, {units}, OSDI_PARAM_KIND_{kind} | OSDI_PARAM_TY_{ty}, 0u }},",
+                self.entry_aliases(entry).len()
             );
         }
         let _ = writeln!(out, "}};");
@@ -3811,7 +3858,7 @@ impl Model<'_> {
         }
         let mut task_text = String::new();
         for message in messages {
-            self.write_task(&mut block, message, &mut task_text)?;
+            self.write_task(&mut block, message, p, &mut task_text)?;
         }
         // The step bound of `$bound_step` (§5.1.20): every evaluation starts
         // with no bound, and each call whose conditions hold lowers it.
@@ -4304,6 +4351,7 @@ impl Model<'_> {
         &self,
         block: &mut Block<'_>,
         message: &Message,
+        p: &str,
         out: &mut String,
     ) -> Result<(), Diagnostic> {
         let skip = if message.kind == TaskKind::Fatal {
@@ -4335,7 +4383,7 @@ impl Model<'_> {
         }
         block.write_checks(&message.checks, "        ", out)?;
         if let Some(level) = level {
-            write_task_text(message, level, "        ", out);
+            write_task_text(message, level, p, "        ", out);
         }
         match message.kind {
             TaskKind::Finish => {

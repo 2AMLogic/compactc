@@ -281,6 +281,66 @@ endmodule"#;
     );
 }
 
+#[test]
+fn ngspice_prints_the_module_name_for_the_hierarchical_name_conversion() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-module-name");
+    let library = scratch.path().join("format_probe.osdi");
+    let model = r#"`include "disciplines.vams"
+module format_probe(p,n);
+  inout p,n; electrical p,n;
+  analog begin
+    I(p,n) <+ V(p,n);
+    $strobe("%m");
+    $warning("%g %M %d", 1.25, 7);
+    $display("twice %m and %M, escaped %%m %%M");
+  end
+endmodule"#;
+    codegen::compile_source(
+        "format_probe.va",
+        model,
+        &library,
+        &codegen::Options::default(),
+    )
+    .unwrap();
+    let deck = Deck::new("module name in messages")
+        .pre_osdi(&library)
+        .line("V1 p 0 1")
+        .line("Nfirst p 0 probe")
+        .line("Nsecond p 0 probe")
+        .line(".model probe format_probe")
+        .saves(["i(v1)"]);
+    let (status, output) = run_output(&harness, &scratch, "name.cir", &deck, &Analysis::Op);
+    assert!(status.success(), "{output}");
+    // Each line is `OSDI(level) instance: payload`, where all before the
+    // payload is the simulator's own.
+    let mut found: Vec<(&str, &str)> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("OSDI("))
+        .map(|line| {
+            line.split_once(") ")
+                .and_then(|(_, rest)| rest.split_once(": "))
+                .unwrap_or_else(|| panic!("an unexpected log line: {line}"))
+        })
+        .collect();
+    found.sort_unstable();
+    let mut expected: Vec<(&str, &str)> = ["nfirst", "nsecond"]
+        .into_iter()
+        .flat_map(|instance| {
+            [
+                "format_probe",
+                "1.25 format_probe 7",
+                "twice format_probe and format_probe, escaped %m %M",
+            ]
+            .map(|body| (instance, body))
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(found, expected, "{output}");
+}
+
 /// Run the analysis and retain both its plot and the simulator's console output.
 fn run_output(
     harness: &Harness,

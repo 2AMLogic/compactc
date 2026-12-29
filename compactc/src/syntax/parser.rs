@@ -570,8 +570,11 @@ impl<'t> Parser<'t> {
                 kind if port_direction(kind).is_some() => {
                     Some(ModuleItem::Port(self.port_decl(attributes)))
                 }
-                TokenKind::Keyword(Keyword::Parameter) => {
+                TokenKind::Keyword(Keyword::Parameter | Keyword::Localparam) => {
                     Some(ModuleItem::Parameter(self.parameter(attributes, false)))
+                }
+                TokenKind::Keyword(Keyword::Aliasparam) => {
+                    Some(ModuleItem::Alias(self.alias(attributes)))
                 }
                 kind if scalar_type(kind).is_some() => {
                     Some(ModuleItem::Variable(self.variable(attributes)))
@@ -654,20 +657,52 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// A `parameter` declaration (Accellera Verilog-AMS LRM, 3.4). In a
+    /// `aliasparam alias_identifier = parameter_identifier ;` (Accellera
+    /// Verilog-AMS LRM, 3.4.7). A system parameter as the target is not read.
+    fn alias(&mut self, attributes: Vec<Attribute>) -> AliasDecl {
+        let start = self.pos;
+        self.bump();
+        let name = self.ident("a name for the alias");
+        let mut target = Ident {
+            name: String::new(),
+            span: self.span(),
+        };
+        if self.expect_punct(Punct::Assign, "`=` after the name of the alias") {
+            target = self.ident("the name of a parameter of the module");
+        }
+        if target.name.is_empty() {
+            self.synchronize(&[Punct::Semi]);
+            self.eat_punct(Punct::Semi);
+        } else {
+            self.expect_punct(Punct::Semi, "`;` after the alias declaration");
+        }
+        AliasDecl {
+            attributes,
+            name,
+            target,
+            span: self.since(start),
+        }
+    }
+
+    /// A `parameter` or `localparam` declaration (Accellera Verilog-AMS LRM,
+    /// 3.4). In a
     /// module header, where `header` is set, the declaration ends at the
     /// comma that precedes another `parameter`, or at the closing
     /// parenthesis, which the caller reads.
     fn parameter(&mut self, attributes: Vec<Attribute>, header: bool) -> ParameterDecl {
         let start = self.pos;
-        self.bump();
+        let local = self.bump().kind == TokenKind::Keyword(Keyword::Localparam);
         let ty = match scalar_type(self.kind()) {
             Some(ty) => {
                 self.bump();
                 ty
             }
             None => {
-                self.expected("`integer` or `real` after `parameter`");
+                self.expected(if local {
+                    "`integer` or `real` after `localparam`"
+                } else {
+                    "`integer` or `real` after `parameter`"
+                });
                 Type::Real
             }
         };
@@ -689,6 +724,7 @@ impl<'t> Parser<'t> {
         }
         ParameterDecl {
             attributes,
+            local,
             ty,
             params,
             span: self.since(start),
@@ -2684,6 +2720,7 @@ mod tests {
                     .map(|item| match item {
                         BlockItem::Parameter(declaration) => BlockItem::Parameter(ParameterDecl {
                             attributes: Vec::new(),
+                            local: declaration.local,
                             ty: declaration.ty,
                             params: declaration
                                 .params

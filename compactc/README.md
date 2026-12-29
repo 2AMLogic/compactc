@@ -123,8 +123,9 @@ from. `compactc::syntax` takes that text from there: it cuts it into tokens
 and parses the declarations of natures, disciplines and modules, with the
 analog block of each module, all keeping the source they were written in.
 What is parsed of the declarations are attributes, ports, internal nodes,
-parameters with their ranges and exclusions, `integer` and `real` variables,
-and named branches. What is parsed of the analog block are `analog` and
+parameters and local parameters with their ranges and exclusions,
+`aliasparam` declarations, `integer` and `real` variables, and named branches.
+What is parsed of the analog block are `analog` and
 `analog initial`, each with one statement or a `begin ... end` block; named
 and nested blocks, with the variables a named block declares; `if`, `else if`
 and `else`; `case` with `default`; the loops `repeat (n)`, `while (c)` and
@@ -275,7 +276,13 @@ its text with the escape sequences of 9.4.2, and the format specifications
 `%d`, `%h` and `%o` for an integer and `%e`, `%f` and `%g` for a real, in
 either case, with C flags, width and precision. Width and precision may each
 be at most 4096. Both `%h` and `%H` print lowercase hexadecimal digits, and
-`%%` prints a percent sign. An argument without a specification prints as a
+`%%` prints a percent sign. `%m` and `%M`, which name the hierarchy
+(Table 9-22), take no argument, in every task that takes a format. OSDI v0.3
+gives a library no portable way to ask for the name of an instance, so both
+spellings print the Verilog-A module name, whichever instance, block or
+function reports; a simulator may add the instance's name outside the
+message, as ngspice does. They are accepted bare, without flags, width or
+precision. An argument without a specification prints as a
 decimal integer or as `%g` for a real. A real under `%d`, `%h` or `%o` is
 rounded to the nearest integer, as an assignment to an integer rounds (5.7).
 `$port_connected` with a name that is not a port of the header,
@@ -292,7 +299,7 @@ where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
 `$random`, `$arandom` and the `$dist_*` and `$rdist_*` functions;
 `$realtobits` and `$bitstoreal`; `$simprobe`, `$table_model` and
 the node aliases; `$clog2`; the format specifications `%b`, `%c`,
-`%s`, `%l`, `%m`, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
+`%s`, `%l`, `%m` with flags, a width or a precision, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
 name, which the Accellera Verilog-AMS LRM lists in its Tables 9-1 to 9-20
 for the analog context.
 
@@ -470,10 +477,20 @@ To use a changed
 parameter or temperature, set up a fresh instance (§3.3). The semantic stage
 reports contributions, access functions and analog operators in initial
 blocks at their source locations (5.2.1).
-Only module-scope parameters appear in the OSDI parameter table. A function or
-block parameter takes its value from its initializer, including any overrides
+Only module-scope parameters declared with `parameter` appear in the OSDI
+parameter table. A `localparam` of the module (LRM 3.4.5), which shall be typed
+`real` or `integer`, and a function or
+block parameter take their value from their initializer, including any overrides
 of module parameters it reads (LRM 4.7.1, 5.3.2). A local range violation
 sets the fatal flag during instance setup because the local has no table index.
+
+`aliasparam a = p;` (LRM 3.4.7) lists `a` as another name of `p` in the table,
+after `p`, so a simulator sets the parameter by either and `$param_given(p)`
+holds whichever it used. The module reads `p` by its own name alone. An alias
+names a public parameter of the module: not another alias, a local parameter or
+a system parameter such as `$mfactor`. An alias written `m` is exported as
+`va_m`, as a parameter of that name is. Setting a parameter by two of its names
+is not reported.
 
 A module parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
