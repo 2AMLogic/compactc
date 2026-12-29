@@ -130,6 +130,19 @@ fn a_macro_of_the_command_line_selects_a_branch_and_expands() {
 }
 
 #[test]
+fn compact_modeling_is_predefined_for_the_program() {
+    let scratch = Scratch::new("cli-compact-modeling");
+    let dir = scratch.path();
+    scratch.write(
+        "model.va",
+        &CONFIGURED.replace("NAMED_OHMS", "__VAMS_COMPACT_MODELING__"),
+    );
+    succeed(dir, &["model.va", "-DVALUE=1k"]);
+    let listing = succeed(dir, &["info", "model.osdi"]);
+    assert!(listing.contains("\"name\": \"ohms\""), "{listing}");
+}
+
+#[test]
 fn errors_of_the_source_exit_1_with_file_line_and_column() {
     let scratch = Scratch::new("cli-source");
     let dir = scratch.path();

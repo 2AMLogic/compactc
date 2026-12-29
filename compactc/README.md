@@ -90,6 +90,16 @@ compactc info model.osdi                  # what a library holds, as JSON
 
 `compactc --help` lists every option. Without `-o` a library is written beside
 the model as `model.osdi`, and `--emit-c` writes to standard output.
+`__VAMS_ENABLE__` and `__VAMS_COMPACT_MODELING__` are always predefined:
+there is no option to turn them off, `` `undef `` has no effect on them, and
+`-D` refuses them as reserved names. Compact models such as the CMC ones use
+the second to select type="instance" attributes, `aliasparam`, `$param_given`
+and `$simparam`. VAMS-2023 10.5 defines it only for a simulator that supports
+all the compact modeling extensions; compactc supports a subset (see
+[Verilog-A front end](#verilog-a-front-end)) and defines it regardless, so a
+branch that needs a missing extension is reported as an error rather than
+replaced by the generic one.
+
 `-D NAME` without `=VALUE` defines `NAME` with an empty text, and errors in the
 text of such a macro are located in `<command-line>`, one line per `-D`.
 Diagnostics go to standard error. A failed run leaves an existing output file

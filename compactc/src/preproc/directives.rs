@@ -35,8 +35,9 @@ use super::scan::{
 };
 use super::source::{BytePos, Span};
 
-/// Always defined in Verilog-AMS, even after an undef (VAMS-2023, 10.4–10.5).
-pub(super) const VAMS_ENABLE: &str = "__VAMS_ENABLE__";
+/// The predefined macros of Verilog-AMS (VAMS-2023, 10.5). `undef` has no
+/// effect on them (10.4).
+pub(super) const PREDEFINED: [&str; 2] = ["__VAMS_ENABLE__", "__VAMS_COMPACT_MODELING__"];
 
 /// Which directive of a conditional a directive is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,7 +359,7 @@ impl Pass<'_> {
             );
             return;
         }
-        if name != VAMS_ENABLE {
+        if !PREDEFINED.contains(&name) {
             Arc::make_mut(&mut self.macros).remove(name);
         }
     }
@@ -2164,6 +2165,17 @@ mod tests {
     }
 
     #[test]
+    fn compact_modeling_is_predefined_and_undef_cannot_disable_it() {
+        let out = output(concat!(
+            "`ifdef __VAMS_COMPACT_MODELING__\ncompact\n`else\ngeneric\n`endif\n",
+            "`undef __VAMS_COMPACT_MODELING__\n",
+            "`ifndef __VAMS_COMPACT_MODELING__\ngeneric\n",
+            "`elsif __VAMS_COMPACT_MODELING__\ncompact\n`endif\n",
+        ));
+        assert_eq!(words(&out), ["compact", "compact"]);
+    }
+
+    #[test]
     fn vams_is_predefined_and_undef_cannot_disable_it() {
         let out = output(concat!(
             "`ifdef __VAMS_ENABLE__\nanalog\n`else\ndigital\n`endif\n",
@@ -2386,7 +2398,11 @@ mod tests {
             "`define __VAMS_COMPACT_MODELING__ 1\n",
             "`ifdef __VAMS_COMPACT_MODELING__\n`MISSING\n`endif\n",
         ));
-        assert_eq!(kinds(&failure), [Kind::MalformedDefine]);
+        // The refused definition leaves the predefined macro in place.
+        assert_eq!(
+            kinds(&failure),
+            [Kind::MalformedDefine, Kind::UndefinedMacro]
+        );
     }
 
     #[test]
