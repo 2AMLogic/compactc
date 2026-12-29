@@ -192,7 +192,7 @@
 //!
 //! The C compiler is the one [`Options::compiler`] names, else the one `CC`
 //! names, else the first of `cc`, `gcc` and `clang` that runs. It is given
-//! C99, `-O2`, `-fPIC -shared`, `-ffp-contract=off` and `-lm`, then the
+//! C99, `-O2`, `-fPIC -shared`, `-ffp-contract=off`, `-fmath-errno` and `-lm`, then the
 //! flags of [`Options::c_flags`]. A compiler that is missing or fails is an
 //! [`Error::Toolchain`], and nothing is left at the output path: the library
 //! is written beside it and moved into place once it is made.

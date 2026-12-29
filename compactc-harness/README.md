@@ -20,6 +20,15 @@ fails the test.
 let Some(harness) = Harness::for_test() else { return };
 ```
 
+A run gives ngspice `OMP_THREAD_LIMIT=1` unless the caller has set the
+variable. The `spinit` of an OpenMP build sets a thread count for device
+evaluation, and on a busy host the spinning threads slow a small deck with an
+OSDI device by orders of magnitude. A library that fails to load is reported
+as `OSDI load failure` with ngspice's own line, and names the binary to check.
+
+A macOS arm64 CI job compiles and loads the libraries in-process without
+ngspice, so the external checks skip there.
+
 Both Linux CI runners (x86_64 and arm64) install ngspice from Ubuntu 24.04
 (currently ngspice 42, package `42+ds-3build1`). CI logs the package version,
 the binary used by each harness test and the values returned by the OSDI
