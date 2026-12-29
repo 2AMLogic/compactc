@@ -37,6 +37,9 @@ deck sets VD to 0.7 V, VG to `pulse(0 0.7 100p 50p 50p 400p 1n)`, and
 ties source and bulk to ground. It uses 27 °C, `reltol=1e-6 abstol=1e-15
 vntol=1e-9 chgtol=1e-18`, and `.tran 5p 1n` with `.option interp`.
 Each library runs in the same simulator with `OMP_THREAD_LIMIT=1`.
+Every deck runs with `-n` and `SPICE_SCRIPTS=.` from its own directory.
+Its `spinit` prints a line that the runner requires in `ngspice.log`.
+This keeps site and user startup files from registering a model ahead of the deck.
 [Exact deck and comparisons](../compactc/tests/bsimcmg_tran.rs)
 
 ## First different step

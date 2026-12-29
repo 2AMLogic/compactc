@@ -1,8 +1,10 @@
 //! Reduced #155 BSIM-CMG transient and step refinement. Run with
 //! `scripts/bsimcmg-transient.sh`; see `docs/bsimcmg-transient.md`.
 
+mod common;
+
 use compactc::codegen;
-use compactc_harness::{compile_openvaf, Compare, RawData, Signal, Tolerance};
+use compactc_harness::{compile_openvaf, Compare, Harness, RawData, Signal, Tolerance};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,24 +75,32 @@ fn timepoints(log: &str, field: &str) -> usize {
         .unwrap_or_else(|| panic!("missing ngspice count '{field}'"))
 }
 
-fn run(results: &Path, case: &str, build: &str, drain: &str, trace: Trace) -> Signal {
-    let name = format!("{case}-{build}");
-    let dir = results.join(&name);
-    fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("deck.cir"), deck(build, drain, trace)).unwrap();
+fn simulate(command: &mut Command, dir: &Path) -> String {
+    // -n skips user startup, but ngspice still sources a site spinit. Give
+    // each deck its own, so a site-installed OSDI model cannot take precedence.
+    const STARTUP: &str = "compactc transient startup";
+    fs::write(dir.join("spinit"), format!("echo {STARTUP}\n")).unwrap();
     let log = fs::File::create(dir.join("ngspice.log")).unwrap();
-    let status = Command::new("timeout")
-        .arg("600")
-        .arg(required("NGSPICE_BIN"))
+    let status = command
         .args(["-n", "-b", "deck.cir"])
+        .env("SPICE_SCRIPTS", ".")
         .env("OMP_THREAD_LIMIT", "1")
-        .current_dir(&dir)
+        .current_dir(dir)
         .stderr(log.try_clone().unwrap())
         .stdout(log)
         .status()
-        .expect("start ngspice with GNU timeout");
+        .expect("start ngspice");
     let log = fs::read_to_string(dir.join("ngspice.log")).unwrap();
-    assert!(status.success(), "{name}: {status}, see {}", dir.display());
+    assert!(
+        status.success(),
+        "{status}, see {}/ngspice.log",
+        dir.display()
+    );
+    assert!(
+        log.lines().any(|line| line == STARTUP),
+        "ngspice did not read {}/spinit",
+        dir.display()
+    );
     // A failed load or aborted transient can still return zero and write a plot.
     for line in log.lines() {
         let lower = line.to_ascii_lowercase();
@@ -104,9 +114,24 @@ fn run(results: &Path, case: &str, build: &str, drain: &str, trace: Trace) -> Si
             ]
             .iter()
             .any(|msg| lower.contains(msg)),
-            "{name}: {line}"
+            "{}: {line}",
+            dir.display()
         );
     }
+    log
+}
+
+fn run(results: &Path, case: &str, build: &str, drain: &str, trace: Trace) -> Signal {
+    let name = format!("{case}-{build}");
+    let dir = results.join(&name);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("deck.cir"), deck(build, drain, trace)).unwrap();
+    let log = simulate(
+        Command::new("timeout")
+            .arg("600")
+            .arg(required("NGSPICE_BIN")),
+        &dir,
+    );
     let accepted = timepoints(&log, "Accepted timepoints =");
     let rejected = timepoints(&log, "Rejected timepoints =");
     assert!(accepted > 0, "{name}: no accepted timepoints");
@@ -242,6 +267,60 @@ endmodule
     } else {
         println!("No accepted times differ by > {TIME_EPS:e} s in the common prefix");
     }
+}
+
+#[test]
+fn site_spinit_cannot_shadow_the_model_in_the_deck() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = common::Scratch::new("transient-spinit");
+    let dir = scratch.path();
+    // Both libraries register the same device name. Its current identifies
+    // which one ngspice actually instantiated.
+    for (library, amps) in [("site", 1), ("requested", 2)] {
+        let source = format!(
+            r#"`include "disciplines.vams"
+module startup_probe(p, n);
+    inout p, n;
+    electrical p, n;
+    analog I(p, n) <+ {amps};
+endmodule
+"#
+        );
+        codegen::compile_source(
+            "probe.va",
+            &source,
+            &dir.join(format!("{library}.osdi")),
+            &codegen::Options::default(),
+        )
+        .unwrap();
+    }
+    scratch.write("scripts/spinit", "osdi ./site.osdi\n");
+    scratch.write(
+        "deck.cir",
+        "Startup probe
+.control
+pre_osdi ./requested.osdi
+op
+set filetype=ascii
+write probe.raw i(vd)
+quit
+.endc
+.model m startup_probe
+N1 d 0 m
+Vd d 0 1
+.end
+",
+    );
+    simulate(
+        Command::new(harness.ngspice().path())
+            .env("SPICE_LIB_DIR", dir)
+            .env("SPICE_SCRIPTS", dir.join("scripts")),
+        dir,
+    );
+    let plot = RawData::parse(&fs::read(dir.join("probe.raw")).unwrap()).unwrap();
+    assert_eq!(plot.signal("i(vd)").unwrap().samples[0].re, -2.0);
 }
 
 #[test]
