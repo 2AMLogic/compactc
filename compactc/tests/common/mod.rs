@@ -11,6 +11,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use compactc::codegen::{self, Options};
+use compactc::osdi::Library;
 pub use scratch::Scratch;
 
 /// The crate directory: where the fixture and the ABI declarations live.
@@ -58,6 +60,17 @@ pub fn compile(dir: &Path, name: &str, source: &Path, cfgs: &[&str]) -> PathBuf 
         String::from_utf8_lossy(&output.stderr)
     );
     library
+}
+
+/// Compiles and opens a Verilog-A fixture. Keep the returned scratch directory
+/// in scope while using the library.
+pub fn compiled(suite: &str, name: &str, text: &str) -> (Scratch, Library) {
+    let scratch = Scratch::new(&format!("{suite}-{name}"));
+    let output = scratch.path().join(format!("{name}.osdi"));
+    codegen::compile_source(&format!("{name}.va"), text, &output, &Options::default())
+        .unwrap_or_else(|err| panic!("{name} compiles: {err}"));
+    let library = Library::open(&output).unwrap();
+    (scratch, library)
 }
 
 /// The path as text, to compare with the names a source map gives its files.

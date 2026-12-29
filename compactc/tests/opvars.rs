@@ -7,26 +7,17 @@ mod common;
 
 use std::ptr::null_mut;
 
-use common::Scratch;
+use common::compiled;
 use compactc::codegen::{self, Error, Options};
 use compactc::osdi::{
-    access_flag, calc, eval_ret, param, Descriptor, Device, EvalError, Library, OsdiInitInfo,
-    OsdiSimInfo, OsdiSimParas,
+    access_flag, calc, eval_ret, param, Descriptor, Device, EvalError, OsdiInitInfo, OsdiSimInfo,
+    OsdiSimParas,
 };
 
 const DIODE: &str = include_str!("fixtures/osdi/opvar_diode.va");
 
 /// `$vt` at 300.15 K, from the exact constants of the SI.
 const VT: f64 = 1.380649e-23 * 300.15 / 1.602176634e-19;
-
-fn compiled(name: &str, text: &str) -> (Scratch, Library) {
-    let scratch = Scratch::new(&format!("opvars-{name}"));
-    let output = scratch.path().join(format!("{name}.osdi"));
-    codegen::compile_source(&format!("{name}.va"), text, &output, &Options::default())
-        .unwrap_or_else(|err| panic!("{name} compiles: {err}"));
-    let library = Library::open(&output).unwrap();
-    (scratch, library)
-}
 
 fn module(declarations: &str, statements: &str) -> String {
     format!(
@@ -54,7 +45,7 @@ fn near(actual: f64, expected: f64, what: &str) {
 
 #[test]
 fn the_diode_exports_its_current_conductance_and_charge_after_its_parameters() {
-    let (_scratch, library) = compiled("opvar_diode", DIODE);
+    let (_scratch, library) = compiled("opvars", "opvar_diode", DIODE);
     let descriptor = library.descriptor(0).unwrap();
     let raw = descriptor.raw();
     assert_eq!(
@@ -112,7 +103,7 @@ fn scaled_integer_outputs_round_ties_away_from_zero() {
            (* units="V", multiplicity="divide" *) real voltage;"#,
         "count = V(p,n); voltage = V(p,n); I(p,n) <+ V(p,n);",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     let mut device = Device::setup(descriptor, 300.15, &[], &[("m", 2.0)]).unwrap();
     for (bias, count) in [(3.0, 2.0), (-3.0, -2.0)] {
@@ -163,7 +154,7 @@ fn each_value_is_the_one_held_at_the_end_of_the_analog_block() {
         end
         "#,
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     assert_eq!(
         opvar_names(descriptor),
@@ -233,7 +224,7 @@ fn an_inlined_function_keeps_its_locals_out_of_the_operating_point_table() {
            endfunction"#,
         "report = scale(V(p,n)); I(p,n) <+ V(p,n);",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     assert_eq!(descriptor.raw().num_params, 2); // m, gain
     assert_eq!(opvar_names(descriptor), ["report"]);
@@ -263,7 +254,7 @@ fn a_name_that_clashes_without_regard_to_case_is_exported_as_va_name() {
         "#,
         "Gm = 1.0; M = 2.0; x = 3.0; X = 4.0; va_M = 5.0; I(p,n) <+ gm * V(p,n);",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     assert_eq!(
         opvar_names(descriptor),
@@ -353,7 +344,7 @@ fn eval_stores_the_values_only_when_the_operating_point_is_asked_for() {
         "(* desc=\"twice the bias\" *) real x;",
         "x = 2.0 * V(p,n); I(p,n) <+ V(p,n);",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     let raw = descriptor.raw();
     let id = raw.num_params;
@@ -429,7 +420,7 @@ fn the_last_definition_of_a_repeated_attribute_holds() {
         "(* units=\"V\", units=\"A\" *) real x;",
         "x = 1.0; I(p,n) <+ V(p,n);",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     let units: Vec<_> = descriptor
         .param_opvar()
@@ -445,7 +436,7 @@ fn a_variable_shadowed_by_one_of_a_named_block_keeps_its_own_value() {
         "(* units=\"V\" *) real x = 1;",
         "begin : inner real x = 2; I(p,n) <+ x; end",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
     let mut point = device.evaluate(&[0.0, 0.0]).unwrap();
@@ -462,7 +453,7 @@ fn escaped_names_of_one_macro_use_have_their_own_values() {
             "\\sense.left = V(p,n); \\sense.right = -V(p,n); I(p,n) <+ V(p,n);",
         )
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     assert_eq!(opvar_names(descriptor), ["sense.left", "sense.right"]);
     let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
@@ -567,7 +558,7 @@ fn a_simulation_parameter_of_an_output_alone_is_checked_under_calc_op() {
         ),
     ] {
         let text = module("(* desc=\"report\" *) real x;", statements);
-        let (_scratch, library) = compiled("dut", &text);
+        let (_scratch, library) = compiled("opvars", "dut", &text);
         let descriptor = library.descriptor(0).unwrap();
         let fatal = eval_ret::FATAL;
         let expected = if shared { fatal } else { 0 };
@@ -593,7 +584,7 @@ fn a_defaulted_read_does_not_require_a_parameter_that_setup_requires() {
          analog initial gain = $simparam(\"meter_scale\");",
         "I(p,n) <+ gain * V(p,n); report = $simparam(\"meter_scale\", 7.0);",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     let residual = calc::RESIST_RESIDUAL;
     assert_eq!(
@@ -618,7 +609,7 @@ fn only_the_selected_output_arm_requires_its_simulation_parameter() {
            else report = $simparam("meter_scale", 7.0);
            I(p,n) <+ V(p,n);"#,
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     let residual = calc::RESIST_RESIDUAL;
     let op = residual | calc::OP;
@@ -664,7 +655,7 @@ fn a_shared_expression_is_computed_only_where_a_reader_selects_it() {
          if (V(p,n) > 1.0) b = sqrt(V(p,n));
          I(p,n) <+ V(p,n);",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     for (bias, expected) in [(-1.0, [0.0, 0.0]), (0.25, [0.5, 0.0]), (4.0, [2.0, 2.0])] {
         assert_eq!(
@@ -688,7 +679,7 @@ fn shared_expressions_that_select_one_another_are_computed_on_demand() {
          end
          I(p,n) <+ V(p,n);",
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     for bias in [-1.0_f64, 0.04, 1.0, 1.6, 1.9, 3.0] {
         let (low, high) = (bias.max(0.0).sqrt(), (2.0 - bias).max(0.0).sqrt());
@@ -710,7 +701,7 @@ fn a_shared_expression_requires_its_parameter_when_either_user_selects_it() {
                   + (V(p,n) >  1.0 ? 2.0 * $simparam("meter_scale") : 4.0);
            I(p,n) <+ V(p,n);"#,
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     let calls = [(calc::OP, None)];
     assert_eq!(eval_meter_scale(descriptor, 0.0, &calls), [(0, 7.0)]);
@@ -730,7 +721,7 @@ fn a_defaulted_output_can_share_a_parameter_with_a_guarded_step_bound() {
            if (V(p,n) < 0.0) $bound_step($simparam("meter_scale"));
            I(p,n) <+ V(p,n);"#,
     );
-    let (_scratch, library) = compiled("dut", &text);
+    let (_scratch, library) = compiled("opvars", "dut", &text);
     let descriptor = library.descriptor(0).unwrap();
     let tran = calc::OP | calc::ANALYSIS_TRAN;
     assert_eq!(
