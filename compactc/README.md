@@ -963,10 +963,10 @@ compiler that is missing or fails is `Error::Toolchain`. A failed
 compilation leaves nothing at the output path: the library is made beside it
 and moved into place once it exists.
 
-Under clang the emitted C also sets `#pragma clang fp exceptions(maytrap)`,
-so that a guarded operation is not run ahead of its guard, where it could
-raise a floating-point exception the model does not. The pragma is in the
-source, so it applies to `--emit-c` output built with another command too.
+For Clang 12 and later the emitted C sets `#pragma clang fp exceptions(maytrap)`
+to keep guarded operations from raising floating-point exceptions on skipped
+paths. The source checks the compiler version, so the same rule applies when
+another command builds the `--emit-c` output.
 
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
 `tests/fixtures/osdi/initialized_resistor.va`, the capacitor under

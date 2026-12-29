@@ -1006,11 +1006,9 @@ fn prelude() -> String {
 #include <stdlib.h>
 #include <string.h>
 
-/* An operation the model guards must not run ahead of its guard, where it
-   could raise a floating-point exception the model does not. Clang otherwise
-   may compute a guarded division and then select the result, as it does on
-   arm64. */
-#if defined(__clang__)
+/* On arm64 Clang can divide before testing the guard and raise an exception
+   on the skipped path. Clang 12 added the exceptions clause. */
+#if defined(__clang__) && __clang_major__ >= 12
 #pragma clang fp exceptions(maytrap)
 #endif
 

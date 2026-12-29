@@ -300,17 +300,21 @@ mod fenv {
 ///
 /// The operands are elements of an array on the stack, so what a speculated
 /// division computes is whatever the stack holds, and whether it raises an
-/// exception depends on the caller. The second library has such storage
-/// zeroed: a division that is run is then 0/0, which raises `FE_INVALID`.
+/// exception depends on the caller. On arm64 macOS the second library has
+/// such storage zeroed: a division that is run is then 0/0, which raises
+/// `FE_INVALID`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn evaluation_raises_no_exception_on_either_side_of_the_interpolation_guard() {
-    for flags in [&[][..], &["-ftrivial-auto-var-init=zero"]] {
-        check_exceptions(&codegen::Options {
-            c_flags: flags.iter().map(Into::into).collect(),
-            ..codegen::Options::default()
-        });
-    }
+    check_exceptions(&codegen::Options::default());
+
+    // Apple clang on arm64 needs the deterministic case. Older compilers
+    // such as GCC 11 reject the flag.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    check_exceptions(&codegen::Options {
+        c_flags: vec!["-ftrivial-auto-var-init=zero".into()],
+        ..codegen::Options::default()
+    });
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
