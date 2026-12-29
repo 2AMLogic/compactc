@@ -680,6 +680,17 @@ impl<'lib> Device<'lib> {
         self.evaluate_as(bias, calc::ANALYSIS_TRAN, None)
     }
 
+    /// [`Self::evaluate`] as the small-signal analysis that follows an
+    /// operating point asks for it: an `idt` with an initial value has the
+    /// equation of the integrator here, not that of its initial value.
+    pub fn evaluate_small_signal(
+        &mut self,
+        bias: &[f64],
+    ) -> Result<Evaluation<'_, 'lib>, EvalError> {
+        let analysis = calc::ANALYSIS_DC | calc::ANALYSIS_AC | calc::ANALYSIS_STATIC;
+        self.evaluate_as(bias, analysis, None)
+    }
+
     /// [`Self::evaluate`] with the `$limit` functions applied (OSDI v0.3
     /// §6.5.9): each call of the model gives its limiting function the value
     /// of its access function, the value its state slot holds and its

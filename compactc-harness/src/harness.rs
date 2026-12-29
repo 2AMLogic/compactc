@@ -138,7 +138,7 @@ impl Harness {
 
     fn prepare_deck(&self, deck: &Deck, analysis: &Analysis) -> Result<(PathBuf, String), Error> {
         let format = match analysis {
-            Analysis::Tran { .. } => RawFormat::Ascii,
+            Analysis::Tran { .. } | Analysis::TranUic { .. } => RawFormat::Ascii,
             _ => self.format,
         };
         let caller = std::env::current_dir()
