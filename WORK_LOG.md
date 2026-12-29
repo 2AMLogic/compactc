@@ -12,6 +12,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-29
 
+- **PR #129**: Share OSDI fixture compilation and loading in tests (#119)
+- **PR #131**: Define operator spellings once on UnaryOp and BinaryOp (#89)
+- **PR #130**: Share source location and noise comparison helpers (#104)
+- **Issue #3** (closed): Completed the native OSDI milestone with #14
+- **PR #128**: Check ngspice parity for resistor, capacitor and diode libraries and test on macOS arm64 (#14)
+- **PR #126**: Compile loops with parameter-dependent iteration counts (#111)
+- **PR #127**: Accept `$simparam` in parameter defaults and the discipline.h include (#125)
+- **PR #116**: Compile `@(initial_step)` event blocks (#113)
+- **PR #124**: Compile zero-volt branches into OSDI v0.3 collapsible node pairs (#122)
+- **PR #117**: Split eval to shorten build times for large device models (#112)
+- **PR #123**: Run ngspice single-threaded when reading console output (#121)
+
 - **PR #118**: Compile aliasparam and localparam declarations
 - **Issue #110** (closed): Compile `aliasparam` and `localparam` declarations
 
