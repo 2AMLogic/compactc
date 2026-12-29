@@ -262,7 +262,8 @@
 //!
 //! A loop is typed with its count or its condition, the two assignments of
 //! a `for` header as statements (5.9.2), and the statement of each
-//! iteration, and is left for [`ad`](crate::ad) to unroll.
+//! iteration, and is left for [`ad`](crate::ad) to unroll or to run at
+//! instance setup.
 //!
 //! # The HIR
 //!

@@ -105,26 +105,42 @@
 //!
 //! # Loops
 //!
-//! A loop (5.9) is unrolled: its statement is lowered once for each time
-//! the loop runs it, from the first assignment and the condition of a `for`
-//! loop, from the condition of a `while` loop, or from the count of a
-//! `repeat` loop, which is read once, before the loop (5.9.1). A loop counts
-//! as it does when the circuit is biased only where its count and its
-//! condition depend on nothing but constants and on the variables the analog
-//! block assigns from them, with the operators, the mathematical functions
-//! and the selections of the DAG over constants evaluated as the DAG
-//! evaluates them. One that reads a branch signal depends on the bias, and
-//! one that reads a module parameter depends on the instance, which can
-//! override its default (3.4). Local parameters take their values from
-//! their initializers (4.7.1, 5.3.2). The lowering names any runtime
-//! dependencies at the loop, including `$mfactor` and simulation parameters. The loops
-//! of a module may run [`MAX_ITERATIONS`] iterations in all, a loop nested
-//! in another counting each of its own with those of the one around it; past
-//! that, a loop is reported and left out. The semantic stage reports a
-//! contribution in a loop (5.9) and an analog operator in one (4.5.15)
-//! before this stage. Each iteration lowers its assignments, conditionals,
-//! inlined function bodies and system tasks in execution order. The tests unroll the three
-//! fixtures with loops against closed forms, and nested loops over a call.
+//! A loop (5.9) whose count the lowering can find is unrolled: its statement
+//! is lowered once for each time the loop runs it, from the first assignment
+//! and the condition of a `for` loop, from the condition of a `while` loop,
+//! or from the count of a `repeat` loop, which is read once, before the loop
+//! (5.9.1). The count is found where the condition depends on nothing but
+//! constants and on the variables the analog block assigns from them, with
+//! the operators, the mathematical functions and the selections of the DAG
+//! over constants evaluated as the DAG evaluates them. The loops of a module
+//! may unroll to [`MAX_ITERATIONS`] iterations in all, a loop nested in
+//! another counting each of its own with those of the one around it; past
+//! that, a loop is reported and left out.
+//!
+//! Any other loop runs when an instance is set up, and `eval` reads what it
+//! left, as [`Input::LoopValue`], whose derivative is zero. Its condition or
+//! count, and every value it assigns, may depend on constants, parameters,
+//! `$param_given`, `$temperature` and `$vt` only, and so may a value a
+//! variable it assigns holds before it. One that reads a branch signal,
+//! `$mfactor`, a simulation parameter or `$port_connected` is reported where
+//! the outermost such loop stands. So is a system task in a loop that runs
+//! at setup. The loop runs where the conditions that lead to it hold, so
+//! those must be decidable at setup too: a loop under a condition on the
+//! bias is reported, as running it could fail an instance, or spend its
+//! iterations, on a path no evaluation takes. The phase in which a system
+//! task runs is such a condition: a loop in a function called for a task's
+//! argument alone is reported. A `$limit` call in a loop, and a value
+//! assigned in it that a later assignment replaces, count as what the loop
+//! reads. The loops of an instance may
+//! take [`MAX_RUNTIME_ITERATIONS`] iterations in all. Past that the setup
+//! reports a fatal error to the simulator, and [`Lowered::evaluate`] says
+//! the evaluation failed.
+//!
+//! Local parameters take their values from their initializers (4.7.1,
+//! 5.3.2). The semantic stage reports a contribution in a loop (5.9) and an
+//! analog operator in one (4.5.15) before this stage. Each iteration lowers
+//! its assignments, conditionals, inlined function bodies and system tasks
+//! in execution order.
 //!
 //! # Setup values
 //!
@@ -467,7 +483,9 @@
 //! [`Lowered::setup_values`]: Lowered::setup_values
 //! [`Input::Setup`]: Input::Setup
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+mod loops;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Index;
 
 pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
@@ -478,6 +496,9 @@ use crate::sema::{
     Function, LoopKind, LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Part, Probe,
     Side, Stmt, StmtKind, Task, Terminal, Type, UnaryOp, VarId,
 };
+pub use loops::MAX_RUNTIME_ITERATIONS;
+pub(crate) use loops::{LoopTest, Loops, RuntimeLoop};
+
 pub use crate::sema::{Format, LimitFunction, NoiseFunction, NoisePoint, SimParamId, TaskKind};
 
 mod event;
@@ -575,6 +596,12 @@ pub enum Input {
     /// [`Lowered::setup_values`], and which stays constant in time as a
     /// parameter does.
     Setup(VarId),
+    /// The value a variable has where an iteration of the loop `id` begins,
+    /// read inside a loop that runs when an instance is set up.
+    LoopStart { id: usize, var: VarId },
+    /// The value the loop `id`, which runs when an instance is set up, left
+    /// the variable with. It stays constant in time.
+    LoopValue { id: usize, var: VarId },
 }
 
 /// What a node of the DAG is.
@@ -927,6 +954,8 @@ pub struct Lowered {
     /// A lowering pass alone leaves none.
     roots: Vec<NodeId>,
     checks: Checks,
+    /// The loops that run when an instance is set up.
+    loops: Loops,
     diags: Diagnostics,
 }
 
@@ -985,6 +1014,10 @@ pub struct NoiseSource {
 impl Lowered {
     pub(crate) fn checks(&self) -> &Checks {
         &self.checks
+    }
+
+    pub(crate) fn loops(&self) -> &Loops {
+        &self.loops
     }
 
     /// The nodes of the DAG, each after every node it reads.
@@ -1122,6 +1155,16 @@ impl Lowered {
     /// from the calls that run.
     pub fn evaluate(&self, inputs: &Inputs) -> Evaluated {
         let mut values: Vec<Option<f64>> = vec![None; self.nodes.len()];
+        // The loops in the order a generated library runs them at setup.
+        let mut budget = MAX_RUNTIME_ITERATIONS;
+        let mut touched = Vec::new();
+        let initial = self.run_loops(
+            &self.loops.initial,
+            inputs,
+            &mut values,
+            &mut touched,
+            &mut budget,
+        );
         self.reach(
             self.setup_values()
                 .map(|(_, node)| node)
@@ -1129,14 +1172,27 @@ impl Lowered {
             inputs,
             &mut values,
         );
+        let analog = initial.and_then(|initial| {
+            self.run_loops(
+                &self.loops.analog,
+                inputs,
+                &mut values,
+                &mut touched,
+                &mut budget,
+            )
+            .map(|analog| initial || analog)
+        });
         self.reach(self.output_roots(), inputs, &mut values);
-        let mut failed = self
-            .checks
-            .initial
-            .iter()
-            .copied()
-            .chain(self.checks.output_checks())
-            .any(|node| values[node.0].is_some_and(f64::is_nan));
+        // A loop past its limit fails the evaluation, as it fails the setup
+        // of a generated library.
+        let mut failed = analog.unwrap_or(true)
+            || self
+                .checks
+                .initial
+                .iter()
+                .copied()
+                .chain(self.checks.output_checks())
+                .any(|node| values[node.0].is_some_and(f64::is_nan));
         let mut fatal_reported = false;
         for message in &self.messages {
             if (message.kind == TaskKind::Fatal && fatal_reported)
@@ -1264,7 +1320,13 @@ impl Lowered {
                     .chain(self.nodes[limit.node.0].kind.operands())
             })
             .collect();
-        for root in self.output_roots().chain(task_roots).chain(limit_roots) {
+        let loop_roots = self.loops.all.iter().flat_map(RuntimeLoop::roots);
+        for root in self
+            .output_roots()
+            .chain(task_roots)
+            .chain(limit_roots)
+            .chain(loop_roots)
+        {
             live[root.0] = true;
         }
         // Each node comes after its operands, so one reverse pass suffices.
@@ -1288,6 +1350,17 @@ impl Lowered {
         roots: impl Iterator<Item = NodeId>,
         inputs: &Inputs,
         values: &mut [Option<f64>],
+    ) {
+        self.reach_noting(roots, inputs, values, &mut Vec::new());
+    }
+
+    /// [`Self::reach`], adding to `touched` each node it computes.
+    fn reach_noting(
+        &self,
+        roots: impl Iterator<Item = NodeId>,
+        inputs: &Inputs,
+        values: &mut [Option<f64>],
+        touched: &mut Vec<usize>,
     ) {
         let mut stack: Vec<Visit> = roots.map(Visit::Enter).collect();
         while let Some(visit) = stack.pop() {
@@ -1324,6 +1397,7 @@ impl Lowered {
                 }
                 Visit::Compute(_) => {
                     values[index] = Some(self.compute(index, values, inputs).unwrap_or(f64::NAN));
+                    touched.push(index);
                 }
             }
         }
@@ -1860,6 +1934,19 @@ struct Builder<'a> {
     local_params: HashMap<ParamId, Form>,
     /// The iterations of loops unrolled so far.
     unrolled: usize,
+    /// The loops that run when an instance is set up.
+    loops: Loops,
+    /// Those of them nested directly in what is being lowered.
+    region: Vec<usize>,
+    /// How many of them what is being lowered stands in.
+    open_loops: usize,
+    /// Whether any loop of the nest being lowered stores a value that holds
+    /// a charge, which the stored value does not keep.
+    loop_holds_charge: bool,
+    /// Whether a `$limit` call stands in the loops being lowered for setup.
+    loop_limits: bool,
+    /// The values assigned in them.
+    loop_assigned: Vec<NodeId>,
     /// Set once a loop has been reported for running past [`MAX_ITERATIONS`],
     /// so that the loops nested in it and around it are not reported too.
     /// Every later loop that needs another iteration is left out unreported:
@@ -1913,6 +2000,12 @@ impl<'a> Builder<'a> {
             fatal_reached: None,
             local_params: HashMap::new(),
             unrolled: 0,
+            loops: Loops::default(),
+            region: Vec::new(),
+            open_loops: 0,
+            loop_holds_charge: false,
+            loop_limits: false,
+            loop_assigned: Vec::new(),
             exhausted: false,
             constants: HashMap::new(),
             checks: Checks::default(),
@@ -1971,6 +2064,7 @@ impl<'a> Builder<'a> {
         }
         self.event = false;
         self.initial = false;
+        self.loops.initial = std::mem::take(&mut self.region);
         for (var, value) in self.setup.iter_mut().zip(env) {
             *var = value
                 .and_then(|value| value.static_part)
@@ -1983,6 +2077,7 @@ impl<'a> Builder<'a> {
         for block in module.analog() {
             self.statement(&block.statement, &mut env);
         }
+        self.loops.analog = std::mem::take(&mut self.region);
         self.output_values(&env);
     }
 
@@ -2035,6 +2130,7 @@ impl<'a> Builder<'a> {
             outputs: self.outputs,
             roots,
             checks: self.checks,
+            loops: self.loops,
             diags: self.diags,
         };
         lowered.mark_needed_setup();
@@ -2060,6 +2156,7 @@ impl<'a> Builder<'a> {
             limits,
             setup,
             outputs,
+            loops,
             diags,
             ..
         } = lowered;
@@ -2096,6 +2193,12 @@ impl<'a> Builder<'a> {
             fatal_reached: None,
             local_params: HashMap::new(),
             unrolled: 0,
+            loops,
+            region: Vec::new(),
+            open_loops: 0,
+            loop_holds_charge: false,
+            loop_limits: false,
+            loop_assigned: Vec::new(),
             exhausted: false,
             constants: HashMap::new(),
             setup,
@@ -2314,6 +2417,10 @@ impl<'a> Builder<'a> {
             }
             StmtKind::Assignment { target, value } => {
                 let form = self.expr(value, env);
+                if self.open_loops != 0 {
+                    self.loop_assigned.extend(form.static_part);
+                    self.loop_holds_charge |= form.charge.is_some();
+                }
                 env[target.0] = Some(form);
             }
             StmtKind::Contribution {
@@ -2469,17 +2576,15 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Unrolls a loop (Accellera Verilog-AMS LRM, 5.9): its statement is
-    /// lowered once for each time the loop runs it, from the first
-    /// assignment and the condition of a `for` loop, from the condition of
-    /// a `while` loop, or from the count of a `repeat` loop, which is read
-    /// once, before the loop (5.9.1). A loop counts as it does when the
-    /// circuit is biased only where its count and its condition depend on
-    /// nothing but constants: one that reads a branch signal or a
-    /// parameter is reported where it stands and not unrolled, as the
-    /// bias is unknown until the circuit is solved and an instance gives a
-    /// parameter its value (3.4). So is one that, with the loops it is
-    /// nested in, runs more than [`MAX_ITERATIONS`] iterations.
+    /// Lowers a loop (Accellera Verilog-AMS LRM, 5.9). A loop whose count
+    /// the lowering can find is unrolled: its statement is lowered once for
+    /// each time the loop runs it, from the first assignment and the
+    /// condition of a `for` loop, from the condition of a `while` loop, or
+    /// from the count of a `repeat` loop, which is read once, before the
+    /// loop (5.9.1). One that, with the loops it is nested in, unrolls to
+    /// more than [`MAX_ITERATIONS`] iterations is reported. From the first
+    /// test or count the lowering cannot evaluate, the loop is left to run
+    /// when an instance is set up ([`Self::runtime_loop`]).
     fn unroll(&mut self, loop_stmt: &LoopStmt, env: &mut Env, span: Span) {
         if let Some(initial) = &loop_stmt.initial {
             self.statement(initial, env);
@@ -2487,10 +2592,17 @@ impl<'a> Builder<'a> {
         let keyword = loop_stmt.kind.as_str();
         let mut remaining = match loop_stmt.kind {
             LoopKind::Repeat => {
-                let Some(count) = self.loop_test(loop_stmt, env, span, "count") else {
+                let Some(count) = self.loop_test(loop_stmt, env, "count") else {
                     return;
                 };
-                Some(count.max(0.0) as usize)
+                match self.known(count) {
+                    Some(count) => Some(count.max(0.0) as usize),
+                    None => {
+                        self.open_loops += 1;
+                        self.runtime_loop(loop_stmt, env, span, Some(count));
+                        return;
+                    }
+                }
             }
             LoopKind::While | LoopKind::For => None,
         };
@@ -2498,10 +2610,34 @@ impl<'a> Builder<'a> {
             match &mut remaining {
                 Some(0) => return,
                 Some(n) => *n -= 1,
-                None => match self.loop_test(loop_stmt, env, span, "condition") {
-                    None | Some(0.0) => return,
-                    Some(_) => {}
-                },
+                None => {
+                    // The calls of the condition run again if the loop is
+                    // left to run at setup: keep what they would change.
+                    // Not a full rollback: messages, step bounds and
+                    // diagnostics the calls recorded are kept.
+                    let before = env.clone();
+                    let checks = (self.checks.initial.len(), self.checks.analog.len());
+                    let loops = (self.loops.all.len(), self.region.len());
+                    let unrolled = self.unrolled;
+                    let Some(condition) = self.loop_test(loop_stmt, env, "condition") else {
+                        return;
+                    };
+                    match self.known(condition) {
+                        Some(0.0) => return,
+                        Some(_) => {}
+                        None => {
+                            *env = before;
+                            self.checks.initial.truncate(checks.0);
+                            self.checks.analog.truncate(checks.1);
+                            self.loops.all.truncate(loops.0);
+                            self.region.truncate(loops.1);
+                            self.unrolled = unrolled;
+                            self.open_loops += 1;
+                            self.runtime_loop(loop_stmt, env, span, None);
+                            return;
+                        }
+                    }
+                }
             }
             if self.unrolled == MAX_ITERATIONS {
                 if !self.exhausted {
@@ -2523,98 +2659,17 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Evaluate a repeat count once or a while/for condition at each test.
-    fn loop_test(
-        &mut self,
-        loop_stmt: &LoopStmt,
-        env: &mut Env,
-        span: Span,
-        part: &str,
-    ) -> Option<f64> {
+    /// The node of a repeat count, or of a while/for condition at one test.
+    fn loop_test(&mut self, loop_stmt: &LoopStmt, env: &mut Env, part: &str) -> Option<NodeId> {
         for step in &loop_stmt.condition_steps {
             self.statement(step, env);
         }
         let form = self.expr(&loop_stmt.condition, env);
-        let node = self.plain(
+        self.plain(
             form,
             &format!("is the {part} of the `{}` loop", loop_stmt.kind.as_str()),
             loop_stmt.condition.span,
-        )?;
-        let value = self.known(node);
-        if value.is_none() {
-            self.uncountable(loop_stmt, node, part, span);
-        }
-        value
-    }
-
-    /// Reports a loop whose `part` reads what the lowering cannot evaluate
-    /// when the module is compiled, naming what it reads.
-    fn uncountable(&mut self, loop_stmt: &LoopStmt, node: NodeId, part: &str, span: Span) {
-        let keyword = loop_stmt.kind.as_str();
-        let mut bias = false;
-        let mut parameters: Vec<&str> = Vec::new();
-        let mut sim_params = BTreeSet::new();
-        let mut multiplier = false;
-        let mut temperature = false;
-        let mut connection = false;
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stack = vec![node];
-        while let Some(node) = stack.pop() {
-            let node = self.loop_value(node);
-            if std::mem::replace(&mut seen[node.0], true) {
-                continue;
-            }
-            match self.nodes[node.0].kind {
-                NodeKind::Input(Input::Probe { .. }) => bias = true,
-                NodeKind::Input(Input::Mfactor) => multiplier = true,
-                NodeKind::Input(Input::Connected(_)) => connection = true,
-                NodeKind::Input(Input::SimParam(id)) | NodeKind::SimParamGiven(id) => {
-                    sim_params.insert(self.module.sim_params[id.0].param.as_str());
-                }
-                NodeKind::Input(Input::Param(id) | Input::Given(id)) => {
-                    let name = self.module[id].name.name.as_str();
-                    if !parameters.contains(&name) {
-                        parameters.push(name);
-                    }
-                }
-                NodeKind::Input(Input::Temperature) | NodeKind::Vt { temp: None } => {
-                    temperature = true
-                }
-                ref kind => stack.extend(kind.operands()),
-            }
-        }
-        let mut depends = Vec::new();
-        if bias {
-            depends.push("the bias, through a branch signal".to_owned());
-        }
-        for name in &parameters {
-            depends.push(format!(
-                "the parameter `{name}`, whose value an instance gives"
-            ));
-        }
-        if multiplier {
-            depends.push("the instance multiplier `$mfactor`".to_owned());
-        }
-        for name in sim_params {
-            depends.push(format!("the simulation parameter `{name}`"));
-        }
-        if connection {
-            depends.push("the connection of a port, through `$port_connected`".to_owned());
-        }
-        if temperature {
-            depends.push("the temperature of the circuit".to_owned());
-        }
-        let message = if depends.is_empty() {
-            format!(
-                "the `{keyword}` loop has a {part} the lowering cannot evaluate when the module is compiled, and it is not unrolled"
-            )
-        } else {
-            format!(
-                "the `{keyword}` loop depends on {}, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
-                depends.join(" and ")
-            )
-        };
-        self.unsupported(span, message);
+        )
     }
 
     /// For compile-time loop counting, follow an instance setup value
@@ -3410,6 +3465,7 @@ impl<'a> Builder<'a> {
                 // The access function is lowered as any probe, in the
                 // orientation it is written in, and the call runs where the
                 // statements that lead to it hold.
+                self.loop_limits |= self.open_loops != 0;
                 let value = self.probe(&limit.probe);
                 let Some(args) = self.arguments(&limit.args, "$limit", env) else {
                     return Form::zero();
