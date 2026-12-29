@@ -241,8 +241,8 @@ Wall time is for one whole run as the test sees it: the ngspice process,
 including the library load and the ASCII raw file, plus the harness reading
 that file. It does not include compiling the model. The host was heavily
 loaded by other work (1-minute load average 34 to 46 on 16 logical CPUs), so
-these times are not a benchmark. The gap between the builds is tracked in
-#151.
+these times are not a benchmark. This record is from before the change in
+[evaluation cost](#evaluation-cost-2026-12-29), which narrowed the gap.
 
 | Item | Value |
 |---|---|
@@ -253,6 +253,74 @@ these times are not a benchmark. The gap between the builds is tracked in
 | ngspice | 47, built by the [recipe above](#get-ngspice-47), executable SHA-256 `7e8ba9c5eb18766cb757c522305c99d5cb82c36ab408d2d7d743c157ddcbadb7` |
 | Test executable (run 1) | SHA-256 `7187b8a1d17c2201a937cd9fd92bc7890dbd10438a5d29b1442816fd70511f1d` |
 | Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, virtual machine, Linux x86_64 |
+
+## Evaluation cost (2026-12-29)
+
+With `compactc` at `e00ff11`, the library spent its time computing values on
+demand. A value was computed in order only where no selection stood between
+it and an output, so `if (c) x = f(x);` left everything before `x` to a
+function per value, each with a flag saying whether it had run. In this model
+that was 18717 of 19353 values. An instrumented copy of the generated C
+counted 12326 calls of those functions and 7032 values computed by them in an
+average evaluation.
+
+The values that the residuals and the Jacobian read are now computed in order,
+each under an `if` that states when it is read.
+
+### Profile
+
+```sh
+compactc bsimcmg.va -o compactc.osdi
+NGSPICE_BIN=/absolute/path/to/ngspice scripts/bsimcmg-profile.sh compactc.osdi
+```
+
+`bsimcmg.va` is the pinned source [above](#run-it). The script runs the ring
+for 1 ns and samples the simulator's CPU time (`scripts/sampler.c`). The shares
+are of all samples in the ngspice process.
+
+| Part | `e00ff11` | With the values in order (`a580e04`) |
+|---|---|---|
+| Library: values computed on demand | 96.6 % | 44.4 % |
+| Library: values computed in order | 0.6 % | 46.2 % |
+| Library: `eval` itself and the rest | 0.3 % | 0.8 % |
+| `libm` | 1.8 % | 6.5 % |
+| ngspice, `libc`, `libgomp` | 0.6 % | 2.1 % |
+| Matrix load time | 6.84 s | 2.18 s |
+| Samples | 6855 | 2203 |
+
+### Ring wall time
+
+`scripts/bsimcmg-ring.sh`, the two revisions alternated on one host, 1-minute
+load average 2.3 to 3.3:
+
+| Build | Run 1 | Run 2 |
+|---|---|---|
+| OpenVAF, beside `e00ff11` | 0.489 s | 0.498 s |
+| compactc `e00ff11` | 37.8 s | 38.7 s |
+| OpenVAF, beside `a580e04` | 0.488 s | 0.482 s |
+| compactc `a580e04` | 11.4 s | 11.1 s |
+
+Both revisions gave 1.736655398 GHz, 2.7e-10 from OpenVAF.
+`scripts/bsimcmg-dc.sh` at `a580e04` passed, with no difference from OpenVAF at
+any of the 34 points.
+
+Compiling the model, two alternated runs of each release build, took 32.4 s
+and 35.5 s at `e00ff11` and 38.4 s and 45.2 s at `a580e04`. The library went
+from 4.0 MB to 3.8 MB.
+
+| Item | Value |
+|---|---|
+| Hardware | Intel Core Ultra 7 155H, 22 logical CPUs, Linux x86_64 |
+| C compiler | `cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` |
+| ngspice | 47, executable SHA-256 `e12148baf532d879d2e2053cecc5b498680bd4156a0dc3f69ce4f83e741e1314` |
+| Reference compiler | OpenVAF-Reloaded v24.0.2mob, as above |
+
+### What remains
+
+`compactc` is still about 23 times slower than OpenVAF on this ring. Close to
+half of the samples are still in values computed on demand: the guards of some
+values read one another, so no one order has every condition before its use,
+and whatever is not yet there is computed by calls.
 
 ## EOTACC at its closed lower bound
 

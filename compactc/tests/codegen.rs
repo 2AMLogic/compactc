@@ -2927,20 +2927,29 @@ fn the_c_source_alone_names_the_model_and_its_routines() {
     }
     assert!(!c.contains("sqrt("), "the resistor calls no function:\n{c}");
     // The diode computes what stands under an arm only when the arm runs:
-    // each `sqrt` is in the function of a value that its reader calls, none
-    // in what every evaluation computes, and the selections are ternaries.
+    // each `sqrt` is under an `if` of the values computed in order, or in the
+    // function of a value that its reader calls, and the selections are
+    // ternaries.
     let c = codegen::c_source_text("diode.va", DIODE, &Options::default()).unwrap();
     let sqrts: Vec<_> = c.match_indices("sqrt(").collect();
     assert!(!sqrts.is_empty(), "the diode takes a square root:\n{c}");
     for (at, _) in sqrts {
         let function = c[..at].rfind("\nstatic ").expect("a function");
-        let header = c[function + 1..].lines().next().unwrap();
+        let body = &c[function + 1..at];
+        let header = body.lines().next().unwrap();
+        // The line that opens the block the `sqrt` stands in.
+        let statement = body.lines().last().unwrap();
+        let guarded = statement.starts_with("        ")
+            && body
+                .lines()
+                .rfind(|line| line.starts_with("    ") && !line.starts_with("     "))
+                .is_some_and(|line| line.starts_with("    if ("));
         assert!(
-            header.contains(" double m0_v"),
-            "the sqrt stands in the function of its value:\n{c}"
+            header.contains(" double m0_v") || guarded,
+            "the sqrt is computed only when its arm runs:\n{c}"
         );
     }
-    assert!(c.contains("? m0_v"), "an arm calls its value:\n{c}");
+    assert!(c.contains(" ? "), "an arm is chosen by a ternary:\n{c}");
 }
 
 /// The shared libraries the generated library needs, as the platform's
@@ -6192,21 +6201,23 @@ fn the_generated_c_of_the_ekv_model_stays_within_its_size() {
 #[test]
 fn no_function_of_the_generated_c_grows_with_the_analog_block() {
     let scratch = Scratch::new("codegen-long-block");
-    // A chain that every evaluation computes, and one under a condition,
-    // each longer than one function holds.
+    // A chain that every evaluation computes, one under a condition and one
+    // that only an operating-point output reads, each longer than one
+    // function holds.
     let model = |steps: usize| {
         let chain =
             |name: &str, factor: f64| format!("{name} = {factor}*{name} + V(p,n);\n").repeat(steps);
         format!(
-            "x = 0; y = 0;\n{}if (V(p,n) > 0) begin\n{}end\nI(p,n) <+ x + y;",
+            "x = 0; y = 0; z = 0;\n{}if (V(p,n) > 0) begin\n{}end\n{}I(p,n) <+ x + y;",
             chain("x", 0.5),
-            chain("y", 0.75)
+            chain("y", 0.75),
+            chain("z", 0.25)
         )
     };
     let c = |steps| {
         let text = format!(
             "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
-             real x, y;\nanalog begin\n{}\nend\nendmodule\n",
+             real x, y; (* desc = \"z\" *) real z;\nanalog begin\n{}\nend\nendmodule\n",
             model(steps)
         );
         codegen::c_source_text("dut.va", &text, &Options::default()).unwrap()
@@ -6226,7 +6237,8 @@ fn no_function_of_the_generated_c_grows_with_the_analog_block() {
             >= 1_000
     );
 
-    let library = inline_model(&scratch, "real x, y;", &model(1_000), &strict_c_options());
+    let declarations = "real x, y; (* desc = \"z\" *) real z;";
+    let library = inline_model(&scratch, declarations, &model(1_000), &strict_c_options());
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     // The chains converge to twice and four times the voltage. Only the
     // first contributes at negative bias.
@@ -6238,6 +6250,180 @@ fn no_function_of_the_generated_c_grows_with_the_analog_block() {
             "the current",
         );
     }
+}
+
+/// `if (c) x = f(x);` reads the earlier `x` whichever way `c` goes, so the
+/// values before it are computed in order, as those without a condition are,
+/// and not each by a function its reader calls.
+#[test]
+fn values_updated_under_conditions_are_computed_in_order() {
+    let scratch = Scratch::new("conditional-updates");
+    let body = "x = V(p,n);\n\
+                x = 3.0*x + 1.0;\n\
+                if (V(p,n) > 0) x = 2.0*x;\n\
+                if (V(p,n) > 1) begin if (V(p,n) > 2) x = x + 5.0; else x = x - 1.0; end\n\
+                I(p,n) <+ x;";
+    let text = format!(
+        "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
+         real x;\nanalog begin\n{body}\nend\nendmodule\n"
+    );
+    let c = codegen::c_source_text("dut.va", &text, &Options::default()).unwrap();
+    assert!(!c.contains(" double m0_v"), "a value has a function:\n{c}");
+
+    let library = inline_model(&scratch, "real x;", body, &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for (voltage, current, conductance) in [
+        (-1.0, -2.0, 3.0),
+        (0.5, 5.0, 6.0),
+        (1.5, 10.0, 6.0),
+        (3.0, 25.0, 6.0),
+    ] {
+        let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            "the current",
+        );
+        let entries = point.jacobian().unwrap();
+        near(entries[&(0, 0)].resistive, conductance, "the conductance");
+    }
+}
+
+/// A guard shared by two readers may be shortened only where every condition
+/// left in it is still read where the source reads it: here the square root is
+/// reached only under `a`.
+#[test]
+fn a_shortened_guard_tests_no_condition_the_source_does_not_read() {
+    let scratch = Scratch::new("guard-reachability");
+    let library = inline_model(
+        &scratch,
+        "integer a, b; real x;",
+        "a = V(p,n) > 1;
+         b = V(p,n) > 2;
+         x = 1.0 + V(p,n)*V(p,n);
+         I(p,n) <+ a ? ((sqrt(V(p,n)) > 0) ? (b ? 2*x : 5) : 6) : (b ? 3*x : 7);",
+        &strict_c_options(),
+    );
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // SAFETY: `feclearexcept` and `fetestexcept` only touch the
+    // floating-point flags of this thread.
+    unsafe { feclearexcept(FE_INVALID) };
+    let mut point = device.evaluate(&[-1.0, 0.0]).unwrap();
+    assert_eq!(unsafe { fetestexcept(FE_INVALID) }, 0, "sqrt(-1) ran");
+    near(point.residuals().unwrap()[0].resistive, 7.0, "the current");
+}
+
+/// `FE_INVALID` of `<fenv.h>`: bit 0 on both x86-64 and AArch64.
+const FE_INVALID: std::ffi::c_int = 0x01;
+
+extern "C" {
+    fn feclearexcept(excepts: std::ffi::c_int) -> std::ffi::c_int;
+    fn fetestexcept(excepts: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+/// A constant contribution leaves nothing to compute in order, and so no
+/// function that would not use its argument.
+#[test]
+fn a_constant_current_writes_no_empty_function() {
+    let scratch = Scratch::new("constant-current");
+    let text = "`include \"disciplines.vams\"\nmodule dut(p);\ninout p; electrical p;\n\
+                analog I(p) <+ 1.0;\nendmodule\n";
+    let path = scratch.path().join("dut.osdi");
+    codegen::compile_source("dut.va", text, &path, &strict_c_options()).unwrap();
+    let library = Library::open(&path).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let mut point = device.evaluate(&[0.0]).unwrap();
+    near(point.residuals().unwrap()[0].resistive, 1.0, "the current");
+}
+
+/// Count comparisons on guard lines, including all arms of each conjunction.
+fn assert_value_helpers_have_bounded_guards(c: &str) {
+    for helper in c.split(" void m0_values_").skip(1) {
+        let (body, _) = helper.split_once("\n}").unwrap();
+        let comparisons: usize = body
+            .lines()
+            .filter(|line| line.trim_start().starts_with("if ("))
+            .map(|line| line.matches(" == 0.0").count() + line.matches(" != 0.0").count())
+            .sum();
+        assert!(
+            comparisons <= 256,
+            "{} has {comparisons} guard comparisons",
+            body.lines().next().unwrap()
+        );
+    }
+}
+
+/// Each value of a sequence of overrides is read under every condition after
+/// it. Bound both the total code and the work inside any one value helper.
+#[test]
+fn successive_overrides_generate_code_linear_in_their_number() {
+    let scratch = Scratch::new("successive-overrides");
+    let declarations = "integer k; real x;";
+    let body =
+        |steps| format!("x = 0; for (k=1; k<={steps}; k=k+1) if (V(p,n)>k) x=k; I(p,n) <+ x;");
+    let source = |steps| {
+        let text = format!(
+            "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
+             {declarations}\nanalog begin\n{}\nend\nendmodule\n",
+            body(steps)
+        );
+        codegen::c_source_text("dut.va", &text, &Options::default()).unwrap()
+    };
+    let long = source(1024);
+    let (short_len, long_len) = (source(512).len(), long.len());
+    assert!(
+        long_len < 5 * short_len / 2,
+        "{short_len} bytes, then {long_len}"
+    );
+    assert_value_helpers_have_bounded_guards(&long);
+
+    let library = inline_model(&scratch, declarations, &body(128), &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    for (voltage, current) in [(-1.0, 0.0), (3.5, 3.0), (100.5, 100.0), (500.0, 128.0)] {
+        let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            "the current",
+        );
+    }
+}
+
+/// The shared square root has 24 alternative paths of 12 comparisons
+/// each. Even one guard can exceed the space available in an empty helper.
+#[test]
+fn a_single_oversized_guard_keeps_value_helpers_bounded() {
+    let mut body = String::from("x = sqrt(V(p,n)); y = 0;\n");
+    for path in 0..24 {
+        let mut value = String::from("x");
+        for arm in 0..12 {
+            let threshold = 12 * path + arm;
+            value = format!("(V(p,n) > {threshold} ? {value} : 0.0)");
+        }
+        body.push_str(&format!("y = y + {value};\n"));
+    }
+    body.push_str("I(p,n) <+ y;");
+    let text = format!(
+        "`include \"disciplines.vams\"\nmodule dut(p,n); inout electrical p,n;\n\
+         real x,y; analog begin {body} end endmodule"
+    );
+    let c = codegen::c_source_text("dut.va", &text, &Options::default()).unwrap();
+    assert_value_helpers_have_bounded_guards(&c);
+
+    let scratch = Scratch::new("oversized-guard");
+    let library = inline_model(&scratch, "real x,y;", &body, &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // SAFETY: these functions clear and read only this thread's FP flags.
+    unsafe { feclearexcept(FE_INVALID) };
+    for (voltage, current) in [(-1.0, 0.0), (100.0, 80.0), (400.0, 480.0)] {
+        let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            "the current",
+        );
+    }
+    assert_eq!(unsafe { fetestexcept(FE_INVALID) }, 0, "sqrt(-1) ran");
 }
 
 #[test]

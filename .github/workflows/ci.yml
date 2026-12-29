@@ -54,6 +54,9 @@ jobs:
       - name: Test PSP103 comparison setup offline
         if: runner.arch == 'X64'
         run: scripts/psp103-compare-selftest.sh
+      - name: Test BSIM-CMG profile symbolization offline
+        if: runner.arch == 'X64'
+        run: scripts/bsimcmg-profile-selftest.sh
       - name: Install ngspice
         run: |
           sudo apt-get update --error-on=any

@@ -37,6 +37,10 @@
 //! items form a cyclic [`Group`], which the writer repeats until none of
 //! them changes.
 //!
+//! `eval` does not write demands: it tests the [`guards`] of each value, the
+//! conjunctions of arms under which it is read, and computes on demand the
+//! conditions that are not yet there.
+//!
 //! A `$limit` call is a leaf here: the block that calls the limiting
 //! function computes its access function and its arguments itself, ahead of
 //! every block that reads the value it stored ([`super::c`]).
@@ -223,6 +227,144 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
     let starts = reached_nodes(&reached).map(Item::Value);
     schedule.groups = ordered(lowered, &schedule, roots, starts);
     schedule
+}
+
+/// At most this many alternative paths, each at most this many arms deep.
+/// In particular, successive overrides would otherwise copy an ever longer
+/// conjunction for each earlier value.
+const MAX_GUARD_WIDTH: usize = 32;
+
+/// Budget for comparisons across the module, per DAG node. Small guards can
+/// always be kept even after longer guards have spent the shared budget.
+const ARMS_PER_NODE: usize = 10;
+/// The most arms a guard can have after the shared budget runs out.
+const SHORT_GUARD: usize = 8;
+
+/// When a node is read: under any of these conjunctions of arms, each listed
+/// from the outermost selection in, so that testing it in order computes no
+/// condition that the arms before it do not lead to. One empty conjunction
+/// stands for every evaluation.
+pub(super) type Guard = Vec<Vec<Arm>>;
+
+/// For each node `roots` reach, indexed by its id, exactly when it is read;
+/// `None` for a node not reached, or whose guard or that of a reader is
+/// larger than is kept. `max_arms` is the number of comparisons the writer
+/// can fit alongside a single value in one helper.
+pub(super) fn guards(lowered: &Lowered, roots: &[NodeId], max_arms: usize) -> Vec<Option<Guard>> {
+    let count = lowered.nodes().len();
+    let mut terms: Vec<Guard> = vec![Vec::new(); count];
+    let mut complete = vec![true; count];
+    for root in roots {
+        terms[root.0] = vec![Vec::new()];
+    }
+    let mut guards = vec![None; count];
+    let mut arms_left = ARMS_PER_NODE * count;
+    // The readers of a node come after it.
+    for index in (0..count).rev() {
+        if terms[index].is_empty() && complete[index] {
+            continue;
+        }
+        let own = std::mem::take(&mut terms[index]);
+        // A node read in every evaluation is exactly known, whatever else
+        // reads it.
+        let size = own.iter().map(Vec::len).sum::<usize>();
+        let known = own.iter().any(Vec::is_empty)
+            || complete[index]
+                && size <= max_arms
+                && (size <= SHORT_GUARD || size <= arms_left)
+                && own.iter().all(|term| term.len() <= MAX_GUARD_WIDTH);
+        let kind = &lowered[NodeId(index)].kind;
+        let edges = match *kind {
+            NodeKind::Select {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let arm = |then| Some(Arm { condition, then });
+                vec![
+                    (condition, None),
+                    (then, arm(true)),
+                    (otherwise, arm(false)),
+                ]
+            }
+            ref kind => operands(kind)
+                .into_iter()
+                .map(|node| (node, None))
+                .collect(),
+        };
+        for (operand, arm) in edges {
+            complete[operand.0] &= known;
+            // What reads an operand is all that is lost with an unknown
+            // guard, so it is not extended further.
+            if !known {
+                continue;
+            }
+            for term in &own {
+                let mut path = term.clone();
+                if let Some(arm) = arm {
+                    // No evaluation takes both ways of a condition.
+                    let opposite = Arm {
+                        then: !arm.then,
+                        ..arm
+                    };
+                    if path.contains(&opposite) {
+                        continue;
+                    }
+                    if !path.contains(&arm) {
+                        path.push(arm);
+                    }
+                }
+                complete[operand.0] &= add_term(&mut terms[operand.0], path);
+            }
+        }
+        if known {
+            arms_left = arms_left.saturating_sub(size);
+            guards[index] = Some(own);
+        }
+    }
+    guards
+}
+
+/// Adds the conjunction `term` to `terms`: one that another already covers is
+/// dropped, and two that differ in the way of their last condition only are
+/// replaced by what they share, as the alternatives of `if (c) x = f(x);`
+/// leave the earlier `x` read either way. Whether nothing had to be left out.
+///
+/// Only the last arm is ever removed. The condition of an arm may be computed
+/// only where the arms before it lead to it, so without an earlier one a
+/// later condition would be tested where the source does not read it.
+fn add_term(terms: &mut Guard, mut term: Vec<Arm>) -> bool {
+    let within = |small: &[Arm], large: &[Arm]| small.iter().all(|arm| large.contains(arm));
+    loop {
+        if terms.iter().any(|held| within(held, &term)) {
+            return true;
+        }
+        // The last arm can be dropped if a held term has its opposite, the
+        // rest of that term being within what stays.
+        let Some((last, rest)) = term.split_last() else {
+            break;
+        };
+        let opposite = Arm {
+            then: !last.then,
+            ..*last
+        };
+        let resolved = terms.iter().any(|held| {
+            held.contains(&opposite)
+                && held
+                    .iter()
+                    .all(|arm| *arm == opposite || rest.contains(arm))
+        });
+        if !resolved {
+            break;
+        }
+        term.pop();
+    }
+    terms.retain(|held| !within(&term, held));
+    if terms.len() == MAX_GUARD_WIDTH {
+        return false;
+    }
+    terms.push(term);
+    true
 }
 
 /// The items `item` reads.

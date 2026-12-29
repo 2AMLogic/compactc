@@ -16,6 +16,13 @@
 //! mathematical functions are those of libm, which give the values the Rust
 //! evaluation does; `limexp` has a helper of its own.
 //!
+//! `eval` keeps the values in an array. What its residuals, its Jacobian and
+//! the checks of the analog block read is computed in order, each value under
+//! an `if` that states exactly when it is read ([`super::dag`]). A value
+//! read otherwise, or ahead of its place in that order, has a function that
+//! computes it the first time it is asked for. A call per value costs more
+//! than most values do, so the order is what a large model's speed rests on.
+//!
 //! The operators over integers of 32 bits (Accellera Verilog-AMS LRM, 3.2,
 //! 4.2) have helpers of their own too, the `compactc_*` functions of the
 //! prelude, which wrap where a result does not fit through unsigned
@@ -1544,7 +1551,8 @@ impl Callback {
     }
 }
 
-/// How many values one function of those every evaluation computes holds.
+/// Maximum number of scheduled values and guard comparisons combined in one
+/// value helper. Each arm costs one comparison when its guard is written.
 const CHUNK: usize = 256;
 
 /// The most values a module has whose functions the C compiler may inline
@@ -1560,10 +1568,14 @@ const STATEMENTS_PER_CHUNK: usize = 32;
 struct Slot {
     /// Its place in the arrays `value` and `computed` of `eval`.
     index: usize,
-    /// Whether every evaluation reads it, so that it is computed in the
-    /// order of the DAG. Otherwise the reader that selects it calls the
-    /// function that computes it.
+    /// Whether every evaluation has computed it once the values are, so
+    /// that any reader after them takes it from the array.
     eager: bool,
+    /// Whether a reader calls the function that computes it on demand.
+    lazy: bool,
+    /// Whether that function can be called before the values are all
+    /// computed, so that it can take none of them from the array unasked.
+    early: bool,
 }
 
 /// The values of `eval`: every node it can read has one, whichever block of
@@ -1575,6 +1587,13 @@ struct Layout {
     prefix: String,
     /// The slots, in the order of the DAG.
     slots: BTreeMap<NodeId, Slot>,
+    /// What `eval` computes in order, ahead of every reader of an output:
+    /// the values the residuals, the Jacobian and the checks of the analog
+    /// block read, each with when it is read.
+    order: Vec<(NodeId, dag::Guard)>,
+    /// For each node of the DAG, its place in `order`, `usize::MAX` for one
+    /// that is not there.
+    position: Vec<usize>,
 }
 
 impl Layout {
@@ -1617,6 +1636,11 @@ struct Block<'a> {
     callback: Callback,
     /// The values of `eval`; `None` in the setup routines.
     layout: Option<&'a Layout>,
+    /// The places of [`Layout::order`] whose values are there to take from
+    /// the array, those before this one: the place being written while those
+    /// values are, `usize::MAX` once all are, when only what every
+    /// evaluation reads is known to be among them, and zero where none is.
+    before: usize,
     /// The prefix of the C names of the nodes.
     prefix: &'a str,
     /// The indentation of every line.
@@ -1899,11 +1923,18 @@ impl<'a> Block<'a> {
     /// The value of `node` as written where it is read: the node itself for
     /// a constant or an input, and its variable otherwise. In `eval`, the
     /// element of `value` that holds a value every evaluation
-    /// computes, and the call that computes any other.
+    /// has computed, and the call that computes any other. A simulation
+    /// parameter is read by that call, which records the read.
     fn value(&mut self, node: NodeId) -> Result<String, Diagnostic> {
         match self.layout {
             Some(layout) => match layout.slots.get(&node) {
-                Some(slot) if slot.eager => Ok(format!("c->value[{}]", slot.index)),
+                Some(slot)
+                    if !self.inline(node)
+                        && layout.position[node.0] < self.before
+                        && (self.before < usize::MAX || slot.eager) =>
+                {
+                    Ok(format!("c->value[{}]", slot.index))
+                }
                 Some(_) => Ok(format!("{}v{}(c)", layout.prefix, node.0)),
                 None => self.expression(node),
             },
@@ -1932,11 +1963,11 @@ impl<'a> Block<'a> {
         }
     }
 
-    /// Writes the functions of `eval`: one for each value that only some
-    /// evaluations read, which computes it the first time a reader asks, and
-    /// those of at most [`CHUNK`] values each for what every evaluation
-    /// reads. No function grows with the model, and the C compiler is given
-    /// each value once. Returns the calls of the latter, in order.
+    /// Writes the functions of `eval`. What every evaluation reads is
+    /// computed in the order of its schedule, in functions of at most
+    /// [`CHUNK`] values and guard comparisons combined. A value another
+    /// reader may ask for has a function of its own, which computes it the
+    /// first time. Returns the calls of the scheduled functions in order.
     fn functions(&mut self, out: &mut String) -> Result<String, Diagnostic> {
         let Some(layout) = self.layout else {
             return Ok(String::new());
@@ -1949,8 +1980,9 @@ impl<'a> Block<'a> {
         };
         // A function reads only nodes before its own, so each is defined
         // before its callers.
-        for (&node, slot) in layout.slots.iter().filter(|(_, slot)| !slot.eager) {
+        for (&node, slot) in layout.slots.iter().filter(|(_, slot)| slot.lazy) {
             let index = slot.index;
+            self.before = if slot.early { 0 } else { usize::MAX };
             let expression = self.expression(node)?;
             let _ = writeln!(out);
             let _ = writeln!(out, "{linkage} double {p}v{}({p}Eval *c) {{", node.0);
@@ -1965,23 +1997,135 @@ impl<'a> Block<'a> {
             let _ = writeln!(out, "    return c->value[{index}];");
             let _ = writeln!(out, "}}");
         }
-        let eager: Vec<_> = layout.slots.iter().filter(|(_, slot)| slot.eager).collect();
+        // Consecutive values read at the same times share an `if`.
+        let mut first = 0;
+        let mut work = 0;
+        let mut body = String::new();
         let mut calls = String::new();
-        for (chunk, values) in eager.chunks(CHUNK).enumerate() {
-            let _ = writeln!(out);
-            let _ = writeln!(out, "{linkage} void {p}values_{chunk}({p}Eval *c) {{");
-            for &(&node, slot) in values {
-                let expression = self.expression(node)?;
-                let _ = writeln!(out, "    c->value[{}] = {expression};", slot.index);
-                if let Some(id) = self.required_sim_param(node) {
-                    self.used.required_sim_params.insert(id);
-                    let _ = writeln!(out, "    c->need_sim_{id} = true;");
-                }
+        let mut chunk = 0;
+        let mut flush = |body: &mut String| {
+            if !body.is_empty() {
+                let _ = writeln!(out, "\n{linkage} void {p}values_{chunk}({p}Eval *c) {{");
+                out.push_str(body);
+                let _ = writeln!(out, "}}");
+                let _ = writeln!(calls, "    {p}values_{chunk}(c);");
+                body.clear();
+                chunk += 1;
             }
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(calls, "    {p}values_{chunk}(c);");
+        };
+        for run in layout.order.chunk_by(|(_, a), (_, b)| a == b) {
+            let comparisons = run[0].1.iter().map(Vec::len).sum::<usize>();
+            // A guard that leaves no room for its value was already omitted
+            // from the schedule, so even a single guarded value fits.
+            for part in run.chunks(CHUNK - comparisons) {
+                let cost = part.len() + comparisons;
+                if work + cost > CHUNK {
+                    flush(&mut body);
+                    work = 0;
+                }
+                self.write_in_order(layout, first, part, &mut body)?;
+                first += part.len();
+                work += cost;
+            }
         }
+        flush(&mut body);
+        self.before = 0;
         Ok(calls)
+    }
+
+    /// Writes values of [`Layout::order`] read at the same times, the first
+    /// of which is at place `first`.
+    fn write_in_order(
+        &mut self,
+        layout: &Layout,
+        first: usize,
+        run: &[(NodeId, dag::Guard)],
+        out: &mut String,
+    ) -> Result<(), Diagnostic> {
+        let guard = match run.first() {
+            Some((_, guard)) => guard.as_slice(),
+            None => return Ok(()),
+        };
+        // A constant or an input is read where it stands.
+        if run.iter().all(|(node, _)| !layout.slots.contains_key(node)) {
+            return Ok(());
+        }
+        let guarded = !guard.iter().any(Vec::is_empty);
+        let mut indent = "    ";
+        if guarded {
+            self.before = first;
+            // Parentheses only where they group: compilers warn of a
+            // comparison in two pairs of them.
+            let alone = guard.len() == 1;
+            let mut terms = Vec::with_capacity(guard.len());
+            for term in guard {
+                let mut arms = Vec::with_capacity(term.len());
+                for (at, arm) in term.iter().enumerate() {
+                    let relation = if arm.then { "!=" } else { "==" };
+                    let value = self.tested(layout, first, &term[..at], arm.condition)?;
+                    let comparison = format!("{value} {relation} 0.0");
+                    arms.push(if term.len() == 1 {
+                        comparison
+                    } else {
+                        format!("({comparison})")
+                    });
+                }
+                let conjunction = arms.join(" && ");
+                terms.push(if alone || term.len() == 1 {
+                    conjunction
+                } else {
+                    format!("({conjunction})")
+                });
+            }
+            let condition = terms.join(" || ");
+            let _ = writeln!(out, "    if ({condition}) {{");
+            indent = "        ";
+        }
+        for (place, &(node, _)) in (first..).zip(run) {
+            let Some(&slot) = layout.slots.get(&node) else {
+                continue;
+            };
+            self.before = place;
+            let expression = self.expression(node)?;
+            let _ = writeln!(out, "{indent}c->value[{}] = {expression};", slot.index);
+            if slot.lazy {
+                let _ = writeln!(out, "{indent}c->computed[{}] = true;", slot.index);
+            }
+            if let Some(id) = self.required_sim_param(node) {
+                self.used.required_sim_params.insert(id);
+                let _ = writeln!(out, "{indent}c->need_sim_{id} = true;");
+            }
+        }
+        if guarded {
+            let _ = writeln!(out, "    }}");
+        }
+        Ok(())
+    }
+
+    /// A condition as a guard of [`Layout::order`] tests it, after the arms
+    /// `tested`, in statements from place `first` on. It is taken from the
+    /// array where those arms show that it has been computed, and otherwise
+    /// only `eval` can tell.
+    fn tested(
+        &mut self,
+        layout: &Layout,
+        first: usize,
+        tested: &[Arm],
+        node: NodeId,
+    ) -> Result<String, Diagnostic> {
+        let place = layout.position[node.0];
+        let there = place < first
+            && layout.order[place]
+                .1
+                .iter()
+                .any(|term| term.iter().all(|arm| tested.contains(arm)));
+        match layout.slots.get(&node) {
+            Some(slot) if !there && !self.inline(node) => Ok(format!(
+                "(c->computed[{0}] ? c->value[{0}] : {1}v{2}(c))",
+                slot.index, layout.prefix, node.0
+            )),
+            _ => self.value(node),
+        }
     }
 
     /// Sets the fatal flag where one of `checks` holds no value.
@@ -2759,9 +2903,9 @@ impl Model<'_> {
     }
 
     /// The slots of the values of `eval`, over everything any evaluation can
-    /// read. A value is read by every evaluation when a residual, a Jacobian
-    /// entry or a check of the analog block reads it through operations and
-    /// conditions alone: a selection reads only the arm it chooses.
+    /// read. A residual, a Jacobian entry or a check of the analog block is
+    /// read by every evaluation: what those read is scheduled, each value
+    /// under the arms that select it.
     fn layout(&self, prefix: &str) -> Layout {
         let lowered = self.lowered();
         let jacobian = self.dag.jacobian();
@@ -2807,31 +2951,52 @@ impl Model<'_> {
             some.extend(&step.checks);
         }
         let mut reached = BTreeSet::new();
-        self.mark_dependencies(&mut reached, some);
-        // The operands of a node come before it.
-        let mut eager: BTreeSet<NodeId> = always.into_iter().collect();
-        for &node in reached.iter().rev() {
-            if eager.contains(&node) {
-                match lowered[node].kind {
-                    NodeKind::Select { condition, .. } => {
-                        eager.insert(condition);
+        self.mark_dependencies(&mut reached, some.clone());
+        let (order, position) = self.order(&always);
+        let eager = |node: NodeId| {
+            let at = position[node.0];
+            at != usize::MAX && order[at].1.iter().any(Vec::is_empty)
+        };
+        // The functions that can be called before the values are all
+        // computed: what a `$limit` call reads, as it runs ahead of them,
+        // and what a statement in order cannot take from the array.
+        let mut pending = Vec::new();
+        for call in self.limits() {
+            pending.extend(lowered[call.node].kind.operands());
+            pending.extend(call.conditions.iter().map(|&(condition, _)| condition));
+        }
+        for (place, (node, guard)) in order.iter().enumerate() {
+            pending.extend(
+                dag::operands(&lowered[*node].kind)
+                    .into_iter()
+                    .filter(|&read| position[read.0] >= place || dag::inline(&lowered[read].kind)),
+            );
+            for term in guard {
+                for (at, arm) in term.iter().enumerate() {
+                    let read = position[arm.condition.0];
+                    let there = read < place
+                        && order[read]
+                            .1
+                            .iter()
+                            .any(|held| held.iter().all(|a| term[..at].contains(a)));
+                    if !there {
+                        pending.push(arm.condition);
                     }
-                    ref kind => eager.extend(dag::operands(kind)),
                 }
             }
         }
-        // A `$limit` call runs ahead of the values computed in order, so
-        // what it reads is computed where it asks for it.
-        let mut before: Vec<NodeId> = Vec::new();
-        for call in self.limits() {
-            before.extend(lowered[call.node].kind.operands());
-            before.extend(call.conditions.iter().map(|&(condition, _)| condition));
-        }
-        // A lazy argument or guard can still read an eager operand shared
-        // with the residual. Walk through it before changing the schedule.
         let mut early = BTreeSet::new();
-        self.mark_dependencies(&mut early, before);
-        eager.retain(|node| !early.contains(node));
+        self.mark_dependencies(&mut early, pending);
+        // The functions a reader can call: those, and from every root
+        // through what is not in the array for it.
+        let mut lazy = early.clone();
+        let mut pending = some;
+        while let Some(node) = pending.pop() {
+            let kind = &lowered[node].kind;
+            if (dag::inline(kind) || !eager(node)) && lazy.insert(node) {
+                pending.extend(kind.operands());
+            }
+        }
         let slots = reached
             .into_iter()
             .filter(|&node| match lowered[node].kind {
@@ -2842,14 +3007,59 @@ impl Model<'_> {
             })
             .enumerate()
             .map(|(index, node)| {
-                let eager = eager.contains(&node);
-                (node, Slot { index, eager })
+                let slot = Slot {
+                    index,
+                    eager: eager(node),
+                    lazy: lazy.contains(&node),
+                    early: early.contains(&node),
+                };
+                (node, slot)
             })
             .collect();
         Layout {
             prefix: prefix.to_owned(),
             slots,
+            order,
+            position,
         }
+    }
+
+    /// What `eval` computes in order to give `roots` their values, and the
+    /// place of each node there. A node follows what it reads, its
+    /// conditions included, except where those read it in turn. A value
+    /// whose guard is not known is left out.
+    fn order(&self, roots: &[NodeId]) -> (Vec<(NodeId, dag::Guard)>, Vec<usize>) {
+        let lowered = self.lowered();
+        let mut guards = dag::guards(lowered, roots, CHUNK - 1);
+        let count = guards.len();
+        let is_root: BTreeSet<NodeId> = roots.iter().copied().collect();
+        let mut order = Vec::new();
+        let mut position = vec![usize::MAX; count];
+        let mut seen = vec![false; count];
+        // Depth first, without recursion: `true` once what the node reads
+        // has been visited.
+        let mut stack: Vec<(NodeId, bool)> = roots.iter().rev().map(|&n| (n, false)).collect();
+        while let Some((node, visited)) = stack.pop() {
+            if visited {
+                if dag::inline(&lowered[node].kind) && !is_root.contains(&node) {
+                    continue;
+                }
+                if let Some(guard) = guards[node.0].take() {
+                    position[node.0] = order.len();
+                    order.push((node, guard));
+                }
+                continue;
+            }
+            if std::mem::replace(&mut seen[node.0], true) {
+                continue;
+            }
+            stack.push((node, true));
+            let conditions = guards[node.0].iter().flatten().flatten();
+            stack.extend(conditions.map(|arm| (arm.condition, false)));
+            let operands = dag::operands(&lowered[node].kind);
+            stack.extend(operands.into_iter().rev().map(|n| (n, false)));
+        }
+        (order, position)
     }
 
     /// Writes the module: its data, its tables and its routines.
@@ -3483,6 +3693,7 @@ impl Model<'_> {
             model: self,
             callback: Callback::Setup(scope),
             layout: None,
+            before: 0,
             prefix,
             indent: format!("{indent}    "),
             used: Used::default(),
@@ -3745,6 +3956,7 @@ impl Model<'_> {
                     model: self,
                     callback: Callback::Setup(Scope::Model),
                     layout: None,
+                    before: 0,
                     prefix: "d",
                     indent: "        ".to_owned(),
                     used: Used::default(),
@@ -3841,6 +4053,7 @@ impl Model<'_> {
             model: self,
             callback: Callback::Setup(Scope::Instance),
             layout: None,
+            before: 0,
             prefix: "s",
             indent: "    ".to_owned(),
             used: Used::default(),
@@ -3932,6 +4145,7 @@ impl Model<'_> {
             model: self,
             callback: Callback::Setup(Scope::Instance),
             layout: None,
+            before: 0,
             prefix: "c",
             indent: "    ".to_owned(),
             used: Used::default(),
@@ -4085,6 +4299,7 @@ impl Model<'_> {
                     model: self,
                     callback: Callback::Setup(Scope::Instance),
                     layout: None,
+                    before: 0,
                     prefix,
                     indent: indent.to_owned(),
                     used: Used::default(),
@@ -4265,6 +4480,7 @@ impl Model<'_> {
             model: self,
             callback: Callback::Eval,
             layout: Some(layout),
+            before: 0,
             prefix: "v",
             indent: "    ".to_owned(),
             used: Used::default(),
@@ -4282,6 +4498,8 @@ impl Model<'_> {
             &noise_only,
             &mut limit_text,
         )?;
+        // What follows runs once the values are computed.
+        block.before = usize::MAX;
         layout.statements(
             "checks",
             &checks.analog,
