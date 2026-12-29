@@ -184,6 +184,21 @@ fn card(text: &str, model: &str) -> Vec<(String, String)> {
     pairs
 }
 
+/// The published nMOS card sets `eotacc = 1e-10`, the closed lower bound of
+/// the model's `[0.1n:inf)`, which the OpenVAF build rejects (see
+/// docs/bsimcmg.md). The matrix uses the next value it accepts.
+const EOTACC: (&str, &str) = ("1e-010", "1.000000000000001e-10");
+
+fn raise_eotacc(mut pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    let (_, value) = pairs
+        .iter_mut()
+        .find(|(name, _)| name == "eotacc")
+        .expect("the card sets eotacc");
+    assert_eq!(value, EOTACC.0, "the card changed");
+    *value = EOTACC.1.to_owned();
+    pairs
+}
+
 /// ngspice ignores a parameter a model does not have; reject that here.
 fn require_parameters(library: &Path, pairs: &[(String, String)]) {
     let library = Library::open(library).expect("open the compactc library");
@@ -341,13 +356,40 @@ fn compactc_agrees_with_openvaf() {
     let devices = [
         ("default-n", 1.0, Vec::new()),
         ("default-p", -1.0, Vec::new()),
-        ("asap7-n", 1.0, card(&cards, "nmos_rvt")),
+        ("asap7-n", 1.0, raise_eotacc(card(&cards, "nmos_rvt"))),
         ("asap7-p", -1.0, card(&cards, "pmos_rvt")),
     ];
 
     println!("| device | analysis | quantity | at (V, Hz or s) | compactc | openvaf | diff | allowed | max abs openvaf | result |");
     println!("|---|---|---|---|---|---|---|---|---|---|");
     let mut failures = Vec::new();
+
+    // The nMOS card as published, without the adjustment: one load cell.
+    let published = card(&cards, "nmos_rvt");
+    let case = cases(1.0).swap_remove(0);
+    let outcomes = [("openvaf", &reference), ("compactc", &candidate)].map(|(build, library)| {
+        match run(&harness, &case, deck(&case, 1, &published), library) {
+            Ok(_) => (true, format!("{build} ran")),
+            Err(err) => {
+                let reason = err
+                    .lines()
+                    .find(|line| line.contains("out of bounds"))
+                    .unwrap_or(&err);
+                (false, format!("{build} failed: {reason}"))
+            }
+        }
+    });
+    let loaded = outcomes.iter().all(|(ran, _)| *ran);
+    println!(
+        "asap7-n published card: {}; {}: {}",
+        outcomes[0].1,
+        outcomes[1].1,
+        if loaded { "pass" } else { "FAIL" }
+    );
+    if !loaded {
+        failures.push("asap7-n published card: did not load in both builds".to_owned());
+    }
+
     for (device, sign, parameters) in &devices {
         require_parameters(&candidate, parameters);
         let devtype = i32::from(*sign > 0.0);

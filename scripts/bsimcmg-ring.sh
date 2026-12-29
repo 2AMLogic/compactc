@@ -3,4 +3,4 @@
 # ngspice. Usage and requirements: docs/bsimcmg.md.
 #
 #   NGSPICE_BIN=/path/to/ngspice-47 scripts/bsimcmg-ring.sh
-BSIMCMG_TEST=bsimcmg_ring exec "$(dirname "$0")/bsimcmg-dc.sh"
+BSIMCMG_TEST=bsimcmg_ring exec "$(dirname "$0")/bsimcmg.sh"

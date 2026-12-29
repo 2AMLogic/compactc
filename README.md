@@ -38,8 +38,9 @@ Every module is tested against analytical / synthetic cases with known exact
 answers and differentially checked against ngspice and OpenVAF run strictly as external black-box binaries — sharing zero
 oracle source code.
 
-The opt-in BSIM-CMG 107 DC and ring-oscillator comparisons are described in
-[`docs/bsimcmg.md`](docs/bsimcmg.md).
+The opt-in BSIM-CMG 107 comparisons (DC, AC, noise and transient, and a ring
+oscillator) are described in [`docs/bsimcmg.md`](docs/bsimcmg.md). The DC, AC,
+noise and transient matrix currently fails in two cells (#154, #155).
 
 ## Licence
 

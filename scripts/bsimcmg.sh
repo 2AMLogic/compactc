@@ -18,7 +18,7 @@ VAF=openvaf-r-v24.0.2mob-linux-x86_64
 VAF_URL=https://github.com/OpenVAF/OpenVAF-Reloaded/releases/download/v24.0.2mob/$VAF.tar.gz
 VAF_SHA=b12b7b1726d103e18c2588c3a1f91f8475cf03df8a3bde14d919797d221e3110
 CARD_REV=58d72c9d291e186a77468586ab0c43d8a21eda6a
-CARD_URL=https://raw.githubusercontent.com/The-OpenROAD-Project/asap7_pdk_r1p7/$CARD_REV/models/hspice/7nm_TT.pm
+CARD_URL=https://raw.githubusercontent.com/The-OpenROAD-Project/asap7_pdk_r1p7/$CARD_REV/models/hspice/7nm_TT_160803.pm
 CARD_SHA=684708eec0f7d5960be1df6a045de811c8dd2d6b0e1ed7d0f805a3f697f262fc
 
 fail() {
@@ -46,9 +46,9 @@ fetch() {
 fetch "$MODEL_URL" "$MODEL_SHA" "$work/model"
 fetch "$VAF_URL" "$VAF_SHA" "$work/openvaf"
 
-curl -fsSL -o "$work/7nm_TT.pm" "$CARD_URL"
-echo "$CARD_SHA  $work/7nm_TT.pm" | sha256sum -c - >/dev/null || fail "hash mismatch for $CARD_URL"
-ASAP7_MODELCARD=$work/7nm_TT.pm
+curl -fsSL -o "$work/7nm_TT_160803.pm" "$CARD_URL"
+echo "$CARD_SHA  $work/7nm_TT_160803.pm" | sha256sum -c - >/dev/null || fail "hash mismatch for $CARD_URL"
+ASAP7_MODELCARD=$work/7nm_TT_160803.pm
 
 BSIMCMG_SOURCE=$work/model/CMC.jl-$MODEL_REV/cmc_models/bsimcmg107/bsimcmg.va
 OPENVAF_BIN=$work/openvaf/$VAF/bin/openvaf-r
