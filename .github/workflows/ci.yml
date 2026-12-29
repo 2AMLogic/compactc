@@ -81,6 +81,9 @@ jobs:
         run: test "$(uname -m)" = arm64
       - run: rustup show active-toolchain
       - run: cargo test --workspace --no-fail-fast -- --show-output
+        env:
+          # The build that shows a division run ahead of its guard.
+          COMPACTC_REQUIRE_ZERO_INIT: "1"
 
   licence:
     name: licence

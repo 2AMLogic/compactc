@@ -300,21 +300,44 @@ mod fenv {
 ///
 /// The operands are elements of an array on the stack, so what a speculated
 /// division computes is whatever the stack holds, and whether it raises an
-/// exception depends on the caller. On arm64 macOS the second library has
-/// such storage zeroed: a division that is run is then 0/0, which raises
-/// `FE_INVALID`.
+/// exception depends on the caller. The second library has such storage
+/// zeroed: a division that is run is then 0/0, which raises `FE_INVALID`.
+/// It is left out where the compiler rejects the flag, unless
+/// `COMPACTC_REQUIRE_ZERO_INIT` is set, as it is on the macOS CI runner.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn evaluation_raises_no_exception_on_either_side_of_the_interpolation_guard() {
     check_exceptions(&codegen::Options::default());
 
-    // Apple clang on arm64 needs the deterministic case. Older compilers
-    // such as GCC 11 reject the flag.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    check_exceptions(&codegen::Options {
-        c_flags: vec!["-ftrivial-auto-var-init=zero".into()],
+    let zeroed = codegen::Options {
+        c_flags: vec![ZERO_INIT.into()],
         ..codegen::Options::default()
-    });
+    };
+    if std::env::var_os("COMPACTC_REQUIRE_ZERO_INIT").is_some() || accepts(&zeroed) {
+        check_exceptions(&zeroed);
+    } else {
+        eprintln!("skipping the zero-initialised build: the compiler rejects {ZERO_INIT}");
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const ZERO_INIT: &str = "-ftrivial-auto-var-init=zero";
+
+/// Whether the compiler takes the flags of `options`, given that it builds the
+/// model without them: GCC 11 does not know [`ZERO_INIT`], and upstream
+/// Clang 14 wants a second flag with it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn accepts(options: &codegen::Options) -> bool {
+    let scratch = Scratch::new("ekv-probe");
+    let library = scratch.path().join("ekv26.osdi");
+    match codegen::compile_source("ekv26.va", MODEL, &library, options) {
+        Ok(_) => true,
+        Err(codegen::Error::Toolchain(message)) => {
+            eprintln!("{message}");
+            false
+        }
+        Err(error) => panic!("{error}"),
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

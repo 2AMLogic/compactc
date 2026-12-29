@@ -963,7 +963,7 @@ compiler that is missing or fails is `Error::Toolchain`. A failed
 compilation leaves nothing at the output path: the library is made beside it
 and moved into place once it exists.
 
-For Clang 12 and later the emitted C sets `#pragma clang fp exceptions(maytrap)`
+For upstream Clang 12 and later, and Apple Clang 13 and later, the emitted C sets `#pragma clang fp exceptions(maytrap)`
 to keep guarded operations from raising floating-point exceptions on skipped
 paths. The source checks the compiler version, so the same rule applies when
 another command builds the `--emit-c` output.

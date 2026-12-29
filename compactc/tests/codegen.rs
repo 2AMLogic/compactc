@@ -2911,10 +2911,11 @@ fn the_c_source_alone_names_the_model_and_its_routines() {
     );
     for text in [
         "#include <math.h>",
-        // Clang 11 rejects the exceptions clause. The compiler of the
-        // standalone C must decide whether to enable it.
+        // Clang 11 and Apple Clang 12 reject the exceptions clause. The
+        // compiler of the standalone C must decide whether to enable it.
         concat!(
-            "#if defined(__clang__) && __clang_major__ >= 12\n",
+            "#if defined(__clang__) && (defined(__apple_build_version__) \\\n",
+            "    ? __clang_major__ >= 13 : __clang_major__ >= 12)\n",
             "#pragma clang fp exceptions(maytrap)\n",
             "#endif"
         ),
