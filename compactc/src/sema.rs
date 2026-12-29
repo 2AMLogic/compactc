@@ -128,7 +128,10 @@
 //! fixed per instance. `$simparam("name" [, default])` (9.15)
 //! takes the name of a simulation parameter as a string and an optional
 //! default, and gives a real; a call without a default makes the parameter
-//! one the simulator shall supply, which the module records. `$mfactor`
+//! one the simulator shall supply, which the module records. A parameter
+//! default may call it: such a default, and one that names it, has no value
+//! here ([`Param::simulator`]), and a call in it requires the simulator only
+//! where the default is taken. A local parameter may not call it. `$mfactor`
 //! (6.3.6, 9.18) takes no argument and gives a real, and is constant through
 //! the simulation, so that an analog operator may stand under a condition
 //! that reads it; a condition that reads `$simparam` is not constant, as the
@@ -428,8 +431,9 @@ pub struct Module {
 pub struct SimParam {
     /// The name asked of the simulator, as written in the string.
     pub param: String,
-    /// Whether a call gives no default, so that the simulator shall supply
-    /// the parameter.
+    /// Whether a call outside a parameter default gives no default, so that
+    /// the simulator shall supply the parameter. A parameter default that
+    /// reads it needs it only where the default is taken.
     pub required: bool,
     /// Where the name is written, at the first call.
     pub span: Span,
@@ -574,6 +578,9 @@ pub struct Param {
     /// The default value evaluated, when it is a constant the stage can
     /// evaluate.
     pub value: Option<Number>,
+    /// Whether the default reads `$simparam`, itself or through a parameter
+    /// it names, so that it has a value only when the model is set up.
+    pub simulator: bool,
     /// The ranges its value shall lie in and the values and intervals it
     /// shall stay out of, in the order they are written, with typed bounds.
     pub ranges: Vec<ValueRange>,
@@ -1828,6 +1835,7 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         bindings: vec![HashMap::new()],
         in_initial: false,
         in_declaration: false,
+        in_parameter_default: false,
         conditional: false,
         in_analog: false,
         in_function: None,
@@ -2039,6 +2047,8 @@ struct Analyzer {
     /// declaration, which is in place before any `analog initial` block
     /// runs and shall read no variable.
     in_declaration: bool,
+    /// Whether the expression being typed is a parameter default.
+    in_parameter_default: bool,
     /// Whether what is being lowered runs under a condition that is not
     /// constant.
     conditional: bool,
@@ -3052,8 +3062,23 @@ impl Analyzer {
             // The parameter is bound after its default is typed: a default
             // cannot name the parameter it belongs to.
             let branches = self.module.branches.len();
+            self.in_parameter_default = true;
             let mut default = convert(decl.ty, self.expr(&param.default));
+            self.in_parameter_default = false;
+            let simulator = reads_simulator(&self.module.params, &default);
             let value = if default.is_invalid() {
+                None
+            } else if (decl.local || depth > 0) && calls_sim_param(&default) {
+                // A local parameter is evaluated where it is read, so the
+                // table of a later callback could give it another value.
+                let name = &param.name.name;
+                self.error(
+                    Kind::Unsupported,
+                    default.span,
+                    format!("the local parameter `{name}` reads `$simparam`: declare a parameter of the module with that default, and read it"),
+                );
+                None
+            } else if simulator && is_simulator_constant(&default) {
                 None
             } else {
                 match evaluate(&self.module.params, &default) {
@@ -3088,6 +3113,7 @@ impl Analyzer {
                 aliases: Vec::new(),
                 default,
                 value,
+                simulator,
                 ranges,
                 attributes: decl.attributes.clone(),
             });
@@ -5858,8 +5884,12 @@ impl Analyzer {
                 }
                 checked.push(default);
             }
-            None if self.in_function.is_none() => self.module.sim_params[id.0].required = true,
-            None => {} // A function body imposes this requirement when inlined.
+            // A function body imposes this requirement when inlined, and a
+            // parameter default only where it is taken.
+            None if self.in_function.is_none() && !self.in_parameter_default => {
+                self.module.sim_params[id.0].required = true
+            }
+            None => {}
         }
         Expr {
             kind: ExprKind::Call {
@@ -7213,6 +7243,55 @@ fn constant_with(expr: &Expr, permits: impl Fn(Function, &[Expr]) -> bool + Copy
     }
 }
 
+/// Whether `expr` is a constant expression but for the calls of `$simparam`
+/// in it: what a parameter default may be.
+fn is_simulator_constant(expr: &Expr) -> bool {
+    constant_with(expr, |function, args| {
+        matches!(function, Function::Math(_) | Function::SimParam(_))
+            && args.iter().all(is_simulator_constant)
+    })
+}
+
+/// Whether a part of the constant expression `expr` satisfies `test`.
+fn any_part(expr: &Expr, test: &impl Fn(&Expr) -> bool) -> bool {
+    let any = |part: &Expr| any_part(part, test);
+    test(expr)
+        || match &expr.kind {
+            ExprKind::Convert { operand, .. } | ExprKind::Unary { operand, .. } => any(operand),
+            ExprKind::Binary { lhs, rhs, .. } => any(lhs) || any(rhs),
+            ExprKind::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => any(condition) || any(then) || any(otherwise),
+            ExprKind::Call { args, .. } => args.iter().any(any),
+            _ => false,
+        }
+}
+
+/// Whether `expr` calls `$simparam`.
+fn calls_sim_param(expr: &Expr) -> bool {
+    any_part(expr, &|part| {
+        matches!(
+            part.kind,
+            ExprKind::Call {
+                function: Function::SimParam(_),
+                ..
+            }
+        )
+    })
+}
+
+/// Whether the value of `expr` depends on what the simulator supplies to
+/// `$simparam`, directly or through a parameter.
+fn reads_simulator(params: &[Param], expr: &Expr) -> bool {
+    calls_sim_param(expr)
+        || any_part(expr, &|part| match part.kind {
+            ExprKind::Param(id) => params.get(id.0).is_some_and(|param| param.simulator),
+            _ => false,
+        })
+}
+
 /// Why a constant expression of the HIR has no value, and where it was
 /// found: a function or a power outside its domain, or an integer remainder
 /// by zero.
@@ -7481,6 +7560,9 @@ fn check_ranges(params: &[Param], id: ParamId, diags: &mut Diagnostics) {
                 if excluded.is_invalid() {
                     continue;
                 }
+                if is_constant(excluded) && reads_simulator(params, excluded) {
+                    continue;
+                }
                 let (span, excluded) = (excluded.span, evaluate(params, excluded));
                 let excluded = match excluded {
                     Ok(excluded) => excluded,
@@ -7594,7 +7676,11 @@ fn bound(
     which: &str,
     diags: &mut Diagnostics,
 ) -> Option<f64> {
-    if bound.value.is_invalid() {
+    // A bound that depends on the simulator is checked when the model is
+    // set up.
+    if bound.value.is_invalid()
+        || (is_constant(&bound.value) && reads_simulator(params, &bound.value))
+    {
         return None;
     }
     match evaluate(params, &bound.value) {

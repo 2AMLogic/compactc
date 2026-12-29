@@ -188,6 +188,37 @@ fn each_header_skips_its_later_inclusions() {
 }
 
 #[test]
+fn the_older_header_names_resolve_to_the_bundled_headers() {
+    let temp = Scratch::new("old-names");
+    let root = temp.write(
+        "root.va",
+        "`include \"discipline.h\"\n`include \"disciplines.vams\"\n\
+         `include \"constants.vams\"\n`include \"constants.h\"\n",
+    );
+    let expanded = preprocess(&root, &Options::default()).expect("no diagnostic");
+    let text = expanded.text();
+    assert_eq!(text.matches("nature Voltage").count(), 1, "{text}");
+
+    // A file of the old name beside the source, or in a search path, wins.
+    for (place, options) in [
+        ("discipline.h", Options::default()),
+        (
+            "path/discipline.h",
+            Options {
+                search_paths: vec![temp.path().join("path")],
+                ..Options::default()
+            },
+        ),
+    ] {
+        let mine = temp.write(place, "my_disciplines\n");
+        let root = temp.write("own.va", "`include \"discipline.h\"\n");
+        let expanded = preprocess(&root, &options).expect("no diagnostic");
+        assert_eq!(expanded.text().trim(), "my_disciplines");
+        std::fs::remove_file(mine).expect("remove the file");
+    }
+}
+
+#[test]
 fn disciplines_vams_defines_the_standard_natures_with_units_access_and_abstol() {
     let text = bundled_header("disciplines.vams").expect("bundled");
     assert_eq!(

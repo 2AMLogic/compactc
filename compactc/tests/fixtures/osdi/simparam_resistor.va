@@ -1,0 +1,20 @@
+// A resistor whose parameter defaults read the simulation parameters of the
+// simulator. Written for compactc.
+`include "disciplines.vams"
+
+module simparam_resistor(p, n);
+  inout p, n;
+  electrical p, n;
+
+  parameter real scale = $simparam("scale", 1.0) from (0:inf);
+  // A fallback outside the range: the range is checked on the value the
+  // model is set up with.
+  parameter real gmin = $simparam("gmin", 0.0) from (0:inf);
+  parameter real rsh = 100.0 from (0:inf);
+  // Reads parameters that depend on the simulator.
+  parameter real r = rsh * scale from (0:inf) exclude gmin;
+  (* type = "instance" *) parameter real gain = 2.0 * $simparam("gain", 0.5) from (0:10];
+
+  analog
+    I(p, n) <+ V(p, n) * (gain / r + gmin);
+endmodule

@@ -106,7 +106,11 @@ units, description and default) and noise sources (name and node pair; a
 setting up a device with no overrides at **300.15 K**, or at
 `--temperature <KELVIN>`. A default that cannot be read is `null` with the
 reason in `default_error`; when the setup itself fails, `setup_error` says
-why. A non-finite default is a string such as `"inf"`. Every module of a
+why. A non-finite default is a string such as `"inf"`. The setup gives no
+simulation parameters, so a default that reads `$simparam` is shown with its
+fallback, which a simulator may replace; where such a read has no fallback,
+the setup fails, `setup_error` names the simulation parameter and every
+default is `null`. Every module of a
 `compactc` library also lists the instance parameter `m`. The interface does
 not say whether a noise source is white, flicker or tabulated, so the listing
 does not either.
@@ -147,6 +151,12 @@ indirect contributions and elements of arrays are reported as unsupported and
 kept in the tree. Both stages are written from
 the published Accellera Verilog-AMS Language Reference Manual and cite its
 clauses.
+
+`disciplines.vams` and `constants.vams` are bundled, and resolve with no `-I`
+option, also under their older names `discipline.h` and `constants.h`. A file
+of the name an `include` asks for, beside the including file or in a search
+path, wins over the bundled header. A source that includes both names of a
+bundled header gets its definitions once.
 
 `compactc::syntax::parse` returns the declarations and the diagnostics of one
 parse together: a malformed declaration or statement is reported where it
@@ -459,6 +469,22 @@ current, as `ad::Jacobian` stamps it (§2.4). `setup_model` and
 out-of-range value by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
+
+A parameter default may also call `$simparam`, alone or in an expression with
+constants and earlier parameters. It is resolved as the model is set up: a
+value set on the instance or the model wins, then the simulator's value, then
+the fallback of the call. `$param_given` is false for a default from either
+source. Ranges are checked on the resolved value, so a fallback outside the
+range is no compile error, and the stage does not check at compile time the
+value of such a default or a bound that names it. A call without a fallback
+fails the setup, with a message that names the simulation parameter, only
+where a default that is taken needs it: not where the model or the instance
+gives the parameter and nothing else reads that default. An instance parameter
+the instance gives is not needed from the model, unless another default reads
+the model's value. A default that reads a voltage, a current or
+`$temperature` is refused, as is `$simparam` in a `from` or `exclude` bound,
+and in a `localparam` or a parameter of a named block. A `localparam` may name
+a parameter whose default reads `$simparam`.
 
 The values variables are declared with (3.2) come first, then the
 `analog initial` blocks in source order, on fresh instance storage: a block
