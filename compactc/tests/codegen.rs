@@ -853,14 +853,9 @@ fn the_ddx_diode_conducts_its_conductance_and_stamps_the_slope_of_it() {
     }
 }
 
-/// Compiles `text` to the library `name` under a scratch directory, and
-/// gives the one descriptor of the library.
+/// Compiles a codegen fixture and checks that it has a single descriptor.
 fn compiled(name: &str, text: &str) -> (Scratch, Library) {
-    let scratch = Scratch::new(&format!("codegen-{name}"));
-    let output = scratch.path().join(format!("{name}.osdi"));
-    codegen::compile_source(&format!("{name}.va"), text, &output, &Options::default())
-        .unwrap_or_else(|err| panic!("{name} compiles: {err}"));
-    let library = Library::open(&output).unwrap();
+    let (scratch, library) = common::compiled("codegen", name, text);
     assert_eq!(library.len(), 1);
     (scratch, library)
 }
