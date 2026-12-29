@@ -233,6 +233,9 @@ struct Parameter {
     c_name: String,
     /// Whether it is set on a model line or on an instance line.
     scope: Scope,
+    /// Whether its default depends on what the simulator supplies to
+    /// `$simparam`, so that the model keeps a `missing_<c_name>` field.
+    simulator: bool,
     /// Its initializer and the bounds checked during setup.
     default: ParameterDefault,
     /// The `desc` attribute, when it has one.
@@ -645,6 +648,7 @@ impl<'a> Model<'a> {
                     name,
                     aliases,
                     scope,
+                    simulator: param.simulator,
                     default,
                     description,
                     units,
@@ -1440,6 +1444,23 @@ COMPACTC_INLINE const double *compactc_find_param(const OsdiSimParas *params, co
     return 0;
 }}
 
+/* A parameter default records in `missing` a name the simulator does not
+   supply, as one more than its index: 0 is none. The first is kept. */
+COMPACTC_INLINE void compactc_note_missing(int name, int *missing) {{
+    if (*missing == 0) {{
+        *missing = name;
+    }}
+}}
+
+COMPACTC_INLINE double compactc_default_sim_param(const OsdiSimParas *params, const char *name, int index, int *missing) {{
+    const double *entry = compactc_find_param(params, name);
+    if (entry) {{
+        return *entry;
+    }}
+    compactc_note_missing(index, missing);
+    return NAN;
+}}
+
 COMPACTC_INLINE double compactc_sim_param(const OsdiSimParas *params, const char *name) {{
     const double *entry = compactc_find_param(params, name);
     return entry ? *entry : NAN;
@@ -1566,6 +1587,9 @@ struct Block<'a> {
     indent: String,
     /// What the block read.
     used: Used,
+    /// Whether the block reads a parameter default or its range, and records
+    /// in the C variable `missing` what the simulator does not supply.
+    notes_missing: bool,
 }
 
 impl<'a> Block<'a> {
@@ -1957,6 +1981,20 @@ impl<'a> Block<'a> {
         Ok(parts.join(" && "))
     }
 
+    /// What parameter `id` misses of the simulator where this block reads
+    /// it: nothing where it was given, else what its default misses.
+    fn missing(&mut self, id: ParamId) -> String {
+        self.used.model = true;
+        let param = self.model.param(id);
+        let (context, name) = (self.context(), &param.c_name);
+        match (self.callback.scope(), param.scope) {
+            (Scope::Instance, Scope::Instance) => {
+                format!("({context}in->given_{name} ? 0 : {context}m->missing_{name})")
+            }
+            _ => format!("{context}m->missing_{name}"),
+        }
+    }
+
     /// The home of parameter `id` in this block: the data that holds it, and
     /// whether that is the model's.
     fn home(&mut self, id: ParamId) -> String {
@@ -2024,9 +2062,15 @@ impl<'a> Block<'a> {
             Input::Param(id) => {
                 let home = self.home(*id);
                 let name = &self.model.param(*id).c_name;
-                Ok(match self.model.param(*id).ty {
+                let value = match self.model.param(*id).ty {
                     Type::Integer => format!("(double)({home}->p_{name})"),
                     Type::Real => format!("{home}->p_{name}"),
+                };
+                Ok(if self.notes_missing && self.model.param(*id).simulator {
+                    let missing = self.missing(*id);
+                    format!("(compactc_note_missing({missing}, &missing), {value})")
+                } else {
+                    value
                 })
             }
             Input::Given(id) => {
@@ -2090,11 +2134,16 @@ impl<'a> Block<'a> {
                 )),
             },
             Input::SimParam(id) => {
-                Ok(format!(
-                    "compactc_sim_param({}, {})",
-                    self.callback.sim_params(),
-                    c_string(&self.model.source.sim_params[id.0].param)
-                ))
+                let table = self.callback.sim_params();
+                let name = c_string(&self.model.source.sim_params[id.0].param);
+                Ok(if self.notes_missing {
+                    format!(
+                        "compactc_default_sim_param({table}, {name}, {}, &missing)",
+                        id.0 + 1
+                    )
+                } else {
+                    format!("compactc_sim_param({table}, {name})")
+                })
             }
         }
     }
@@ -2805,6 +2854,7 @@ impl Model<'_> {
         self.write_tables(&prefix, out);
         self.write_access(&prefix, out);
         self.write_module_name(&prefix, out);
+        self.write_log_missing(&prefix, out);
         self.write_setup_model(&prefix, out)
             .and_then(|()| self.write_setup_instance(&prefix, out))
             .and_then(|()| {
@@ -2871,6 +2921,13 @@ impl Model<'_> {
         }
         for param in &self.params {
             let _ = writeln!(out, "    bool given_{};", param.c_name);
+        }
+        for param in self.params.iter().filter(|param| param.simulator) {
+            let _ = writeln!(
+                out,
+                "    int missing_{}; /* what its default misses of the simulator */",
+                param.c_name
+            );
         }
         // The model's own value of the multiplier, which an instance not
         // given one takes.
@@ -3413,8 +3470,25 @@ impl Model<'_> {
             prefix,
             indent: format!("{indent}    "),
             used: Used::default(),
+            notes_missing: true,
         };
-        let (text, used) = block
+        // A range is not checked where a value it reads is missing, which is
+        // reported for itself.
+        let notes = self.params.iter().any(|param| param.simulator);
+        if notes {
+            let _ = writeln!(out, "{indent}    int missing = 0;");
+            if let Some(param) = id.map(|id| self.param(id)).filter(|p| p.simulator) {
+                let name = &param.c_name;
+                let value = match (scope, param.scope) {
+                    (Scope::Instance, Scope::Instance) => {
+                        format!("(in->given_{name} ? 0 : m->missing_{name})")
+                    }
+                    _ => format!("m->missing_{name}"),
+                };
+                let _ = writeln!(out, "{indent}    compactc_note_missing({value}, &missing);");
+            }
+        }
+        let (text, mut used) = block
             .write(&roots, &checks, "bound_failed = 1")
             .map_err(|diagnostic| vec![diagnostic])?;
         // A bound an integer operator of the block has no value for, a
@@ -3482,7 +3556,15 @@ impl Model<'_> {
                 }
             }
         }
-        let _ = writeln!(out, "{indent}    if (!in_range || excluded{failed}) {{");
+        // The value of an instance parameter is read from the model.
+        used.model |= notes && scope == Scope::Instance;
+        let failure = format!("!in_range || excluded{failed}");
+        let failure = if notes {
+            format!("missing == 0 && ({failure})")
+        } else {
+            failure
+        };
+        let _ = writeln!(out, "{indent}    if ({failure}) {{");
         if let Some(id) = id {
             let id = self.table_id(id);
             let _ = writeln!(
@@ -3573,6 +3655,30 @@ impl Model<'_> {
         }
     }
 
+    /// Writes the function that logs the simulation parameter a default
+    /// misses, by one more than its index.
+    fn write_log_missing(&self, p: &str, out: &mut String) {
+        if !self.params.iter().any(|param| param.simulator) {
+            return;
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "static inline void {p}log_missing(void *handle, int missing) {{"
+        );
+        let _ = writeln!(out, "    (void)handle;");
+        let _ = writeln!(out, "    switch (missing) {{");
+        for index in 0..self.source.sim_params.len() {
+            let _ = writeln!(out, "    case {}:", index + 1);
+            self.write_missing_param_log(index, "        ", out);
+            let _ = writeln!(out, "        break;");
+        }
+        let _ = writeln!(out, "    default:");
+        let _ = writeln!(out, "        break;");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+    }
+
     /// Writes `setup_model` (§3.2): the defaults of the parameters the model
     /// was not given, then the check of their ranges. Instance setup checks
     /// that the simulator supplies all required simulation parameters.
@@ -3609,7 +3715,13 @@ impl Model<'_> {
                 "    /* The defaults, in the order the parameters are declared: a default may name the parameters before it (3.4). */"
             );
             for param in &self.params {
+                if param.simulator {
+                    let _ = writeln!(out, "    m->missing_{} = 0;", param.c_name);
+                }
                 let _ = writeln!(out, "    if (!m->given_{}) {{", param.c_name);
+                if param.simulator {
+                    let _ = writeln!(out, "        int missing = 0;");
+                }
                 if !param.default.checks.is_empty() {
                     let _ = writeln!(out, "        int failed = 0;");
                 }
@@ -3620,6 +3732,7 @@ impl Model<'_> {
                     prefix: "d",
                     indent: "        ".to_owned(),
                     used: Used::default(),
+                    notes_missing: true,
                 };
                 let (text, _) = block
                     .write(&[param.default.node], &param.default.checks, "failed = 1")
@@ -3641,8 +3754,16 @@ impl Model<'_> {
                         );
                     }
                 }
+                if param.simulator {
+                    let _ = writeln!(out, "        m->missing_{} = missing;", param.c_name);
+                }
                 if !param.default.checks.is_empty() {
-                    let _ = writeln!(out, "        if (failed) {{");
+                    let failed = if param.simulator {
+                        "failed && missing == 0"
+                    } else {
+                        "failed"
+                    };
+                    let _ = writeln!(out, "        if ({failed}) {{");
                     let _ = writeln!(
                         out,
                         "            errors[count].code = OSDI_INIT_OUT_OF_BOUNDS;"
@@ -3664,9 +3785,27 @@ impl Model<'_> {
                 self.write_range(&param.default, Some(param.id), Scope::Model, out)?;
             }
             let _ = writeln!(out, "    compactc_report(res, errors, count);");
+            // An instance may still give an instance parameter:
+            // `setup_instance` reports what one misses.
+            for param in &self.params {
+                if param.simulator && param.scope == Scope::Model {
+                    let missing = format!("m->missing_{} != 0", param.c_name);
+                    self.write_missing_default(p, &missing, &param.c_name, out);
+                }
+            }
         }
         let _ = writeln!(out, "}}");
         Ok(())
+    }
+
+    /// Writes the fatal report, where `condition` holds, of what the default
+    /// of the parameter `name` misses. It follows `compactc_report`, which
+    /// writes the flags anew.
+    fn write_missing_default(&self, p: &str, condition: &str, name: &str, out: &mut String) {
+        let _ = writeln!(out, "    if ({condition}) {{");
+        let _ = writeln!(out, "        {p}log_missing(handle, m->missing_{name});");
+        let _ = writeln!(out, "        res->flags |= OSDI_EVAL_FATAL;");
+        let _ = writeln!(out, "    }}");
     }
 
     /// Writes `setup_instance` (§3.3), including instance defaults and ranges,
@@ -3689,6 +3828,7 @@ impl Model<'_> {
             prefix: "s",
             indent: "    ".to_owned(),
             used: Used::default(),
+            notes_missing: false,
         }
         .write(&roots, checks, "failed = 1")
         .map_err(|diagnostic| vec![diagnostic])?;
@@ -3776,6 +3916,7 @@ impl Model<'_> {
             prefix: "c",
             indent: "    ".to_owned(),
             used: Used::default(),
+            notes_missing: false,
         }
         .write(&conditions, &[], "")
         .map_err(|diagnostic| vec![diagnostic])?;
@@ -3882,6 +4023,12 @@ impl Model<'_> {
             let _ = writeln!(out, "        res->flags |= OSDI_EVAL_FATAL;");
             let _ = writeln!(out, "    }}");
         }
+        for param in instances.iter().filter(|param| param.simulator) {
+            // Given now says that the instance or the model gave it.
+            let name = &param.c_name;
+            let condition = format!("!in->given_{name} && m->missing_{name} != 0");
+            self.write_missing_default(p, &condition, name, out);
+        }
         let required = self
             .source
             .sim_params
@@ -3915,6 +4062,7 @@ impl Model<'_> {
                     prefix: "s",
                     indent: indent.to_owned(),
                     used: Used::default(),
+                    notes_missing: false,
                 }
                 .write(roots, checks, "failed = 1")
                 .map_err(|diagnostic| vec![diagnostic])?;
@@ -4074,6 +4222,7 @@ impl Model<'_> {
             prefix: "v",
             indent: "    ".to_owned(),
             used: Used::default(),
+            notes_missing: false,
         };
         let mut functions = String::new();
         let mut text = block.functions(&mut functions)?;

@@ -214,7 +214,10 @@
 //! 1. the directory of the file that holds the directive;
 //! 2. each directory of [`Options::search_paths`], in the order given;
 //! 3. the headers bundled with compactc, `disciplines.vams` and
-//!    `constants.vams`, which [`bundled_header`] returns the text of.
+//!    `constants.vams`, which [`bundled_header`] returns the text of. The
+//!    older names `discipline.h` and `constants.h` stand for them, so that a
+//!    source that includes both names of one header gets one set of
+//!    definitions, by the include guard of the header.
 //!
 //! An absolute file name is used as it is. A file of the user's therefore
 //! shadows the bundled header of the same name whenever an earlier rule finds
