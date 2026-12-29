@@ -1,0 +1,132 @@
+//! The analytical Jacobian of the compactc build of BSIM-CMG 107.0.0 against
+//! finite differences of its own residuals, at ten bias points.
+//!
+//! The model is an external download, so the test is ignored by default.
+//! `scripts/bsimcmg-jacobian.sh` fetches it, checks its hash and runs this;
+//! `docs/bsimcmg.md` describes the points and the pass rule. It is in-process:
+//! neither ngspice nor a reference compiler takes part.
+
+mod common;
+
+use common::Scratch;
+use compactc::codegen;
+use compactc::osdi::{Device, Library, Tolerance};
+
+/// The bound on a `dI/dV` entry, in S: the default of `check_jacobian`.
+const RESISTIVE: Tolerance = Tolerance {
+    absolute: 1e-15,
+    relative: 1e-6,
+};
+
+/// The bound on a `dQ/dV` entry, in F. The capacitances of the default device
+/// are of order 1e-17 F, so the absolute term is far below that of
+/// [`RESISTIVE`], which would accept any value for them.
+const REACTIVE: Tolerance = Tolerance {
+    absolute: 1e-24,
+    relative: 1e-6,
+};
+
+/// 27 °C, in K.
+const TEMPERATURE: f64 = 300.15;
+
+/// The unknowns of the device with default parameters, in bias vector order.
+const UNKNOWNS: [&str; 6] = ["d", "g", "s", "e", "di", "si"];
+
+struct Point {
+    name: &'static str,
+    /// The only parameter set: 1 for n-type, 0 for p-type.
+    devtype: f64,
+    /// The voltages in V, in the order of [`UNKNOWNS`].
+    bias: [f64; 6],
+}
+
+const fn point(name: &'static str, devtype: f64, bias: [f64; 6]) -> Point {
+    Point {
+        name,
+        devtype,
+        bias,
+    }
+}
+
+/// Five points of each polarity. "Forward" has the drain above the source for
+/// n-type and below it for p-type; "reverse" exchanges the two. No point has
+/// `di` at the voltage of `si`, where the model exchanges drain and source.
+#[rustfmt::skip]
+const POINTS: [Point; 10] = [
+    //                                     d       g      s       e     di      si
+    point("n subthreshold forward",   1.0, [ 0.7,   0.05,  0.0,    0.0,  0.699,  0.001]),
+    point("n near-threshold forward", 1.0, [ 0.7,   0.35,  0.0,    0.0,  0.698,  0.002]),
+    point("n saturation forward",     1.0, [ 0.8,   0.8,   0.0,    0.0,  0.78,   0.02]),
+    point("n linear reverse",         1.0, [ 0.0,   0.8,   0.05,   0.0,  0.004,  0.046]),
+    point("n subthreshold reverse",   1.0, [ 0.1,   0.15,  0.6,   -0.2,  0.101,  0.599]),
+    point("p subthreshold forward",   0.0, [-0.7,  -0.05,  0.0,    0.0, -0.699, -0.001]),
+    point("p near-threshold reverse", 0.0, [ 0.0,  -0.35, -0.7,    0.0, -0.002, -0.698]),
+    point("p saturation forward",     0.0, [-0.8,  -0.8,   0.0,    0.0, -0.78,  -0.02]),
+    point("p linear forward",         0.0, [-0.05, -0.8,   0.0,    0.0, -0.046, -0.004]),
+    point("p saturation reverse",     0.0, [ 0.0,  -0.6,  -0.6,    0.2, -0.01,  -0.59]),
+];
+
+#[test]
+#[ignore = "needs an external download; run scripts/bsimcmg-jacobian.sh"]
+fn the_jacobian_matches_finite_differences() {
+    let source = std::env::var("BSIMCMG_SOURCE")
+        .expect("set BSIMCMG_SOURCE, a UTF-8 path; see docs/bsimcmg.md");
+    let scratch = Scratch::new("bsimcmg-jacobian");
+    let path = scratch.path().join("compactc.osdi");
+    let text = std::fs::read_to_string(&source).expect("read the model");
+    codegen::compile_source(&source, &text, &path, &codegen::Options::default())
+        .unwrap_or_else(|err| panic!("compactc: {err:?}"));
+    let library = Library::open(&path).unwrap();
+    let descriptor = library.descriptor(0).expect("one module");
+    let nodes: Vec<_> = descriptor.nodes().collect();
+
+    println!("temperature: {TEMPERATURE} K");
+    println!("dI/dV tolerance: {RESISTIVE:?}");
+    println!("dQ/dV tolerance: {REACTIVE:?}");
+    let mut failed = Vec::new();
+    for Point {
+        name,
+        devtype,
+        bias,
+    } in POINTS
+    {
+        let mut device = Device::setup(descriptor, TEMPERATURE, &[("DEVTYPE", devtype)], &[])
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        let unknowns: Vec<_> = device
+            .unknowns()
+            .iter()
+            .map(|&node| nodes[node].name().expect("a named node"))
+            .collect();
+        assert_eq!(unknowns, UNKNOWNS, "{name}");
+
+        // The channel current, into `di` from the model, and the largest
+        // entry of each part show what the point exercises.
+        let mut center = device.evaluate(&bias).unwrap();
+        let current = center.residuals().unwrap()[4].resistive;
+        let matrix = center.jacobian().unwrap();
+        let conductance = matrix.values().fold(0.0, |m, v| v.resistive.abs().max(m));
+        let capacitance = matrix.values().fold(0.0, |m, v| v.reactive.abs().max(m));
+
+        let check = device
+            .check_jacobian_by_part(&bias, RESISTIVE, REACTIVE)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        let voltages: Vec<_> = UNKNOWNS
+            .iter()
+            .zip(bias)
+            .map(|(node, v)| format!("{node}={v}"))
+            .collect();
+        println!("{name}: DEVTYPE={devtype}, V: {}", voltages.join(" "));
+        println!(
+            "  I(di) = {current:.3e} A, max |dI/dV| = {conductance:.3e} S, \
+             max |dQ/dV| = {capacitance:.3e} F"
+        );
+        println!(
+            "  checked {}, mismatch {}, inconclusive {}",
+            check.checked, check.failures, check.inconclusive
+        );
+        if check.checked == 0 || !check.passed() {
+            failed.push(format!("{name}: {:#?}", check.details));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
