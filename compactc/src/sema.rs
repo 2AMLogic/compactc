@@ -857,6 +857,11 @@ pub enum StmtKind {
     /// a display task, a severity task, `$finish`, `$stop` or
     /// `$discontinuity`.
     Task(Task),
+    /// A statement under `@(initial_step)` (Accellera Verilog-AMS LRM,
+    /// 5.10.2). It holds no contribution, access function or analog
+    /// operator; the lowering computes what it assigns when an instance is
+    /// set up.
+    InitialStep(Box<Stmt>),
     /// `$bound_step(expr)`: the largest time step the simulator may take
     /// from where the statement stands, in seconds (Accellera Verilog-AMS
     /// LRM, clause 9), with its value converted to a real.
@@ -1827,6 +1832,7 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         module: Module::vacant(),
         bindings: vec![HashMap::new()],
         in_initial: false,
+        in_event: false,
         in_declaration: false,
         conditional: false,
         in_analog: false,
@@ -2035,6 +2041,8 @@ struct Analyzer {
     /// The scopes inside one another, the module's first.
     bindings: Vec<HashMap<String, Binding>>,
     in_initial: bool,
+    /// Whether the statements being typed stand under `@(initial_step)`.
+    in_event: bool,
     /// Whether the expression being typed is the initial value of a variable
     /// declaration, which is in place before any `analog initial` block
     /// runs and shall read no variable.
@@ -2589,6 +2597,8 @@ impl Analyzer {
     fn setup_context(&self) -> Option<&'static str> {
         if self.in_initial {
             Some("in an `analog initial` block")
+        } else if self.in_event {
+            Some("in an `@(initial_step)` block")
         } else if self.in_declaration {
             Some("in the initial value of a variable declaration")
         } else {
@@ -2610,6 +2620,7 @@ impl Analyzer {
         };
         self.bindings = vec![HashMap::new()];
         self.in_initial = false;
+        self.in_event = false;
         self.in_declaration = false;
         self.conditional = false;
         self.without_discipline.clear();
@@ -3543,6 +3554,7 @@ impl Analyzer {
                     self.break_recursion(from, statement, reaches);
                 }
             }
+            StmtKind::InitialStep(statement) => self.break_recursion(from, statement, reaches),
             StmtKind::Assignment { value, .. } => {
                 self.break_recursion_in(from, value, reaches);
             }
@@ -3835,6 +3847,7 @@ impl Analyzer {
                 })
             }
             ast::StmtKind::SystemTask(task) => self.task(task, span),
+            ast::StmtKind::InitialStep(event) => self.initial_step(event),
             ast::StmtKind::Unsupported(what) => {
                 self.error(
                     Kind::Unsupported,
@@ -3849,6 +3862,52 @@ impl Analyzer {
             ast::StmtKind::Invalid => StmtKind::Invalid,
         };
         Stmt { kind, span }
+    }
+
+    /// A statement under `@(initial_step)` (Accellera Verilog-AMS LRM,
+    /// 5.10.2). The library computes it when an instance is set up, which
+    /// does not know the analysis that will run: a list of analyses is
+    /// taken only when it names every one of `dc`, `ac`, `noise` and
+    /// `tran`, and then means what no list means.
+    fn initial_step(&mut self, event: &ast::InitialStep) -> StmtKind {
+        let context = if self.in_function.is_some() {
+            Some("an analog function")
+        } else if self.in_initial {
+            Some("an `analog initial` block")
+        } else if self.in_event {
+            Some("an `@(initial_step)` block")
+        } else {
+            None
+        };
+        if let Some(context) = context {
+            self.error(
+                Kind::InvalidContext,
+                event.control,
+                format!("an analog event control shall not stand in {context}"),
+            );
+            return StmtKind::Invalid;
+        }
+        if let Some(analyses) = &event.analyses {
+            let omitted: Vec<String> = ["dc", "ac", "noise", "tran"]
+                .iter()
+                .filter(|name| !analyses.iter().any(|listed| listed == *name))
+                .map(|name| format!("\"{name}\""))
+                .collect();
+            if !omitted.is_empty() {
+                self.error(
+                    Kind::Unsupported,
+                    event.control,
+                    format!(
+                        "this `initial_step` list omits {}, and the block is computed when an instance is set up, which does not know which analysis will run: name all of \"dc\", \"ac\", \"noise\" and \"tran\", or write no list",
+                        omitted.join(", ")
+                    ),
+                );
+            }
+        }
+        self.in_event = true;
+        let statement = self.statement(&event.statement);
+        self.in_event = false;
+        StmtKind::InitialStep(Box::new(statement))
     }
 
     /// An assignment of the header of a `for` loop (Accellera Verilog-AMS
@@ -4320,6 +4379,8 @@ impl Analyzer {
     fn contribution(&mut self, contribution: &ast::Contribution, span: Span) -> StmtKind {
         let outside = if self.in_initial {
             Some("an `analog initial` block")
+        } else if self.in_event {
+            Some("an `@(initial_step)` block")
         } else if self.in_function.is_some() {
             Some("an analog function")
         } else if self.loops > 0 {
@@ -6228,6 +6289,8 @@ impl InlineNode<'_> {
                     StmtKind::Block(stmts) => {
                         pending.extend(stmts.iter().map(|stmt| (Statement(stmt), child)));
                     }
+                    // `one` may group the statement and its call steps.
+                    StmtKind::InitialStep(stmt) => pending.push((Statement(stmt), depth + 2)),
                     StmtKind::Assignment { value, .. } => pending.push((Expression(value), child)),
                     StmtKind::Contribution { value, noise, .. } => {
                         pending.extend(value.iter().map(|expr| (Expression(expr), child)));
@@ -6453,6 +6516,10 @@ impl<'a> Inliner<'a> {
             StmtKind::Null | StmtKind::Invalid => out.push(stmt.clone()),
             StmtKind::Block(block) => out.push(Stmt {
                 kind: StmtKind::Block(self.statements(block, copies, depth + 1)),
+                span,
+            }),
+            StmtKind::InitialStep(statement) => out.push(Stmt {
+                kind: StmtKind::InitialStep(Box::new(self.one(statement, copies, depth + 1))),
                 span,
             }),
             StmtKind::Assignment { target, value } => {
@@ -7104,6 +7171,7 @@ fn collect_block_names(stmt: &ast::Stmt, names: &mut HashMap<String, ModuleName>
             }
         }
         ast::StmtKind::Loop(loop_stmt) => collect_block_names(&loop_stmt.body, names),
+        ast::StmtKind::InitialStep(event) => collect_block_names(&event.statement, names),
         ast::StmtKind::Null
         | ast::StmtKind::Assignment(_)
         | ast::StmtKind::Contribution(_)
