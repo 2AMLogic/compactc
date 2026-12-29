@@ -229,17 +229,15 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
     schedule
 }
 
-/// The most conjunctions [`guards`] keeps for one node.
-const MAX_TERMS: usize = 32;
+/// At most this many alternative paths, each at most this many arms deep.
+/// In particular, successive overrides would otherwise copy an ever longer
+/// conjunction for each earlier value.
+const MAX_GUARD_WIDTH: usize = 32;
 
-/// The arms the guards of a module may hold between them, for each node of
-/// its DAG. A guard is written out in full, so without a bound a sequence of
-/// conditional assignments, each of whose values is read under all the
-/// conditions after it, would generate code quadratic in its length. The
-/// bound is on the whole because single guards are long in large models.
+/// Budget for comparisons across the module, per DAG node. Small guards can
+/// always be kept even after longer guards have spent the shared budget.
 const ARMS_PER_NODE: usize = 10;
-
-/// The most arms of a guard that is kept whatever the others have used.
+/// The most arms a guard can have after the shared budget runs out.
 const SHORT_GUARD: usize = 8;
 
 /// When a node is read: under any of these conjunctions of arms, each listed
@@ -250,8 +248,9 @@ pub(super) type Guard = Vec<Vec<Arm>>;
 
 /// For each node `roots` reach, indexed by its id, exactly when it is read;
 /// `None` for a node not reached, or whose guard or that of a reader is
-/// larger than is kept.
-pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> {
+/// larger than is kept. `max_arms` is the number of comparisons the writer
+/// can fit alongside a single value in one helper.
+pub(super) fn guards(lowered: &Lowered, roots: &[NodeId], max_arms: usize) -> Vec<Option<Guard>> {
     let count = lowered.nodes().len();
     let mut terms: Vec<Guard> = vec![Vec::new(); count];
     let mut complete = vec![true; count];
@@ -270,7 +269,10 @@ pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> 
         // reads it.
         let size = own.iter().map(Vec::len).sum::<usize>();
         let known = own.iter().any(Vec::is_empty)
-            || complete[index] && (size <= SHORT_GUARD || size <= arms_left);
+            || complete[index]
+                && size <= max_arms
+                && (size <= SHORT_GUARD || size <= arms_left)
+                && own.iter().all(|term| term.len() <= MAX_GUARD_WIDTH);
         let kind = &lowered[NodeId(index)].kind;
         let edges = match *kind {
             NodeKind::Select {
@@ -358,7 +360,7 @@ fn add_term(terms: &mut Guard, mut term: Vec<Arm>) -> bool {
         term.pop();
     }
     terms.retain(|held| !within(&term, held));
-    if terms.len() == MAX_TERMS {
+    if terms.len() == MAX_GUARD_WIDTH {
         return false;
     }
     terms.push(term);

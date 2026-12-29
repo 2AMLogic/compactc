@@ -1551,7 +1551,8 @@ impl Callback {
     }
 }
 
-/// How many values one function of those every evaluation computes holds.
+/// Maximum number of scheduled values and guard comparisons combined in one
+/// value helper. Each arm costs one comparison when its guard is written.
 const CHUNK: usize = 256;
 
 /// The most values a module has whose functions the C compiler may inline
@@ -1964,10 +1965,9 @@ impl<'a> Block<'a> {
 
     /// Writes the functions of `eval`. What every evaluation reads is
     /// computed in the order of its schedule, in functions of at most
-    /// [`CHUNK`] values each. A value that another reader may ask for has a
-    /// function of its own too, which computes it the first time. No
-    /// function grows with the model. Returns the calls of the former, in
-    /// order.
+    /// [`CHUNK`] values and guard comparisons combined. A value another
+    /// reader may ask for has a function of its own, which computes it the
+    /// first time. Returns the calls of the scheduled functions in order.
     fn functions(&mut self, out: &mut String) -> Result<String, Diagnostic> {
         let Some(layout) = self.layout else {
             return Ok(String::new());
@@ -1998,37 +1998,38 @@ impl<'a> Block<'a> {
             let _ = writeln!(out, "}}");
         }
         // Consecutive values read at the same times share an `if`.
-        let mut runs: Vec<(usize, &[(NodeId, dag::Guard)])> = Vec::new();
         let mut first = 0;
-        for run in layout.order.chunk_by(|(_, a), (_, b)| a == b) {
-            for part in run.chunks(CHUNK) {
-                runs.push((first, part));
-                first += part.len();
-            }
-        }
-        let mut chunks: Vec<(usize, String)> = Vec::new();
-        for (first, run) in runs {
-            if chunks
-                .last()
-                .is_none_or(|(held, _)| held + run.len() > CHUNK)
-            {
-                chunks.push((0, String::new()));
-            }
-            if let Some((held, body)) = chunks.last_mut() {
-                *held += run.len();
-                self.write_in_order(layout, first, run, body)?;
-            }
-        }
-        self.before = 0;
+        let mut work = 0;
+        let mut body = String::new();
         let mut calls = String::new();
-        let written = chunks.iter().filter(|(_, body)| !body.is_empty());
-        for (chunk, (_, body)) in written.enumerate() {
-            let _ = writeln!(out);
-            let _ = writeln!(out, "{linkage} void {p}values_{chunk}({p}Eval *c) {{");
-            out.push_str(body);
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(calls, "    {p}values_{chunk}(c);");
+        let mut chunk = 0;
+        let mut flush = |body: &mut String| {
+            if !body.is_empty() {
+                let _ = writeln!(out, "\n{linkage} void {p}values_{chunk}({p}Eval *c) {{");
+                out.push_str(body);
+                let _ = writeln!(out, "}}");
+                let _ = writeln!(calls, "    {p}values_{chunk}(c);");
+                body.clear();
+                chunk += 1;
+            }
+        };
+        for run in layout.order.chunk_by(|(_, a), (_, b)| a == b) {
+            let comparisons = run[0].1.iter().map(Vec::len).sum::<usize>();
+            // A guard that leaves no room for its value was already omitted
+            // from the schedule, so even a single guarded value fits.
+            for part in run.chunks(CHUNK - comparisons) {
+                let cost = part.len() + comparisons;
+                if work + cost > CHUNK {
+                    flush(&mut body);
+                    work = 0;
+                }
+                self.write_in_order(layout, first, part, &mut body)?;
+                first += part.len();
+                work += cost;
+            }
         }
+        flush(&mut body);
+        self.before = 0;
         Ok(calls)
     }
 
@@ -3029,7 +3030,7 @@ impl Model<'_> {
     /// whose guard is not known is left out.
     fn order(&self, roots: &[NodeId]) -> (Vec<(NodeId, dag::Guard)>, Vec<usize>) {
         let lowered = self.lowered();
-        let mut guards = dag::guards(lowered, roots);
+        let mut guards = dag::guards(lowered, roots, CHUNK - 1);
         let count = guards.len();
         let is_root: BTreeSet<NodeId> = roots.iter().copied().collect();
         let mut order = Vec::new();

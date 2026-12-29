@@ -6336,31 +6336,48 @@ fn a_constant_current_writes_no_empty_function() {
     near(point.residuals().unwrap()[0].resistive, 1.0, "the current");
 }
 
+/// Count comparisons on guard lines, including all arms of each conjunction.
+fn assert_value_helpers_have_bounded_guards(c: &str) {
+    for helper in c.split(" void m0_values_").skip(1) {
+        let (body, _) = helper.split_once("\n}").unwrap();
+        let comparisons: usize = body
+            .lines()
+            .filter(|line| line.trim_start().starts_with("if ("))
+            .map(|line| line.matches(" == 0.0").count() + line.matches(" != 0.0").count())
+            .sum();
+        assert!(
+            comparisons <= 256,
+            "{} has {comparisons} guard comparisons",
+            body.lines().next().unwrap()
+        );
+    }
+}
+
 /// Each value of a sequence of overrides is read under every condition after
-/// it. Writing all those guards out would grow with the square of the length.
+/// it. Bound both the total code and the work inside any one value helper.
 #[test]
 fn successive_overrides_generate_code_linear_in_their_number() {
     let scratch = Scratch::new("successive-overrides");
-    let body = |steps: usize| {
-        let overrides: String = (1..=steps)
-            .map(|k| format!("if (V(p,n) > {k}) x = {k};\n"))
-            .collect();
-        format!("x = 0;\n{overrides}I(p,n) <+ x;")
-    };
-    let length = |steps| {
+    let declarations = "integer k; real x;";
+    let body =
+        |steps| format!("x = 0; for (k=1; k<={steps}; k=k+1) if (V(p,n)>k) x=k; I(p,n) <+ x;");
+    let source = |steps| {
         let text = format!(
             "`include \"disciplines.vams\"\nmodule dut(p,n);\ninout p,n; electrical p,n;\n\
-             real x;\nanalog begin\n{}\nend\nendmodule\n",
+             {declarations}\nanalog begin\n{}\nend\nendmodule\n",
             body(steps)
         );
-        codegen::c_source_text("dut.va", &text, &Options::default())
-            .unwrap()
-            .len()
+        codegen::c_source_text("dut.va", &text, &Options::default()).unwrap()
     };
-    let (short, long) = (length(256), length(512));
-    assert!(long < 5 * short / 2, "{short} bytes, then {long}");
+    let long = source(1024);
+    let (short_len, long_len) = (source(512).len(), long.len());
+    assert!(
+        long_len < 5 * short_len / 2,
+        "{short_len} bytes, then {long_len}"
+    );
+    assert_value_helpers_have_bounded_guards(&long);
 
-    let library = inline_model(&scratch, "real x;", &body(128), &strict_c_options());
+    let library = inline_model(&scratch, declarations, &body(128), &strict_c_options());
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     for (voltage, current) in [(-1.0, 0.0), (3.5, 3.0), (100.5, 100.0), (500.0, 128.0)] {
         let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
@@ -6370,6 +6387,43 @@ fn successive_overrides_generate_code_linear_in_their_number() {
             "the current",
         );
     }
+}
+
+/// The shared square root has 24 alternative paths of 12 comparisons
+/// each. Even one guard can exceed the space available in an empty helper.
+#[test]
+fn a_single_oversized_guard_keeps_value_helpers_bounded() {
+    let mut body = String::from("x = sqrt(V(p,n)); y = 0;\n");
+    for path in 0..24 {
+        let mut value = String::from("x");
+        for arm in 0..12 {
+            let threshold = 12 * path + arm;
+            value = format!("(V(p,n) > {threshold} ? {value} : 0.0)");
+        }
+        body.push_str(&format!("y = y + {value};\n"));
+    }
+    body.push_str("I(p,n) <+ y;");
+    let text = format!(
+        "`include \"disciplines.vams\"\nmodule dut(p,n); inout electrical p,n;\n\
+         real x,y; analog begin {body} end endmodule"
+    );
+    let c = codegen::c_source_text("dut.va", &text, &Options::default()).unwrap();
+    assert_value_helpers_have_bounded_guards(&c);
+
+    let scratch = Scratch::new("oversized-guard");
+    let library = inline_model(&scratch, "real x,y;", &body, &strict_c_options());
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    // SAFETY: these functions clear and read only this thread's FP flags.
+    unsafe { feclearexcept(FE_INVALID) };
+    for (voltage, current) in [(-1.0, 0.0), (100.0, 80.0), (400.0, 480.0)] {
+        let mut point = device.evaluate(&[voltage, 0.0]).unwrap();
+        near(
+            point.residuals().unwrap()[0].resistive,
+            current,
+            "the current",
+        );
+    }
+    assert_eq!(unsafe { fetestexcept(FE_INVALID) }, 0, "sqrt(-1) ran");
 }
 
 #[test]
