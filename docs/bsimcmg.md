@@ -280,5 +280,8 @@ had no mismatch but inconclusive entries at all ten points.
 
 | Item | Value |
 |---|---|
+| Command | `scripts/bsimcmg-jacobian.sh` |
+| compactc revision | `9891092` |
+| Test executable | SHA-256 `85ce68cd8bb6f4462f2d0514f7214c9cb3663efc30be8a7471fa7f3713982766` |
 | C compiler | `cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` |
 | Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, virtual machine, Linux x86_64 |
