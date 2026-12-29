@@ -358,22 +358,34 @@ when the model runs is zero, so that a parameter exponent of zero or one has
 a finite second derivative at a base of zero. A `ddx` with respect to the flow of a branch, and one whose first
 argument holds `ddt`, are reported where they stand.
 
-`compactc::ad` unrolls each loop by lowering its body once per iteration
-(5.9). A `repeat` count is evaluated once and
-rounded like an integer assignment (4.2.1.1, 5.9.1). A `while` or `for`
-condition is evaluated at every test, including the final false test. A
-bound may use constants, variables assigned from constants, and `$vt` at an
-explicit constant temperature. A bound that depends on a branch signal, an
-overridable module parameter, the circuit temperature, `$mfactor`, or a
-simulator parameter produces a diagnostic naming the dependency at the loop.
-The compiler counts iterations across all loops, including nested loops, and
-reports the loop that would exceed the module limit of 1024. The semantic
-stage reports analog operators (4.5.15) and contributions (5.9) in loops.
-An unrolled iteration can assign variables, branch, call functions and issue
-system tasks. The fixtures `for_series.va`, `repeat_series.va` and
+`compactc::ad` lowers each loop (5.9) in one of two ways. A `repeat` count
+is evaluated once and rounded like an integer assignment (4.2.1.1, 5.9.1); a
+`while` or `for` condition is evaluated at every test, including the final
+false test. A loop whose count or condition uses only constants, variables
+assigned from constants and `$vt` at an explicit constant temperature is
+unrolled when the module is compiled, its body lowered once per iteration.
+The unrolled iterations are counted across all loops, including nested loops,
+and the loop that would exceed the module limit of 1024 is reported.
+
+Any other loop runs when an instance is set up, as a C loop of the generated
+`setup_instance`, and `eval` reads the values it left. Its condition or count,
+every value it assigns, and the value each assigned variable holds before it
+may depend on constants, parameters, `$param_given`, `$temperature` and `$vt`.
+A loop that depends on a branch signal, `$mfactor`, a simulation parameter or
+`$port_connected`, and a system task in a loop that runs at setup, produce a
+diagnostic at the loop. The loop runs where the conditions on parameters and
+temperature that lead to it hold; a condition on the bias that leads to it is
+left out, and selects in `eval` whether its values are used. The loops of an
+instance may take 1,000,000 iterations in all (`ad::MAX_RUNTIME_ITERATIONS`);
+past that the setup reports a fatal error to the simulator.
+
+The semantic stage reports analog operators (4.5.15) and contributions (5.9)
+in loops. The fixtures `for_series.va`, `repeat_series.va` and
 `while_series.va` sum a series with each kind of loop, and `tests/ad.rs`
 checks their current and stamp against closed forms, including nested loops
-over a call.
+over a call. `tests/loops.rs` compares a loop over a parameter's count with
+the same model written out by hand, at counts of 1, 2 and 7, at the OSDI
+boundary and in ngspice.
 
 The noise sources of a module are nodes of the same DAG, apart from its
 contributions: `Lowered::noise_sources` gives each with the branch it is

@@ -2058,7 +2058,7 @@ impl<'a> Block<'a> {
             },
             Input::LoopStart { id, var } => Ok(format!("lv{id}_{}", var.0)),
             Input::LoopValue { id, var } => match self.callback.scope() {
-                Scope::Instance => Ok(format!("in->loop_{id}_{}", var.0)),
+                Scope::Instance => Ok(format!("{c}in->loop_{id}_{}", var.0)),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
                     Some(span),

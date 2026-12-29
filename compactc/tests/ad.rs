@@ -6161,47 +6161,52 @@ fn nested_loops_over_a_call_are_unrolled_as_the_module_is_compiled() {
 }
 
 #[test]
-fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
+fn a_loop_that_cannot_be_unrolled_or_run_at_setup_is_reported_where_it_stands() {
     for (body, needle, message) in [
         (
             "repeat (twice(V(a, b))) x = x + 1.0;\n",
             "repeat",
-            "the `repeat` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
         ),
         (
             "repeat (twice($simparam(\"trips\", 2))) x = x + 1.0;\n",
             "repeat",
-            "the `repeat` loop depends on the simulation parameter `trips`, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+            "the `repeat` loop depends on the simulation parameter `trips`, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
         ),
         (
             "repeat ($mfactor) x = x + 1.0;\n",
             "repeat",
-            "the `repeat` loop depends on the instance multiplier `$mfactor`, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
-        ),
-        (
-            "repeat ($vt() > 0) x = x + 1.0;\n",
-            "repeat",
-            "the `repeat` loop depends on the temperature of the circuit, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+            "the `repeat` loop depends on the instance multiplier `$mfactor`, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
         ),
         (
             "repeat ($vt(V(a,b)) > 0) x = x + 1.0;\n",
             "repeat",
-            "the `repeat` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
-        ),
-        (
-            "repeat (r) x = x + 1.0;\n",
-            "repeat",
-            "the `repeat` loop depends on the parameter `r`, whose value an instance gives, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
         ),
         (
             "while (V(a, b) > x) x = x + 1.0;\n",
             "while",
-            "the `while` loop depends on the bias, through a branch signal, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+            "the `while` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
         ),
         (
             "repeat (r + V(a, b)) x = x + 1.0;\n",
             "repeat",
-            "the `repeat` loop depends on the bias, through a branch signal and the parameter `r`, whose value an instance gives, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+        ),
+        (
+            "repeat (r) x = x + V(a, b);\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+        ),
+        (
+            "x = V(a, b); repeat (r) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+        ),
+        (
+            "repeat (r) begin x = x + 1.0; repeat (r) x = x + V(a, b); end\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
         ),
         (
             "for (i = 0; i < 2000; i = i + 1) x = x + 1.0;\n",
@@ -6224,9 +6229,9 @@ fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
             "the `for` loop would exceed the module limit of 1024 unrolled iterations. This and later iterations are skipped",
         ),
         (
-            "if (r > 0.0) i = 2; else i = 3;\n    while (i > 0) begin x = x + 1.0; i = i - 1; end\n",
-            "while",
-            "the `while` loop depends on the parameter `r`, whose value an instance gives, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+            "repeat (r) $strobe(\"turn\");\n",
+            "repeat",
+            "the `repeat` loop runs when an instance is set up, and a system task in it is not supported",
         ),
     ] {
         let text = framed(
@@ -6241,19 +6246,34 @@ fn a_loop_the_lowering_cannot_count_is_reported_where_it_stands() {
 }
 
 #[test]
-fn a_loop_reports_the_parameter_behind_a_setup_value() {
+fn a_loop_on_what_an_instance_has_at_setup_is_accepted() {
+    for body in [
+        "repeat ($vt() > 0) x = x + 1.0;\n",
+        "repeat (r) x = x + 1.0;\n",
+        "while (x < $temperature + $param_given(r)) x = x + 1.0;\n",
+        "if (r > 0.0) i = 2; else i = 3;\n    while (i > 0) begin x = x + 1.0; i = i - 1; end\n",
+        "if (V(a, b) > 0.0) repeat (r) x = x + 1.0;\n",
+        "i = 0; while (i < 2 + r) i = i + 1;\n",
+    ] {
+        let text = framed(
+            "  parameter real r = 1.0;\n  real x;\n  integer i;\n",
+            &format!("    {body}    I(a, b) <+ (x + i) * V(a, b);\n"),
+        );
+        let (out, analyzed, lowered) = lower_any("m.va", &text, &ad::Options::default());
+        assert!(!analyzed.has_errors(), "{body}: {}", analyzed.render(&out));
+        assert!(!lowered.has_errors(), "{body}: {}", lowered.render(&out));
+    }
+}
+
+#[test]
+fn a_loop_on_a_setup_value_is_accepted() {
     let text = framed(
         "parameter integer limit = 2; integer count; real y;\n  analog initial count = limit + 1;\n",
-        "    repeat (count) y = y + V(a,b);\n",
+        "    repeat (count) y = y + 1.0;\n    I(a,b) <+ y * V(a,b);\n",
     );
     let (out, analyzed, lowered) = lower_any("setup_count.va", &text, &ad::Options::default());
     assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
-    let diag = only_diagnostic(&out, &lowered, "setup_count.va", &text, "repeat");
-    assert!(
-        diag.message.contains("the parameter `limit`"),
-        "{}",
-        diag.message
-    );
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
 }
 
 #[test]

@@ -80,7 +80,8 @@ in-process. No speed or accuracy figure exists for the result.
   - **Analog functions and loops** (#71): `analog function` declarations
     typed with their `input`, `output` and `inout` arguments and every call
     inlined, and `repeat`, `while` and `for` loops unrolled as the module is
-    compiled, with their fixtures under
+    compiled, or run when an instance is set up where the count depends on
+    parameters or temperature (#111), with their fixtures under
     `compactc/tests/fixtures/analog`
     ([`compactc/src/sema.rs`](compactc/src/sema.rs),
     [`compactc/src/ad.rs`](compactc/src/ad.rs)).

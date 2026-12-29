@@ -13,7 +13,8 @@
 //! expression as real or integer, checks the parameters, the assignments,
 //! the contributions and the intrinsic functions, inlines every call of an
 //! analog function and lowers each module to a typed HIR; [`ad`], which
-//! unrolls the loops and writes every contribution of a module as a
+//! unrolls the loops, or keeps those on parameters and temperature to run at
+//! instance setup, and writes every contribution of a module as a
 //! static expression and a charge over its branch signals, parameters and
 //! temperature, in one expression DAG, and differentiates them into the node
 //! Jacobian of the module; and [`codegen`], which compiles the modules of a
