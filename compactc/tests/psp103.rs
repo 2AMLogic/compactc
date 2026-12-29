@@ -3,8 +3,8 @@
 //!
 //! Ignored by default: it needs files that are not in this repository. Run it
 //! with `scripts/psp103-compare.sh`, which fetches and verifies them and sets
-//! `PSP103_WORK`, `OPENVAF_BIN` and `NGSPICE_BIN`. The matrix, the limits and
-//! a recorded run are in `docs/psp103-verification.md`.
+//! `PSP103_WORK`, `PSP103_PDK`, `OPENVAF_BIN` and `NGSPICE_BIN`. The matrix,
+//! limits and a recorded run are in `docs/psp103-verification.md`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -537,7 +537,8 @@ fn psp103_compactc_matches_openvaf() {
     let work = required("PSP103_WORK");
     let openvaf = required("OPENVAF_BIN");
     let ngspice = required("NGSPICE_BIN");
-    let source = work.join("pdk/verilog-a/psp103/psp103.va");
+    let pdk = required("PSP103_PDK");
+    let source = pdk.join("verilog-a/psp103/psp103.va");
     let compactc = Path::new(env!("CARGO_BIN_EXE_compactc"));
     let libraries = SIDES.map(|side| work.join(format!("psp103-{side}.osdi")));
     let options = codegen::Options::default();
@@ -576,7 +577,7 @@ fn psp103_compactc_matches_openvaf() {
             .timeout(Duration::from_secs(120))
             .strict_dc(),
         libraries,
-        models: work.join("pdk/ngspice/models"),
+        models: pdk.join("ngspice/models"),
         quantities: BTreeMap::new(),
         times: BTreeMap::new(),
         failures: Vec::new(),

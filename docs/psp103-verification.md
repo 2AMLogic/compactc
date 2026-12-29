@@ -12,8 +12,12 @@ scripts/psp103-compare.sh
 ```
 
 Linux x86_64 with `curl`, `flock`, `make`, a C/C++ compiler, `bison`, `flex`
-and `cargo`. The script works in `target/psp103/` by default. If you set
-`PSP103_WORK`, its resolved path must use only ASCII letters, digits, dots,
+and `cargo`. The script uses `target/psp103/` by default. For a different
+location, set `PSP103_WORK` to a dedicated directory. On first use the
+directory must be empty or absent. The script marks it for subsequent runs.
+For an older, unmarked cache, choose a fresh directory.
+
+The resolved work path must use only ASCII letters, digits, dots,
 underscores, hyphens and slashes. ngspice splits library paths at whitespace
 in its `pre_osdi` command.
 
@@ -21,6 +25,10 @@ The script exits non-zero on failure. The comparison writes `report.md` and
 `report.json` (`compactc.psp103-compare.v2`). The Markdown shows up to 50
 failures. JSON records every failure with its case and reason. The ordinary
 `cargo test` skips the matrix and downloads nothing.
+
+Each run copies only the PDK files in the manifest to a fresh directory and
+verifies the copies. Both compilers read the staged Verilog-A source, and
+ngspice reads the staged model libraries.
 
 The ngspice cache entry is verified against a build stamp containing the
 release archive hash, configure arguments and installed executable hash.
@@ -181,6 +189,7 @@ stepping failure and give `i(vd) = 3.030353687e-8` at that bias.
 
 **Timeout with compactc only.** At 27 °C, Vb=+0.6 V, the same sweep finishes
 in 1.4 s with the OpenVAF library and did not finish in 500 s with compactc's.
-`.op` there agrees exactly. This difference is not explained and is tracked in
-[#143](https://github.com/2AMLogic/compactc/issues/143), which has the
-one-device deck.
+At Vd = −1.2 V and Vg = −0.35 V under those same conditions, the independent
+`.op` drain currents differed by 1.32e−23 A, within the DC tolerance.
+[#143](https://github.com/2AMLogic/compactc/issues/143) tracks the unexplained
+sweep timeout and includes the one-device deck.
