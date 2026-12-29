@@ -273,6 +273,84 @@ fn the_jacobian_matches_finite_differences_in_every_region_and_both_orientations
     });
 }
 
+/// `FE_INVALID` and `FE_DIVBYZERO` of `<fenv.h>`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod fenv {
+    use std::ffi::c_int;
+
+    pub const INVALID: c_int = 0x01;
+    #[cfg(target_arch = "aarch64")]
+    pub const DIVBYZERO: c_int = 0x02;
+    #[cfg(target_arch = "x86_64")]
+    pub const DIVBYZERO: c_int = 0x04;
+
+    extern "C" {
+        pub fn feclearexcept(excepts: c_int) -> c_int;
+        pub fn fetestexcept(excepts: c_int) -> c_int;
+    }
+}
+
+/// The interpolation function guards a logarithm, whose derivative divides by
+/// a value that is only assigned under the guard. A compiler that runs the
+/// division ahead of the guard divides by zero where the model computes
+/// nothing (Apple clang on arm64 does).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn evaluation_raises_no_exception_on_either_side_of_the_interpolation_guard() {
+    const KELVIN: f64 = 285.0;
+    const CARD_VTO: f64 = 0.42;
+    let (_scratch, path) = compiled();
+    let library = Library::open(path).unwrap();
+    let mut device = Device::setup(
+        library.descriptor(0).unwrap(),
+        KELVIN,
+        &[("vto", CARD_VTO)],
+        &[("w", 5e-6), ("l", 1e-6)],
+    )
+    .unwrap();
+
+    // The argument of the reverse interpolation, whose guard is `v > 1`.
+    let reverse_argument = |[drain, gate, _, bulk]: [f64; 4]| {
+        let (gamma, phi) = (1.0_f64, 0.7_f64);
+        let effective = gate - bulk - CARD_VTO + phi + gamma * phi.sqrt();
+        let pinch_off =
+            effective - phi - gamma * ((effective + gamma * gamma / 4.0).sqrt() - gamma / 2.0);
+        (pinch_off - (drain - bulk)) / (1.3807e-23 * KELVIN / 1.602e-19)
+    };
+
+    for (taken, bias) in [
+        (false, [0.9, 0.2, 0.05, -0.4]),
+        (true, [0.1, 2.0, 0.05, -0.4]),
+    ] {
+        assert_eq!(reverse_argument(bias) > 1.0, taken, "{bias:?}");
+
+        // SAFETY: these only touch the floating-point flags of this thread.
+        assert_eq!(
+            unsafe { fenv::feclearexcept(fenv::INVALID | fenv::DIVBYZERO) },
+            0
+        );
+        let mut point = device.evaluate(&bias).unwrap();
+        let residuals = point.residuals().unwrap().to_vec();
+        let jacobian = point.jacobian().unwrap();
+        // SAFETY: as above.
+        let raised = unsafe { fenv::fetestexcept(fenv::INVALID | fenv::DIVBYZERO) };
+        assert_eq!(raised & fenv::DIVBYZERO, 0, "{bias:?}: FE_DIVBYZERO");
+        assert_eq!(raised & fenv::INVALID, 0, "{bias:?}: FE_INVALID");
+
+        for residual in &residuals {
+            assert!(residual.resistive.is_finite(), "{bias:?}");
+            assert!(residual.reactive.is_finite(), "{bias:?}");
+        }
+        for entry in jacobian.values() {
+            assert!(entry.resistive.is_finite(), "{bias:?}");
+            assert!(entry.reactive.is_finite(), "{bias:?}");
+        }
+        assert!(residuals[0].resistive != 0.0, "{bias:?}");
+        let report = device.check_jacobian(&bias, Default::default()).unwrap();
+        assert!(report.passed(), "{bias:?}: {report:?}");
+    }
+}
+
 /// The bound on a simulated current against the reference: 1e-9 relative,
 /// as in-process, and 1e-20 A, far below the weakest current of the sweeps,
 /// about 1e-14 A.
