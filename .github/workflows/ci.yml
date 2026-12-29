@@ -51,6 +51,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
+      - name: Test PSP103 comparison setup offline
+        if: runner.arch == 'X64'
+        run: scripts/psp103-compare-selftest.sh
       - name: Install ngspice
         run: |
           sudo apt-get update --error-on=any

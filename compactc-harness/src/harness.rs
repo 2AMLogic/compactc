@@ -61,6 +61,7 @@ pub struct Harness {
     ngspice: Ngspice,
     timeout: Duration,
     format: RawFormat,
+    strict_dc: bool,
 }
 
 impl Harness {
@@ -74,6 +75,7 @@ impl Harness {
             ngspice,
             timeout: Self::DEFAULT_TIMEOUT,
             format: RawFormat::Binary,
+            strict_dc: false,
         }
     }
 
@@ -124,6 +126,14 @@ impl Harness {
         self
     }
 
+    /// Rejects DC sweeps that report a failed stepping method or fall back to
+    /// a transient operating point, even if ngspice exits successfully and
+    /// writes every requested point.
+    pub fn strict_dc(mut self) -> Self {
+        self.strict_dc = true;
+        self
+    }
+
     /// The binary runs go through.
     pub fn ngspice(&self) -> &Ngspice {
         &self.ngspice
@@ -149,6 +159,16 @@ impl Harness {
 
     /// Runs `analysis` on `deck` and parses the `.raw` file it writes.
     pub fn run(&self, deck: &Deck, analysis: &Analysis) -> Result<RawData, Error> {
+        self.run_with_output(deck, analysis).map(|(plot, _)| plot)
+    }
+
+    /// [`Self::run`], also giving the tail of ngspice's output, where its
+    /// solver messages are, such as which convergence aids it used.
+    pub fn run_with_output(
+        &self,
+        deck: &Deck,
+        analysis: &Analysis,
+    ) -> Result<(RawData, String), Error> {
         let (caller, text) = self.prepare_deck(deck, analysis)?;
         let dir = WorkDir::new("ngspice")
             .map_err(|source| io_error("create the work directory", source))?;
@@ -221,6 +241,14 @@ impl Harness {
                 output: output_text,
             });
         }
+        if self.strict_dc && matches!(analysis, Analysis::Dc { .. }) {
+            if let Some(diagnostic) = dc_convergence_diagnostic([&output.stderr, &output.stdout]) {
+                return Err(Error::Failed {
+                    status: format!("an unreliable DC sweep: {diagnostic}"),
+                    output: output_text,
+                });
+            }
+        }
         if !raw_path.is_file() {
             return Err(Error::NoRawFile {
                 output: output_text,
@@ -239,7 +267,7 @@ impl Harness {
                 });
             }
         }
-        Ok(plot)
+        Ok((plot, output_text))
     }
 
     /// Runs `analysis` on both decks and compares every vector of the
@@ -254,6 +282,33 @@ impl Harness {
         let reference = self.run(reference, analysis)?;
         let candidate = self.run(candidate, analysis)?;
         Ok(compare.plots(&reference, &candidate)?)
+    }
+}
+
+/// Keep the relevant diagnostics even when subsequent output pushes them
+/// out of the tail reported for errors.
+fn dc_convergence_diagnostic(streams: [&[u8]; 2]) -> Option<String> {
+    let mut stepping = None;
+    let mut transient = None;
+    for stream in streams {
+        for line in String::from_utf8_lossy(stream).split(['\r', '\n']) {
+            let line = line.trim();
+            match line.to_ascii_lowercase().as_str() {
+                "warning: dynamic gmin stepping failed"
+                | "warning: true gmin stepping failed"
+                | "warning: source stepping failed" => {
+                    stepping.get_or_insert_with(|| line.to_owned());
+                }
+                "note: transient op started" => {
+                    transient.get_or_insert_with(|| line.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    match (stepping, transient) {
+        (Some(stepping), Some(transient)) => Some(format!("{stepping}. {transient}")),
+        (stepping, transient) => stepping.or(transient),
     }
 }
 
@@ -311,6 +366,30 @@ mod tests {
             .contains("set filetype=ascii\n"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn run_with_output_receives_the_printed_transient_deck() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = WorkDir::new("echo-deck").unwrap();
+        let echo_deck = dir.path().join("ngspice");
+        // Echo the input deck and leave the raw file absent.
+        fs::write(&echo_deck, "#!/bin/sh\ncat \"$5\"\n").unwrap();
+        fs::set_permissions(&echo_deck, fs::Permissions::from_mode(0o755)).unwrap();
+        let harness = Harness::new(Ngspice::new(echo_deck));
+        let deck = Deck::new("transient").pre_osdi("model.osdi");
+        let tran = Analysis::Tran {
+            step: 1e-12,
+            stop: 1e-9,
+        };
+        let printed = harness.render_deck(&deck, &tran).unwrap();
+        let err = harness.run_with_output(&deck, &tran).unwrap_err();
+        let Error::NoRawFile { output } = err else {
+            panic!("{err}");
+        };
+        assert_eq!(output, printed);
+    }
+
     #[test]
     fn a_binary_that_cannot_start_is_an_io_error() {
         let err = harness().run(&Deck::new("t"), &Analysis::Op).unwrap_err();
@@ -322,6 +401,24 @@ mod tests {
             .compare(&Deck::new("t"), &Deck::new("t"), &Analysis::Op, &compare)
             .unwrap_err();
         assert!(matches!(err, Error::Io { .. }));
+    }
+
+    #[test]
+    fn dc_convergence_diagnostics_survive_a_successful_batch_and_a_long_log() {
+        let stdout = format!("Note: Transient op started\n{}", "log line\n".repeat(1000));
+        let stderr =
+            b"Note: Starting dynamic gmin stepping\n\rWarning: Dynamic gmin stepping failed\n";
+        assert_eq!(
+            dc_convergence_diagnostic([stderr, stdout.as_bytes()]).as_deref(),
+            Some("Warning: Dynamic gmin stepping failed. Note: Transient op started")
+        );
+        assert!(dc_convergence_diagnostic([stderr, b""]).is_some());
+        assert!(dc_convergence_diagnostic([b"", stdout.as_bytes()]).is_some());
+        assert!(dc_convergence_diagnostic([
+            b"Note: Starting source stepping\nNote: Source stepping completed\n",
+            b"No. of Data Rows : 25\n"
+        ])
+        .is_none());
     }
 
     #[test]

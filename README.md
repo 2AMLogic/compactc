@@ -36,11 +36,16 @@ Circuit simulation ([capsaicin](https://github.com/2AMLogic/capsaicin), ngspice)
 
 Every module is tested against analytical / synthetic cases with known exact
 answers and differentially checked against ngspice and OpenVAF run strictly as external black-box binaries — sharing zero
-oracle source code.
+oracle source code. The opt-in PSP103 comparison on the IHP SG13G2
+transistors, with its recorded run, is in
+[`docs/psp103-verification.md`](docs/psp103-verification.md).
+The [strict DC sweep report](docs/psp103-strict-dc.md) explains why the gate
+sweep of the IHP SG13G2 PMOS stalls in ngspice's transient operating point
+fallback.
 
-The opt-in BSIM-CMG 107 comparisons include a standalone DC smoke check, a
-DC, AC, noise and transient matrix, and a ring oscillator. The matrix
-currently fails in two cells (#154, #155). [BSIM-CMG comparisons](docs/bsimcmg.md)
+The [BSIM-CMG 107 comparisons](docs/bsimcmg.md) cover a standalone DC smoke
+check, a ring oscillator, an in-process Jacobian check and a DC, AC, noise
+and transient matrix. Two ASAP7 nMOS matrix cells fail.
 
 ## Licence
 

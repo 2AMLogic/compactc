@@ -30,7 +30,8 @@ pub enum Error {
         /// The last of its output.
         output: String,
     },
-    /// ngspice exited unsuccessfully, was killed by a signal, or failed to load a library.
+    /// ngspice exited unsuccessfully, failed to load a library, or reported
+    /// convergence diagnostics that the caller treats as a failure.
     Failed {
         /// How it ended, such as `exit code 1` or `signal 11`.
         status: String,

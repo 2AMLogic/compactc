@@ -7,7 +7,8 @@
 #
 # BSIMCMG_TEST names the Cargo integration target to run (default: bsimcmg, the
 # full matrix). bsimcmg_dc selects only the DC check within that target. Any
-# other target runs all of its ignored tests. The DC and ring wrappers set it.
+# other target runs all of its ignored tests. bsimcmg_jacobian needs only the
+# pinned model for its in-process check.
 # Downloads stay in a temporary directory, which is removed on exit.
 set -eu
 
@@ -38,11 +39,6 @@ case "$suite" in
     *) set -- ;;
 esac
 
-[ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || fail "the pinned OpenVAF binary needs Linux x86_64"
-[ -n "${NGSPICE_BIN:-}" ] || fail "set NGSPICE_BIN to an ngspice 47 executable"
-[ -x "$NGSPICE_BIN" ] || fail "NGSPICE_BIN is not executable: $NGSPICE_BIN"
-NGSPICE_BIN=$(readlink -f "$NGSPICE_BIN")
-
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -60,14 +56,26 @@ fetch() {
     download "$1" "$2" "$3.tar.gz"
     tar -xzf "$3.tar.gz" -C "$3"
 }
+
+if [ "$suite" != bsimcmg_jacobian ]; then
+    [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || fail "the pinned OpenVAF binary needs Linux x86_64"
+    [ -n "${NGSPICE_BIN:-}" ] || fail "set NGSPICE_BIN to an ngspice 47 executable"
+    [ -x "$NGSPICE_BIN" ] || fail "NGSPICE_BIN is not executable: $NGSPICE_BIN"
+    NGSPICE_BIN=$(readlink -f "$NGSPICE_BIN")
+    fetch "$VAF_URL" "$VAF_SHA" "$work/openvaf"
+    OPENVAF_BIN=$work/openvaf/$VAF/bin/openvaf-r
+    export OPENVAF_BIN NGSPICE_BIN
+    echo "input SHA-256: openvaf $VAF_SHA"
+    "$OPENVAF_BIN" --version
+    sha256sum "$OPENVAF_BIN" "$NGSPICE_BIN"
+    "$NGSPICE_BIN" -v | grep -E 'ngspice-|Creation Date'
+fi
+
 fetch "$MODEL_URL" "$MODEL_SHA" "$work/model"
-fetch "$VAF_URL" "$VAF_SHA" "$work/openvaf"
-
 BSIMCMG_SOURCE=$work/model/CMC.jl-$MODEL_REV/cmc_models/bsimcmg107/bsimcmg.va
-OPENVAF_BIN=$work/openvaf/$VAF/bin/openvaf-r
-export BSIMCMG_SOURCE OPENVAF_BIN NGSPICE_BIN
+export BSIMCMG_SOURCE
+echo "input SHA-256: model $MODEL_SHA"
 
-echo "input SHA-256: model $MODEL_SHA, openvaf $VAF_SHA"
 if [ "$suite" = bsimcmg ]; then
     ASAP7_MODELCARD=$work/7nm_TT_160803.pm
     download "$CARD_URL" "$CARD_SHA" "$ASAP7_MODELCARD"
@@ -79,9 +87,6 @@ echo "compactc revision: $(git -C "$root" describe --always --dirty)"
 echo "C compiler: $("${CC:-cc}" --version | head -n 1)"
 sed -n 's/^model name[^:]*: /CPU: /p' /proc/cpuinfo | head -n 1
 echo "logical CPUs: $(nproc)"
-"$OPENVAF_BIN" --version
-sha256sum "$OPENVAF_BIN" "$NGSPICE_BIN"
-"$NGSPICE_BIN" -v | grep -E 'ngspice-|Creation Date'
 
 cd "$root"
 # The test binary holds the compactc compiler; record its hash too.
