@@ -141,3 +141,9 @@ these times are not a benchmark. The gap between the builds is tracked in
 | ngspice | 47, built by the [recipe above](#get-ngspice-47), executable SHA-256 `7e8ba9c5eb18766cb757c522305c99d5cb82c36ab408d2d7d743c157ddcbadb7` |
 | Test executable (run 1) | SHA-256 `7187b8a1d17c2201a937cd9fd92bc7890dbd10438a5d29b1442816fd70511f1d` |
 | Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, virtual machine, Linux x86_64 |
+
+## Single-device transient
+
+The reduced `devtype=1 pvag=0` pulse test records the original drain-current
+failure, the attempted steps where the two runs separate, and a comparison
+at two internal step caps. [Experiment and reproducing command](bsimcmg-transient.md)

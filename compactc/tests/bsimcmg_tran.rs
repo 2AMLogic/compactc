@@ -206,11 +206,7 @@ endmodule
     let control = |case, grid| run(dir, case, "openvaf", "0.7000000000000000", grid);
     let adaptive_control = control("control", Trace::Accepted);
     let interpolated_control = control("control-grid", Trace::FivePs(None));
-    compare(
-        "OpenVAF VD spelling",
-        reference,
-        &interpolated_control,
-    );
+    compare("OpenVAF VD spelling", reference, &interpolated_control);
     compare(
         "OpenVAF control vs original compactc",
         &interpolated_control,
