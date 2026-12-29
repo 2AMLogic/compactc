@@ -81,6 +81,21 @@
 //! these is moved into a charge: `g * ddt(q)` is not written as the
 //! derivative of `g * q`, which differs from it by `q * ddt(g)`.
 //!
+//! # `idt`
+//!
+//! `idt(x)` and `idt(x, ic)` (4.5.4) each add one unknown `y`, the value of
+//! the call, with the row `ddt(y) - x = 0`. With an initial value the row is
+//! `y - ic = 0` where [`Input::HoldsInitialCondition`] is set, at an
+//! operating point, and the Jacobian has the derivatives through `ic` there.
+//! Without one the operating point has `x = 0`, which needs a feedback path
+//! through the circuit to give `y`; with none the matrix is singular and the
+//! simulator, not the lowering, fails. In an arm a parameter does not
+//! select, the row is `y = 0`. See [`Integral`].
+//!
+//! The initial value takes effect through the operating point alone: a
+//! transient that skips it, as ngspice's `uic` does, starts `y` from the
+//! simulator's own initial conditions, not from `ic`.
+//!
 //! # Variables and control flow
 //!
 //! An assignment names the value of its expression (5.7), so a variable is
@@ -467,7 +482,8 @@
 //!
 //! What the lowering does not take is reported where it stands: a statement
 //! or an expression the semantic stage left out; `casex` and `casez`, which
-//! compare bits; the analog operators other than `ddt`, `ddx` and `limexp`;
+//! compare bits; the analog operators other than `ddt`, `ddx`, `idt` and
+//! `limexp`; the reset and the tolerance of `idt`;
 //! a `ddx` with respect to the flow of a branch or of an expression that
 //! holds `ddt`; a bias-dependent change of source type; a flow through a
 //! port (`I(<p>)`); and a noise source contributed to a potential, or one
@@ -602,6 +618,13 @@ pub enum Input {
     /// The value the loop `id`, which runs when an instance is set up, left
     /// the variable with. It stays constant in time.
     LoopValue { id: usize, var: VarId },
+    /// The value of an `idt` call (Accellera Verilog-AMS LRM, 4.5.4), by its
+    /// index in [`Lowered::integrals`]: an unknown of the circuit.
+    Integral(usize),
+    /// Whether this evaluation holds every `idt` that has an initial value
+    /// at it, as an operating point does (4.5.4): 1 or 0, and 1 where
+    /// [`Inputs`] does not set it.
+    HoldsInitialCondition,
 }
 
 /// What a node of the DAG is.
@@ -816,6 +839,23 @@ pub struct Contribution {
     pub charge: Option<NodeId>,
 }
 
+/// The equation of one `idt(x)` or `idt(x, ic)` call (Accellera Verilog-AMS
+/// LRM, 4.5.4) over the DAG. The call reads an unknown `y` of its own,
+/// [`Input::Integral`], and the equation of `y` is `s + ddt(q) = 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Integral {
+    /// The node that reads the unknown.
+    pub value: NodeId,
+    /// `-x`; with an initial value, `y - ic` where the evaluation holds it
+    /// ([`Input::HoldsInitialCondition`]) and `-x` elsewhere. `y` in an arm
+    /// that does not run.
+    pub static_part: NodeId,
+    /// `y`, and zero in an arm that does not run.
+    pub charge: NodeId,
+    /// From the name of the operator to the closing parenthesis.
+    pub span: Span,
+}
+
 /// A branch whose potential source is identically zero, so that its two
 /// nodes can be merged instead of carrying a current unknown (OSDI v0.3
 /// collapsible node pairs, §5.1.7-5.1.9).
@@ -932,6 +972,8 @@ pub struct Lowered {
     /// Branches that merge their nodes in place of a current unknown, in the
     /// order of the branches.
     collapsible: Vec<Collapsible>,
+    /// The equations of the `idt` calls, by the index of each.
+    integrals: Vec<Integral>,
     /// The noise sources of the module, in the order they are written.
     noise: Vec<NoiseSource>,
     /// The system tasks of the analog block that report or end the
@@ -1028,6 +1070,13 @@ impl Lowered {
     /// The inputs the DAG reads, in the order they are first met.
     pub fn inputs(&self) -> &[Input] {
         &self.inputs
+    }
+
+    /// The equations of the `idt` calls of the analog block, in the order
+    /// they are lowered. The index of each is that of its unknown,
+    /// [`Unknown::Integral`].
+    pub fn integrals(&self) -> &[Integral] {
+        &self.integrals
     }
 
     /// The noise sources of the module, in the order they are written.
@@ -1276,6 +1325,11 @@ impl Lowered {
                     .flatten()
             }))
             .chain(self.outputs.iter().map(|&(_, node)| node))
+            .chain(
+                self.integrals
+                    .iter()
+                    .flat_map(|integral| [integral.static_part, integral.charge]),
+            )
             .chain(self.roots.iter().copied())
             .chain(self.checks.output_checks())
     }
@@ -1561,14 +1615,17 @@ impl Differentiated {
     }
 }
 
-/// A coordinate of the circuit equations. Voltages precede branch currents
-/// and each group follows source order. The reference node has no coordinate.
+/// A coordinate of the circuit equations. Voltages precede branch currents,
+/// which precede the values of the `idt` calls, and each group follows
+/// source order. The reference node has no coordinate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unknown {
     /// Voltage at a node.
     Voltage(CircuitNode),
     /// Current in the declared orientation of a branch.
     Current(BranchId),
+    /// The value of an `idt` call, by its index in [`Lowered::integrals`].
+    Integral(usize),
 }
 
 impl From<CircuitNode> for Unknown {
@@ -1711,7 +1768,7 @@ impl Inputs {
     /// unset circuit or instance input has value `nan`.
     pub fn get(&self, input: Input) -> f64 {
         self.values.get(&input).copied().unwrap_or(match input {
-            Input::TaskPhase(_) => 1.0,
+            Input::TaskPhase(_) | Input::HoldsInitialCondition => 1.0,
             _ => f64::NAN,
         })
     }
@@ -1920,6 +1977,7 @@ struct Builder<'a> {
     /// Branches with a potential contribution that is not the constant zero.
     driven: HashSet<BranchId>,
     collapsible: Vec<Collapsible>,
+    integrals: Vec<Integral>,
     /// The source of each branch on the path being lowered.
     sources: Vec<Source>,
     noise: Vec<NoiseSource>,
@@ -1991,6 +2049,7 @@ impl<'a> Builder<'a> {
             probed: HashSet::new(),
             driven: HashSet::new(),
             collapsible: Vec::new(),
+            integrals: Vec::new(),
             sources: Vec::new(),
             noise: Vec::new(),
             messages: Vec::new(),
@@ -2122,6 +2181,7 @@ impl<'a> Builder<'a> {
             contributions: self.contributions,
             currents: self.currents,
             collapsible: self.collapsible,
+            integrals: self.integrals,
             noise: self.noise,
             messages: self.messages,
             bounds: self.bounds,
@@ -2149,6 +2209,7 @@ impl<'a> Builder<'a> {
             contributions,
             currents,
             collapsible,
+            integrals,
             noise,
             checks,
             messages,
@@ -2183,6 +2244,7 @@ impl<'a> Builder<'a> {
             probed: HashSet::new(),
             driven: HashSet::new(),
             collapsible,
+            integrals,
             sources: Vec::new(),
             noise,
             checks,
@@ -2213,7 +2275,9 @@ impl<'a> Builder<'a> {
         // A node reads a probe when it is the probe, or reads a node that
         // does; the nodes come in order, so the nodes it reads are done.
         for index in 0..builder.nodes.len() {
-            if let NodeKind::Input(input @ Input::Probe { .. }) = builder.nodes[index].kind {
+            if let NodeKind::Input(input @ (Input::Probe { .. } | Input::Integral(_))) =
+                builder.nodes[index].kind
+            {
                 builder.probes.push((input, NodeId(index)));
                 builder.reaches.push(vec![false; index]);
             }
@@ -2247,7 +2311,12 @@ impl<'a> Builder<'a> {
         }
         let time_invariant = match &kind {
             NodeKind::Const(_) | NodeKind::SimParamGiven(_) => true,
-            NodeKind::Input(Input::Probe { .. } | Input::TaskPhase(_)) => false,
+            NodeKind::Input(
+                Input::Probe { .. }
+                | Input::TaskPhase(_)
+                | Input::Integral(_)
+                | Input::HoldsInitialCondition,
+            ) => false,
             NodeKind::Input(_) => true,
             NodeKind::Unary { operand, .. }
             | NodeKind::Limexp(operand)
@@ -2277,7 +2346,7 @@ impl<'a> Builder<'a> {
         };
         if let NodeKind::Input(input) = kind {
             self.inputs.push(input);
-            if matches!(input, Input::Probe { .. }) {
+            if matches!(input, Input::Probe { .. } | Input::Integral(_)) {
                 self.probes.push((input, NodeId(self.nodes.len())));
                 self.reaches.push(vec![false; self.nodes.len()]);
             }
@@ -3257,7 +3326,13 @@ impl<'a> Builder<'a> {
                 continue;
             }
             match &self.nodes[node.0].kind {
-                NodeKind::Input(Input::Probe { .. } | Input::TaskPhase(_) | Input::SimParam(_))
+                NodeKind::Input(
+                    Input::Probe { .. }
+                    | Input::TaskPhase(_)
+                    | Input::SimParam(_)
+                    | Input::Integral(_)
+                    | Input::HoldsInitialCondition,
+                )
                 | NodeKind::SimParamGiven(_)
                 | NodeKind::Limit { .. } => return false,
                 kind => stack.extend(kind.operands()),
@@ -3816,6 +3891,7 @@ impl<'a> Builder<'a> {
                         Form::zero()
                     }
                 },
+                AnalogOperator::Idt => self.idt(args, span, env),
                 AnalogOperator::Limexp => {
                     let operand = self.argument(args, "limexp", env);
                     Form::maybe(operand.map(|operand| self.intern(NodeKind::Limexp(operand), span)))
@@ -3943,6 +4019,67 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `idt(x)` and `idt(x, ic)` (4.5.4): the value is a new unknown `y`,
+    /// with the equation `ddt(y) - x = 0`. With an initial value the
+    /// equation is `y - ic = 0` where the evaluation holds it: an operating
+    /// point. Without one an operating point has `x = 0`, which only a loop
+    /// through the circuit can solve for `y`; where there is none the matrix
+    /// is singular, and the simulator reports it. In an arm that does not
+    /// run, `y = 0`. The reset and the tolerance are reported.
+    fn idt(&mut self, args: &[Expr], span: Span, env: &Env) -> Form {
+        for (index, part) in [
+            (2, "a reset, its third argument"),
+            (3, "a tolerance, its fourth argument"),
+        ] {
+            if let Some(arg) = args.get(index) {
+                self.unsupported(
+                    arg.span,
+                    format!("the lowering does not support `idt` with {part}, yet"),
+                );
+            }
+        }
+        if args.len() > 2 {
+            return Form::zero();
+        }
+        let operand = self.argument(args, "idt", env);
+        let initial = args.get(1).map(|arg| {
+            let form = self.expr(arg, env);
+            self.plain(form, "is the initial value of `idt`", arg.span)
+        });
+        // Either has been reported where it holds `ddt`.
+        let (Some(operand), false) = (operand, initial == Some(None)) else {
+            return Form::zero();
+        };
+        let index = self.integrals.len();
+        let value = self.intern(NodeKind::Input(Input::Integral(index)), span);
+        let mut static_part = self.negated(operand, span);
+        if let Some(initial) = initial.flatten() {
+            let holds = self.intern(NodeKind::Input(Input::HoldsInitialCondition), span);
+            let difference = self.binary(BinaryOp::Sub, value, initial, span);
+            static_part = self.select(holds, difference, static_part, span);
+        }
+        // An arm that does not run leaves `y = 0`, and no singular row.
+        for guard in (0..self.guards.len()).rev() {
+            let Guard {
+                condition,
+                when_true,
+            } = self.guards[guard];
+            static_part = if when_true {
+                self.select(condition, static_part, value, span)
+            } else {
+                self.select(condition, value, static_part, span)
+            };
+        }
+        let charge = self.guarded(value, span);
+        self.integrals.push(Integral {
+            value,
+            static_part,
+            charge,
+            span,
+        });
+        Form::of(value)
+    }
+
     /// `ddx(operand, V(p))`: the derivative of `operand` with respect to the
     /// voltage of one terminal (4.5.6), as the sum of what each branch
     /// potential the DAG reads that names the terminal contributes, with the
@@ -4024,6 +4161,14 @@ impl<'a> Builder<'a> {
             }
         }
     }
+}
+
+/// One circuit equation before its derivatives are taken: the rows it
+/// stamps, with the sign of each, and what it adds to them.
+struct Equation {
+    rows: [Option<(Unknown, bool)>; 2],
+    value: Form,
+    span: Span,
 }
 
 /// The differentiation of a lowered DAG: the derivative of every contribution
@@ -4541,7 +4686,7 @@ impl<'a> Differentiator<'a> {
     /// the implicit voltage and current on the left are differentiated by
     /// exactly the same rules as the expressions in the source. Each term
     /// goes to voltage rows (terminal KCL) or to the branch current row.
-    fn equations(&mut self) -> Vec<(BranchId, Side, Form)> {
+    fn equations(&mut self) -> Vec<Equation> {
         let mut equations = Vec::new();
         for (index, path) in self.module.branches.iter().enumerate() {
             let branch = BranchId(index);
@@ -4563,13 +4708,13 @@ impl<'a> Differentiator<'a> {
             }
             if !self.dag.currents.contains(&branch) {
                 if contribution.is_some() {
-                    equations.push((branch, Side::Potential, value));
+                    equations.push(self.equation(branch, Side::Potential, value));
                 }
                 continue;
             }
             let span = path.span;
             let current = self.dag.signal(branch, Side::Flow, span);
-            equations.push((branch, Side::Potential, Form::of(current)));
+            equations.push(self.equation(branch, Side::Potential, Form::of(current)));
             // An unsourced current probe is an ideal ammeter (LRM 5.4.2.1).
             // The current row enforces V - S - ddt(Q) = 0 for a potential
             // source, or i - S - ddt(Q) = 0 for a probed current source.
@@ -4583,16 +4728,32 @@ impl<'a> Differentiator<'a> {
             } else {
                 current
             };
-            equations.push((
-                branch,
-                Side::Flow,
-                Form {
-                    static_part: self.dag.difference(Some(lhs), value.static_part, span),
-                    charge: self.dag.signed(value.charge, false, span),
+            let row = Form {
+                static_part: self.dag.difference(Some(lhs), value.static_part, span),
+                charge: self.dag.signed(value.charge, false, span),
+            };
+            equations.push(self.equation(branch, Side::Flow, row));
+        }
+        // The row of each `idt` call: `s + ddt(q) = 0` (4.5.4).
+        for (index, integral) in self.dag.integrals.iter().enumerate() {
+            equations.push(Equation {
+                rows: [Some((Unknown::Integral(index), true)), None],
+                value: Form {
+                    static_part: Some(integral.static_part),
+                    charge: Some(integral.charge),
                 },
-            ));
+                span: integral.span,
+            });
         }
         equations
+    }
+
+    fn equation(&self, branch: BranchId, side: Side, value: Form) -> Equation {
+        Equation {
+            rows: self.incidence(branch, side),
+            value,
+            span: self.module[branch].span,
+        }
     }
 
     /// A potential uses signed terminal incidence; a current has its own
@@ -4616,12 +4777,10 @@ impl<'a> Differentiator<'a> {
         dest.charge = self.dag.sum(dest.charge, charge, span);
     }
 
-    fn stamp(mut self, equations: Vec<(BranchId, Side, Form)>) -> Differentiated {
+    fn stamp(mut self, equations: Vec<Equation>) -> Differentiated {
         let mut entries = BTreeMap::new();
         let mut residuals = BTreeMap::new();
-        for (branch, side, value) in equations {
-            let span = self.module[branch].span;
-            let rows = self.incidence(branch, side);
+        for Equation { rows, value, span } in equations {
             for (row, positive) in rows.into_iter().flatten() {
                 self.accumulate(residuals.entry(row).or_default(), value, positive, span);
             }
@@ -4637,10 +4796,11 @@ impl<'a> Differentiator<'a> {
                 if slope == Form::zero() {
                     continue;
                 }
-                let (Input::Probe { branch, side }, _) = self.dag.probes[probe] else {
-                    continue;
+                let cols = match self.dag.probes[probe].0 {
+                    Input::Probe { branch, side } => self.incidence(branch, side),
+                    Input::Integral(index) => [Some((Unknown::Integral(index), true)), None],
+                    _ => continue,
                 };
-                let cols = self.incidence(branch, side);
                 for (row, leaves) in rows.into_iter().flatten() {
                     for (col, positive) in cols.into_iter().flatten() {
                         self.accumulate(

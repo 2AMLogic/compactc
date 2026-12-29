@@ -44,6 +44,11 @@
 //! row with respect to an independent voltage or current (OSDI v0.3 §2.4).
 //! The SPICE right-hand side loads give `J x` minus the stored residual.
 //!
+//! The value of each `idt` call (4.5.4) is an unknown with a row of its own
+//! ([`crate::ad::Integral`]). Its initial value holds in an evaluation that
+//! has neither `ANALYSIS_AC` nor `ANALYSIS_NOISE` and either lacks
+//! `ANALYSIS_TRAN` or has `abstime` zero.
+//!
 //! A noise source a contribution adds (Accellera Verilog-AMS LRM, 4.6.4) is
 //! one entry of the descriptor's table, attached to the branch current row
 //! if one exists or to the two terminal rows
@@ -685,7 +690,7 @@ impl<'a> Model<'a> {
             .jacobian()
             .residuals()
             .map(|(row, _)| row)
-            .filter(|row| matches!(row, Unknown::Current(_)));
+            .filter(|row| matches!(row, Unknown::Current(_) | Unknown::Integral(_)));
         let nodes = voltages
             .chain(currents)
             .enumerate()
@@ -761,7 +766,8 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Descriptor order is ports, internal voltages, then branch currents (§5.1.4).
+    /// Descriptor order is ports, internal voltages, branch currents, then
+    /// the values of the `idt` calls (§5.1.4).
     fn unknowns(&self) -> impl Iterator<Item = (usize, Unknown)> + '_ {
         self.nodes.iter().map(|(&node, &index)| (index, node))
     }
@@ -780,6 +786,9 @@ impl<'a> Model<'a> {
 
     fn unknown_name(&self, unknown: Unknown) -> String {
         match unknown {
+            // No Verilog-A identifier has parentheses, so no node of the
+            // model has this name.
+            Unknown::Integral(index) => format!("idt({index})"),
             Unknown::Voltage(node) => self.source[node].name.name.clone(),
             Unknown::Current(branch) => {
                 let path = &self.source[branch];
@@ -995,6 +1004,8 @@ fn prelude() -> String {
 #define OSDI_CALC_REACT_JACOBIAN 8u
 #define OSDI_CALC_NOISE 16u
 #define OSDI_CALC_OP 32u
+#define OSDI_ANALYSIS_NOISE 1024u
+#define OSDI_ANALYSIS_AC 4096u
 #define OSDI_ANALYSIS_TRAN 8192u
 
 /* §6.6, §6.8 */
@@ -2022,6 +2033,26 @@ impl<'a> Block<'a> {
                     format!("{c}before_fatal")
                 }
             }),
+            // Only the equations of `eval` read these two.
+            Input::Integral(index) => {
+                let index = self.model.unknown(Unknown::Integral(*index)).ok_or_else(|| {
+                    Diagnostic::error(
+                        Kind::Unsupported,
+                        Some(span),
+                        "the value of `idt` is read outside the device equations",
+                    )
+                })?;
+                self.used.nodes.insert(index);
+                Ok(format!("c->n[{index}]"))
+            }
+            // An operating point holds an integrator at its initial value
+            // (4.5.4). A small-signal analysis does not, though ngspice 47
+            // flags its evaluation as `ANALYSIS_DC` too. The operating point
+            // of its transient analysis has `ANALYSIS_TRAN` alone, at time
+            // zero (measured, 2026-12-29).
+            Input::HoldsInitialCondition => Ok(format!(
+                "(({c}info->flags & (OSDI_ANALYSIS_AC | OSDI_ANALYSIS_NOISE)) == 0u && (({c}info->flags & OSDI_ANALYSIS_TRAN) == 0u || {c}info->abstime == 0.0))"
+            )),
             Input::Probe { branch, side } => {
                 if self.callback.scope() == Scope::Model {
                     return Err(Diagnostic::error(
@@ -3053,6 +3084,8 @@ impl Model<'_> {
                 };
                 let (units, residual_units, is_flow) = match node {
                     Unknown::Voltage(_) => ("V", "A", false),
+                    // The integrand carries no unit the lowering knows.
+                    Unknown::Integral(_) => ("", "", false),
                     Unknown::Current(branch) => {
                         let (flow, potential) = &self.branch_units[branch.0];
                         // The row of a flow source balances flows. That of a

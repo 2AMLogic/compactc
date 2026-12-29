@@ -338,7 +338,8 @@ leave a variable with is a setup value, which the analog block reads before
 it assigns the variable as an input an instance computes once when it is set
 up, from its parameters and its temperature (`Lowered::setup_values`), and
 which passes through `ddt` as a parameter does. `casex` and `casez`, the
-analog operators other than `ddt`, `ddx` and `limexp`, a bias-dependent
+analog operators other than `ddt`, `ddx`, `idt` and `limexp`, the reset and
+the tolerance of `idt` (its third and fourth arguments), a bias-dependent
 switch of source type and a port flow probe (`I(<p>)`)
 are reported the same way, as is a contribution, an access function or an
 analog operator in an `analog initial` block, which needs the solution the
@@ -458,6 +459,22 @@ side clears the old value, including its charge or flux (5.6.1.3).
 A parameter can select the source type (5.6.5). If no contribution runs,
 a source has zero flow for that iteration.
 
+`idt(x)` and `idt(x, ic)` (4.5.4) each add one unknown `y`, the value of the
+call, after the branch currents, with the equation `ddt(y) - x = 0`. With an
+initial value the equation is `y - ic = 0` at an operating point, the
+derivatives through a bias-dependent `ic` included. The generated library
+takes an evaluation for one when it has neither `ANALYSIS_AC` nor
+`ANALYSIS_NOISE` and either lacks `ANALYSIS_TRAN` or stands at time zero, as
+ngspice 47 flags the operating point of its transient analysis
+`ANALYSIS_TRAN` alone. Without an initial value an operating point has
+`x = 0`, which needs a feedback path to give `y`; with none the matrix is
+singular and the simulator reports it (ngspice 47 then falls back to its
+pseudo-transient operating point, which gives a value). In an arm a parameter
+does not select, the equation is `y = 0`. A transient with `uic` skips the
+operating point and does not start from `ic`. `tests/idt.rs` checks the
+Jacobian against finite differences, and `tests/ngspice_idt.rs` DC, AC and
+transient against closed forms, with the tolerances it states.
+
 The tests under `tests/ad.rs` check every entry of the stamp against closed
 forms, against a dual-number oracle written from the
 formulas of the models at seeded random biases to within 1e-11, and against a
@@ -481,7 +498,8 @@ the `sqrt` of the diode is not evaluated above the barrier where its argument
 is negative. The mathematical functions are those of libm, and `limexp` has
 one helper of its own. The unknowns of the descriptor are the terminals, in
 the order of the module header, then the internal nodes the analog block
-branches to, then the branch currents in declaration or first-access order.
+branches to, then the branch currents in declaration or first-access order,
+then the values of the `idt` calls, named `idt(0)` and so on.
 A net declared as ground has no unknown. A current node has `is_flow` set
 (OSDI v0.3 §5.4) and takes the units of the flow of its branch's discipline,
 A for an electrical branch and W for a thermal one. Its residual units are
