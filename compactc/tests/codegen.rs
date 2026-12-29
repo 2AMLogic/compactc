@@ -1653,6 +1653,32 @@ fn defaults_and_overrides_behave_as_declared_and_a_value_outside_its_range_is_na
 }
 
 #[test]
+fn scaled_and_exponent_closed_lower_bounds_accept_the_same_model_overrides() {
+    let boundary = 1e-10_f64;
+    for literal in ["0.1n", "1e-10"] {
+        let scratch = Scratch::new("codegen-lower-bound");
+        let library = inline_model(
+            &scratch,
+            &format!("parameter real r = 1.0 from [{literal}:inf);"),
+            "I(p,n) <+ V(p,n) / r;",
+            &Options::default(),
+        );
+        let descriptor = library.descriptor(0).unwrap();
+        for (value, expected_error) in [
+            (boundary.next_down(), Some(out_of_bounds(1))),
+            (boundary, None),
+            (boundary.next_up(), None),
+        ] {
+            assert_eq!(
+                Device::setup(descriptor, 300.15, &[("r", value)], &[]).err(),
+                expected_error,
+                "r = {value:e} with lower bound {literal}"
+            );
+        }
+    }
+}
+
+#[test]
 fn exclusions_integer_parameters_and_bounds_over_other_parameters_are_checked() {
     let scratch = Scratch::new("codegen-ranges");
     let output = scratch.path().join("ranges.osdi");
