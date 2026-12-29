@@ -489,6 +489,14 @@ pub struct Node {
     pub discipline: Option<DisciplineId>,
 }
 
+impl Node {
+    /// Whether the terminal is a ground (Accellera Verilog-AMS LRM, 3.6.4),
+    /// which no unknown stands for.
+    pub(crate) fn is_ground(&self) -> bool {
+        self.ground.is_some() || matches!(self.kind, NodeKind::Ground)
+    }
+}
+
 /// Which kind of terminal a [`Node`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeKind {
