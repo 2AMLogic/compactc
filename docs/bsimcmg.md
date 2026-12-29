@@ -115,6 +115,13 @@ Platinum 8488C), ngspice 47 built as above, C compiler GCC 13.3.0, against
 OpenVAF-Reloaded v24.0.2mob. Each entry is the largest deviation divided by its
 allowed bound over every quantity of the analysis; a cell passes at 1 or below.
 
+The run was at compactc revision `9e8f65b`. SHA-256 of the executables:
+`openvaf-r`
+`ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a`, ngspice
+`61d61098c605e6e5260d9f7d4502f504460015d56baea339dbf4bf57ddd276b3`, test
+executable
+`baaca4ede39d211b70cfafdebee892f91f3096a7dba7abfa09f71a952eb5f6fe`.
+
 | Device | dc-gate | dc-drain | ac-gate | ac-drain | noise | tran |
 |---|---|---|---|---|---|---|
 | `default-n` | 1.0e-8 | 9.7e-10 | 4.4e-10 | 9.7e-10 | 1.4e-9 | 1.1e-4 |
