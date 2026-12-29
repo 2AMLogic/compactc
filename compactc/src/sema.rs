@@ -820,6 +820,9 @@ pub enum StmtKind {
     Null,
     /// A sequential block (5.3.1), with its statements.
     Block(Vec<Stmt>),
+    /// The equation of an integral in a message argument and the steps that
+    /// supply it. It runs on the enclosing analog path between reports.
+    MessageIntegral(Vec<Stmt>),
     /// An assignment to a variable (5.7), with the value converted to the
     /// type of the variable.
     Assignment {
@@ -3576,7 +3579,7 @@ impl Analyzer {
     fn break_recursion(&mut self, from: FunctionId, stmt: &mut Stmt, reaches: &[Vec<bool>]) {
         match &mut stmt.kind {
             StmtKind::Null | StmtKind::Invalid => {}
-            StmtKind::Block(statements) => {
+            StmtKind::Block(statements) | StmtKind::MessageIntegral(statements) => {
                 for statement in statements {
                     self.break_recursion(from, statement, reaches);
                 }
@@ -3734,7 +3737,7 @@ impl Analyzer {
             body_heights,
             call_depths,
             limit_sites: 0,
-            task_argument: false,
+            task_argument: None,
             nesting: 1, // `one` may group the analog statement and its calls in a block.
             diags: &mut self.diags,
             expansions: 0,
@@ -6317,7 +6320,7 @@ impl InlineNode<'_> {
                 },
                 Statement(statement) => match &statement.kind {
                     StmtKind::Null | StmtKind::Invalid => {}
-                    StmtKind::Block(stmts) => {
+                    StmtKind::Block(stmts) | StmtKind::MessageIntegral(stmts) => {
                         pending.extend(stmts.iter().map(|stmt| (Statement(stmt), child)));
                     }
                     // `one` may group the statement and its call steps.
@@ -6420,6 +6423,12 @@ fn copied(copies: &Copies, variable: VarId) -> VarId {
     copies.get(&variable).copied().unwrap_or(variable)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskArgument {
+    Message,
+    BoundStep,
+}
+
 /// Inlines the calls of the analog functions of a module into the
 /// statements of its analog blocks (Accellera Verilog-AMS LRM, 4.7.3), so
 /// that the HIR hands on no call.
@@ -6434,7 +6443,7 @@ struct Inliner<'a> {
     /// Number of distinct limiting calls in the expanded module so far.
     limit_sites: usize,
     /// Capture stateful calls in the task's phase-guarded argument steps.
-    task_argument: bool,
+    task_argument: Option<TaskArgument>,
     /// Depth at which the current body's statements are being inserted.
     nesting: usize,
     diags: &'a mut Diagnostics,
@@ -6544,6 +6553,7 @@ impl<'a> Inliner<'a> {
     fn statement(&mut self, stmt: &Stmt, copies: &Copies, depth: usize, out: &mut Vec<Stmt>) {
         let span = stmt.span;
         match &stmt.kind {
+            StmtKind::MessageIntegral(_) => unreachable!("created while inlining a message"),
             StmtKind::Null | StmtKind::Invalid => out.push(stmt.clone()),
             StmtKind::Block(block) => out.push(Stmt {
                 kind: StmtKind::Block(self.statements(block, copies, depth + 1)),
@@ -6611,7 +6621,7 @@ impl<'a> Inliner<'a> {
             StmtKind::Task(source) => {
                 let mut task = source.clone();
                 task.argument_steps.caller_variables = self.vars.len();
-                let outer = std::mem::replace(&mut self.task_argument, true);
+                let outer = self.task_argument.replace(TaskArgument::Message);
                 let arguments = self.eager_operands(
                     source.arguments(),
                     copies,
@@ -6629,7 +6639,7 @@ impl<'a> Inliner<'a> {
             }
             StmtKind::BoundStep { value, .. } => {
                 let caller_variables = self.vars.len();
-                let outer = std::mem::replace(&mut self.task_argument, true);
+                let outer = self.task_argument.replace(TaskArgument::BoundStep);
                 let (statements, value) = self.operand(value, copies, depth);
                 self.task_argument = outer;
                 out.push(Stmt {
@@ -6903,6 +6913,28 @@ impl<'a> Inliner<'a> {
         out: &mut Vec<Stmt>,
     ) -> Expr {
         let span = expr.span;
+        // Keep the whole integrand (including inlined calls and limiters)
+        // in source order, under any enclosing statement or missing-default
+        // guard. Only the message's reporting schedule is suspended.
+        if self.task_argument == Some(TaskArgument::Message)
+            && matches!(
+                expr.kind,
+                ExprKind::Call {
+                    function: Function::Operator(AnalogOperator::Idt),
+                    ..
+                }
+            )
+        {
+            let outer = self.task_argument.take();
+            let (mut steps, integral) = self.operand(expr, copies, depth);
+            self.task_argument = outer;
+            let read = self.capture("integral", integral, depth, &mut steps);
+            out.push(Stmt {
+                kind: StmtKind::MessageIntegral(steps),
+                span,
+            });
+            return read;
+        }
         let kind = match &expr.kind {
             ExprKind::Const(_)
             | ExprKind::Param(_)
@@ -7023,9 +7055,8 @@ impl<'a> Inliner<'a> {
             ty: expr.ty,
             span,
         };
-        // A task's argument steps carry its phase guard. Both the limiting
-        // callback and the integrator equation must run in that phase.
-        if self.task_argument {
+        // Other stateful task arguments follow the task's phase.
+        if self.task_argument.is_some() {
             match value.kind {
                 ExprKind::Limit(_) => return self.capture("limited", value, depth, out),
                 ExprKind::Call {

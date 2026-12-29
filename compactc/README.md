@@ -460,7 +460,8 @@ A parameter can select the source type (5.6.5). If no contribution runs,
 a source has zero flow for that iteration.
 
 `idt(x)` and `idt(x, ic)` (4.5.4) each add one unknown `y`, the value of the
-call, after the branch currents, with the equation `ddt(y) - x = 0`. With an
+call, after the branch currents, with the equation `ddt(y) - x = 0`. For
+`x = s + ddt(q)` the row has static term `-s` and charge `y - q`. With an
 initial value the equation is `y - ic = 0` at an operating point, the
 derivatives through a bias-dependent `ic` included. The generated library
 takes an evaluation for one when it has neither `ANALYSIS_AC` nor
@@ -475,10 +476,14 @@ same equation holds for an integral in a `$simparam` default when the
 simulator supplies the parameter, or in a `$bound_step` argument outside
 transient analysis. Logical and conditional expressions containing an analog
 operator evaluate every operand (4.2.3), including the integrand and any
-`$limit` call in it. A transient with `uic` skips the operating point and
-does not start from `ic`. `tests/idt.rs` checks the Jacobian against finite
-differences, and `tests/ngspice_idt.rs` checks DC, AC and transient against
-closed forms, with the tolerances it states.
+`$limit` call in it. An integral in a message argument runs between reports.
+
+With `tran ... uic`, ngspice skips the operating-point solve. The first
+transient step establishes the initial charge from `ic` and the starting
+bias. Later steps integrate from that history, even when a voltage used by
+`ic` changes. `tests/idt.rs` checks the Jacobian against finite differences.
+`tests/ngspice_idt.rs` checks DC, AC and transient against closed forms and
+covers startup with and without the operating point.
 
 The tests under `tests/ad.rs` check every entry of the stamp against closed
 forms, against a dual-number oracle written from the

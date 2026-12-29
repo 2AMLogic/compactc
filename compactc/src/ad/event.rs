@@ -84,7 +84,7 @@ impl<'a> Scan<'a> {
                 self.events.push(body);
                 self.assigned.extend(writes(body));
             }
-            StmtKind::Block(statements) => {
+            StmtKind::Block(statements) | StmtKind::MessageIntegral(statements) => {
                 for statement in statements {
                     self.collect(statement, nested);
                 }
@@ -138,7 +138,7 @@ impl<'a> Scan<'a> {
                     }
                 }
             }
-            StmtKind::Block(statements) => {
+            StmtKind::Block(statements) | StmtKind::MessageIntegral(statements) => {
                 for statement in statements {
                     self.order(statement, ahead, reported);
                 }
@@ -193,7 +193,7 @@ enum Access {
 fn visit(stmt: &Stmt, found: &mut impl FnMut(Access)) {
     match &stmt.kind {
         StmtKind::Null | StmtKind::Invalid => {}
-        StmtKind::Block(statements) => {
+        StmtKind::Block(statements) | StmtKind::MessageIntegral(statements) => {
             for statement in statements {
                 visit(statement, found);
             }

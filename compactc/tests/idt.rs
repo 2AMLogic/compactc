@@ -266,6 +266,47 @@ fn an_integral_in_a_bound_step_argument_runs_only_in_transient() {
 }
 
 #[test]
+fn a_message_samples_a_continuously_solved_integral() {
+    let source = two_terminal(
+        r#"
+        $strobe("y=%g", idt($limit(V(i), "pnjlim", 0.025, 0.6), 2.0));
+        V(o) <+ V(i);
+    "#,
+    );
+    let (_scratch, library) = compiled("idt", "strobe", &source);
+    let descriptor = library.descriptor(0).unwrap();
+    let (i, y) = (node(descriptor, "i"), node(descriptor, "idt(0)"));
+    let mut device = Device::setup(descriptor, 300.0, &[], &[]).unwrap();
+    let mut bias = vec![0.0; device.unknowns().len()];
+    (bias[i], bias[y]) = (0.1, 2.0);
+    for reports in [0, 1, 1] {
+        let row = residuals(&mut device, Mode::SmallSignal, &bias)[y];
+        assert_eq!((row.resistive, row.reactive), (-0.1, 2.0));
+        assert_eq!(device.messages().len(), reports);
+    }
+    assert_eq!(device.messages()[0].0, "y=2\n");
+}
+
+#[test]
+fn a_charged_integrand_stamps_both_parts_of_its_equation() {
+    let source = two_terminal("V(o) <+ idt(3 * V(i) + ddt(V(i)*V(i)), 2.0);");
+    let (_scratch, library) = compiled("idt", "charged", &source);
+    let descriptor = library.descriptor(0).unwrap();
+    let (i, y) = (node(descriptor, "i"), node(descriptor, "idt(0)"));
+    let mut device = Device::setup(descriptor, 300.0, &[], &[]).unwrap();
+    let mut bias = vec![0.0; device.unknowns().len()];
+    (bias[i], bias[y]) = (0.5, 2.0);
+    let row = residuals(&mut device, Mode::SmallSignal, &bias)[y];
+    assert_eq!((row.resistive, row.reactive), (-1.5, 1.75));
+    let matrix = checked_jacobian(&mut device, Mode::SmallSignal, &bias);
+    assert_eq!(
+        (matrix[y][i].resistive, matrix[y][i].reactive),
+        (-3.0, -1.0)
+    );
+    assert_eq!((matrix[y][y].resistive, matrix[y][y].reactive), (0.0, 1.0));
+}
+
+#[test]
 fn the_name_of_the_unknown_differs_from_every_net() {
     let source = INTEGRATOR.replace(
         "electrical i, o, r;",
@@ -336,7 +377,6 @@ fn what_is_not_supported_is_reported_where_it_stands() {
             40,
             "a tolerance, its fourth argument",
         ),
-        ("idt(ddt(V(a, b)))", 23, "is an argument of `idt`"),
         (
             "idt(V(a, b), ddt(V(a, b)))",
             32,

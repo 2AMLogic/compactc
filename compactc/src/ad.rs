@@ -94,9 +94,9 @@
 //! `||` or `? :` the integrator runs whether or not the operand is read
 //! (4.2.3). See [`Integral`].
 //!
-//! The initial value takes effect through the operating point alone: a
-//! transient that skips it, as ngspice's `uic` does, starts `y` from the
-//! simulator's own initial conditions, not from `ic`.
+//! For an integrand `s + ddt(q)`, the integrated charge is `y - q`.
+//! Without a preceding operating point, the first transient solve supplies
+//! the initial charge `ic - q` to the first backward-Euler equation.
 //!
 //! # Variables and control flow
 //!
@@ -627,6 +627,12 @@ pub enum Input {
     /// at it, as an operating point does (4.5.4): 1 or 0, and 1 where
     /// [`Inputs`] does not set it.
     HoldsInitialCondition,
+    /// Whether the simulator is seeding charge history without a solved
+    /// operating point, on the first evaluation of the first step.
+    SeedingHistory,
+    /// Duration of the first step without an operating point while Newton
+    /// solves it, including retries. Zero elsewhere.
+    InitialStepSize,
 }
 
 /// What a node of the DAG is.
@@ -848,11 +854,9 @@ pub struct Contribution {
 pub struct Integral {
     /// The node that reads the unknown.
     pub value: NodeId,
-    /// `-x`; with an initial value, `y - ic` where the evaluation holds it
-    /// ([`Input::HoldsInitialCondition`]) and `-x` elsewhere. `y` in an arm
-    /// that does not run.
+    /// Static term of the row, including the initial-condition equation.
     pub static_part: NodeId,
-    /// `y`, and zero in an arm that does not run.
+    /// `y - q` for an integrand `s + ddt(q)`, zero in an inactive arm.
     pub charge: NodeId,
     /// From the name of the operator to the closing parenthesis.
     pub span: Span,
@@ -1771,6 +1775,7 @@ impl Inputs {
     pub fn get(&self, input: Input) -> f64 {
         self.values.get(&input).copied().unwrap_or(match input {
             Input::TaskPhase(_) | Input::HoldsInitialCondition => 1.0,
+            Input::SeedingHistory | Input::InitialStepSize => 0.0,
             _ => f64::NAN,
         })
     }
@@ -1987,6 +1992,10 @@ struct Builder<'a> {
     bounds: Vec<BoundStep>,
     limits: Vec<LimitCall>,
     guards: Vec<Guard>,
+    /// The guard controlling emission of the enclosing message, if any.
+    message_guard: Option<usize>,
+    /// Checks of integral equations that run between message emissions.
+    integral_checks: Vec<NodeId>,
     /// Whether a preceding `$fatal` has already run on this evaluation path.
     fatal_reached: Option<NodeId>,
     /// Defaults of scoped and local parameters, indexed by their lexical
@@ -2058,6 +2067,8 @@ impl<'a> Builder<'a> {
             bounds: Vec::new(),
             limits: Vec::new(),
             guards: Vec::new(),
+            message_guard: None,
+            integral_checks: Vec::new(),
             fatal_reached: None,
             local_params: HashMap::new(),
             unrolled: 0,
@@ -2176,7 +2187,8 @@ impl<'a> Builder<'a> {
 
     /// The DAG with the roots `roots` added to the ones the contributions
     /// give, which the evaluation reaches as well.
-    fn finish_with(self, roots: Vec<NodeId>) -> Lowered {
+    fn finish_with(mut self, roots: Vec<NodeId>) -> Lowered {
+        self.checks.analog.append(&mut self.integral_checks);
         let mut lowered = Lowered {
             nodes: self.nodes,
             inputs: self.inputs,
@@ -2254,6 +2266,8 @@ impl<'a> Builder<'a> {
             bounds,
             limits,
             guards: Vec::new(),
+            message_guard: None,
+            integral_checks: Vec::new(),
             fatal_reached: None,
             local_params: HashMap::new(),
             unrolled: 0,
@@ -2317,7 +2331,9 @@ impl<'a> Builder<'a> {
                 Input::Probe { .. }
                 | Input::TaskPhase(_)
                 | Input::Integral(_)
-                | Input::HoldsInitialCondition,
+                | Input::HoldsInitialCondition
+                | Input::SeedingHistory
+                | Input::InitialStepSize,
             ) => false,
             NodeKind::Input(_) => true,
             NodeKind::Unary { operand, .. }
@@ -2485,6 +2501,18 @@ impl<'a> Builder<'a> {
                 for statement in statements {
                     self.statement(statement, env);
                 }
+            }
+            StmtKind::MessageIntegral(steps) => {
+                let index = self.message_guard.take().expect("message argument");
+                let guard = self.guards.remove(index);
+                let start = self.checks.analog.len();
+                for step in steps {
+                    self.statement(step, env);
+                }
+                self.integral_checks
+                    .extend(self.checks.analog.drain(start..));
+                self.guards.insert(index, guard);
+                self.message_guard = Some(index);
             }
             StmtKind::Assignment { target, value } => {
                 let form = self.expr(value, env);
@@ -2859,10 +2887,13 @@ impl<'a> Builder<'a> {
             condition: enabled,
             when_true: true,
         });
+        let outer = self.message_guard;
+        self.message_guard = (phase != TaskPhase::Transient).then_some(self.guards.len() - 1);
         let mut taken = env.clone();
         for step in &steps.statements {
             self.statement(step, &mut taken);
         }
+        self.message_guard = outer;
         self.guards.pop();
         lower_task(self, &taken, start);
         // A formal can hold a charge without the task reading it. Only
@@ -3333,7 +3364,9 @@ impl<'a> Builder<'a> {
                     | Input::TaskPhase(_)
                     | Input::SimParam(_)
                     | Input::Integral(_)
-                    | Input::HoldsInitialCondition,
+                    | Input::HoldsInitialCondition
+                    | Input::SeedingHistory
+                    | Input::InitialStepSize,
                 )
                 | NodeKind::SimParamGiven(_)
                 | NodeKind::Limit { .. } => return false,
@@ -4049,26 +4082,68 @@ impl<'a> Builder<'a> {
         if args.len() > 2 {
             return Form::zero();
         }
-        let operand = self.argument(args, "idt", env);
-        let initial = args.get(1).map(|arg| {
-            let form = self.expr(arg, env);
-            self.plain(form, "is the initial value of `idt`", arg.span)
-        });
-        // Either has been reported where it holds `ddt`.
-        let (Some(operand), false) = (operand, initial == Some(None)) else {
+        let Some(arg) = args.first() else {
+            self.unsupported(span, "`idt` is applied to no expression");
             return Form::zero();
         };
+        let operand = self.expr(arg, env);
+        let initial = if let Some(arg) = args.get(1) {
+            let form = self.expr(arg, env);
+            let Some(initial) = self.plain(form, "is the initial value of `idt`", arg.span) else {
+                return Form::zero();
+            };
+            Some(initial)
+        } else {
+            None
+        };
+
         let index = self.integrals.len();
         let value = self.intern(NodeKind::Input(Input::Integral(index)), span);
-        let mut static_part = self.negated(operand, span);
-        if let Some(initial) = initial.flatten() {
+        let mut static_part = self
+            .signed(operand.static_part, false, span)
+            .unwrap_or(self.zero);
+        let mut charge = self
+            .difference(Some(value), operand.charge, span)
+            .unwrap_or(self.zero);
+        if let Some(ic) = initial {
             let holds = self.intern(NodeKind::Input(Input::HoldsInitialCondition), span);
-            let difference = self.binary(BinaryOp::Sub, value, initial, span);
+            let seed = self.intern(NodeKind::Input(Input::SeedingHistory), span);
+            let dt = self.intern(NodeKind::Input(Input::InitialStepSize), span);
+            let difference = self.binary(BinaryOp::Sub, value, ic, span);
+
+            // At the first history load ngspice copies the returned charge
+            // before Newton has solved the bias. Seed with a known charge B
+            // and solve y = ic + dt*s. Subsequent iterations add the missing
+            // initial charge to the history via the static residual:
+            // (y - q - B)/dt - s + (B - (ic - q))/dt = 0.
+            // Once this point is accepted the host has the physical y - q.
+            let origin = self
+                .difference(Some(ic), operand.charge, span)
+                .unwrap_or(self.zero);
+            let (baseline, first_row) = if self.fixed_at_setup(origin) {
+                (origin, static_part)
+            } else {
+                let missing_history = self.binary(BinaryOp::Div, origin, dt, span);
+                (
+                    self.zero,
+                    self.binary(BinaryOp::Sub, static_part, missing_history, span),
+                )
+            };
+            let seed_row = match operand.static_part {
+                Some(s) => {
+                    let step = self.binary(BinaryOp::Mul, dt, s, span);
+                    self.binary(BinaryOp::Sub, difference, step, span)
+                }
+                None => difference,
+            };
+            let first_row = self.select(seed, seed_row, first_row, span);
+            static_part = self.select(dt, first_row, static_part, span);
             static_part = self.select(holds, difference, static_part, span);
+            charge = self.select(seed, baseline, charge, span);
         }
         // Off the call's execution path the equation is y = 0.
         let static_part = self.guarded_or(static_part, value, span);
-        let charge = self.guarded(value, span);
+        let charge = self.guarded(charge, span);
         self.integrals.push(Integral {
             value,
             static_part,

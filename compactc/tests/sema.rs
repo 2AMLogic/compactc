@@ -71,7 +71,7 @@ fn kinds(analyzed: &Analyzed) -> Vec<Kind> {
 fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
     out.push(statement);
     match &statement.kind {
-        StmtKind::Block(statements_in) => statements_in
+        StmtKind::Block(statements_in) | StmtKind::MessageIntegral(statements_in) => statements_in
             .iter()
             .for_each(|statement| statements(statement, out)),
         StmtKind::If { arms, otherwise } => {
@@ -176,9 +176,11 @@ fn all_expressions(module: &Module) -> Vec<&Expr> {
             }
             StmtKind::Loop(loop_stmt) => vec![&loop_stmt.condition],
             StmtKind::Task(task) => task.arguments().collect(),
-            StmtKind::Null | StmtKind::Invalid | StmtKind::Block(_) | StmtKind::InitialStep(_) => {
-                Vec::new()
-            }
+            StmtKind::Null
+            | StmtKind::Invalid
+            | StmtKind::Block(_)
+            | StmtKind::MessageIntegral(_)
+            | StmtKind::InitialStep(_) => Vec::new(),
             StmtKind::BoundStep { value, .. } => vec![value],
         };
         for root in roots {

@@ -843,6 +843,12 @@ impl<'a> Model<'a> {
         self.lowered().has_limits()
     }
 
+    fn has_integral_ic(&self) -> bool {
+        self.lowered()
+            .inputs()
+            .contains(&Input::HoldsInitialCondition)
+    }
+
     /// The derivative of the residual of the unknown at `index` with
     /// respect to the `$limit` call of state slot `slot`: its static part
     /// and its charge, each `None` where the residual does not read the
@@ -1024,6 +1030,8 @@ fn prelude() -> String {
 #define OSDI_ANALYSIS_NOISE 1024u
 #define OSDI_ANALYSIS_AC 4096u
 #define OSDI_ANALYSIS_TRAN 8192u
+#define OSDI_ANALYSIS_IC 16384u
+#define OSDI_INIT_LIM 512u
 
 /* §6.6, §6.8 */
 #define OSDI_EVAL_FINISH 4u
@@ -2070,6 +2078,8 @@ impl<'a> Block<'a> {
             Input::HoldsInitialCondition => Ok(format!(
                 "(({c}info->flags & (OSDI_ANALYSIS_AC | OSDI_ANALYSIS_NOISE)) == 0u && (({c}info->flags & OSDI_ANALYSIS_TRAN) == 0u || {c}info->abstime == 0.0))"
             )),
+            Input::SeedingHistory => Ok(format!("{c}seeding_history")),
+            Input::InitialStepSize => Ok(format!("{c}initial_step_size")),
             Input::Probe { branch, side } => {
                 if self.callback.scope() == Scope::Model {
                     return Err(Diagnostic::error(
@@ -2543,7 +2553,6 @@ fn lim_table(out: &mut String, models: &[Model<'_>]) {
         ("OSDI_CALC_RESIST_LIM_RHS", "64u"),
         ("OSDI_CALC_REACT_LIM_RHS", "128u"),
         ("OSDI_ENABLE_LIM", "256u"),
-        ("OSDI_INIT_LIM", "512u"),
     ] {
         let _ = writeln!(out, "#define {name} {value}");
     }
@@ -2988,6 +2997,9 @@ impl Model<'_> {
                 out,
                 "    bool collapsed[{pairs}]; /* §5.1.9: whether each collapsible pair is one node */"
             );
+        }
+        if self.has_integral_ic() {
+            let _ = writeln!(out, "    double idt_first_time;");
         }
         if self.checks_repeat() {
             if nodes > 0 {
@@ -3875,6 +3887,9 @@ impl Model<'_> {
         let _ = writeln!(out, "    if (!in->given_m) {{");
         let _ = writeln!(out, "        in->p_m = 1.0;");
         let _ = writeln!(out, "    }}");
+        if self.has_integral_ic() {
+            let _ = writeln!(out, "    in->idt_first_time = -1.0;");
+        }
         if self.checks_repeat() {
             let _ = writeln!(
                 out,
@@ -4476,6 +4491,10 @@ impl Model<'_> {
         for call in self.limits() {
             let _ = writeln!(out, "    double lim{}; /* a limited value */", call.node.0);
         }
+        if self.has_integral_ic() {
+            let _ = writeln!(out, "    double initial_step_size;");
+            let _ = writeln!(out, "    bool seeding_history;");
+        }
         let _ = writeln!(out, "    int first_repeat;");
         let _ = writeln!(out, "    bool before_fatal;");
         for id in &used.required_sim_params {
@@ -4523,6 +4542,29 @@ impl Model<'_> {
         let _ = writeln!(out, "    c->m = model;");
         let _ = writeln!(out, "    c->in = in;");
         let _ = writeln!(out, "    c->info = info;");
+        if self.has_integral_ic() {
+            // ngspice calls eval once, with INIT_LIM, at time zero under
+            // uic. An ordinary transient OP also iterates there without
+            // INIT_LIM. Both paths mark the first history load ANALYSIS_IC.
+            out.push_str(
+                r"    if ((info->flags & OSDI_ANALYSIS_TRAN) != 0u) {
+        const double t = info->abstime;
+        if (t == 0.0) {
+            in->idt_first_time = (info->flags & OSDI_INIT_LIM) ? -1.0 : 0.0;
+        } else {
+            if ((info->flags & OSDI_ANALYSIS_IC) && (in->idt_first_time < 0.0 || t <= in->idt_first_time)) {
+                c->seeding_history = true;
+                in->idt_first_time = t;
+            }
+            if (t <= in->idt_first_time) {
+                c->initial_step_size = t;
+                in->idt_first_time = t;
+            }
+        }
+    }
+",
+            );
+        }
         for index in &used.nodes {
             let _ = writeln!(out, "    c->n[{index}] = n{index};");
         }

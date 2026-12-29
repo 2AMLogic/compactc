@@ -191,3 +191,135 @@ fn ngspice_integrates_in_operands_that_are_not_read() {
     }
     assert!(after > 100);
 }
+
+/// The reference changes after startup. Its initial bias contributes to the
+/// constant of integration once, including when the DC solve is skipped.
+#[test]
+fn ngspice_starts_at_the_explicit_ic_with_or_without_an_operating_point() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-idt-start");
+    let lib = library(
+        &scratch,
+        "integrator",
+        include_str!("fixtures/idt/integrator.va"),
+    );
+    let step = 10e-9;
+    let stop = 2e-6;
+    for analysis in [
+        Analysis::Tran { step, stop },
+        Analysis::TranUic { step, stop },
+    ] {
+        for (model, ic, slope) in [
+            ("k=0 v0=2", 2.0, 0.0),
+            ("k=0 v0=1 a=0.25", 3.25, 0.0),
+            ("k=1e6 v0=1 a=0.25", 3.25, 1e6),
+        ] {
+            let card = format!(".model m va_integ {model}");
+            let lines = [
+                card.as_str(),
+                "N1 i o r m",
+                "Vi i 0 DC 1",
+                "Vr r 0 PWL(0 3 0.4u 3 1u 6)",
+                ".options reltol=1e-8",
+            ];
+            let signal = run(&harness, &lib, &lines, &analysis)
+                .signal("v(o)")
+                .unwrap();
+            assert!(signal.samples.len() > 100);
+            for (&time, sample) in signal.sweep.iter().zip(&signal.samples) {
+                close(
+                    sample.re,
+                    ic + time * slope,
+                    EXACT * ic,
+                    "initial condition",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ngspice_integrates_the_change_in_voltage() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-idt-ddt");
+    let lib = library(
+        &scratch,
+        "change",
+        r#"`include "disciplines.vams"
+        module change(i,o); inout i,o; electrical i,o;
+        analog V(o) <+ idt(ddt(V(i)), 2.0);
+        endmodule"#,
+    );
+    let lines = [
+        ".model m change",
+        "N1 i o m",
+        "Vi i 0 PWL(0 3 0.2u 3 1.2u 4 2u 4)",
+    ];
+    let step = 10e-9;
+    let stop = 2e-6;
+    for analysis in [
+        Analysis::Tran { step, stop },
+        Analysis::TranUic { step, stop },
+    ] {
+        let signal = run(&harness, &lib, &lines, &analysis)
+            .signal("v(o)")
+            .unwrap();
+        assert!(signal.samples.len() > 100);
+        for (&time, sample) in signal.sweep.iter().zip(&signal.samples) {
+            close(
+                sample.re,
+                2.0 + ((time - 0.2e-6) * 1e6).clamp(0.0, 1.0),
+                EXACT * 3.0,
+                "idt(ddt(V(i)))",
+            );
+        }
+    }
+}
+
+#[test]
+fn ngspice_solves_a_message_integral_between_reports() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-idt-strobe");
+    let lib = library(
+        &scratch,
+        "report",
+        r#"`include "disciplines.vams"
+        module report(o,n); inout o,n; electrical o,n; real y;
+        analog begin
+            $strobe("inline=%g", idt(1e6, 2.0));
+            y = idt(1e6, 2.0);
+            $strobe("assigned=%g", y);
+            V(o,n) <+ y;
+        end endmodule"#,
+    );
+    let deck = Deck::new("message integrals")
+        .line(".model m report")
+        .line("N1 o 0 m")
+        .pre_osdi(&lib);
+    for analysis in [
+        Analysis::Op,
+        Analysis::Tran {
+            step: 10e-9,
+            stop: 2e-6,
+        },
+    ] {
+        let plot = harness.run(&deck, &analysis).unwrap();
+        let inline = plot.signal("v(n1#idt(0))").unwrap();
+        let assigned = plot.signal("v(o)").unwrap();
+        for (index, (a, b)) in inline.samples.iter().zip(&assigned.samples).enumerate() {
+            let time = if analysis == Analysis::Op {
+                0.0
+            } else {
+                inline.sweep[index]
+            };
+            close(a.re, b.re, EXACT, "inline versus assigned");
+            close(a.re, 2.0 + time * 1e6, EXACT * 4.0, "message integral");
+        }
+    }
+}
