@@ -4470,7 +4470,7 @@ impl Builder<'_> {
     }
 
     /// `(x^y)' = y x^(y-1) x' + x^y ln(x) y'`, with the power the node `node`
-    /// itself. A literal exponent of zero makes the power one, and of one
+    /// itself, and the second term zero at a base of zero. A literal exponent of zero makes the power one, and of one
     /// makes it the base; an exponent known only when the model runs is
     /// tested there ([`Self::unless_constant_power`]).
     fn power(
@@ -4504,6 +4504,11 @@ impl Builder<'_> {
         let by_y = dy.and_then(|dy| {
             let logarithm = self.of_function(MathFunction::Ln, &[x], span);
             let factor = self.binary(BinaryOp::Mul, node, logarithm, span);
+            // `x^y ln(x)` tends to zero with the base for a positive
+            // exponent, but evaluates to `0 * -inf`, and the `-inf` of a
+            // zero exponent makes `-inf * 0` of a `y'` that vanishes.
+            let at_zero = self.binary(BinaryOp::Eq, x, self.zero, span);
+            let factor = self.select(at_zero, self.zero, factor, span);
             self.times(factor, Some(dy), span)
         });
         self.sum(by_x, by_y, span)
