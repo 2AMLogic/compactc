@@ -6263,6 +6263,51 @@ fn a_loop_that_cannot_be_unrolled_or_run_at_setup_is_reported_where_it_stands() 
 }
 
 #[test]
+fn an_event_block_in_a_loop_run_at_setup_is_reported() {
+    let body = "repeat (r) begin @(initial_step) x = 1.0; end\n";
+    let text = framed(
+        "  parameter real r = 1.0;\n  real x;\n",
+        &format!("    {body}    I(a, b) <+ x * V(a, b);\n"),
+    );
+    let (out, analyzed, lowered) = lower_any("m.va", &text, &ad::Options::default());
+    assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+    // The assignment is reported too, as inside and outside the block.
+    let (line, column) = place(&text, "@(initial_step)");
+    assert!(
+        lowered.diagnostics().iter().any(|diagnostic| {
+            diagnostic.message
+                == "an `@(initial_step)` block under a condition or in a loop is not supported: write it outside them"
+                && anchored(&out, diagnostic) == ("m.va", line, column)
+        }),
+        "{}",
+        lowered.render(&out)
+    );
+}
+
+#[test]
+fn a_loop_in_an_event_block_runs_at_setup() {
+    let text = framed(
+        "  parameter integer n = 1;\n  real x;\n",
+        "    @(initial_step) begin x = 0.0; repeat (n) x = x + 2.0; end\n    I(a, b) <+ x * V(a, b);\n",
+    );
+    let (analyzed, lowered) = integer_lowered(&text);
+    let module = last_module(&analyzed);
+    let branch = between(module, "a", "b");
+    for n in [0, 1, 7] {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(branch), 1.5);
+        inputs.set(Input::Param(ParamId(0)), f64::from(n));
+        let evaluated = lowered.evaluate(&inputs);
+        assert!(!evaluated.failed(), "n = {n}");
+        assert_eq!(
+            evaluated.contribution(&lowered, branch),
+            Some((Some(2.0 * f64::from(n) * 1.5), None)),
+            "n = {n}"
+        );
+    }
+}
+
+#[test]
 fn a_loop_on_what_an_instance_has_at_setup_is_accepted() {
     for body in [
         "repeat ($vt() > 0) x = x + 1.0;\n",
@@ -7112,8 +7157,22 @@ fn a_loop_run_at_setup_is_evaluated_with_its_slope_and_its_limit() {
         near(Some(residual[0].0), sum * v * v, &format!("nf = {nf}"));
         near(Some(stamp[0][0].0), 2.0 * sum * v, &format!("nf = {nf}"));
     }
-    // 2000 turns of the outer loop take more than the limit in all.
-    let mut inputs = fixture_inputs(module, v);
-    inputs.set(Input::Param(ParamId(0)), 2000.0);
-    assert!(lowered.evaluate(&inputs).failed());
+}
+
+#[test]
+fn a_loop_run_at_setup_counts_nested_iterations_against_its_limit() {
+    // Empty bodies: an iteration costs the evaluator as little as it can.
+    let text = framed(
+        "  parameter integer n = 1;\n",
+        "    repeat (n) repeat (n) ;\n    I(a, b) <+ V(a, b);\n",
+    );
+    let (analyzed, lowered) = integer_lowered(&text);
+    let module = last_module(&analyzed);
+    // Neither loop alone takes a million, and the two together take more.
+    for (n, overrun) in [(10, false), (1001, true)] {
+        let mut inputs = Inputs::new();
+        inputs.set(potential(between(module, "a", "b")), 1.5);
+        inputs.set(Input::Param(ParamId(0)), f64::from(n));
+        assert_eq!(lowered.evaluate(&inputs).failed(), overrun, "n = {n}");
+    }
 }

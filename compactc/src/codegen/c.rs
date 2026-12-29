@@ -2056,7 +2056,15 @@ impl<'a> Block<'a> {
                     "a value the `analog initial` blocks give is read where the model is set up, which no constant expression does",
                 )),
             },
-            Input::LoopStart { id, var } => Ok(format!("lv{id}_{}", var.0)),
+            // The local is declared only where `setup_instance` runs the loop.
+            Input::LoopStart { id, var } => match self.callback {
+                Callback::Setup(Scope::Instance) => Ok(format!("lv{id}_{}", var.0)),
+                Callback::Setup(Scope::Model) | Callback::Eval => Err(Diagnostic::error(
+                    Kind::Unsupported,
+                    Some(span),
+                    "a value inside a loop that runs at setup is read outside that loop",
+                )),
+            },
             Input::LoopValue { id, var } => match self.callback.scope() {
                 Scope::Instance => Ok(format!("{c}in->loop_{id}_{}", var.0)),
                 Scope::Model => Err(Diagnostic::error(

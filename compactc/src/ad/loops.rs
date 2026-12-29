@@ -176,6 +176,10 @@ fn assigned(loop_stmt: &LoopStmt) -> BTreeSet<VarId> {
             StmtKind::Case { items, .. } => stack.extend(items.iter().map(|item| match item {
                 CaseItem::Default(statement) | CaseItem::Labels { statement, .. } => statement,
             })),
+            // `ad::event` refuses an `@(initial_step)` block in a loop. The
+            // walk still enters it: leaving an assigned variable out would
+            // keep its value from before the loop, with nothing to say so.
+            StmtKind::InitialStep(body) => stack.push(body),
             StmtKind::Loop(inner) => {
                 stack.extend(inner.initial.as_deref());
                 stack.extend(inner.condition_steps.iter());
