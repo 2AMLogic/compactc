@@ -1006,6 +1006,14 @@ fn prelude() -> String {
 #include <stdlib.h>
 #include <string.h>
 
+/* On arm64 Clang can divide before testing the guard and raise an exception
+   on the skipped path. Upstream Clang 12 added the exceptions clause. Apple
+   numbers its releases differently, and has it from Apple Clang 13. */
+#if defined(__clang__) && (defined(__apple_build_version__) \
+    ? __clang_major__ >= 13 : __clang_major__ >= 12)
+#pragma clang fp exceptions(maytrap)
+#endif
+
 /* §6.1 */
 #define OSDI_VERSION_MAJOR_CURR 0u
 #define OSDI_VERSION_MINOR_CURR 3u

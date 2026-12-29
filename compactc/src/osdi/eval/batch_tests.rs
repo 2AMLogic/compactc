@@ -293,19 +293,7 @@ fn run_lanes(
     for (path, result) in [("scalar", &scalar), ("batch", &batch)] {
         assert_eq!(result.status, 0, "{name} N={n}, {path}");
         assert!(!result.invalid, "{name} N={n}, {path}: FE_INVALID");
-    }
-    // The mixed-bias diode must leave both flags clear. EKV's guarded
-    // divisions can raise FE_DIVBYZERO in the shared evaluator when the
-    // C compiler speculates across a guard. A batch-only flag fails parity.
-    assert_eq!(
-        batch.div_by_zero, scalar.div_by_zero,
-        "{name} N={n}: FE_DIVBYZERO differs between batch and scalar"
-    );
-    if name == "diode" {
-        assert!(!batch.div_by_zero, "{name} N={n}: FE_DIVBYZERO");
-    }
-    if batch.div_by_zero {
-        println!("{name} N={n}: FE_DIVBYZERO in both scalar and batch");
+        assert!(!result.div_by_zero, "{name} N={n}, {path}: FE_DIVBYZERO");
     }
     compare(name, n, &expected, &scalar_output);
     compare(name, n, &expected, &output);
