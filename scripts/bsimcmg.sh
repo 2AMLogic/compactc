@@ -5,7 +5,9 @@
 #
 #   NGSPICE_BIN=/path/to/ngspice-47 scripts/bsimcmg.sh
 #
-# The DC and ring wrappers select their own tests through BSIMCMG_TEST.
+# BSIMCMG_TEST names the Cargo integration target to run (default: bsimcmg, the
+# full matrix). bsimcmg_dc selects only the DC check within that target. Any
+# other target runs all of its ignored tests. The DC and ring wrappers set it.
 # Downloads stay in a temporary directory, which is removed on exit.
 set -eu
 
@@ -25,20 +27,15 @@ fail() {
 }
 
 suite=${BSIMCMG_TEST:-bsimcmg}
+target=$suite
+# The positional parameters become the test harness filter.
 case "$suite" in
-    bsimcmg)
-        target=bsimcmg
-        test_name=compactc_agrees_with_openvaf
-        ;;
+    bsimcmg) set -- --exact compactc_agrees_with_openvaf ;;
     bsimcmg_dc)
         target=bsimcmg
-        test_name=default_dc_sweeps_agree_with_openvaf
+        set -- --exact default_dc_sweeps_agree_with_openvaf
         ;;
-    bsimcmg_ring)
-        target=bsimcmg_ring
-        test_name=ring_oscillator_frequencies_agree_with_openvaf
-        ;;
-    *) fail "unknown test suite: $suite" ;;
+    *) set -- ;;
 esac
 
 [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || fail "the pinned OpenVAF binary needs Linux x86_64"
@@ -95,4 +92,6 @@ cargo test --release -p compactc --test "$target" --no-run >"$work/build.log" 2>
 binary=$(sed -n 's/.*Executable .*(\(.*\))$/\1/p' "$work/build.log")
 [ -n "$binary" ] || fail "cargo named no test executable"
 sha256sum "$binary"
-cargo test --release -p compactc --test "$target" -- --ignored --nocapture --exact "$test_name"
+# The harness exits 0 when nothing matches, so require a test to run.
+"$binary" --ignored --list "$@" | grep -q ': test$' || fail "no ignored test to run for $suite"
+cargo test --release -p compactc --test "$target" -- --ignored --nocapture "$@"

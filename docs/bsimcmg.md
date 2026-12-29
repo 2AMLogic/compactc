@@ -171,7 +171,8 @@ NGSPICE_BIN=/absolute/path/to/ngspice scripts/bsimcmg-dc.sh
 This runs the default-parameter gate sweep from #138 at 27 °C with the
 source and body grounded. It downloads the model and OpenVAF and reports
 its own result. The 17 drain-current samples per polarity use the DC limit
-above and ngspice's default solver options.
+above and ngspice's default solver options. Setting `BSIMCMG_TEST` to a Cargo
+integration target makes this command run that target's ignored tests instead.
 
 | Polarity | `devtype` | `VD` | `.dc VG` |
 |---|---|---|---|
