@@ -37,7 +37,7 @@ Circuit simulation ([capsaicin](https://github.com/2AMLogic/capsaicin), ngspice)
 Every module is tested against analytical / synthetic cases with known exact
 answers and differentially checked against ngspice and OpenVAF run strictly as external black-box binaries — sharing zero
 oracle source code. The opt-in PSP103 comparison on the IHP SG13G2
-transistors, with its recorded run, is in
+transistors, quasi-static and non-quasi-static, with its recorded runs, is in
 [`docs/psp103-verification.md`](docs/psp103-verification.md).
 The [strict DC sweep report](docs/psp103-strict-dc.md) explains why the gate
 sweep of the IHP SG13G2 PMOS stalls in ngspice's transient operating point

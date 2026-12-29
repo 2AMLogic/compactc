@@ -126,9 +126,9 @@ impl Harness {
         self
     }
 
-    /// Rejects DC sweeps that report a failed stepping method or fall back to
-    /// a transient operating point, even if ngspice exits successfully and
-    /// writes every requested point.
+    /// Rejects a failed DC stepping method or a transient operating-point
+    /// fallback in any analysis that computes a DC solution, even if ngspice
+    /// exits successfully and writes every requested point.
     pub fn strict_dc(mut self) -> Self {
         self.strict_dc = true;
         self
@@ -241,10 +241,10 @@ impl Harness {
                 output: output_text,
             });
         }
-        if self.strict_dc && matches!(analysis, Analysis::Dc { .. }) {
+        if self.strict_dc && !matches!(analysis, Analysis::TranUic { .. }) {
             if let Some(diagnostic) = dc_convergence_diagnostic([&output.stderr, &output.stdout]) {
                 return Err(Error::Failed {
-                    status: format!("an unreliable DC sweep: {diagnostic}"),
+                    status: format!("an unreliable DC solution: {diagnostic}"),
                     output: output_text,
                 });
             }
@@ -321,7 +321,7 @@ mod tests {
     use super::*;
 
     use crate::compare::Tolerance;
-    use crate::deck::DeckError;
+    use crate::deck::{AcScale, DeckError};
 
     fn harness() -> Harness {
         Harness::new(Ngspice::new("/nonexistent/ngspice"))
@@ -419,6 +419,69 @@ mod tests {
             b"No. of Data Rows : 25\n"
         ])
         .is_none());
+    }
+
+    #[test]
+    fn strict_dc_rejects_fallback_even_when_ac_noise_and_tran_write_complete_plots() {
+        let Some(harness) = Harness::for_test() else {
+            return;
+        };
+        // A DC current into a capacitor has no DC equilibrium. ngspice can
+        // still exit successfully and produce all the samples after fallback.
+        let deck = Deck::new("current into a floating capacitor")
+            .line("I1 0 out dc 1u ac 1")
+            .line("C1 out 0 1n");
+        let strict = harness.clone().strict_dc();
+        for (analysis, saves, points) in [
+            (
+                Analysis::Ac {
+                    scale: AcScale::Dec,
+                    points: 5,
+                    start: 1e8,
+                    stop: 1e11,
+                },
+                &["v(out)"][..],
+                16,
+            ),
+            (
+                Analysis::Noise {
+                    output: "v(out)".to_owned(),
+                    source: "I1".to_owned(),
+                    scale: AcScale::Dec,
+                    points: 5,
+                    start: 1e8,
+                    stop: 1e11,
+                },
+                &["onoise_spectrum", "inoise_spectrum"][..],
+                16,
+            ),
+            (
+                Analysis::Tran {
+                    step: 1e-9,
+                    stop: 5e-8,
+                },
+                &["v(out)"][..],
+                51,
+            ),
+        ] {
+            let deck = deck.clone().saves(saves.iter().copied());
+            let (plot, output) = harness.run_with_output(&deck, &analysis).unwrap();
+            assert_eq!(plot.points(), points, "{analysis:?}");
+            assert!(output.contains("Transient op started"), "{output}");
+            let err = strict.run(&deck, &analysis).unwrap_err();
+            assert!(
+                matches!(&err, Error::Failed { status, .. }
+                    if status.contains("unreliable DC solution")
+                        && status.contains("Transient op started")),
+                "{analysis:?}: {err}"
+            );
+        }
+
+        let uic = Analysis::TranUic {
+            step: 1e-9,
+            stop: 5e-8,
+        };
+        assert!(strict.run(&deck, &uic).unwrap().points() > 1);
     }
 
     #[test]

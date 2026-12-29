@@ -2,8 +2,12 @@
 # Opt-in comparison of PSP103 compiled by compactc and by an external OpenVAF
 # on the IHP SG13G2 transistors. See docs/psp103-verification.md.
 #
+#   scripts/psp103-compare.sh          quasi-static psp103.va, rfmode=0
+#   scripts/psp103-compare.sh --nqs    non-quasi-static psp103_nqs.va, rfmode=1
+#
 # Downloads and verifies every input, builds the pinned ngspice from its source
-# tarball if no verified build is cached, then runs compactc/tests/psp103.rs.
+# tarball if no verified build is cached, then runs compactc/tests/psp103.rs or
+# compactc/tests/psp103_nqs.rs.
 # Linux x86_64. Needs curl, sha256sum, flock, tar, make, a C/C++ compiler,
 # bison, flex and cargo.
 set -euo pipefail
@@ -56,6 +60,12 @@ ngspice_stamp() {
 }
 
 main() {
+  local suite test
+  case "$#:${1-}" in
+    0:) suite=psp103 test=psp103_compactc_matches_openvaf ;;
+    1:--nqs) suite=psp103_nqs test=pspnqs103_compactc_matches_openvaf ;;
+    *) die "usage: psp103-compare.sh [--nqs]" ;;
+  esac
   [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]] || die "the pinned OpenVAF release needs Linux x86_64"
 
   # ngspice's pre_osdi command splits library paths on whitespace even when
@@ -115,9 +125,9 @@ main() {
     PSP103_PDK=$STAGE/pdk \
     OPENVAF_BIN=$STAGE/$OPENVAF_DIST/bin/openvaf-r \
     NGSPICE_BIN=$NGSPICE \
-    cargo test --release -j2 -p compactc --test psp103 -- psp103_compactc_matches_openvaf --ignored --exact --nocapture
+    cargo test --release -j2 -p compactc --test "$suite" -- "$test" --ignored --exact --nocapture
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-  main
+  main "$@"
 fi
