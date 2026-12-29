@@ -120,6 +120,9 @@ pub fn parse(args: impl Iterator<Item = OsString> + 'static) -> Result<Command, 
                 once(&mut options.compiler, program, "C compiler")?;
             }
             ("--c-flag", false) => options.c_flags.push(value(flag, attached, rest)?),
+            ("--experimental-batch", false) if attached.is_none() => {
+                options.experimental_batch = true
+            }
             ("--emit-c", false) if attached.is_none() => emit_c = true,
             ("--max-diagnostics", false) => {
                 let given = text(flag, value(flag, attached, rest)?)?;

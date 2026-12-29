@@ -1160,3 +1160,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod batch_tests;

@@ -151,6 +151,8 @@
 //! [`Options::log_noise_density`]: super::Options::log_noise_density
 //! [`no_ops`]: no_ops
 
+mod batch;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -2589,7 +2591,11 @@ fn c_type(ty: Type) -> &'static str {
 }
 
 /// The C text of the library: the modules of `models`, compiled from `source`.
-pub(super) fn library(models: &[Model<'_>], source: &str) -> Result<String, Vec<Diagnostic>> {
+pub(super) fn library(
+    models: &[Model<'_>],
+    source: &str,
+    experimental_batch: bool,
+) -> Result<String, Vec<Diagnostic>> {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -2604,6 +2610,9 @@ pub(super) fn library(models: &[Model<'_>], source: &str) -> Result<String, Vec<
     let mut lim_base = 0;
     for (index, model) in models.iter().enumerate() {
         model.write(index, lim_base, &mut out)?;
+        if experimental_batch {
+            model.write_batch(index, &mut out).map_err(|d| vec![d])?;
+        }
         lim_base += model.limits().len();
     }
     exports(&mut out, models);
