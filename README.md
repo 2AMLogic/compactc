@@ -39,7 +39,10 @@ answers and differentially checked against ngspice and OpenVAF run strictly as e
 oracle source code.
 
 The opt-in BSIM-CMG 107 DC comparison is described in
-[`docs/bsimcmg.md`](docs/bsimcmg.md).
+[`docs/bsimcmg.md`](docs/bsimcmg.md), and the opt-in strict DC gate sweep of
+the IHP SG13G2 PMOS through PSP103, which records why the sweep stalls in
+ngspice's transient operating point fallback, in
+[`docs/psp103-strict-dc.md`](docs/psp103-strict-dc.md).
 
 ## Licence
 

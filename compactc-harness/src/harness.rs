@@ -131,6 +131,16 @@ impl Harness {
 
     /// Runs `analysis` on `deck` and parses the `.raw` file it writes.
     pub fn run(&self, deck: &Deck, analysis: &Analysis) -> Result<RawData, Error> {
+        self.run_with_output(deck, analysis).map(|(plot, _)| plot)
+    }
+
+    /// [`Self::run`], also giving the tail of ngspice's output, where its
+    /// solver messages are, such as which convergence aids it used.
+    pub fn run_with_output(
+        &self,
+        deck: &Deck,
+        analysis: &Analysis,
+    ) -> Result<(RawData, String), Error> {
         let format = match analysis {
             Analysis::Tran { .. } => RawFormat::Ascii,
             _ => self.format,
@@ -227,7 +237,7 @@ impl Harness {
                 });
             }
         }
-        Ok(plot)
+        Ok((plot, output_text))
     }
 
     /// Runs `analysis` on both decks and compares every vector of the
