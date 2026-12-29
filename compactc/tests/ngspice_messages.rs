@@ -294,7 +294,7 @@ module format_probe(p,n);
   analog begin
     I(p,n) <+ V(p,n);
     $strobe("%m");
-    $warning("%g %M %d", 1.25, 7);
+    $warning("%g %M %d", V(p,n), 7);
     $display("twice %m and %M, escaped %%m %%M");
   end
 endmodule"#;
@@ -307,9 +307,10 @@ endmodule"#;
     .unwrap();
     let deck = Deck::new("module name in messages")
         .pre_osdi(&library)
-        .line("V1 p 0 1")
+        .line("V1 p 0 1.25")
+        .line("V2 q 0 2.5")
         .line("Nfirst p 0 probe")
-        .line("Nsecond p 0 probe")
+        .line("Nsecond q 0 probe")
         .line(".model probe format_probe")
         .saves(["i(v1)"]);
     let (status, output) = run_output(&harness, &scratch, "name.cir", &deck, &Analysis::Op);
@@ -326,18 +327,14 @@ endmodule"#;
         })
         .collect();
     found.sort_unstable();
-    let mut expected: Vec<(&str, &str)> = ["nfirst", "nsecond"]
-        .into_iter()
-        .flat_map(|instance| {
-            [
-                "format_probe",
-                "1.25 format_probe 7",
-                "twice format_probe and format_probe, escaped %m %M",
-            ]
-            .map(|body| (instance, body))
-        })
-        .collect();
-    expected.sort_unstable();
+    let expected = [
+        ("nfirst", "1.25 format_probe 7"),
+        ("nfirst", "format_probe"),
+        ("nfirst", "twice format_probe and format_probe, escaped %m %M"),
+        ("nsecond", "2.5 format_probe 7"),
+        ("nsecond", "format_probe"),
+        ("nsecond", "twice format_probe and format_probe, escaped %m %M"),
+    ];
     assert_eq!(found, expected, "{output}");
 }
 
@@ -352,6 +349,9 @@ fn run_output(
     let text = deck.render(analysis, RawFormat::Ascii).unwrap();
     let path = scratch.write(name, &text);
     let output = std::process::Command::new(harness.ngspice().path())
+        // ngspice 42 can interleave a message's prefix and payload with
+        // those of another instance when it evaluates them in parallel.
+        .env("OMP_THREAD_LIMIT", "1")
         .args(["-n", "-b", "-r"])
         .arg(path.with_extension("raw"))
         .arg(&path)
