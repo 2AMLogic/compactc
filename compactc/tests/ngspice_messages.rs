@@ -327,13 +327,14 @@ endmodule"#;
         })
         .collect();
     found.sort_unstable();
+    let display = "twice format_probe and format_probe, escaped %m %M";
     let expected = [
         ("nfirst", "1.25 format_probe 7"),
         ("nfirst", "format_probe"),
-        ("nfirst", "twice format_probe and format_probe, escaped %m %M"),
+        ("nfirst", display),
         ("nsecond", "2.5 format_probe 7"),
         ("nsecond", "format_probe"),
-        ("nsecond", "twice format_probe and format_probe, escaped %m %M"),
+        ("nsecond", display),
     ];
     assert_eq!(found, expected, "{output}");
 }
