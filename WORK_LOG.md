@@ -12,17 +12,29 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-29
 
-- **PR #129**: Share OSDI fixture compilation and loading in tests (#119)
-- **PR #131**: Define operator spellings once on UnaryOp and BinaryOp (#89)
-- **PR #130**: Share source location and noise comparison helpers (#104)
-- **Issue #3** (closed): Completed the native OSDI milestone with #14
-- **PR #128**: Check ngspice parity for resistor, capacitor and diode libraries and test on macOS arm64 (#14)
-- **PR #126**: Compile loops with parameter-dependent iteration counts (#111)
-- **PR #127**: Accept `$simparam` in parameter defaults and the discipline.h include (#125)
-- **PR #116**: Compile `@(initial_step)` event blocks (#113)
-- **PR #124**: Compile zero-volt branches into OSDI v0.3 collapsible node pairs (#122)
-- **PR #117**: Split eval to shorten build times for large device models (#112)
-- **PR #123**: Run ngspice single-threaded when reading console output (#121)
+- **Issue #119** (closed): Share OSDI fixture compilation and loading across codegen and opvars tests
+- **PR #129**: test: share OSDI fixture compilation and loading
+- **Issue #89** (closed): Define operator spellings once on UnaryOp and BinaryOp instead of three copies per function
+- **PR #131**: Define operator spellings once on UnaryOp and BinaryOp
+- **Issue #104** (closed): Share the place, table_power and relative test helpers instead of copying them per test binary
+- **PR #130**: test: share source location and noise comparison helpers
+- **Issue #3** (closed): Add symbolic/AD Jacobian differentiator (dI/dV, dQ/dV) and OSDI v0.3 shared-library codegen for 2-terminal R/C/diode models
+- **Issue #14** (closed): Verify native OSDI portability and ngspice DC, AC and transient parity
+- **PR #128**: Check ngspice parity of the R, C and diode libraries and test on macOS arm64
+- **Issue #111** (closed): Compile loops whose iteration count depends on a parameter
+- **PR #126**: Compile loops whose iteration count depends on a parameter
+- **Issue #73** (closed): Lower `ddx`, the integer operators, bit-compare cases and `analog initial`
+- **Issue #125** (closed): Accept $simparam in parameter defaults and the discipline.h include, which the IHP R3_CMC resistor needs
+- **PR #127**: Accept $simparam in parameter defaults and the discipline.h include
+- **Issue #113** (closed): Compile `@(initial_step)` event blocks, which VBIC 1.3 needs
+- **PR #116**: Compile @(initial_step) event blocks
+- **Issue #78** (closed): Match wildcard integer labels in casex and casez
+- **Issue #122** (closed): Compile collapsible internal nodes (V(a, b) <+ 0.0) into OSDI v0.3 collapsible node pairs
+- **PR #124**: Compile zero-volt branches into OSDI v0.3 collapsible node pairs
+- **Issue #121** (closed): test flake: ngspice_prints_the_module_name_for_the_hierarchical_name_conversion fails intermittently on test (ubuntu-24.04)
+- **PR #123**: test: run ngspice single-threaded when reading its console output
+- **Issue #112** (closed): Shrink the generated C so large device models build in reasonable time
+- **PR #117**: Split eval so large device models build in reasonable time
 
 - **PR #118**: Compile aliasparam and localparam declarations
 - **Issue #110** (closed): Compile `aliasparam` and `localparam` declarations
