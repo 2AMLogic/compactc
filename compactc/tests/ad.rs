@@ -13,9 +13,12 @@
 //! dual-number oracle at seeded random biases and a central-difference
 //! cross-check; and what the stamp extraction does not take.
 
+mod common;
+
 use std::collections::HashSet;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+use common::place;
 use compactc::ad::{self, Input, Inputs, NodeId, NodeKind};
 use compactc::preproc::{preprocess_source, BytePos, Options as SourceOptions, Preprocessed, Span};
 use compactc::sema::{
@@ -260,18 +263,6 @@ fn diode_inputs(module: &Module, vd: f64) -> Inputs {
         inputs.set(parameter(module, name), value);
     }
     inputs
-}
-
-/// The one-based line and column of the first place `needle` is in `text`.
-fn place(text: &str, needle: &str) -> (usize, usize) {
-    let at = text
-        .find(needle)
-        .unwrap_or_else(|| panic!("{needle:?} is in the text"));
-    let before = &text[..at];
-    (
-        before.matches('\n').count() + 1,
-        before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
-    )
 }
 
 /// Where a diagnostic is anchored: the name of the file, the line and the

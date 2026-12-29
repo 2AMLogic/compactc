@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::Scratch;
+use common::{relative, table_power, Scratch};
 use compactc::codegen;
 use compactc_harness::{AcScale, Analysis, Deck, Harness};
 
@@ -21,11 +21,6 @@ use compactc_harness::{AcScale, Analysis, Deck, Harness};
 /// and g at zero, so those add nothing to the spectra here.
 const MODEL: &str = include_str!("fixtures/osdi/noisy_resistor.va");
 
-/// The relative error of `found` from `expected`, which is not zero.
-fn relative(found: f64, expected: f64) -> f64 {
-    (found - expected).abs() / expected.abs()
-}
-
 /// The fixture of the noise tables: `table_resistor.va`, a resistor with a
 /// `noise_table` and a `noise_table_log` on its branch, each scaled by a
 /// factor (Accellera Verilog-AMS LRM, 4.6.4.3, 4.6.4.4), and a second
@@ -36,26 +31,6 @@ const TABLES: &str = include_str!("fixtures/osdi/table_resistor.va");
 /// power)`, sorted by frequency: the linear one, and the logarithmic one.
 const LINEAR: [(f64, f64); 3] = [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)];
 const LOGARITHMIC: [(f64, f64); 3] = [(1.0, 1e-19), (10.0, 1e-20), (100.0, 1e-22)];
-
-/// The power a table of three points gives at `freq`, as the test computes
-/// it by hand (Accellera Verilog-AMS LRM, 4.6.4.3, 4.6.4.4): the power of
-/// an end outside the table, and between two neighbours a line in the
-/// frequency, or in the base-10 logarithm of both when `logarithmic`.
-fn table_power(freq: f64, points: &[(f64, f64); 3], logarithmic: bool) -> f64 {
-    if freq <= points[0].0 {
-        return points[0].1;
-    }
-    if freq >= points[2].0 {
-        return points[2].1;
-    }
-    let next = usize::from(freq > points[1].0);
-    let ((f1, p1), (f2, p2)) = (points[next], points[next + 1]);
-    if logarithmic {
-        let share = (freq.log10() - f1.log10()) / (f2.log10() - f1.log10());
-        return 10f64.powf(p1.log10() + (p2.log10() - p1.log10()) * share);
-    }
-    p1 + (p2 - p1) * (freq - f1) / (f2 - f1)
-}
 
 #[test]
 fn ngspice_gives_a_resistor_with_noise_tables_the_spectrum_computed_by_hand() {

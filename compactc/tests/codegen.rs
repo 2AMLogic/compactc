@@ -14,7 +14,7 @@ use std::process::Command;
 use std::ptr::{fn_addr_eq, null_mut};
 use std::sync::OnceLock;
 
-use common::Scratch;
+use common::{place, table_power, Scratch};
 use compactc::codegen::{self, Compiled, Error, Options};
 use compactc::osdi::{
     access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, Descriptor, Device,
@@ -1253,26 +1253,6 @@ const TABLES: [[(f64, f64); 3]; 2] = [
     [(1.0, 1e-20), (10.0, 1e-21), (100.0, 1e-22)],
     [(1.0, 1e-19), (10.0, 1e-20), (100.0, 1e-22)],
 ];
-
-/// The power a table of three points gives at `freq` (Accellera Verilog-AMS
-/// LRM, 4.6.4.3, 4.6.4.4), as the test computes it on its own: the power of
-/// an end outside the table, and between two neighbours a line in the
-/// frequency, or in the base-10 logarithm of both when `logarithmic`.
-fn table_power(freq: f64, points: &[(f64, f64); 3], logarithmic: bool) -> f64 {
-    if freq <= points[0].0 {
-        return points[0].1;
-    }
-    if freq >= points[2].0 {
-        return points[2].1;
-    }
-    let next = usize::from(freq > points[1].0);
-    let ((f1, p1), (f2, p2)) = (points[next], points[next + 1]);
-    if logarithmic {
-        let share = (freq.log10() - f1.log10()) / (f2.log10() - f1.log10());
-        return 10f64.powf(p1.log10() + (p2.log10() - p1.log10()) * share);
-    }
-    p1 + (p2 - p1) * (freq - f1) / (f2 - f1)
-}
 
 /// The library of `table_resistor.va`, compiled once for the tests of the
 /// noise tables: the scratch directory, and the library.
@@ -2721,15 +2701,6 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
             body
         )
     };
-    let place = |text: &str, needle: &str| {
-        let at = text.find(needle).expect("the needle is in the text");
-        let before = &text[..at];
-        format!(
-            "{}:{}:",
-            before.matches('\n').count() + 1,
-            before.rsplit('\n').next().unwrap_or("").chars().count() + 1
-        )
-    };
     let stray = "`white_noise` is a noise function";
     for (name, body, needle, message) in [
         (
@@ -2765,7 +2736,8 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
     ] {
         let text = framed(body);
         let rendered = compile(name, &text);
-        let at = format!("{} error: {}", place(&text, needle), message);
+        let (line, column) = place(&text, needle);
+        let at = format!("{line}:{column}: error: {message}");
         assert!(
             rendered.contains(&at),
             "{name}: {at:?} is not in:\n{rendered}"
@@ -2827,7 +2799,8 @@ fn a_source_error_fails_the_compilation_with_its_location_and_leaves_no_library(
             "`include \"disciplines.vams\"\nmodule m(p, n);\n  inout p, n;\n  electrical p, n;\n  real x;\n  {body}\n  analog I(p, n) <+ 1.0;\nendmodule\n"
         );
         let rendered = compile(name, &text);
-        let at = format!("{} error: {}", place(&text, needle), message);
+        let (line, column) = place(&text, needle);
+        let at = format!("{line}:{column}: error: {message}");
         assert!(
             rendered.contains(&at),
             "{name}: {at:?} is not in:\n{rendered}"
