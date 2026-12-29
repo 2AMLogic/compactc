@@ -13,7 +13,7 @@ transient limit.
 The [standalone DC sweep](#standalone-dc-smoke-check) and
 [ring oscillator](#ring-oscillator) use default parameters at 27 °C. The
 [Jacobian check](#jacobian) runs in-process with only the model download.
-Its three subthreshold bias points have inconclusive entries (#161).
+All ten qualification points and five default-resistance cases pass.
 
 ## Run it
 
@@ -331,8 +331,8 @@ at two internal step caps. [Experiment and reproducing command](bsimcmg-transien
 
 The analytical Jacobian of the `compactc` build against finite differences of
 its own residuals (`Device::check_jacobian_by_part`), for `dI/dV` and `dQ/dV`,
-at ten bias points. It takes the same pinned model, a Rust toolchain, a C
-compiler and `curl`:
+at ten qualification points and five default-resistance points. Run it with
+the pinned model, a Rust toolchain, a C compiler and `curl`.
 
 ```sh
 scripts/bsimcmg-jacobian.sh
@@ -342,63 +342,172 @@ It runs `compactc/tests/bsimcmg_jacobian.rs`.
 
 ### Points
 
-Temperature is 300.15 K. Every point sets `DEVTYPE` (1 n-type, 0 p-type),
-`NRS=1`, `NRD=1` and `RSHS=1000`, that is 1 kOhm of source and drain diffusion
+Temperature is 300.15 K. Each qualification point sets `DEVTYPE` (1 n-type,
+0 p-type), `NRS=1`, `NRD=1` and `RSHS=1000`, that is 1 kOhm of source and drain diffusion
 resistance, and leaves every other parameter at its default. The default
 resistance is 1 mOhm, which would drive amperes at these `di` and `si` and put
 1e3 S on their diagonal entries, hiding the channel from a relative bound.
-Voltages are in V. The bias is prescribed, not a solved operating point. The
-channel current is that printed by the command.
+The table gives the prescribed voltages in V and the measured channel current.
+The last column lists checked, mismatch and inconclusive counts.
 
-| Point | `DEVTYPE` | `d` | `g` | `s` | `e` | `di` | `si` | Channel current (A) | Inconclusive of 72 |
+| Point | `DEVTYPE` | `d` | `g` | `s` | `e` | `di` | `si` | Channel current (A) | Checked / mismatch / inconclusive |
 |---|---|---|---|---|---|---|---|---|---|
-| n subthreshold forward | 1 | 0.7 | 0.05 | 0 | 0 | 0.699 | 0.001 | 1.103e-12 | **4** |
-| n near-threshold forward | 1 | 0.7 | 0.35 | 0 | 0 | 0.698 | 0.002 | 4.204e-8 | 0 |
-| n saturation forward | 1 | 0.8 | 0.8 | 0 | 0 | 0.78 | 0.02 | 3.240e-5 | 0 |
-| n linear reverse | 1 | 0 | 0.8 | 0.05 | 0 | 0.004 | 0.046 | -1.081e-5 | 0 |
-| n subthreshold reverse | 1 | 0.1 | 0.15 | 0.6 | -0.2 | 0.101 | 0.599 | -8.078e-13 | **4** |
-| p subthreshold forward | 0 | -0.7 | -0.05 | 0 | 0 | -0.699 | -0.001 | -5.400e-12 | **4** |
-| p near-threshold reverse | 0 | 0 | -0.35 | -0.7 | 0 | -0.002 | -0.698 | 1.906e-7 | 0 |
-| p saturation forward | 0 | -0.8 | -0.8 | 0 | 0 | -0.78 | -0.02 | -3.946e-5 | 0 |
-| p linear forward | 0 | -0.05 | -0.8 | 0 | 0 | -0.046 | -0.004 | -1.229e-5 | 0 |
-| p saturation reverse | 0 | 0 | -0.6 | -0.6 | 0.2 | -0.01 | -0.59 | 1.295e-5 | 0 |
+| n subthreshold forward | 1 | 0.7 | 0.05 | 0 | 0 | 0.699 | 0.001 | 1.103e-12 | 72 / 0 / 0 |
+| n near-threshold forward | 1 | 0.7 | 0.35 | 0 | 0 | 0.698 | 0.002 | 4.204e-8 | 72 / 0 / 0 |
+| n saturation forward | 1 | 0.8 | 0.8 | 0 | 0 | 0.78 | 0.02 | 3.240e-5 | 72 / 0 / 0 |
+| n linear reverse | 1 | 0 | 0.8 | 0.05 | 0 | 0.004 | 0.046 | -1.081e-5 | 72 / 0 / 0 |
+| n subthreshold reverse | 1 | 0.1 | 0.15 | 0.6 | -0.2 | 0.101 | 0.599 | -8.078e-13 | 72 / 0 / 0 |
+| p subthreshold forward | 0 | -0.7 | -0.05 | 0 | 0 | -0.699 | -0.001 | -5.400e-12 | 72 / 0 / 0 |
+| p near-threshold reverse | 0 | 0 | -0.35 | -0.7 | 0 | -0.002 | -0.698 | 1.906e-7 | 72 / 0 / 0 |
+| p saturation forward | 0 | -0.8 | -0.8 | 0 | 0 | -0.78 | -0.02 | -3.946e-5 | 72 / 0 / 0 |
+| p linear forward | 0 | -0.05 | -0.8 | 0 | 0 | -0.046 | -0.004 | -1.229e-5 | 72 / 0 / 0 |
+| p saturation reverse | 0 | 0 | -0.6 | -0.6 | 0.2 | -0.01 | -0.59 | 1.295e-5 | 72 / 0 / 0 |
+
+The five regression points set only `DEVTYPE`, with the default 1 mΩ
+resistances and zero voltage drop across each series resistor.
+
+| Point | `DEVTYPE` | `d = di` | `g` | `s = si` | `e` | Checked / mismatch / inconclusive |
+|---|---:|---:|---:|---:|---:|---:|
+| n subthreshold forward | 1 | 0.7 | 0.05 | 0 | 0 | 72 / 0 / 0 |
+| n subthreshold reverse | 1 | 0 | 0.05 | 0.7 | 0 | 72 / 0 / 0 |
+| p subthreshold forward | 0 | -0.7 | -0.05 | 0 | 0 | 72 / 0 / 0 |
+| n forward control | 1 | 0.7 | 0.4 | 0 | 0 | 72 / 0 / 0 |
+| p forward control | 0 | -0.7 | -0.4 | 0 | 0 | 72 / 0 / 0 |
 
 ### Tolerances, step and pass rule
 
 A comparison is bounded by `absolute + relative * max(|stamp|, |difference|)`.
-The values are constants in the test, committed before its first run and not
-changed since:
+The ten qualification points use the bounds below. The five default-resistance
+points use `Tolerance::default()` for both parts (absolute 1e-15, relative
+1e-6). Each run checks all 36 row/column pairs, including implicit zeros.
 
-| Part | `absolute` | `relative` |
-|---|---|---|
+| Part | Absolute | Relative |
+|---|---:|---:|
 | `dI/dV` | 1e-15 S | 1e-6 |
 | `dQ/dV` | 1e-24 F | 1e-6 |
 
-The `dQ/dV` term is its own because the largest capacitance at these points is
-below 1e-16 F: the 1e-15 of `dI/dV` would accept any value.
+The largest capacitance at the ten qualification points is below 1e-16 F,
+which motivates their separate charge tolerance.
 
-The step of a column is `cbrt(EPSILON) * max(|v|, 1)`, about 6.1e-6 V here,
-with a second sample at half of it. A comparison that the rounding estimate
-leaves undecided is repeated at 1024 times that step.
+The initial outer step is `h₀ = cbrt(EPSILON) * max(|v|, 1)`, about 6.1e-6 V
+here. The checker compares centered slopes at `h` and `h/2` and compares
+the two extrapolated one-sided slopes. If the slopes agree but the rounding
+of the stored residual alone leaves the result undecided, it retries at
+`1024 h₀`.
 
-Each point reports checked, mismatch and inconclusive counts. The command
-exits non-zero unless every point has a nonzero checked count, no mismatch and
-no inconclusive entry.
+If the slopes disagree, the checker samples three more voltages on each
+side, spaced by `sqrt(EPSILON) * max(|v|, 1)`. Its estimate of residual
+noise, `η`, is the greatest absolute departure of a midpoint from the line
+through its two neighbours on the same side. An error of `η` per sample
+can contribute up to `3η/h` to the centered slope gap and `16η/h` to the
+one-sided gap. The checker doubles `h` only while that variation can
+explain the excess over the bound or the error remains unresolved. Each
+retry must satisfy the original slope agreement tests. For a pass,
+`|fine − stamp|` plus residual roundoff and `2η/h` must fit inside the
+declared bound. A resolved mismatch, nonfinite sample or unexplained gap
+ends the comparison. The largest allowed step is `1024 h₀`.
 
-### Record (2026-12-29)
+### Jacobian results (2026-12-29)
 
-**Does not pass.** No point has a mismatch and every `dQ/dV` comparison passes.
-The three subthreshold points each have 4 inconclusive `dI/dV` entries in the
-rows `di` and `si`. The residual noise there is comparable to the tolerance at
-the fixed step; #161 has the measurements and blocks #140.
+**Pass.** The command exited zero with 1,080 comparisons. It requires
+exactly 72 comparisons, zero mismatches and zero inconclusive entries per
+point. At the baseline (`2670ea6`), it exited nonzero with four inconclusive
+current entries at each subthreshold qualification point. An earlier run with
+the ten qualification vectors and default 1 mΩ resistances found inconclusive
+entries at all ten points.
 
-The first run, with the default 1 mOhm resistances and the same bias vectors,
-had no mismatch but inconclusive entries at all ten points.
+The table shows the four previously inconclusive current entries. Each cell
+gives `h/h₀` at the passing comparison and `|fine − stamp| / bound`. To
+reproduce a cell, vary only its column voltage and read its row from
+`Evaluation::residuals()`. Subtract the resistive residual at `v − h/2`
+from that at `v + h/2` and divide by `h`. Read the stamp from the resistive
+part of `Evaluation::jacobian()` at the unperturbed bias.
+
+| Subthreshold point | (di, g) | (si, g) | (si, di) | (di, si) |
+|---|---:|---:|---:|---:|
+| Default n forward | 8 / .035 | 8 / .035 | 32 / .021 | 8 / .047 |
+| Default n reverse | 8 / .035 | 8 / .035 | 8 / .156 | 32 / .021 |
+| Default p forward | 8 / .078 | 8 / .078 | 16 / .303 | 8 / .283 |
+| 1 kΩ n forward | 8 / .278 | 8 / .278 | 8 / .176 | 16 / .207 |
+| 1 kΩ n reverse | 8 / .114 | 8 / .114 | 4 / .102 | 8 / .030 |
+| 1 kΩ p forward | 16 / .097 | 16 / .097 | 8 / .012 | 8 / .071 |
+
+For example, at default n forward, the `(di,g)` residual slope was
+4.053795405e-11 S against a stamp of 4.053799024e-11 S. At default p
+forward, `(si,di)` gave −8.134782718e-12 S against −8.134477697e-12 S.
 
 | Item | Value |
 |---|---|
 | Command | `scripts/bsimcmg-jacobian.sh` |
-| compactc revision | `9891092` |
-| Test executable | SHA-256 `85ce68cd8bb6f4462f2d0514f7214c9cb3663efc30be8a7471fa7f3713982766` |
-| C compiler | `cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` |
-| Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, virtual machine, Linux x86_64 |
+| compactc revision | `4b1f478` |
+| Test executable | SHA-256 `6493a15c687f3b65714d2e74ee4d11a59347e7b4f16f865ae5fbeea9c4a1e966` |
+| C compiler | GCC 13.3.0, Ubuntu 24.04 |
+| Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, Linux x86_64 |
+
+### Source of the subthreshold variation
+
+At the default gate and geometry settings, the channel-current equation
+multiplies the source-to-drain inversion charge difference `dqi` by a
+bias-dependent factor. The common gate and depletion terms cancel in that
+difference, leaving `phid − phis`. At default n forward the two surface
+potentials are −0.5068242821 and −0.5068242945 V. Their difference is only
+1.2423e-8 V. A change of a few ulps in either surface potential is visible
+in the current. [BSIM-CMG 107.0.0 charge difference](https://github.com/CedarEDA/CMC.jl/blob/548cc7aec3fabcc6765b38eaa8ecef1b2630607a/cmc_models/bsimcmg107/bsimcmg_body.include#L2990-L3000)
+· [channel current](https://github.com/CedarEDA/CMC.jl/blob/548cc7aec3fabcc6765b38eaa8ecef1b2630607a/cmc_models/bsimcmg107/bsimcmg_body.include#L3243-L3252)
+
+As a black-box control, ngspice 47 loaded the compactc OSDI 0.3 build and
+the pinned OpenVAF-Reloaded OSDI 0.4 build separately. Both used the
+unmodified source. The table gives the largest absolute second difference
+`|(x[i+2] − x[i+1]) − (x[i+1] − x[i])|` over 40 DC gate samples spaced
+1e-10 V apart. Here ngspice solves for `di` and `si` with default series
+resistances. The signal is the device's intrinsic current `IDS`.
+
+| Default device | compactc (A) | OpenVAF (A) |
+|---|---:|---:|
+| n forward | 5.12e-20 | 5.12e-20 |
+| n reverse | 5.12e-20 | 5.12e-20 |
+| p forward | 4.10e-20 | 4.61e-20 |
+
+To reproduce, compile the pinned `bsimcmg.va` separately with
+`compactc bsimcmg.va -o candidate.osdi` and
+`openvaf-r bsimcmg.va -o reference.osdi`. Substitute each absolute
+library path into this deck and run `ngspice -n -b sweep.cir`. The n reverse
+case exchanges the drain and source voltages. For p forward, use
+`devtype=0`, drain −0.7 V, and `dc VG -0.05 -0.0499999961 1e-10`.
+
+```spice
+Subthreshold gate sweep, n forward
+.control
+pre_osdi /absolute/path/to/candidate.osdi
+set numdgt=17
+set wr_singlescale
+save @n1[ids]
+dc VG 0.05 0.0500000039 1e-10
+wrdata sweep.dat @n1[ids]
+quit
+.endc
+.temp 27
+VD d 0 0.7
+VG g 0 0.05
+VS s 0 0
+.model m bsimcmg devtype=1
+N1 d g s 0 m
+.end
+```
+
+To trace the subtraction, copy the model directory to scratch space.
+In its `bsimcmg_body.include`, prefix the two declarations starting with
+`real phis,` and `real qia,` with `(* desc="trace" *)`. Recompile that
+copy with compactc and append `@n1[phis] @n1[phid] @n1[dqi]` to both
+`save` and `wrdata`. On every sample, subtracting the two recorded
+potentials reproduced `dqi` exactly. With `K = IDS[0] / dqi[0]`, the
+largest absolute second difference in `IDS − K * dqi` was 1.16e-26 A
+or less for the n cases and 8.81e-26 A or less for p. Thus the fluctuations
+in that model subtraction account for the observed current jitter in
+compactc, and the independent compiler reproduces its scale.
+
+The DC sweeps used the hardware and GCC above, OpenVAF-Reloaded
+v24.0.2mob (executable SHA-256
+`ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a`) and
+ngspice 47 (executable SHA-256
+`8b94cdad49b3cf0e3ff5ce20421ac44e9051e6aa4f1756d1d6144542ac3aaa3c`).

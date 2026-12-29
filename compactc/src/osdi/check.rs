@@ -1,5 +1,7 @@
 //! Bias-point checks of the assembled Jacobian against the loaded residuals.
 
+use std::collections::{hash_map::Entry, HashMap};
+
 use super::{Device, EvalError, Evaluation, Values};
 
 /// Acceptance bound `absolute + relative * max(|stamp|, |difference|)`.
@@ -65,12 +67,15 @@ impl Check {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Comparison {
     Pass,
     Mismatch,
     Inconclusive,
     Unresolved,
+    /// Least absolute error per residual sample that could explain the
+    /// excess over the allowed slope disagreement at this step.
+    Disagree(f64),
 }
 
 fn compare(
@@ -79,6 +84,7 @@ fn compare(
     stamp: f64,
     h: f64,
     tolerance: Tolerance,
+    noise: f64,
 ) -> (Comparison, f64, f64) {
     let wide = (hi - lo) / (2.0 * h);
     let fine = (right - left) / h;
@@ -90,15 +96,19 @@ fn compare(
     // The centered numerator can lose up to half an ulp at each sampled
     // residual before subtraction. Equal samples can hide a small slope.
     let magnitude = left.abs().max(right.abs()).max(f64::MIN_POSITIVE);
-    let roundoff = (f64::EPSILON * magnitude) / h;
+    let roundoff = (f64::EPSILON * magnitude + 2.0 * noise) / h;
     let error = (fine - stamp).abs();
-    let comparison = if ![stamp, wide, fine, forward, backward, bound]
+    let central_gap = (wide - fine).abs();
+    let side_gap = (forward - backward).abs();
+    let comparison = if ![stamp, wide, fine, central_gap, side_gap, bound, roundoff]
         .iter()
         .all(|x| x.is_finite())
-        || (wide - fine).abs() > bound
-        || (forward - backward).abs() > bound
     {
         Comparison::Inconclusive
+    } else if central_gap > bound || side_gap > bound {
+        // Sum of the absolute sample weights in wide - fine is 3/h.
+        // In forward - backward the weights are (-1, 4, -6, 4, -1)/h.
+        Comparison::Disagree(((central_gap - bound) / 3.0).max((side_gap - bound) / 16.0) * h)
     } else if error + roundoff <= bound {
         Comparison::Pass
     } else if error - roundoff > bound {
@@ -120,21 +130,84 @@ fn evaluate_from<'dev, 'lib>(
     device.evaluate(bias)
 }
 
-fn sample_residuals(
-    device: &mut Device<'_>,
-    state: &[f64],
-    probe: &mut [f64],
-    col: usize,
+fn stencil(
     h: f64,
-) -> Result<[Vec<Values>; 4], EvalError> {
-    let v = probe[col];
-    let mut sample = |delta| {
-        probe[col] = v + delta;
-        evaluate_from(device, state, probe)?.residuals()
+    sample: &mut impl FnMut(f64) -> Result<f64, EvalError>,
+) -> Result<[f64; 4], EvalError> {
+    Ok([sample(-h)?, sample(-h / 2.0)?, sample(h / 2.0)?, sample(h)?])
+}
+
+/// Estimate residual noise from the departure of each midpoint from the
+/// line through its neighbours. Stay on one side of the bias at a time:
+/// a jump in slope right at the bias must not count as noise.
+fn residual_noise(
+    mid: f64,
+    step: f64,
+    sample: &mut impl FnMut(f64) -> Result<f64, EvalError>,
+) -> Result<Option<f64>, EvalError> {
+    let mut noise = 0.0_f64;
+    for dx in [-step, step] {
+        let a = sample(dx)?;
+        let b = sample(2.0 * dx)?;
+        let c = sample(3.0 * dx)?;
+        for [left, center, right] in [[mid, a, b], [a, b, c]] {
+            let departure = 0.5 * ((right - center) - (center - left));
+            if !departure.is_finite() {
+                return Ok(None);
+            }
+            noise = noise.max(departure.abs());
+        }
+    }
+    Ok(Some(noise))
+}
+
+fn check_entry(
+    v: f64,
+    mid: f64,
+    stamp: f64,
+    tolerance: Tolerance,
+    mut sample: impl FnMut(f64) -> Result<f64, EvalError>,
+) -> Result<(Comparison, f64, f64), EvalError> {
+    let scale = v.abs().max(1.0);
+    let mut h = f64::EPSILON.cbrt() * scale;
+    let max_h = 1024.0 * h;
+    let mut result = compare(stencil(h, &mut sample)?, mid, stamp, h, tolerance, 0.0);
+    let noise = match result.0 {
+        Comparison::Disagree(_) => {
+            let small = f64::EPSILON.sqrt() * scale;
+            let Some(noise) = residual_noise(mid, small, &mut sample)? else {
+                result.0 = Comparison::Inconclusive;
+                return Ok(result);
+            };
+            noise
+        }
+        Comparison::Unresolved if (v.abs() + max_h).is_finite() => {
+            // The original residual-ulp test alone straddles the bound.
+            return Ok(compare(
+                stencil(max_h, &mut sample)?,
+                mid,
+                stamp,
+                max_h,
+                tolerance,
+                0.0,
+            ));
+        }
+        _ => return Ok(result),
     };
-    let samples = [sample(-h)?, sample(-h / 2.0)?, sample(h / 2.0)?, sample(h)?];
-    probe[col] = v;
-    Ok(samples)
+
+    // Never step past a mismatch, a non-finite sample or a slope jump
+    // larger than the measured variation can explain. The noise estimate
+    // contributes 2 * noise / h to the uncertainty of each fine slope.
+    while h < max_h && (v.abs() + 2.0 * h).is_finite() {
+        match result.0 {
+            Comparison::Disagree(required) if required <= noise => {}
+            Comparison::Unresolved => {}
+            _ => break,
+        }
+        h *= 2.0;
+        result = compare(stencil(h, &mut sample)?, mid, stamp, h, tolerance, noise);
+    }
+    Ok(result)
 }
 
 impl Device<'_> {
@@ -155,6 +228,10 @@ impl Device<'_> {
     /// that step and check one-sided slopes too, since even two identical
     /// centered differences can straddle a kink. If residual rounding makes
     /// the tolerance undecidable, retry that comparison at a larger scale.
+    /// For disagreeing slopes, first measure residual variation around the
+    /// local line on each side, spaced by sqrt(epsilon) times the voltage scale. Only disagreement
+    /// that this variation could explain gets wider probes (successive
+    /// doublings up to 1024 times the initial step).
     ///
     /// Every evaluation of the check reads the internal state the device
     /// holds on entry ([`Device::state`]), and the device holds it again on
@@ -212,12 +289,9 @@ impl Device<'_> {
         };
         let mut probe = bias.to_vec();
         for (col, &v) in bias.iter().enumerate() {
-            let h = f64::EPSILON.cbrt() * v.abs().max(1.0);
-            let samples = sample_residuals(self, state, &mut probe, col, h)?;
-            // A single larger probe can resolve small derivatives riding
-            // on a large DC residual. Share its samples within this column.
-            let larger_h = 1024.0 * h;
-            let mut larger_samples = None;
+            // Every row and both parts can reuse a residual vector, including
+            // the inner samples of each doubled stencil.
+            let mut cache = HashMap::new();
             for (row, base) in residual.iter().enumerate() {
                 let entry = matrix.get(&(row, col));
                 for part in [Part::Resistive, Part::Reactive] {
@@ -230,20 +304,17 @@ impl Device<'_> {
                         Part::Resistive => tolerance,
                         Part::Reactive => reactive_tolerance,
                     };
-                    let mid = component(base);
-                    let slopes = |samples: &[Vec<Values>; 4], step| {
-                        let values = samples.each_ref().map(|s| component(&s[row]));
-                        compare(values, mid, stamp, step, tolerance)
-                    };
-                    let (mut comparison, mut difference, mut bound) = slopes(&samples, h);
-                    if comparison == Comparison::Unresolved && (v.abs() + larger_h).is_finite() {
-                        let larger = match &mut larger_samples {
-                            Some(samples) => samples,
-                            None => larger_samples
-                                .insert(sample_residuals(self, state, &mut probe, col, larger_h)?),
-                        };
-                        (comparison, difference, bound) = slopes(larger, larger_h);
-                    }
+                    let (comparison, difference, bound) =
+                        check_entry(v, component(base), stamp, tolerance, |delta| {
+                            let residuals = match cache.entry(delta.to_bits()) {
+                                Entry::Occupied(entry) => entry.into_mut(),
+                                Entry::Vacant(entry) => {
+                                    probe[col] = v + delta;
+                                    entry.insert(evaluate_from(self, state, &probe)?.residuals()?)
+                                }
+                            };
+                            Ok(component(&residuals[row]))
+                        })?;
                     check.checked += 1;
                     let finding = match comparison {
                         Comparison::Pass => continue,
@@ -255,7 +326,9 @@ impl Device<'_> {
                                 Finding::Mismatch
                             }
                         }
-                        Comparison::Inconclusive | Comparison::Unresolved => {
+                        Comparison::Inconclusive
+                        | Comparison::Unresolved
+                        | Comparison::Disagree(_) => {
                             check.inconclusive += 1;
                             Finding::Inconclusive
                         }
@@ -280,7 +353,56 @@ impl Device<'_> {
                     }
                 }
             }
+            probe[col] = v;
         }
         Ok(check)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_can_resolve_to_either_a_pass_or_a_mismatch() {
+        // Subtracting the offset quantizes the residual long before its final
+        // scaling. The exact derivative is 1e-10.
+        let residual = |v: f64| 1e-4 * ((1.0 + 1e-6 * v) - 1.0);
+        for (stamp, expected) in [(1e-10, Comparison::Pass), (0.0, Comparison::Mismatch)] {
+            let mut largest: f64 = 0.0;
+            let (result, ..) =
+                check_entry(0.05, residual(0.05), stamp, Tolerance::default(), |dv| {
+                    largest = largest.max(dv.abs());
+                    Ok(residual(0.05 + dv))
+                })
+                .unwrap();
+            assert!(largest > f64::EPSILON.cbrt());
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn wider_samples_cannot_clear_a_local_kink() {
+        let h = f64::EPSILON.cbrt();
+        // A triangular cusp and its stamped zero slope would agree at every
+        // sample of a 2h stencil. The fine stencil detects the feature.
+        let (result, ..) = check_entry(0.0, 0.0, 0.0, Tolerance::default(), |dv| {
+            Ok(dv.abs().min((h - dv.abs()).max(0.0)))
+        })
+        .unwrap();
+        assert!(matches!(result, Comparison::Disagree(_)));
+    }
+
+    #[test]
+    fn nonfinite_noise_probes_leave_the_comparison_inconclusive() {
+        let (result, ..) = check_entry(0.0, 0.0, 1e-10, Tolerance::default(), |dv| {
+            if dv.abs() == f64::EPSILON.sqrt() {
+                Ok(f64::NAN)
+            } else {
+                Ok(1e-4 * ((1.0 + 1e-6 * dv) - 1.0))
+            }
+        })
+        .unwrap();
+        assert_eq!(result, Comparison::Inconclusive);
     }
 }

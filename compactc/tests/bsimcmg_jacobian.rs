@@ -1,5 +1,6 @@
 //! The analytical Jacobian of the compactc build of BSIM-CMG 107.0.0 against
-//! finite differences of its own residuals, at ten bias points.
+//! finite differences of its own residuals at ten qualification points
+//! and five points with default resistances.
 //!
 //! The model is an external download, so the test is ignored by default.
 //! `scripts/bsimcmg-jacobian.sh` fetches it, checks its hash and runs this;
@@ -30,8 +31,8 @@ const REACTIVE: Tolerance = Tolerance {
 const TEMPERATURE: f64 = 300.15;
 
 /// The source and drain diffusion resistances, 1 square of 1 kOhm each, set
-/// with `DEVTYPE` at every point. By default the two are 1 mOhm: the
-/// millivolts across them here would then drive amperes, and the 1e3 S on the
+/// with `DEVTYPE` at the ten qualification points. By default the two are
+/// 1 mOhm: the millivolts across them here would then drive amperes, and the 1e3 S on the
 /// diagonal of `di` and `si` would hide the channel from a relative bound.
 const SERIES: [(&str, f64); 3] = [("NRS", 1.0), ("NRD", 1.0), ("RSHS", 1000.0)];
 
@@ -72,6 +73,17 @@ const POINTS: [Point; 10] = [
     point("p saturation reverse",     0.0, [ 0.0,  -0.6,  -0.6,    0.2, -0.01,  -0.59]),
 ];
 
+/// Regression vectors for cancellation in subthreshold (#161), and two
+/// above-threshold controls. Only DEVTYPE is set.
+#[rustfmt::skip]
+const DEFAULT_POINTS: [Point; 5] = [
+    point("default n subthreshold forward", 1.0, [ 0.7,  0.05, 0.0, 0.0,  0.7, 0.0]),
+    point("default n subthreshold reverse", 1.0, [ 0.0,  0.05, 0.7, 0.0,  0.0, 0.7]),
+    point("default p subthreshold forward", 0.0, [-0.7, -0.05, 0.0, 0.0, -0.7, 0.0]),
+    point("default n forward control",      1.0, [ 0.7,  0.40, 0.0, 0.0,  0.7, 0.0]),
+    point("default p forward control",      0.0, [-0.7, -0.40, 0.0, 0.0, -0.7, 0.0]),
+];
+
 #[test]
 #[ignore = "needs an external download; run scripts/bsimcmg-jacobian.sh"]
 fn the_jacobian_matches_finite_differences() {
@@ -88,16 +100,21 @@ fn the_jacobian_matches_finite_differences() {
 
     println!("temperature: {TEMPERATURE} K");
     println!("dI/dV tolerance: {RESISTIVE:?}");
-    println!("dQ/dV tolerance: {REACTIVE:?}");
+    println!(
+        "dQ/dV tolerance: {REACTIVE:?} (qualification), {:?} (defaults)",
+        Tolerance::default()
+    );
     let mut failed = Vec::new();
-    for Point {
-        name,
-        devtype,
-        bias,
-    } in POINTS
-    {
+    let qualification = POINTS.into_iter().map(|point| (point, &SERIES[..]));
+    let defaults = DEFAULT_POINTS.into_iter().map(|point| (point, &[][..]));
+    for (point, series) in qualification.chain(defaults) {
+        let Point {
+            name,
+            devtype,
+            bias,
+        } = point;
         let mut parameters = vec![("DEVTYPE", devtype)];
-        parameters.extend(SERIES);
+        parameters.extend_from_slice(series);
         let mut device = Device::setup(descriptor, TEMPERATURE, &parameters, &[])
             .unwrap_or_else(|err| panic!("{name}: {err}"));
         let unknowns: Vec<_> = device
@@ -117,9 +134,12 @@ fn the_jacobian_matches_finite_differences() {
         let conductance = matrix.values().fold(0.0, |m, v| v.resistive.abs().max(m));
         let capacitance = matrix.values().fold(0.0, |m, v| v.reactive.abs().max(m));
 
-        let check = device
-            .check_jacobian_by_part(&bias, RESISTIVE, REACTIVE)
-            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        let check = if series.is_empty() {
+            device.check_jacobian(&bias, Tolerance::default())
+        } else {
+            device.check_jacobian_by_part(&bias, RESISTIVE, REACTIVE)
+        }
+        .unwrap_or_else(|err| panic!("{name}: {err}"));
         let voltages: Vec<_> = UNKNOWNS
             .iter()
             .zip(bias)
@@ -134,8 +154,8 @@ fn the_jacobian_matches_finite_differences() {
             "  checked {}, mismatch {}, inconclusive {}",
             check.checked, check.failures, check.inconclusive
         );
-        if check.checked == 0 || !check.passed() {
-            failed.push(format!("{name}: {:#?}", check.details));
+        if check.checked != 2 * UNKNOWNS.len().pow(2) || !check.passed() {
+            failed.push(format!("{name}: {check:#?}"));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
