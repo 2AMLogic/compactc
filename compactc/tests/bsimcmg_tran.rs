@@ -19,22 +19,32 @@ fn required(name: &str) -> PathBuf {
 }
 
 #[derive(Clone, Copy)]
-enum Grid {
+enum Trace {
     Accepted,
-    FivePs { max_step: Option<&'static str> },
+    Attempts,
+    /// Interpolated output every 5 ps, with an optional internal step cap.
+    FivePs(Option<&'static str>),
 }
 
-fn deck(build: &str, drain: &str, grid: Grid) -> String {
-    let (interp, cap) = match grid {
-        Grid::Accepted => ("", None),
-        Grid::FivePs { max_step } => (".option interp\n", max_step),
+fn deck(build: &str, drain: &str, trace: Trace) -> String {
+    let (interp, cap) = match trace {
+        Trace::Accepted | Trace::Attempts => ("", None),
+        Trace::FivePs(max_step) => (".option interp\n", max_step),
+    };
+    let (probe_lib, probe_device) = if matches!(trace, Trace::Attempts) {
+        (
+            "pre_osdi ../probe.osdi\n",
+            ".model scope trial\nNprobe g scope\n",
+        )
+    } else {
+        ("", "")
     };
     let cap = cap.map(|dt| format!(" 0 {dt}")).unwrap_or_default();
     format!(
         "smallest failing tran deck
 .control
 pre_osdi ../{build}.osdi
-set filetype=ascii
+{probe_lib}set filetype=ascii
 run
 write tran.raw i(vd)
 rusage all
@@ -45,7 +55,7 @@ quit
 .model cmg bsimcmg devtype=1
 + pvag=0
 N1 d g 0 0 cmg
-VD d 0 {drain}
+{probe_device}VD d 0 {drain}
 VG g 0 pulse(0 0.7 100p 50p 50p 400p 1n)
 .tran 5p 1n{cap}
 .save i(vd)
@@ -61,11 +71,11 @@ fn timepoints(log: &str, field: &str) -> usize {
         .unwrap_or_else(|| panic!("missing ngspice count '{field}'"))
 }
 
-fn run(results: &Path, case: &str, build: &str, drain: &str, grid: Grid) -> Signal {
+fn run(results: &Path, case: &str, build: &str, drain: &str, trace: Trace) -> Signal {
     let name = format!("{case}-{build}");
     let dir = results.join(&name);
     fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("deck.cir"), deck(build, drain, grid)).unwrap();
+    fs::write(dir.join("deck.cir"), deck(build, drain, trace)).unwrap();
     let log = fs::File::create(dir.join("ngspice.log")).unwrap();
     let status = Command::new("timeout")
         .arg("600")
@@ -105,7 +115,7 @@ fn run(results: &Path, case: &str, build: &str, drain: &str, grid: Grid) -> Sign
     assert_eq!(plot.sweep_variable().unwrap().name, "time", "{name}");
     let signal = plot.signal("i(vd)").expect("missing drain current");
     let times = &signal.sweep;
-    let interp = matches!(grid, Grid::FivePs { .. });
+    let interp = matches!(trace, Trace::FivePs(_));
     assert_eq!(
         times.len(),
         if interp { POINTS } else { accepted },
@@ -164,41 +174,45 @@ fn compare(name: &str, reference: &Signal, observed: &Signal) -> bool {
     result.passes()
 }
 
-#[test]
-#[ignore = "needs external downloads; run scripts/bsimcmg-transient.sh"]
-fn reduced_transient_and_refinement() {
-    let source = required("BSIMCMG_SOURCE");
-    let dir = required("BSIMCMG_RESULTS");
-    let text = fs::read_to_string(&source).unwrap();
-    codegen::compile_source(
-        source.to_str().unwrap(),
-        &text,
-        &dir.join("compactc.osdi"),
-        &codegen::Options::default(),
+fn pair(dir: &Path, case: &str, trace: Trace) -> [Signal; 2] {
+    ["openvaf", "compactc"].map(|build| run(dir, case, build, "0.7", trace))
+}
+
+fn diagnose(dir: &Path, reference: &Signal, observed: &Signal) {
+    let [adaptive_ref, adaptive_obs] = pair(dir, "adaptive", Trace::Accepted);
+    // This separate device stamps nothing. Its debug output records each
+    // evaluation at the attempted time, including retries between accepted points.
+    let probe = dir.join("probe.va");
+    fs::write(
+        &probe,
+        r#"`include "disciplines.vams"
+module trial(g);
+  inout g;
+  electrical g;
+  analog $debug("trial t=%.16e vg=%.16e", $abstime, V(g));
+endmodule
+"#,
     )
-    .unwrap_or_else(|err| panic!("compactc: {err:?}"));
-    compile_openvaf(required("OPENVAF_BIN"), &source, &dir.join("openvaf.osdi")).unwrap();
-
-    let pair =
-        |case, grid| ["openvaf", "compactc"].map(|build| run(&dir, case, build, "0.7", grid));
-    let original = Grid::FivePs { max_step: None };
-    let [reference, observed] = pair("original", original);
-    compare("original", &reference, &observed);
-
-    let [adaptive_ref, adaptive_obs] = pair("adaptive", Grid::Accepted);
+    .unwrap();
+    compile_openvaf(required("OPENVAF_BIN"), &probe, &dir.join("probe.osdi")).unwrap();
+    let [traced_ref, traced_obs] = pair(dir, "attempts", Trace::Attempts);
+    assert!(
+        adaptive_ref == traced_ref && adaptive_obs == traced_obs,
+        "probe changed an accepted time or drain current"
+    );
     // One binary64 step below 0.7 V. Only the diagnostic control changes VD.
-    let control = |case, grid| run(&dir, case, "openvaf", "0.6999999999999998", grid);
-    let adaptive_control = control("control", Grid::Accepted);
-    let interpolated_control = control("control-grid", original);
+    let control = |case, grid| run(dir, case, "openvaf", "0.6999999999999998", grid);
+    let adaptive_control = control("control", Trace::Accepted);
+    let interpolated_control = control("control-grid", Trace::FivePs(None));
     compare(
         "OpenVAF bias perturbation",
-        &reference,
+        reference,
         &interpolated_control,
     );
     compare(
         "OpenVAF control vs original compactc",
         &interpolated_control,
-        &observed,
+        observed,
     );
     if adaptive_control.sweep.len() == adaptive_obs.sweep.len() {
         let max_dt = adaptive_control
@@ -230,19 +244,30 @@ fn reduced_transient_and_refinement() {
     } else {
         println!("No accepted times differ by > {TIME_EPS:e} s in the common prefix");
     }
+}
 
-    let [coarse_ref, coarse_obs] = pair(
-        "cap",
-        Grid::FivePs {
-            max_step: Some("0.05p"),
-        },
-    );
-    let [fine_ref, fine_obs] = pair(
-        "refined",
-        Grid::FivePs {
-            max_step: Some("0.025p"),
-        },
-    );
+#[test]
+#[ignore = "needs external downloads; run scripts/bsimcmg-transient.sh"]
+fn reduced_transient_and_refinement() {
+    let source = required("BSIMCMG_SOURCE");
+    let dir = required("BSIMCMG_RESULTS");
+    let text = fs::read_to_string(&source).unwrap();
+    codegen::compile_source(
+        source.to_str().unwrap(),
+        &text,
+        &dir.join("compactc.osdi"),
+        &codegen::Options::default(),
+    )
+    .unwrap_or_else(|err| panic!("compactc: {err:?}"));
+    compile_openvaf(required("OPENVAF_BIN"), &source, &dir.join("openvaf.osdi")).unwrap();
+
+    let [reference, observed] = pair(&dir, "original", Trace::FivePs(None));
+    compare("original", &reference, &observed);
+
+    diagnose(&dir, &reference, &observed);
+
+    let [coarse_ref, coarse_obs] = pair(&dir, "cap", Trace::FivePs(Some("0.05p")));
+    let [fine_ref, fine_obs] = pair(&dir, "refined", Trace::FivePs(Some("0.025p")));
     let checks = [
         compare("0.05 ps", &coarse_ref, &coarse_obs),
         compare("0.025 ps", &fine_ref, &fine_obs),
