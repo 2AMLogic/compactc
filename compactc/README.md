@@ -211,6 +211,39 @@ packing, allocation, matrix pointer wiring and warm-up are outside the
 timer. Each rate uses the median of five samples in alternating order,
 each covering `ceil(1000000 / n)` complete sweeps.
 
+Native measurements on 2026-12-29 used an AMD EPYC 9V74 (x86_64) and an
+Arm Neoverse-V3 (arm64), each on an Ubuntu 24.04 GitHub runner. Both built
+the scalar reference and the batch library from revision
+`a47b41c5733e9cf7e6620ae05457823ccfbd5cd0` with GCC 13.3.0 and
+`-std=c99 -O2 -fPIC -shared -ffp-contract=off -fmath-errno -lm`.
+The command above reproduces the workload. The table reports **millions of
+instances per second**. The runner logs record the full rates and compiler
+builds. [x86_64 measurement](https://github.com/2AMLogic/compactc/actions/runs/52598747645/job/162758836810)
+and [arm64 measurement](https://github.com/2AMLogic/compactc/actions/runs/52598747645/job/162758836422).
+
+| Fixture | Lanes | x86_64 scalar | x86_64 batch | arm64 scalar | arm64 batch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| resistor | 1 | 55.17 | 51.41 | 94.22 | 68.33 |
+| resistor | 7 | 60.76 | 58.51 | 95.22 | 79.59 |
+| resistor | 8 | 61.50 | 58.62 | 96.24 | 79.84 |
+| resistor | 1,000 | 59.01 | 59.95 | 84.74 | 81.89 |
+| diode | 1 | 23.60 | 21.11 | 26.73 | 21.41 |
+| diode | 7 | 22.88 | 23.41 | 28.10 | 23.32 |
+| diode | 8 | 24.53 | 23.39 | 28.19 | 23.11 |
+| diode | 1,000 | 22.65 | 23.31 | 27.24 | 23.49 |
+| mosfet | 1 | 18.41 | 18.52 | 29.17 | 23.30 |
+| mosfet | 7 | 18.67 | 18.51 | 27.29 | 23.15 |
+| mosfet | 8 | 18.99 | 17.21 | 26.77 | 22.75 |
+| mosfet | 1,000 | 16.55 | 17.34 | 23.51 | 20.60 |
+| ekv26 | 1 | 2.48 | 2.40 | 2.61 | 2.53 |
+| ekv26 | 7 | 2.55 | 2.45 | 2.73 | 2.54 |
+| ekv26 | 8 | 2.55 | 2.44 | 2.72 | 2.53 |
+| ekv26 | 1,000 | 2.44 | 2.38 | 2.65 | 2.46 |
+
+At 1,000 lanes the x86_64 batch rate was higher for the resistor, diode
+and MOSFET. The scalar rate was higher for EKV on x86_64 and for every
+measured model and size on arm64.
+
 Before capsaicin or chronos adopts a batch interface, the projects need to
 agree on ownership and refresh of setup data, strides and alignment, handling
 of partial batches and collapsed nodes, per-lane state and failure reporting,
