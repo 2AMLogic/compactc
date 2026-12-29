@@ -1582,7 +1582,7 @@ struct Block<'a> {
     /// The values of `eval`; `None` in the setup routines.
     layout: Option<&'a Layout>,
     /// The prefix of the C names of the nodes.
-    prefix: &'static str,
+    prefix: &'a str,
     /// The indentation of every line.
     indent: String,
     /// What the block read.
@@ -4054,12 +4054,19 @@ impl Model<'_> {
             let Some(test) = entry.test else { continue };
             let inner = format!("{indent}    ");
             let deeper = format!("{inner}    ");
-            let block = |indent: &str, used: &mut Used, roots: &[NodeId], checks: &[NodeId]| {
+            // Every region declares its nodes under a prefix of its own: the
+            // regions stand in the scope of the setup values, and those of
+            // the guards in the scopes of one another.
+            let block = |prefix: &str,
+                         indent: &str,
+                         used: &mut Used,
+                         roots: &[NodeId],
+                         checks: &[NodeId]| {
                 let (text, read) = Block {
                     model: self,
                     callback: Callback::Setup(Scope::Instance),
                     layout: None,
-                    prefix: "s",
+                    prefix,
                     indent: indent.to_owned(),
                     used: Used::default(),
                     notes_missing: false,
@@ -4091,10 +4098,11 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "{inner}{{");
             let mut depth = deeper.clone();
-            for &(node, when_true) in &entry.guards {
-                out.push_str(&block(&depth, used, &[node], &[])?);
+            for (level, &(node, when_true)) in entry.guards.iter().enumerate() {
+                let prefix = format!("loop{id}g{level}_");
+                out.push_str(&block(&prefix, &depth, used, &[node], &[])?);
                 let relation = if when_true { "!=" } else { "==" };
-                let _ = writeln!(out, "{depth}if (s{} {relation} 0.0) {{", node.0);
+                let _ = writeln!(out, "{depth}if ({prefix}{} {relation} 0.0) {{", node.0);
                 depth.push_str("    ");
             }
             let roots: Vec<NodeId> = entry
@@ -4103,12 +4111,17 @@ impl Model<'_> {
                 .map(|var| var.entry)
                 .chain(count)
                 .collect();
-            out.push_str(&block(&depth, used, &roots, &[])?);
+            let before = format!("loop{id}e_");
+            out.push_str(&block(&before, &depth, used, &roots, &[])?);
             for var in &entry.vars {
-                let _ = writeln!(out, "{depth}lv{id}_{} = s{};", var.var.0, var.entry.0);
+                let _ = writeln!(
+                    out,
+                    "{depth}lv{id}_{} = {before}{};",
+                    var.var.0, var.entry.0
+                );
             }
             if let Some(count) = count {
-                let _ = writeln!(out, "{depth}count{id} = s{};", count.0);
+                let _ = writeln!(out, "{depth}count{id} = {before}{};", count.0);
             }
             let _ = writeln!(out, "{depth}run{id} = true;");
             for _ in &entry.guards {
@@ -4131,10 +4144,15 @@ impl Model<'_> {
                     .collect();
                 let nested = format!("{deeper}    ");
                 let _ = writeln!(out, "{deeper}{{");
-                out.push_str(&block(&nested, used, &roots, &entry.head.checks)?);
-                let _ = writeln!(out, "{nested}if (s{} == 0.0) {{", condition.0);
+                let head = format!("loop{id}h_");
+                out.push_str(&block(&head, &nested, used, &roots, &entry.head.checks)?);
+                let _ = writeln!(out, "{nested}if ({head}{} == 0.0) {{", condition.0);
                 for var in &entry.vars {
-                    let _ = writeln!(out, "{nested}    lv{id}_{} = s{};", var.var.0, var.tested.0);
+                    let _ = writeln!(
+                        out,
+                        "{nested}    lv{id}_{} = {head}{};",
+                        var.var.0, var.tested.0
+                    );
                 }
                 let _ = writeln!(out, "{nested}    break;");
                 let _ = writeln!(out, "{nested}}}");
@@ -4151,9 +4169,10 @@ impl Model<'_> {
             let roots: Vec<NodeId> = entry.vars.iter().map(|var| var.next).collect();
             let nested = format!("{deeper}    ");
             let _ = writeln!(out, "{deeper}{{");
-            out.push_str(&block(&nested, used, &roots, &entry.body.checks)?);
+            let body = format!("loop{id}b_");
+            out.push_str(&block(&body, &nested, used, &roots, &entry.body.checks)?);
             for var in &entry.vars {
-                let _ = writeln!(out, "{nested}lv{id}_{} = s{};", var.var.0, var.next.0);
+                let _ = writeln!(out, "{nested}lv{id}_{} = {body}{};", var.var.0, var.next.0);
             }
             let _ = writeln!(out, "{deeper}}}");
             if count.is_some() {

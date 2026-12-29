@@ -2613,6 +2613,8 @@ impl<'a> Builder<'a> {
                 None => {
                     // The calls of the condition run again if the loop is
                     // left to run at setup: keep what they would change.
+                    // Not a full rollback: messages, step bounds and
+                    // diagnostics the calls recorded are kept.
                     let before = env.clone();
                     let checks = (self.checks.initial.len(), self.checks.analog.len());
                     let loops = (self.loops.all.len(), self.region.len());

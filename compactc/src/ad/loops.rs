@@ -364,6 +364,8 @@ impl<'a> Builder<'a> {
                 NodeKind::Input(Input::Probe { .. }) | NodeKind::Limit { .. } => found.bias = true,
                 NodeKind::Input(Input::TaskPhase(_)) => found.task_phase = true,
                 NodeKind::Input(Input::Mfactor) => found.multiplier = true,
+                // Known at `setup_instance`, but refused deliberately, to
+                // be conservative (#111).
                 NodeKind::Input(Input::Connected(_)) => found.connection = true,
                 NodeKind::Input(Input::SimParam(id)) | NodeKind::SimParamGiven(id) => {
                     found

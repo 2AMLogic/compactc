@@ -70,7 +70,14 @@ fn unrolled(count: usize) -> String {
 
 fn compile(scratch: &Scratch, name: &str, text: &str) -> std::path::PathBuf {
     let output = scratch.path().join(format!("{name}.osdi"));
-    codegen::compile_source(&format!("{name}.va"), text, &output, &Default::default()).unwrap();
+    // The warnings the generated C is held to (see `tests/codegen.rs`).
+    let options = codegen::Options {
+        c_flags: ["-Wall", "-Wextra", "-Werror", "-Wshadow"]
+            .map(|flag| flag.into())
+            .to_vec(),
+        ..Default::default()
+    };
+    codegen::compile_source(&format!("{name}.va"), text, &output, &options).unwrap();
     output
 }
 
@@ -193,6 +200,25 @@ fn loops_on_temperature_given_parameters_and_setup_values_run_at_setup() {
         assert_eq!(residuals[0].0, 2.0 * expected, "{body}");
         assert_eq!(jacobian[0].0, expected, "{body}");
     }
+}
+
+#[test]
+fn a_setup_loop_shares_subexpressions_with_setup_values_and_its_guards() {
+    let scratch = Scratch::new("loops-shared");
+    // `r * 3.0 + 1.0` is computed for a setup value, for both conditions
+    // around the loop, before it, and in it: each in a C scope of its own.
+    let text = "`include \"disciplines.vams\"\nmodule m(p, n);\ninout p, n;\n\
+        electrical p, n;\nparameter real r = 3.0;\nreal base, x;\ninteger i;\n\
+        analog initial base = r * 3.0 + 1.0;\n\
+        analog begin\nx = r * 3.0 + 1.0;\n\
+        if (r * 3.0 + 1.0 > 0.0) if (r * 3.0 + 1.0 < 100.0)\n\
+        for (i = 0; i < r * 3.0 + 1.0; i = i + 1) x = x + r * 3.0 + 1.0;\n\
+        I(p, n) <+ (x + base) * V(p, n);\nend\nendmodule\n";
+    let library = Library::open(compile(&scratch, "shared", text)).unwrap();
+    let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+    let (_, jacobian) = evaluate(&mut device, &[2.0, 0.0]);
+    // 10 before the loop, 10 iterations of 10, and 10 in `base`.
+    assert_eq!(jacobian[0].0, 120.0);
 }
 
 #[test]
