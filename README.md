@@ -36,7 +36,9 @@ Circuit simulation ([capsaicin](https://github.com/2AMLogic/capsaicin), ngspice)
 
 Every module is tested against analytical / synthetic cases with known exact
 answers and differentially checked against ngspice and OpenVAF run strictly as external black-box binaries — sharing zero
-oracle source code.
+oracle source code. The opt-in PSP103 comparison on the IHP SG13G2
+transistors, with its recorded run, is in
+[`docs/psp103-verification.md`](docs/psp103-verification.md).
 
 The opt-in BSIM-CMG 107 DC and ring-oscillator comparisons are described in
 [`docs/bsimcmg.md`](docs/bsimcmg.md).

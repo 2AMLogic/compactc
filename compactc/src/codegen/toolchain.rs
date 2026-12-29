@@ -34,7 +34,7 @@ const FLAGS: [&str; 6] = [
 
 /// The libraries to link. They follow the source: a linker that keeps only
 /// the libraries needed so far would drop one named ahead of it.
-const LIBRARIES: [&str; 1] = ["-lm"];
+pub(super) const LIBRARIES: [&str; 1] = ["-lm"];
 
 /// Why the host toolchain could not compile the emitted C.
 #[derive(Debug)]

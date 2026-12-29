@@ -257,6 +257,22 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// Selects the host C compiler the same way as [`compile`].
+    pub fn resolve_c_compiler(&self) -> Result<OsString, Error> {
+        toolchain::compiler(self.compiler.as_ref())
+            .map_err(|error| Error::Toolchain(error.to_string()))
+    }
+
+    /// The host compiler and linker flags used to build the library, in
+    /// invocation order.
+    pub fn effective_c_flags(&self) -> Vec<OsString> {
+        let mut flags = toolchain::flags(&self.c_flags);
+        flags.extend(toolchain::LIBRARIES.map(OsString::from));
+        flags
+    }
+}
+
 /// What a compilation made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compiled {
@@ -453,8 +469,7 @@ fn compile_text(
             path: output.to_path_buf(),
             source,
         })?;
-    let compiler = toolchain::compiler(options.compiler.as_ref())
-        .map_err(|error| Error::Toolchain(error.to_string()))?;
+    let compiler = options.resolve_c_compiler()?;
     let source =
         std::env::temp_dir().join(format!("compactc-{}-{}.c", std::process::id(), sequence()));
     std::fs::write(&source, c).map_err(|err| Error::Write {
