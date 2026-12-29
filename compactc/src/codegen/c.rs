@@ -2168,7 +2168,7 @@ impl<'a> Block<'a> {
                 UnaryOp::LogicalNot => Ok(format!("((double)({} == 0.0))", self.value(*operand)?)),
                 _ => unsupported(format!(
                     "the unary `{}` operator is not written to C",
-                    unary_word(*op)
+                    op.as_str()
                 )),
             },
             NodeKind::IntUnary { op, operand } => {
@@ -2178,7 +2178,7 @@ impl<'a> Block<'a> {
                     _ => {
                         return unsupported(format!(
                             "the unary `{}` operator is not written to C",
-                            unary_word(*op)
+                            op.as_str()
                         ))
                     }
                 };
@@ -2206,7 +2206,7 @@ impl<'a> Block<'a> {
                     _ => {
                         return unsupported(format!(
                             "the binary `{}` operator is not written to C",
-                            binary_word(*op)
+                            op.as_str()
                         ))
                     }
                 };
@@ -2237,7 +2237,7 @@ impl<'a> Block<'a> {
                     (_, Some(word)) => Ok(format!("((double)({lhs} {word} {rhs}))")),
                     _ => unsupported(format!(
                         "the binary `{}` operator is not written to C",
-                        binary_word(*op)
+                        op.as_str()
                     )),
                 }
             }
@@ -2280,52 +2280,6 @@ impl<'a> Block<'a> {
                 self.value(*operand)?
             )),
         }
-    }
-}
-
-/// The operator symbols of the unary and binary operators the lowering
-/// writes, for a message.
-fn unary_word(op: UnaryOp) -> &'static str {
-    match op {
-        UnaryOp::Plus => "+",
-        UnaryOp::Minus => "-",
-        UnaryOp::LogicalNot => "!",
-        UnaryOp::BitNot => "~",
-        UnaryOp::ReduceAnd => "&",
-        UnaryOp::Nand => "~&",
-        UnaryOp::ReduceOr => "|",
-        UnaryOp::Nor => "~|",
-        UnaryOp::ReduceXor => "^",
-        UnaryOp::Xnor => "~^",
-    }
-}
-
-fn binary_word(op: BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::Div => "/",
-        BinaryOp::Rem => "%",
-        BinaryOp::Pow => "**",
-        BinaryOp::Shl => "<<",
-        BinaryOp::Shr => ">>",
-        BinaryOp::Ashl => "<<<",
-        BinaryOp::Ashr => ">>>",
-        BinaryOp::Lt => "<",
-        BinaryOp::Le => "<=",
-        BinaryOp::Gt => ">",
-        BinaryOp::Ge => ">=",
-        BinaryOp::Eq => "==",
-        BinaryOp::Ne => "!=",
-        BinaryOp::CaseEq => "===",
-        BinaryOp::CaseNe => "!==",
-        BinaryOp::BitAnd => "&",
-        BinaryOp::BitXor => "^",
-        BinaryOp::BitXnor => "~^",
-        BinaryOp::BitOr => "|",
-        BinaryOp::LogAnd => "&&",
-        BinaryOp::LogOr => "||",
     }
 }
 

@@ -5171,7 +5171,7 @@ impl Analyzer {
                 | UnaryOp::Xnor
         );
         if reduction && self.in_analog {
-            return self.not_analog(unary_word(op), span);
+            return self.not_analog(op.as_str(), span);
         }
         let ty = match op {
             UnaryOp::Plus | UnaryOp::Minus => operand.ty,
@@ -5189,7 +5189,7 @@ impl Analyzer {
                         operand.span,
                         format!(
                             "the operand of the unary `{}` shall be an integer, found a real",
-                            unary_word(op)
+                            op.as_str()
                         ),
                     );
                     return Expr::invalid(span);
@@ -5229,7 +5229,7 @@ impl Analyzer {
             return Expr::invalid(span);
         }
         if self.in_analog && matches!(op, BinaryOp::Ashl | BinaryOp::Ashr) {
-            return self.not_analog(binary_word(op), span);
+            return self.not_analog(op.as_str(), span);
         }
         let (kind, ty) = match op {
             BinaryOp::Add
@@ -5295,7 +5295,7 @@ impl Analyzer {
                         real.span,
                         format!(
                             "the operands of `{}` shall be integers, found a real",
-                            binary_word(op)
+                            op.as_str()
                         ),
                     );
                     return Expr::invalid(span);
@@ -7789,52 +7789,6 @@ fn side_word(side: Side) -> &'static str {
     match side {
         Side::Potential => "potential",
         Side::Flow => "flow",
-    }
-}
-
-fn binary_word(op: BinaryOp) -> &'static str {
-    use BinaryOp::*;
-    match op {
-        Add => "+",
-        Sub => "-",
-        Mul => "*",
-        Div => "/",
-        Rem => "%",
-        Pow => "**",
-        Shl => "<<",
-        Shr => ">>",
-        Ashl => "<<<",
-        Ashr => ">>>",
-        Lt => "<",
-        Le => "<=",
-        Gt => ">",
-        Ge => ">=",
-        Eq => "==",
-        Ne => "!=",
-        CaseEq => "===",
-        CaseNe => "!==",
-        BitAnd => "&",
-        BitXor => "^",
-        BitXnor => "~^",
-        BitOr => "|",
-        LogAnd => "&&",
-        LogOr => "||",
-    }
-}
-
-fn unary_word(op: UnaryOp) -> &'static str {
-    use UnaryOp::*;
-    match op {
-        Plus => "+",
-        Minus => "-",
-        LogicalNot => "!",
-        BitNot => "~",
-        ReduceAnd => "&",
-        Nand => "~&",
-        ReduceOr => "|",
-        Nor => "~|",
-        ReduceXor => "^",
-        Xnor => "~^",
     }
 }
 

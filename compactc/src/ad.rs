@@ -3419,7 +3419,7 @@ impl<'a> Builder<'a> {
                 lhs,
                 rhs,
             } => {
-                let phrase = format!("is the operand of `{}`", binary_word(*op));
+                let phrase = format!("is the operand of `{}`", op.as_str());
                 let lhs = self.expr(lhs, env);
                 let Some(lhs) = self.plain(lhs, &phrase, span) else {
                     return Form::zero();
@@ -3561,13 +3561,13 @@ impl<'a> Builder<'a> {
                     span,
                     format!(
                         "the lowering does not support the unary `{}` operator yet",
-                        unary_word(op)
+                        op.as_str()
                     ),
                 );
                 return Form::zero();
             }
         }
-        let phrase = format!("is the operand of the unary `{}`", unary_word(op));
+        let phrase = format!("is the operand of the unary `{}`", op.as_str());
         let Some(operand) = self.plain(operand, &phrase, span) else {
             return Form::zero();
         };
@@ -3606,7 +3606,7 @@ impl<'a> Builder<'a> {
             | BinaryOp::Ashr => false,
         };
         if integer {
-            let operands = self.pair(lhs, rhs, binary_word(op), span);
+            let operands = self.pair(lhs, rhs, op.as_str(), span);
             return Form::maybe(operands.map(|(a, b)| self.int_binary(op, a, b, span)));
         }
         match op {
@@ -3639,7 +3639,7 @@ impl<'a> Builder<'a> {
             | BinaryOp::Ge
             | BinaryOp::Eq
             | BinaryOp::Ne => {
-                let operands = self.pair(lhs, rhs, binary_word(op), span);
+                let operands = self.pair(lhs, rhs, op.as_str(), span);
                 Form::maybe(operands.map(|(a, b)| self.binary(op, a, b, span)))
             }
             BinaryOp::LogAnd | BinaryOp::LogOr => {
@@ -3652,7 +3652,7 @@ impl<'a> Builder<'a> {
                     span,
                     format!(
                         "the lowering does not support the binary `{}` operator in an analog block",
-                        binary_word(op)
+                        op.as_str()
                     ),
                 );
                 Form::zero()
@@ -4717,52 +4717,6 @@ impl<'a> Differentiator<'a> {
                 diags,
             },
         }
-    }
-}
-
-fn binary_word(op: BinaryOp) -> &'static str {
-    use BinaryOp::*;
-    match op {
-        Add => "+",
-        Sub => "-",
-        Mul => "*",
-        Div => "/",
-        Rem => "%",
-        Pow => "**",
-        Shl => "<<",
-        Shr => ">>",
-        Ashl => "<<<",
-        Ashr => ">>>",
-        Lt => "<",
-        Le => "<=",
-        Gt => ">",
-        Ge => ">=",
-        Eq => "==",
-        Ne => "!=",
-        CaseEq => "===",
-        CaseNe => "!==",
-        BitAnd => "&",
-        BitXor => "^",
-        BitXnor => "~^",
-        BitOr => "|",
-        LogAnd => "&&",
-        LogOr => "||",
-    }
-}
-
-fn unary_word(op: UnaryOp) -> &'static str {
-    use UnaryOp::*;
-    match op {
-        Plus => "+",
-        Minus => "-",
-        LogicalNot => "!",
-        BitNot => "~",
-        ReduceAnd => "&",
-        Nand => "~&",
-        ReduceOr => "|",
-        Nor => "~|",
-        ReduceXor => "^",
-        Xnor => "~^",
     }
 }
 
