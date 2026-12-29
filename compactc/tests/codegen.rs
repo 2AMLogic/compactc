@@ -745,18 +745,19 @@ fn the_diode_matches_its_closed_form_on_both_sides_of_the_barrier_and_at_other_t
             let mut rhs = vec![0.0; 12];
             point.load_spice_rhs(&mut rhs, Some(alpha)).unwrap();
             for (row, columns, positions, current) in rows {
-                let product: f64 = columns
-                    .iter()
-                    .zip(positions)
-                    .map(|(&col, &position)| {
-                        (expected.jacobian_resist[position]
-                            + alpha * expected.jacobian_react[position])
-                            * bias[col]
-                    })
-                    .sum();
+                let sum = |jacobian: &[f64]| -> f64 {
+                    columns
+                        .iter()
+                        .zip(positions)
+                        .map(|(&col, &position)| jacobian[position] * bias[col])
+                        .sum()
+                };
+                // In the order of the load: the charge terms are summed
+                // apart and scaled once.
                 near(
                     rhs[row],
-                    product - current,
+                    sum(&expected.jacobian_resist) - current
+                        + alpha * sum(&expected.jacobian_react),
                     "the transient SPICE right-hand side",
                 );
             }
@@ -7794,5 +7795,33 @@ fn a_limit_in_a_noise_argument_runs_where_noise_is_computed() {
         let (returned, state, _) = raw_eval(&library, &[], flags);
         assert_eq!((returned, state), (eval_ret::LIM, 0.625));
         assert_eq!(calls().len(), 1);
+    }
+}
+
+#[test]
+fn the_transient_load_scales_the_sum_of_the_charge_terms_once() {
+    // At a small step alpha * C is large, and the two terms of a branch
+    // charge nearly cancel. Scaling each term leaves a rounding error of
+    // alpha * C * v in the current, enough to stop Newton from converging;
+    // the terms are summed first and the sum is scaled (#172).
+    let (_scratch, library) = compiled(
+        "charge-terms",
+        "`include \"disciplines.vams\"\n\
+         module charge_terms(p, n);\n\
+             inout p, n;\n\
+             electrical p, n;\n\
+             parameter real c = 1.3e-13;\n\
+             analog I(p, n) <+ c * ddt(V(p, n));\n\
+         endmodule\n",
+    );
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    let (c, alpha) = (1.3e-13, 3.7e19);
+    for bias in [[1.0000001, 0.5], [0.7, 0.1], [3.3, 3.2999999]] {
+        let mut point = device.evaluate(&bias).unwrap();
+        let mut rhs = [0.0; 3];
+        point.load_spice_rhs(&mut rhs, Some(alpha)).unwrap();
+        let charge = c * bias[0] + -c * bias[1];
+        assert_eq!(rhs[..2], [alpha * charge, alpha * -charge], "at {bias:?}");
     }
 }
