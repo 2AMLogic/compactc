@@ -232,11 +232,15 @@ pub(super) fn schedule(lowered: &Lowered, roots: &[NodeId]) -> Schedule {
 /// The most conjunctions [`guards`] keeps for one node.
 const MAX_TERMS: usize = 32;
 
-/// The most arms the conjunctions of one node may hold between them. A guard
-/// is written out in full, so without a bound a sequence of conditional
-/// assignments, each of whose values is read under all the conditions after
-/// it, would generate code quadratic in its length.
-const MAX_ARMS: usize = 32;
+/// The arms the guards of a module may hold between them, for each node of
+/// its DAG. A guard is written out in full, so without a bound a sequence of
+/// conditional assignments, each of whose values is read under all the
+/// conditions after it, would generate code quadratic in its length. The
+/// bound is on the whole because single guards are long in large models.
+const ARMS_PER_NODE: usize = 10;
+
+/// The most arms of a guard that is kept whatever the others have used.
+const SHORT_GUARD: usize = 8;
 
 /// When a node is read: under any of these conjunctions of arms, each listed
 /// from the outermost selection in, so that testing it in order computes no
@@ -255,6 +259,7 @@ pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> 
         terms[root.0] = vec![Vec::new()];
     }
     let mut guards = vec![None; count];
+    let mut arms_left = ARMS_PER_NODE * count;
     // The readers of a node come after it.
     for index in (0..count).rev() {
         if terms[index].is_empty() && complete[index] {
@@ -263,8 +268,9 @@ pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> 
         let own = std::mem::take(&mut terms[index]);
         // A node read in every evaluation is exactly known, whatever else
         // reads it.
+        let size = own.iter().map(Vec::len).sum::<usize>();
         let known = own.iter().any(Vec::is_empty)
-            || complete[index] && own.iter().map(Vec::len).sum::<usize>() <= MAX_ARMS;
+            || complete[index] && (size <= SHORT_GUARD || size <= arms_left);
         let kind = &lowered[NodeId(index)].kind;
         let edges = match *kind {
             NodeKind::Select {
@@ -310,6 +316,7 @@ pub(super) fn guards(lowered: &Lowered, roots: &[NodeId]) -> Vec<Option<Guard>> 
             }
         }
         if known {
+            arms_left = arms_left.saturating_sub(size);
             guards[index] = Some(own);
         }
     }

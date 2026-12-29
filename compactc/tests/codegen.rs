@@ -6357,7 +6357,7 @@ fn successive_overrides_generate_code_linear_in_their_number() {
             .unwrap()
             .len()
     };
-    let (short, long) = (length(128), length(256));
+    let (short, long) = (length(256), length(512));
     assert!(long < 5 * short / 2, "{short} bytes, then {long}");
 
     let library = inline_model(&scratch, "real x;", &body(128), &strict_c_options());
