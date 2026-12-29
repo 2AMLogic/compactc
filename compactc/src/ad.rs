@@ -1808,8 +1808,8 @@ struct Builder<'a> {
     guards: Vec<Guard>,
     /// Whether a preceding `$fatal` has already run on this evaluation path.
     fatal_reached: Option<NodeId>,
-    /// Defaults of scoped parameters, indexed by their lexical binding.
-    /// Only module parameters are independent inputs to the device.
+    /// Defaults of scoped and local parameters, indexed by their lexical
+    /// binding. Only public parameters are independent inputs to the device.
     local_params: HashMap<ParamId, Form>,
     /// The iterations of loops unrolled so far.
     unrolled: usize,
@@ -3100,7 +3100,7 @@ impl<'a> Builder<'a> {
     /// to earlier locals without recursively expanding their expressions.
     fn bind_local_params(&mut self, env: &Env) {
         for (index, param) in self.module.params.iter().enumerate() {
-            if param.depth != 0 {
+            if !param.is_public() {
                 let value = self.expr(&param.default, env);
                 self.local_params.insert(ParamId(index), value);
             }

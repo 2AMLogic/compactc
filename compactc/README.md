@@ -123,8 +123,9 @@ from. `compactc::syntax` takes that text from there: it cuts it into tokens
 and parses the declarations of natures, disciplines and modules, with the
 analog block of each module, all keeping the source they were written in.
 What is parsed of the declarations are attributes, ports, internal nodes,
-parameters with their ranges and exclusions, `integer` and `real` variables,
-and named branches. What is parsed of the analog block are `analog` and
+parameters and local parameters with their ranges and exclusions,
+`aliasparam` declarations, `integer` and `real` variables, and named branches.
+What is parsed of the analog block are `analog` and
 `analog initial`, each with one statement or a `begin ... end` block; named
 and nested blocks, with the variables a named block declares; `if`, `else if`
 and `else`; `case` with `default`; the loops `repeat (n)`, `while (c)` and
@@ -476,10 +477,20 @@ To use a changed
 parameter or temperature, set up a fresh instance (§3.3). The semantic stage
 reports contributions, access functions and analog operators in initial
 blocks at their source locations (5.2.1).
-Only module-scope parameters appear in the OSDI parameter table. A function or
-block parameter takes its value from its initializer, including any overrides
+Only module-scope parameters declared with `parameter` appear in the OSDI
+parameter table. A `localparam` of the module (LRM 3.4.5), which shall be typed
+`real` or `integer`, and a function or
+block parameter take their value from their initializer, including any overrides
 of module parameters it reads (LRM 4.7.1, 5.3.2). A local range violation
 sets the fatal flag during instance setup because the local has no table index.
+
+`aliasparam a = p;` (LRM 3.4.7) lists `a` as another name of `p` in the table,
+after `p`, so a simulator sets the parameter by either and `$param_given(p)`
+holds whichever it used. The module reads `p` by its own name alone. An alias
+names a public parameter of the module: not another alias, a local parameter or
+a system parameter such as `$mfactor`. An alias written `m` is exported as
+`va_m`, as a parameter of that name is. Setting a parameter by two of its names
+is not reported.
 
 A module parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
