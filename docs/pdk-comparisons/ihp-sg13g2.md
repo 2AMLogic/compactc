@@ -271,9 +271,11 @@ libraries solve on one time grid. At `reltol=1e-8`, the setting of the other
 transient decks, the estimate is made of rounding noise at some settings, the
 two builds take different steps, and the interpolated currents differ by up
 to about 1e-8 A: a difference of time grids, not of the models. The source
-resistance damps the ringing of the inductive branches. Every transient must
-reach 2 ns, every value must be finite and the two plots must be on one sweep
-grid.
+resistance damps the ringing of the inductive branches. Each build's plot is
+checked by itself: a DC, AC or noise sweep must have every point of the grid
+its analysis declares, an AC plot must be complex, every transient must reach
+its stop time (2 ns here) and every value must be finite. The two plots must
+also be on one sweep grid. These checks apply to the whole suite.
 
 ### Resonance
 

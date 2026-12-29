@@ -4,7 +4,8 @@
 //! `rppd` and `rhigh`, MOSVAR on `sg13_hv_svaricap`, and the MoM capacitors
 //! `cap_cmomi` and `cap_cmomf` in their own subcircuits. The PDK files are
 //! fetched at a pinned revision and checked against pinned SHA-256 hashes;
-//! nothing of the PDK is committed, and the normal test run skips this file.
+//! nothing of the PDK is committed, and the normal test run skips the
+//! comparison, running only the tests of its plot validation.
 //!
 //! ```sh
 //! COMPACTC_PDK_SG13G2=1 NGSPICE_BIN=/path/to/ngspice \
@@ -1713,15 +1714,46 @@ fn run_side(harness: &Harness, case: &Case, library: &Path, side: &str) -> Resul
             status: format!("{side} library {}", library.display()),
             output: format!("{err}\ndeck:\n{text}"),
         })?;
-    // ngspice can exit 0 with a plot that ends early.
-    if let Analysis::Tran { stop, .. } = case.analysis {
+    check_plot(&case.analysis, &plot).map_err(|what| failed(case, &format!("{side} {what}")))?;
+    Ok(plot)
+}
+
+/// Requires one plot to be what `analysis` declares, whatever the other
+/// library's plot holds: ngspice can exit 0 with a plot that ends early or
+/// lacks its imaginary parts. A transient chooses its own points and has to
+/// reach its stop time; every other analysis has a declared grid, and only
+/// an AC plot is complex. Every value has to be finite.
+fn check_plot(analysis: &Analysis, plot: &RawData) -> Result<(), String> {
+    let complex = matches!(analysis, Analysis::Ac { .. });
+    if plot.is_complex() != complex {
+        let expected = if complex { "complex" } else { "real" };
+        return Err(format!("plot is not {expected}"));
+    }
+    if let Analysis::Tran { stop, .. } | Analysis::TranUic { stop, .. } = *analysis {
         let last = plot.sweep().and_then(|sweep| sweep.last().copied());
         if !last.is_some_and(|last| last >= stop * (1.0 - 1e-9)) {
-            return Err(failed(
-                case,
-                &format!("{side} stopped at {last:?} s, before {stop} s"),
+            return Err(format!("stopped at {last:?} s, before {stop} s"));
+        }
+    } else if let Some(grid) = declared_grid(analysis) {
+        let sweep = plot.sweep().ok_or("plot has no sweep")?;
+        if sweep.len() != grid.len() {
+            return Err(format!(
+                "plot has {} points, expected {}",
+                sweep.len(),
+                grid.len()
             ));
         }
+        // Rounding of coordinates, apart from the limits on the values.
+        let rounding = Tolerance::new(1e-12, 1e-9);
+        for (index, (&got, &expected)) in sweep.iter().zip(&grid).enumerate() {
+            if !rounding.allows(got, expected) {
+                return Err(format!(
+                    "sweep point {index} is {got:.12e}, expected {expected:.12e}"
+                ));
+            }
+        }
+    } else if plot.points() != 1 {
+        return Err(format!("plot has {} points, expected 1", plot.points()));
     }
     for variable in plot.variables() {
         let finite = plot.signal(&variable.name).is_some_and(|signal| {
@@ -1731,13 +1763,55 @@ fn run_side(harness: &Harness, case: &Case, library: &Path, side: &str) -> Resul
                 .all(|sample| sample.re.is_finite() && sample.im.is_finite())
         });
         if !finite {
-            return Err(failed(
-                case,
-                &format!("{side} {} is not finite", variable.name),
-            ));
+            return Err(format!("{} is not finite", variable.name));
         }
     }
-    Ok(plot)
+    Ok(())
+}
+
+/// The sweep coordinates of a DC, AC or noise analysis; `None` for the
+/// others.
+fn declared_grid(analysis: &Analysis) -> Option<Vec<f64>> {
+    // The steps from the first coordinate to the last one not past the end.
+    let steps = |span: f64| (span + 1e-6).floor() as u32;
+    Some(match *analysis {
+        Analysis::Dc {
+            start, stop, step, ..
+        } => (0..=steps((stop - start) / step))
+            .map(|index| start + step * f64::from(index))
+            .collect(),
+        Analysis::Ac {
+            scale,
+            points,
+            start,
+            stop,
+        }
+        | Analysis::Noise {
+            scale,
+            points,
+            start,
+            stop,
+            ..
+        } => {
+            let base: f64 = match scale {
+                AcScale::Dec => 10.0,
+                AcScale::Oct => 2.0,
+                AcScale::Lin => {
+                    let step = (stop - start) / f64::from(points.max(2) - 1);
+                    return Some(
+                        (0..points)
+                            .map(|index| start + step * f64::from(index))
+                            .collect(),
+                    );
+                }
+            };
+            let points = f64::from(points);
+            (0..=steps(points * (stop / start).log(base)))
+                .map(|index| start * base.powf(f64::from(index) / points))
+                .collect()
+        }
+        Analysis::Op | Analysis::Tran { .. } | Analysis::TranUic { .. } => return None,
+    })
 }
 
 fn tolerance_for(name: &str) -> Tolerance {
@@ -1928,6 +2002,73 @@ fn derive_one(derived: Derived, plot: &RawData) -> Option<Signal> {
             })
         }
     }
+}
+
+// ------------------------------------------------------- plot validation ---
+
+/// A plot of one current over `sweep`, as ngspice would write it.
+fn fixture(complex: bool, sweep: &[f64]) -> RawData {
+    let (flags, zero) = if complex {
+        ("complex", ",0")
+    } else {
+        ("real", "")
+    };
+    let mut text = format!(
+        "Flags: {flags}\nNo. Variables: 2\nNo. Points: {}\nVariables:\n\
+         \t0\tsweep\tnotype\n\t1\ti(v1)\tcurrent\nValues:\n",
+        sweep.len()
+    );
+    for (index, at) in sweep.iter().enumerate() {
+        text.push_str(&format!("{index}\t{at:e}{zero}\n\t-1e-3{zero}\n"));
+    }
+    RawData::parse(text.as_bytes()).expect("the fixture parses")
+}
+
+/// The DC and AC analyses of the MoM capacitor cases.
+fn mom_analyses() -> (Analysis, Analysis) {
+    let dc = Analysis::Dc {
+        source: "V1".to_owned(),
+        start: -3.0,
+        stop: 3.0,
+        step: 0.25,
+    };
+    let ac = Analysis::Ac {
+        scale: AcScale::Dec,
+        points: 40,
+        start: 1.0e6,
+        stop: 1.0e11,
+    };
+    (dc, ac)
+}
+
+#[test]
+fn a_plot_that_ends_early_is_rejected() {
+    let (dc, ac) = mom_analyses();
+    for (analysis, complex, points, kept) in [(dc, false, 25, 13), (ac, true, 201, 193)] {
+        let grid = declared_grid(&analysis).expect("a declared grid");
+        assert_eq!(grid.len(), points);
+        assert_eq!(check_plot(&analysis, &fixture(complex, &grid)), Ok(()));
+        // Both libraries stopping at the same point gives equal grids, so
+        // each plot has to be rejected by itself.
+        let short = fixture(complex, &grid[..kept]);
+        assert_eq!(
+            check_plot(&analysis, &short),
+            Err(format!("plot has {kept} points, expected {points}"))
+        );
+        let mut moved = grid.clone();
+        moved[points - 1] *= 0.99;
+        assert!(check_plot(&analysis, &fixture(complex, &moved)).is_err());
+    }
+}
+
+#[test]
+fn a_real_ac_plot_is_rejected() {
+    let (_, ac) = mom_analyses();
+    let grid = declared_grid(&ac).expect("a declared grid");
+    assert_eq!(
+        check_plot(&ac, &fixture(false, &grid)),
+        Err("plot is not complex".to_owned())
+    );
 }
 
 // ---------------------------------------------------------------- report ---
