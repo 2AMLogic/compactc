@@ -1,0 +1,36 @@
+name: Measure batch evaluation for issue 136
+on:
+  push:
+    branches: [feature/issue-136]
+    paths: [.github/workflows/measure-batch-136.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare native scalar and batch throughput
+        env:
+          CC: cc
+          COMPACTC_BATCH_BENCH: '1'
+        run: |
+          set -o pipefail
+          git rev-parse HEAD
+          lscpu
+          cc --version
+          rustc --version
+          CARGO_TARGET_DIR="$PWD/target" cargo test -p compactc --lib batch_matches_scalar -- --nocapture | tee rates.txt
+          {
+            echo 'Measured instances per second'
+            echo
+            echo '~~~'
+            grep '^throughput ' rates.txt
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
