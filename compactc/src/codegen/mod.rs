@@ -58,7 +58,11 @@
 //! default of every parameter that was not given and
 //! report a value outside the ranges of its parameter (§3.2, §3.3, §6.8.1);
 //! the default and the bounds are constant expressions of the parameters
-//! declared before them, evaluated as the model is set up.
+//! declared before them, evaluated as the model is set up. A default may also read
+//! `$simparam`: the model data keeps, for each such parameter, the name its
+//! default needed and the simulator did not supply, and a setup routine fails
+//! with the fatal flag where neither the model nor the instance gave the
+//! parameter.
 //!
 //! The operators over integers of 32 bits (Accellera Verilog-AMS LRM, 3.2,
 //! 4.2) wrap where a result does not fit, and a quotient by zero is zero. A

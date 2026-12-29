@@ -83,7 +83,17 @@ pub fn bundled_header(name: &str) -> Option<&'static str> {
         .map(|header| header.text)
 }
 
+/// Older names of bundled headers, which many published models include.
+const OLD_NAMES: &[(&str, &str)] = &[
+    ("constants.h", "constants.vams"),
+    ("discipline.h", "disciplines.vams"),
+];
+
 fn bundled_target(name: &str) -> Option<Target> {
+    let name = OLD_NAMES
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |(_, current)| current);
     BUNDLED
         .iter()
         .find(|header| header.name == name)

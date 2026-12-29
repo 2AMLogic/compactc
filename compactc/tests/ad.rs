@@ -5090,6 +5090,7 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
             aliases: Vec::new(),
             default: real(1.0),
             value: Some(Number::Real(1.0)),
+            simulator: false,
             ranges: Vec::new(),
             attributes: Vec::new(),
         }],
