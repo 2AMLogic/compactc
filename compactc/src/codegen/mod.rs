@@ -149,14 +149,36 @@
 //! did in that simulator is recorded in `compactc/README.md`; the parity
 //! checks of ngspice are #14 and not here.
 //!
+//! # Zero-volt branches
+//!
+//! A series resistance that switches to `V(a, b) <+ 0.0` at zero ohms, or a
+//! branch that is always that source, is declared as a collapsible node pair
+//! (OSDI v0.3 §5.1.7-5.1.9) with no current unknown, and `setup_instance`
+//! says whether this instance merges the two nodes. [`crate::ad::Collapsible`]
+//! gives the branches that qualify. The others, among them every branch
+//! between two terminals and one switched by what `$simparam` reads, keep a
+//! branch equation in both modes.
+//!
+//! # The shape of `eval`
+//!
+//! A large model in one C function takes a C compiler minutes to optimize,
+//! so no function `eval` calls grows with the analog block. Each value of the
+//! DAG has one place in an array, whichever block of the evaluation reads
+//! it. The values every evaluation reads are computed in the order of the
+//! DAG by functions of a bounded number of values each. Every other value
+//! has a function of its own, which computes it the first time a reader
+//! asks, so that nothing runs under an arm that was not chosen. The array is
+//! on the stack of `eval`: it takes nine bytes for each value of the model,
+//! and concurrent evaluations share none of it.
+//! The C compiler may inline these functions into one another in a module of
+//! few values, to spare the calls in every evaluation.
+//!
 //! # What is not compiled
 //!
 //! A bias-dependent switch between source types and a port-current probe
-//! produce located diagnostics. A parameter-controlled switch, including
-//! a series resistance of zero, uses a branch equation in both modes. A
-//! port declared as ground is reported because the interface needs a terminal
-//! for each port. No node collapses, and `$discontinuity` is written to
-//! nothing, as the interface carries none of it. A noise function anywhere
+//! produce located diagnostics. A port declared as ground is reported
+//! because the interface needs a terminal for each port. `$discontinuity` is
+//! written to nothing, as the interface carries none of it. A noise function anywhere
 //! but in
 //! a contribution to a flow, multiplied by factors alone, is reported by the
 //! semantic stage where the call stands, as is a table of `noise_table` or

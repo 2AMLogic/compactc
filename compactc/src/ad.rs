@@ -286,6 +286,12 @@
 //! equations. A switched branch selects the left side at the same time as
 //! the retained contribution. Both modes use the same current unknown.
 //!
+//! The exception is a [`Collapsible`] branch: one with an internal node, whose
+//! current is not read, whose potential contributions are the constant zero
+//! and whose source type is fixed at setup. It has no current unknown. As a
+//! flow source it stamps its flow into KCL; as the zero potential source its
+//! two nodes are merged by the simulator.
+//!
 //! The entries are structural: one stands for every pair of nodes whose
 //! derivative is not zero in every arm of every selection, so the stamp is
 //! the same at every bias and its value is that of the arm that runs. Nothing
@@ -475,6 +481,7 @@ use std::ops::Index;
 
 pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 use crate::sema::NodeId as CircuitNode;
+use crate::sema::NodeKind as CircuitNodeKind;
 use crate::sema::{
     AnalogOperator, ArgumentSteps, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind,
     Function, LoopKind, LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Part, Probe,
@@ -798,6 +805,24 @@ pub struct Contribution {
     pub charge: Option<NodeId>,
 }
 
+/// A branch whose potential source is identically zero, so that its two
+/// nodes can be merged instead of carrying a current unknown (OSDI v0.3
+/// collapsible node pairs, §5.1.7-5.1.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Collapsible {
+    /// The branch.
+    pub branch: BranchId,
+    /// The internal node of the branch that merges into the other one. No
+    /// node is this for two pairs.
+    pub node: CircuitNode,
+    /// The node it merges into, or `None` for the ground.
+    pub into: Option<CircuitNode>,
+    /// The condition under which the branch is the zero potential source, so
+    /// its nodes are one; it is a flow source otherwise. It is fixed once an
+    /// instance is set up. `None` for a branch that is always collapsed.
+    pub when: Option<NodeId>,
+}
+
 /// A system task of the analog block that reports a message or ends the
 /// simulation (Accellera Verilog-AMS LRM, 9.4, 9.7), over the DAG.
 #[derive(Clone, Debug, PartialEq)]
@@ -893,6 +918,9 @@ pub struct Lowered {
     contributions: Vec<Option<Contribution>>,
     /// Branches with a potential contribution or a current probe anywhere in the block.
     currents: HashSet<BranchId>,
+    /// Branches that merge their nodes in place of a current unknown, in the
+    /// order of the branches.
+    collapsible: Vec<Collapsible>,
     /// The noise sources of the module, in the order they are written.
     noise: Vec<NoiseSource>,
     /// The system tasks of the analog block that report or end the
@@ -1066,6 +1094,13 @@ impl Lowered {
                     .as_ref()
                     .map(|contribution| (BranchId(index), contribution))
             })
+    }
+
+    /// The branches whose nodes an instance may merge (OSDI v0.3
+    /// §5.1.7-5.1.9), in the order of the branches. None of them has a
+    /// current unknown.
+    pub fn collapsible(&self) -> &[Collapsible] {
+        &self.collapsible
     }
 
     /// What the branch accumulates, or `None` when nothing contributes to it.
@@ -1786,6 +1821,7 @@ pub fn lower(module: &Module, options: &Options) -> Lowered {
     let mut builder = Builder::new(module, options);
     builder.run();
     builder.settle_sources();
+    builder.find_collapsible();
     builder.finish()
 }
 
@@ -1868,6 +1904,11 @@ struct Builder<'a> {
     contributions: Vec<Option<Contribution>>,
     /// Branches with a potential contribution or a current probe anywhere in the block.
     currents: HashSet<BranchId>,
+    /// Branches whose current the module reads.
+    probed: HashSet<BranchId>,
+    /// Branches with a potential contribution that is not the constant zero.
+    driven: HashSet<BranchId>,
+    collapsible: Vec<Collapsible>,
     /// The source of each branch on the path being lowered.
     sources: Vec<Source>,
     noise: Vec<NoiseSource>,
@@ -1927,6 +1968,9 @@ impl<'a> Builder<'a> {
             one: NodeId(0),
             contributions: vec![None; module.branches.len()],
             currents: HashSet::new(),
+            probed: HashSet::new(),
+            driven: HashSet::new(),
+            collapsible: Vec::new(),
             sources: Vec::new(),
             noise: Vec::new(),
             messages: Vec::new(),
@@ -2042,6 +2086,7 @@ impl<'a> Builder<'a> {
             inputs: self.inputs,
             contributions: self.contributions,
             currents: self.currents,
+            collapsible: self.collapsible,
             noise: self.noise,
             messages: self.messages,
             bounds: self.bounds,
@@ -2068,6 +2113,7 @@ impl<'a> Builder<'a> {
             inputs,
             contributions,
             currents,
+            collapsible,
             noise,
             checks,
             messages,
@@ -2099,6 +2145,9 @@ impl<'a> Builder<'a> {
             nodes,
             contributions,
             currents,
+            probed: HashSet::new(),
+            driven: HashSet::new(),
+            collapsible,
             sources: Vec::new(),
             noise,
             checks,
@@ -2295,6 +2344,7 @@ impl<'a> Builder<'a> {
             );
         }
         if probe.side == Side::Flow {
+            self.probed.insert(probe.branch);
             self.currents.insert(probe.branch);
         }
         match probe.orientation {
@@ -2906,6 +2956,9 @@ impl<'a> Builder<'a> {
     fn contribute(&mut self, target: &Probe, value: Form, span: Span) {
         if target.side == Side::Potential {
             self.currents.insert(target.branch);
+            if value.charge.is_some() || value.static_part.is_some_and(|node| node != self.zero) {
+                self.driven.insert(target.branch);
+            }
         }
         let static_part = value.static_part.map(|node| self.guarded(node, span));
         let conditional = self
@@ -3017,6 +3070,138 @@ impl<'a> Builder<'a> {
                 };
             }
         }
+    }
+
+    /// Picks the branches that merge their nodes where they are potential
+    /// sources, and takes their current unknowns away. A branch qualifies
+    /// when every potential contribution to it is the constant zero, its
+    /// current is never read, and what selects its source type is fixed at
+    /// setup.
+    ///
+    /// The pairs taken form a forest, each tree rooted at its terminal where
+    /// it has one, so that no node merges into two others: a simulator need
+    /// not follow that transitively, and ngspice 47 does not. It cannot merge
+    /// two terminals, so no tree holds two. It also loses the nodes that had
+    /// merged into one that merges into the ground (ngspice 47, measured
+    /// 2026-12-29), so a pair with the ground stands alone. A branch these
+    /// rules leave out, taken in the order of the branches with those to the
+    /// ground last, keeps its current unknown.
+    fn find_collapsible(&mut self) {
+        let module = self.module;
+        let ground = module.nodes.len();
+        let terminal: Vec<bool> = module
+            .nodes
+            .iter()
+            .map(|node| matches!(node.kind, CircuitNodeKind::Port { .. }))
+            .chain(std::iter::once(false))
+            .collect();
+        let end = |end: Terminal| match end {
+            Terminal::Node(node) if !module[node].is_ground() => node.0,
+            _ => ground,
+        };
+        let mut candidates = Vec::new();
+        for (index, path) in module.branches.iter().enumerate() {
+            let branch = BranchId(index);
+            let Some(contribution) = self.contributions[index] else {
+                continue;
+            };
+            if contribution.side == Side::Potential
+                && !self.driven.contains(&branch)
+                && !self.probed.contains(&branch)
+                && contribution
+                    .potential_when
+                    .is_none_or(|when| self.fixed_at_setup(when))
+            {
+                candidates.push((branch, end(path.from), end(path.to), contribution));
+            }
+        }
+        candidates.sort_by_key(|&(_, from, to, _)| from == ground || to == ground);
+
+        let mut parent: Vec<usize> = (0..=ground).collect();
+        // Whether the tree of a root holds a terminal.
+        let mut held = terminal.clone();
+        let mut joined: Vec<Vec<usize>> = vec![Vec::new(); ground + 1];
+        let root = |parent: &[usize], mut node: usize| {
+            while parent[node] != node {
+                node = parent[node];
+            }
+            node
+        };
+        let mut taken = Vec::new();
+        for (branch, from, to, contribution) in candidates {
+            let (a, b) = (root(&parent, from), root(&parent, to));
+            let fits = if from == ground || to == ground {
+                let node = if from == ground { to } else { from };
+                node != ground && !terminal[node] && joined[node].is_empty()
+            } else {
+                !(held[a] && held[b])
+            };
+            if a == b || !fits {
+                continue;
+            }
+            parent[a] = b;
+            held[b] |= held[a];
+            joined[from].push(to);
+            joined[to].push(from);
+            taken.push((branch, from, to, contribution.potential_when));
+        }
+
+        // Which way each pair goes: walk every tree from its root, the
+        // ground or a terminal where it has one.
+        let mut above: Vec<Option<usize>> = vec![None; ground + 1];
+        let mut seen = vec![false; ground + 1];
+        let roots = std::iter::once(ground)
+            .chain((0..ground).filter(|&node| terminal[node]))
+            .chain(0..ground);
+        for start in roots {
+            if std::mem::replace(&mut seen[start], true) {
+                continue;
+            }
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                for &next in &joined[node] {
+                    if !std::mem::replace(&mut seen[next], true) {
+                        above[next] = Some(node);
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        taken.sort_by_key(|&(branch, ..)| branch.0);
+        for (branch, from, to, when) in taken {
+            let (node, into) = if above[from] == Some(to) {
+                (from, to)
+            } else {
+                (to, from)
+            };
+            self.currents.remove(&branch);
+            self.collapsible.push(Collapsible {
+                branch,
+                node: CircuitNode(node),
+                into: (into != ground).then_some(CircuitNode(into)),
+                when,
+            });
+        }
+    }
+
+    /// Whether `node` has one value from the setup of an instance on. That is
+    /// less than [`Node::time_invariant`], as a simulator may change what
+    /// `$simparam` reads between evaluations.
+    fn fixed_at_setup(&self, node: NodeId) -> bool {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            if std::mem::replace(&mut seen[node.0], true) {
+                continue;
+            }
+            match &self.nodes[node.0].kind {
+                NodeKind::Input(Input::Probe { .. } | Input::TaskPhase(_) | Input::SimParam(_))
+                | NodeKind::SimParamGiven(_)
+                | NodeKind::Limit { .. } => return false,
+                kind => stack.extend(kind.operands()),
+            }
+        }
+        true
     }
 
     fn clear_when(
@@ -4302,6 +4487,17 @@ impl<'a> Differentiator<'a> {
                 static_part: c.static_part,
                 charge: c.charge,
             });
+            // A branch that is always collapsed stamps nothing; a switched
+            // one stamps its flow, as what it adds where it is a potential
+            // source is zero, between nodes that are then one.
+            if self
+                .dag
+                .collapsible
+                .iter()
+                .any(|pair| pair.branch == branch && pair.when.is_none())
+            {
+                continue;
+            }
             if !self.dag.currents.contains(&branch) {
                 if contribution.is_some() {
                     equations.push((branch, Side::Potential, value));

@@ -10,8 +10,54 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #118**: Compile aliasparam and localparam declarations
+- **Issue #110** (closed): Compile `aliasparam` and `localparam` declarations
+
+### 2026-12-28
+
+- **PR #115**: Accept the %m hierarchical-name format in message tasks
+- **PR #109**: Compile $limit to the limiting table and state slots of OSDI v0.3
+- **PR #105**: Export operating-point variables from compiled models
+- **PR #85**: feat(syntax,sema,ad): compile analog functions and loops
+- **PR #107**: test: compile a long-channel EKV 2.6 model written from its published equations
+- **PR #108**: feat: add a compactc command that compiles a Verilog-A file
+- **PR #100**: test: compare a compiled four-terminal MOSFET with ngspice level 1
+- **PR #98**: Accept $port_connected, $discontinuity and $bound_step, and the $ math functions
+- **PR #99**: feat: compile noise_table and noise_table_log from an inline table
+- **PR #97**: Compile initial values in variable declarations
+- **PR #88**: feat: compile the signed 32-bit integer operators in analog equations
+- **PR #91**: Reuse the skipped variable vector in AD conditional merges
+- **PR #84**: feat: accept the system tasks and simulator parameters device models use
+- **PR #81**: feat: stamp branch currents and potential-source equations
+- **PR #87**: feat(ad,codegen): initialize analog variables during OSDI instance setup
+- **PR #83**: feat(ad): lower ddx with respect to a node voltage
+- **PR #86**: test: reuse the noisy resistor fixture in the ngspice spectrum test
+- **PR #70**: refactor(codegen): write the no-op OSDI callbacks once per library
+- **Issue #114** (closed): Accept the `%m` hierarchical-name format in message tasks
+- **Issue #103** (closed): Compile $limit so that junction voltages converge in ngspice
+- **Issue #102** (closed): Export operating-point variables from compiled models
+- **Issue #71** (closed): Compile analog functions and loops
+- **Issue #96** (closed): Compile an EKV 2.6 long-channel model written from its published equations
+- **Issue #101** (closed): Add a compactc command that compiles a Verilog-A file
+- **Issue #92** (closed): Compile a four-terminal MOSFET model and compare it with ngspice level 1
+- **Issue #95** (closed): Accept $port_connected, $discontinuity and $bound_step
+- **Issue #94** (closed): Compile noise_table and noise_table_log
+- **Issue #93** (closed): Compile initial values in variable and net declarations
+- **Issue #77** (closed): Compile signed 32-bit integer operators in analog equations
+- **Issue #90** (closed): Reuse the skipped variable vector in AD conditional merges
+- **Issue #74** (closed): Accept the system tasks and simulator parameters that device models use
+- **Issue #72** (closed): Give branches a current unknown: potential contributions, inductors and current probes
+- **Issue #79** (closed): Initialize analog variables during OSDI instance setup
+- **Issue #75** (closed): Compile symbolic ddx with respect to a node voltage
+- **Issue #80** (closed): Reuse the noisy resistor fixture in the ngspice spectrum test
+- **Issue #66** (closed): Emit shared no-op OSDI callbacks once per generated library
+
 ### 2026-12-27
 
+- **PR #68**: feat: emit white_noise and flicker_noise as OSDI noise sources
+- **Issue #67** (closed): Emit noise sources from Verilog-A into the compiled device library
 - **PR #64**: feat(codegen): compile Verilog-A modules to OSDI v0.3 libraries in standalone C
 - **PR #62**: feat(ad): differentiate the DAGs and extract sparse node Jacobian stamps
 - **PR #63**: refactor(sema): collect parameter range diagnostics as they are found
@@ -75,3 +121,5 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #19**: Bump Repo Skills 0.29.27 -> 0.29.29
 
 ### 2026-12-20
+
+

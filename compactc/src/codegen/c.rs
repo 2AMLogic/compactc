@@ -463,12 +463,6 @@ fn c_name(name: &str, span: Span) -> String {
     }
 }
 
-/// Whether the terminal is a ground (Accellera Verilog-AMS LRM, 3.6.4),
-/// which no unknown stands for.
-fn is_ground(node: &crate::sema::Node) -> bool {
-    node.ground.is_some() || matches!(node.kind, CircuitNodeKind::Ground)
-}
-
 /// The units of the flow and of the potential of `branch`, which its
 /// discipline gives (Accellera Verilog-AMS LRM, 3.6.2.1); empty where it
 /// gives none.
@@ -681,7 +675,7 @@ impl<'a> Model<'a> {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| !is_ground(node))
+            .filter(|(_, node)| !node.is_ground())
             .map(|(index, _)| Unknown::Voltage(CircuitNode(index)));
         let currents = dag
             .jacobian()
@@ -884,7 +878,7 @@ impl<'a> Model<'a> {
     /// The node of a noise source a terminal of its branch stands for
     /// (§5.2.2): the index of the unknown, and `UINT32_MAX` for the
     /// reference node, which is no unknown.
-    fn noise_node(&self, terminal: &Terminal) -> u32 {
+    fn descriptor_node(&self, terminal: &Terminal) -> u32 {
         match terminal {
             Terminal::Ground => u32::MAX,
             Terminal::Node(node) => self.unknown(*node).map_or(u32::MAX, |index| index as u32),
@@ -1156,6 +1150,15 @@ static void compactc_report(OsdiInitInfo *res, const OsdiInitError *errors, uint
 #define COMPACTC_INLINE static inline __attribute__((__unused__))
 #else
 #define COMPACTC_INLINE static inline
+#endif
+
+/* The functions of eval's values in a large model stay apart: a C compiler
+   that inlined them into one another would make one function of the whole
+   model again. */
+#if defined(__GNUC__) || defined(__clang__)
+#define COMPACTC_NOINLINE __attribute__((__noinline__))
+#else
+#define COMPACTC_NOINLINE
 #endif
 
 /* limexp: the exponential up to the logarithm of the largest finite real,
@@ -1461,16 +1464,6 @@ struct Used {
     model: bool,
 }
 
-impl Used {
-    /// What `other` read, added to what this one read.
-    fn extend(&mut self, other: Used) {
-        self.nodes.extend(other.nodes);
-        self.required_sim_params.extend(other.required_sim_params);
-        self.model |= other.model;
-        self.before_fatal |= other.before_fatal;
-    }
-}
-
 /// The OSDI callback containing a block of the DAG.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Callback {
@@ -1489,17 +1482,84 @@ impl Callback {
     fn sim_params(self) -> &'static str {
         match self {
             Self::Setup(_) => "sim_params",
-            Self::Eval => "&info->paras",
+            Self::Eval => "&c->info->paras",
         }
     }
 }
 
-/// Writes one block of the DAG: the nodes a set of roots reaches, as C.
+/// How many values one function of those every evaluation computes holds.
+const CHUNK: usize = 256;
+
+/// The most values a module has whose functions the C compiler may inline
+/// into one another. Above it, inlining could join them into one function
+/// too large to optimize in reasonable time.
+const INLINE_LIMIT: usize = 1024;
+
+/// A guarded statement such as `$bound_step` takes several lines of C.
+const STATEMENTS_PER_CHUNK: usize = 32;
+
+/// Where `eval` keeps the value of a node of the DAG.
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Its place in the arrays `value` and `computed` of `eval`.
+    index: usize,
+    /// Whether every evaluation reads it, so that it is computed in the
+    /// order of the DAG. Otherwise the reader that selects it calls the
+    /// function that computes it.
+    eager: bool,
+}
+
+/// The values of `eval`: every node it can read has one, whichever block of
+/// the evaluation reads it. A constant and an input are written where they
+/// are read and have none, except a simulation parameter that must be there,
+/// whose read is recorded as it is computed.
+struct Layout {
+    /// The prefix of the C names of the module.
+    prefix: String,
+    /// The slots, in the order of the DAG.
+    slots: BTreeMap<NodeId, Slot>,
+}
+
+impl Layout {
+    /// Keep short sequences in place. For longer ones, call helpers in
+    /// source order under the same guard, accumulating their status flags.
+    fn statements<T>(
+        &self,
+        name: &str,
+        items: &[T],
+        functions: &mut String,
+        calls: &mut String,
+        mut emit: impl FnMut(&[T], &mut String) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        if items.len() <= STATEMENTS_PER_CHUNK {
+            return emit(items, calls);
+        }
+        let p = &self.prefix;
+        for (index, chunk) in items.chunks(STATEMENTS_PER_CHUNK).enumerate() {
+            let _ = writeln!(
+                functions,
+                "\nstatic COMPACTC_NOINLINE uint32_t {p}{name}_{index}({p}Eval *c) {{"
+            );
+            let _ = writeln!(functions, "    uint32_t flags = 0u;");
+            let _ = writeln!(functions, "    (void)c;");
+            emit(chunk, functions)?;
+            let _ = writeln!(functions, "    return flags;\n}}");
+            let _ = writeln!(calls, "    flags |= {p}{name}_{index}(c);");
+        }
+        Ok(())
+    }
+}
+
+/// Writes C for nodes of the DAG: for the setup routines the statements that
+/// compute what a set of roots reaches, and for `eval` the functions that
+/// compute its values.
 struct Block<'a> {
     /// The module.
     model: &'a Model<'a>,
     /// The callback supplies the parameter table and determines the scope.
     callback: Callback,
+    /// The values of `eval`; `None` in the setup routines.
+    layout: Option<&'a Layout>,
     /// The prefix of the C names of the nodes.
     prefix: &'static str,
     /// The indentation of every line.
@@ -1522,30 +1582,16 @@ impl<'a> Block<'a> {
         }
         let lowered = self.model.lowered();
         let roots = [roots, checks].concat();
-        // Instance setup validates the table for the entire module. Eval
-        // validates only the reads demanded by this call's flags and bias.
-        let (callback, model) = (self.callback, self.model);
-        let required = move |node: NodeId| match lowered[node].kind {
-            NodeKind::Input(Input::SimParam(id))
-                if callback == Callback::Eval && model.source.sim_params[id.0].required =>
-            {
-                Some(id.0)
-            }
-            _ => None,
-        };
-        let schedule = dag::schedule(lowered, &roots, |node| required(node).is_some());
+        let schedule = dag::schedule(lowered, &roots);
         let mut out = String::new();
         // The arms of the `if` still open, which consecutive values share.
         let mut open: Vec<Arm> = Vec::new();
         let mut run: Vec<NodeId> = Vec::new();
-        let mut reads = Vec::new();
         for group in &schedule.groups {
             if !group.cyclic {
                 if let Item::Value(node) = group.items[0] {
-                    if let Some(id) = required(node) {
-                        reads.push((id, node));
-                    }
-                    // An inline operand needs a local only when it is a root.
+                    // A constant or an input is written where it is read,
+                    // unless a root.
                     if self.inline(node) && !roots.contains(&node) {
                         continue;
                     }
@@ -1564,13 +1610,6 @@ impl<'a> Block<'a> {
             open.clear();
             run.clear();
             if group.cyclic {
-                for item in &group.items {
-                    if let Item::Value(node) = *item {
-                        if let Some(id) = required(node) {
-                            reads.push((id, node));
-                        }
-                    }
-                }
                 self.write_cycle(&schedule, &group.items, &mut out)?;
                 continue;
             }
@@ -1596,11 +1635,6 @@ impl<'a> Block<'a> {
             }
         }
         self.write_run(&open, &run, &mut out)?;
-        for (id, node) in reads {
-            self.used.required_sim_params.insert(id);
-            let active = self.demand(&schedule, node, &BTreeSet::new())?;
-            let _ = writeln!(out, "{}need_sim_{id} |= {active};", self.indent);
-        }
         for &check in checks {
             let _ = writeln!(
                 out,
@@ -1803,13 +1837,108 @@ impl<'a> Block<'a> {
     }
 
     /// The value of `node` as written where it is read: the node itself for
-    /// a constant or an input, and its variable otherwise.
+    /// a constant or an input, and its variable otherwise. In `eval`, the
+    /// element of `value` that holds a value every evaluation
+    /// computes, and the call that computes any other.
     fn value(&mut self, node: NodeId) -> Result<String, Diagnostic> {
-        if self.inline(node) {
-            self.expression(node)
-        } else {
-            Ok(self.name(node))
+        match self.layout {
+            Some(layout) => match layout.slots.get(&node) {
+                Some(slot) if slot.eager => Ok(format!("c->value[{}]", slot.index)),
+                Some(_) => Ok(format!("{}v{}(c)", layout.prefix, node.0)),
+                None => self.expression(node),
+            },
+            None if self.inline(node) => self.expression(node),
+            None => Ok(self.name(node)),
         }
+    }
+
+    /// Where the callback finds the data of the model, of the instance and
+    /// of the simulator: `eval` through the context its functions are given.
+    fn context(&self) -> &'static str {
+        match self.callback {
+            Callback::Setup(_) => "",
+            Callback::Eval => "c->",
+        }
+    }
+
+    /// The simulation parameter whose read `node` records, when it is one
+    /// that must be there.
+    fn required_sim_param(&self, node: NodeId) -> Option<usize> {
+        match self.model.lowered()[node].kind {
+            NodeKind::Input(Input::SimParam(id)) if self.model.source.sim_params[id.0].required => {
+                Some(id.0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Writes the functions of `eval`: one for each value that only some
+    /// evaluations read, which computes it the first time a reader asks, and
+    /// those of at most [`CHUNK`] values each for what every evaluation
+    /// reads. No function grows with the model, and the C compiler is given
+    /// each value once. Returns the calls of the latter, in order.
+    fn functions(&mut self, out: &mut String) -> Result<String, Diagnostic> {
+        let Some(layout) = self.layout else {
+            return Ok(String::new());
+        };
+        let p = &layout.prefix;
+        let linkage = if layout.slots.len() > INLINE_LIMIT {
+            "static COMPACTC_NOINLINE"
+        } else {
+            "static inline"
+        };
+        // A function reads only nodes before its own, so each is defined
+        // before its callers.
+        for (&node, slot) in layout.slots.iter().filter(|(_, slot)| !slot.eager) {
+            let index = slot.index;
+            let expression = self.expression(node)?;
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{linkage} double {p}v{}({p}Eval *c) {{", node.0);
+            let _ = writeln!(out, "    if (!c->computed[{index}]) {{");
+            let _ = writeln!(out, "        c->value[{index}] = {expression};");
+            let _ = writeln!(out, "        c->computed[{index}] = true;");
+            if let Some(id) = self.required_sim_param(node) {
+                self.used.required_sim_params.insert(id);
+                let _ = writeln!(out, "        c->need_sim_{id} = true;");
+            }
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out, "    return c->value[{index}];");
+            let _ = writeln!(out, "}}");
+        }
+        let eager: Vec<_> = layout.slots.iter().filter(|(_, slot)| slot.eager).collect();
+        let mut calls = String::new();
+        for (chunk, values) in eager.chunks(CHUNK).enumerate() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{linkage} void {p}values_{chunk}({p}Eval *c) {{");
+            for &(&node, slot) in values {
+                let expression = self.expression(node)?;
+                let _ = writeln!(out, "    c->value[{}] = {expression};", slot.index);
+                if let Some(id) = self.required_sim_param(node) {
+                    self.used.required_sim_params.insert(id);
+                    let _ = writeln!(out, "    c->need_sim_{id} = true;");
+                }
+            }
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(calls, "    {p}values_{chunk}(c);");
+        }
+        Ok(calls)
+    }
+
+    /// Sets the fatal flag where one of `checks` holds no value.
+    fn write_checks(
+        &mut self,
+        checks: &[NodeId],
+        indent: &str,
+        out: &mut String,
+    ) -> Result<(), Diagnostic> {
+        for &check in checks {
+            let value = self.value(check)?;
+            let _ = writeln!(
+                out,
+                "{indent}if (isnan({value})) {{ flags |= OSDI_EVAL_FATAL; }}"
+            );
+        }
+        Ok(())
     }
 
     /// The condition that every arm of `arms` was chosen: each condition is
@@ -1830,27 +1959,31 @@ impl<'a> Block<'a> {
 
     /// The home of parameter `id` in this block: the data that holds it, and
     /// whether that is the model's.
-    fn home(&mut self, id: ParamId) -> &'static str {
-        match (self.callback.scope(), self.model.param(id).scope) {
+    fn home(&mut self, id: ParamId) -> String {
+        let data = match (self.callback.scope(), self.model.param(id).scope) {
             (Scope::Model, _) | (Scope::Instance, Scope::Model) => {
                 self.used.model = true;
                 "m"
             }
             (Scope::Instance, Scope::Instance) => "in",
-        }
+        };
+        format!("{}{data}", self.context())
     }
 
     /// The value of an input of the DAG, as C.
     fn input(&mut self, input: &Input, span: Span) -> Result<String, Diagnostic> {
+        let c = self.context();
         match input {
             Input::TaskPhase(phase) => Ok(match phase {
-                ad::TaskPhase::FirstRepeat => "first_repeat",
-                ad::TaskPhase::Transient => "((info->flags & OSDI_ANALYSIS_TRAN) != 0u)",
+                ad::TaskPhase::FirstRepeat => format!("{c}first_repeat"),
+                ad::TaskPhase::Transient => {
+                    format!("(({c}info->flags & OSDI_ANALYSIS_TRAN) != 0u)")
+                }
                 ad::TaskPhase::BeforeFatal => {
                     self.used.before_fatal = true;
-                    "before_fatal"
+                    format!("{c}before_fatal")
                 }
-            }.to_owned()),
+            }),
             Input::Probe { branch, side } => {
                 if self.callback.scope() == Scope::Model {
                     return Err(Diagnostic::error(
@@ -1864,7 +1997,7 @@ impl<'a> Block<'a> {
                         Diagnostic::error(Kind::Unsupported, Some(span), "a branch current is read outside the device equations")
                     )?;
                     self.used.nodes.insert(index);
-                    return Ok(format!("n{index}"));
+                    return Ok(format!("c->n[{index}]"));
                 }
                 let branch = &self.model.source.branches[branch.0];
                 let voltage = |this: &mut Self, terminal: &Terminal| match terminal {
@@ -1872,7 +2005,7 @@ impl<'a> Block<'a> {
                     Terminal::Node(node) => match this.model.unknown(*node) {
                         Some(index) => {
                             this.used.nodes.insert(index);
-                            Ok(format!("n{index}"))
+                            Ok(format!("c->n[{index}]"))
                         }
                         None => Err(Diagnostic::error(
                             Kind::Unsupported,
@@ -1905,7 +2038,7 @@ impl<'a> Block<'a> {
                 Scope::Instance => {
                     let node = &self.model.source.nodes[port.0];
                     Ok(format!(
-                        "(double)(in->connected_{})",
+                        "(double)({c}in->connected_{})",
                         c_name(&node.name.name, node.name.span)
                     ))
                 }
@@ -1916,7 +2049,7 @@ impl<'a> Block<'a> {
                 )),
             },
             Input::Setup(var) => match self.callback.scope() {
-                Scope::Instance => Ok(format!("in->s_{}", self.model.setup_name(*var))),
+                Scope::Instance => Ok(format!("{c}in->s_{}", self.model.setup_name(*var))),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
                     Some(span),
@@ -1933,7 +2066,7 @@ impl<'a> Block<'a> {
                 )),
             },
             Input::Temperature => match self.callback.scope() {
-                Scope::Instance => Ok("in->temperature".to_owned()),
+                Scope::Instance => Ok(format!("{c}in->temperature")),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
                     Some(span),
@@ -1941,7 +2074,7 @@ impl<'a> Block<'a> {
                 )),
             },
             Input::Mfactor => match self.callback.scope() {
-                Scope::Instance => Ok("in->p_m".to_owned()),
+                Scope::Instance => Ok(format!("{c}in->p_m")),
                 Scope::Model => Err(Diagnostic::error(
                     Kind::Unsupported,
                     Some(span),
@@ -2072,7 +2205,7 @@ impl<'a> Block<'a> {
             NodeKind::Limexp(operand) => Ok(format!("compactc_limexp({})", self.value(*operand)?)),
             // Computed once per evaluation in the block of its call, which
             // runs ahead of every other.
-            NodeKind::Limit { .. } => Ok(format!("lim{}", node.0)),
+            NodeKind::Limit { .. } => Ok(format!("{}lim{}", self.context(), node.0)),
             NodeKind::Vt { temp } => {
                 let temperature = match temp {
                     Some(temp) => self.value(*temp)?,
@@ -2474,10 +2607,18 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
             "        {}, /* §5.1.6 */",
             list("jacobian", entries, "OsdiJacobianEntry")
         );
-        let _ = writeln!(
-            out,
-            "        0u, (const OsdiNodePair *)0, OSDI_NO_OFFSET, /* §5.1.7-5.1.9: no pair collapses */"
-        );
+        let pairs = model.lowered().collapsible().len();
+        if pairs == 0 {
+            let _ = writeln!(
+                out,
+                "        0u, (const OsdiNodePair *)0, OSDI_NO_OFFSET, /* §5.1.7-5.1.9: no pair collapses */"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "        {pairs}u, {p}collapsible, (uint32_t)offsetof({p}Instance, collapsed), /* §5.1.7-5.1.9 */"
+            );
+        }
         let _ = writeln!(
             out,
             "        {}, {noise}u, /* §5.1.10, §5.1.11 */",
@@ -2540,6 +2681,109 @@ fn exports(out: &mut String, models: &[Model<'_>]) {
 }
 
 impl Model<'_> {
+    /// Mark the roots and all their dependencies, including both arms of a selection.
+    fn mark_dependencies(&self, seen: &mut BTreeSet<NodeId>, mut pending: Vec<NodeId>) {
+        while let Some(node) = pending.pop() {
+            if seen.insert(node) {
+                pending.extend(self.lowered()[node].kind.operands());
+            }
+        }
+    }
+
+    /// The slots of the values of `eval`, over everything any evaluation can
+    /// read. A value is read by every evaluation when a residual, a Jacobian
+    /// entry or a check of the analog block reads it through operations and
+    /// conditions alone: a selection reads only the arm it chooses.
+    fn layout(&self, prefix: &str) -> Layout {
+        let lowered = self.lowered();
+        let jacobian = self.dag.jacobian();
+        let checks = lowered.checks();
+        let always: Vec<NodeId> = self
+            .unknowns()
+            .filter_map(|(_, node)| jacobian.residual(node))
+            .flat_map(|residual| [residual.static_part, residual.charge])
+            .chain(
+                jacobian
+                    .entries()
+                    .iter()
+                    .flat_map(|entry| [entry.static_part, entry.charge]),
+            )
+            .flatten()
+            .chain(checks.analog.iter().copied())
+            .chain((0..self.limits().len()).flat_map(|slot| {
+                self.unknowns()
+                    .filter_map(move |(index, _)| self.limit_gradient(slot, index))
+                    .flat_map(|gradient| [gradient.static_part, gradient.charge])
+                    .flatten()
+            }))
+            .collect();
+        let mut some = always.clone();
+        some.extend(self.limits().iter().map(|call| call.node));
+        for call in self.limits() {
+            some.extend(call.conditions.iter().map(|&(condition, _)| condition));
+        }
+        for source in self.noise() {
+            some.push(source.argument);
+            some.extend(source.exponent);
+        }
+        some.extend(&checks.noise);
+        some.extend(self.opvars.iter().map(|opvar| opvar.value));
+        for message in lowered.messages() {
+            some.extend(message.conditions.iter().map(|&(condition, _)| condition));
+            some.extend(message.arguments());
+            some.extend(&message.checks);
+        }
+        for step in lowered.bound_steps() {
+            some.extend(step.conditions.iter().map(|&(condition, _)| condition));
+            some.push(step.bound);
+            some.extend(&step.checks);
+        }
+        let mut reached = BTreeSet::new();
+        self.mark_dependencies(&mut reached, some);
+        // The operands of a node come before it.
+        let mut eager: BTreeSet<NodeId> = always.into_iter().collect();
+        for &node in reached.iter().rev() {
+            if eager.contains(&node) {
+                match lowered[node].kind {
+                    NodeKind::Select { condition, .. } => {
+                        eager.insert(condition);
+                    }
+                    ref kind => eager.extend(dag::operands(kind)),
+                }
+            }
+        }
+        // A `$limit` call runs ahead of the values computed in order, so
+        // what it reads is computed where it asks for it.
+        let mut before: Vec<NodeId> = Vec::new();
+        for call in self.limits() {
+            before.extend(lowered[call.node].kind.operands());
+            before.extend(call.conditions.iter().map(|&(condition, _)| condition));
+        }
+        // A lazy argument or guard can still read an eager operand shared
+        // with the residual. Walk through it before changing the schedule.
+        let mut early = BTreeSet::new();
+        self.mark_dependencies(&mut early, before);
+        eager.retain(|node| !early.contains(node));
+        let slots = reached
+            .into_iter()
+            .filter(|&node| match lowered[node].kind {
+                NodeKind::Const(_) => false,
+                NodeKind::Input(Input::SimParam(id)) => self.source.sim_params[id.0].required,
+                NodeKind::Input(_) | NodeKind::Limit { .. } => false,
+                _ => true,
+            })
+            .enumerate()
+            .map(|(index, node)| {
+                let eager = eager.contains(&node);
+                (node, Slot { index, eager })
+            })
+            .collect();
+        Layout {
+            prefix: prefix.to_owned(),
+            slots,
+        }
+    }
+
     /// Writes the module: its data, its tables and its routines.
     fn write(
         &self,
@@ -2548,13 +2792,17 @@ impl Model<'_> {
         out: &mut String,
     ) -> Result<(), Vec<Diagnostic>> {
         let prefix = format!("m{index}_");
-        self.write_structs(index, &prefix, out);
+        let layout = self.layout(&prefix);
+        self.write_structs(index, &layout, out);
         self.write_tables(&prefix, out);
         self.write_access(&prefix, out);
         self.write_module_name(&prefix, out);
         self.write_setup_model(&prefix, out)
             .and_then(|()| self.write_setup_instance(&prefix, out))
-            .and_then(|()| self.write_eval(&prefix, lim_base, out))?;
+            .and_then(|()| {
+                self.write_eval(&layout, &prefix, lim_base, out)
+                    .map_err(|diagnostic| vec![diagnostic])
+            })?;
         self.write_loads(&prefix, out);
         Ok(())
     }
@@ -2578,7 +2826,8 @@ impl Model<'_> {
 
     /// Writes the data of the module: what the simulator allocates for a
     /// model and for an instance, zero-filled (§2.3, §3).
-    fn write_structs(&self, index: usize, p: &str, out: &mut String) {
+    fn write_structs(&self, index: usize, layout: &Layout, out: &mut String) {
+        let p = &layout.prefix;
         let entries = self.dag.jacobian().entries().len();
         let nodes = self.unknowns().count();
         let noise = self.noise();
@@ -2664,6 +2913,13 @@ impl Model<'_> {
             let _ = writeln!(
                 out,
                 "    double bound_step; /* §5.1.20: the step $bound_step allows */"
+            );
+        }
+        let pairs = self.lowered().collapsible().len();
+        if pairs > 0 {
+            let _ = writeln!(
+                out,
+                "    bool collapsed[{pairs}]; /* §5.1.9: whether each collapsible pair is one node */"
             );
         }
         if self.checks_repeat() {
@@ -2851,6 +3107,31 @@ impl Model<'_> {
             }
             let _ = writeln!(out, "}};");
         }
+        let pairs = self.lowered().collapsible();
+        if !pairs.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "/* The pairs of nodes `setup_instance` may collapse (§5.1.8): the first merges into the second, and a ground is UINT32_MAX. */"
+            );
+            let _ = writeln!(
+                out,
+                "static const OsdiNodePair {p}collapsible[{}] = {{",
+                pairs.len()
+            );
+            for pair in pairs {
+                let first = self.descriptor_node(&Terminal::Node(pair.node));
+                let into = pair.into.map_or(Terminal::Ground, Terminal::Node);
+                let _ = writeln!(
+                    out,
+                    "    {{ {first}u, {}u }}, /* ({}, {}) */",
+                    self.descriptor_node(&into),
+                    c_comment(self.terminal_name(&Terminal::Node(pair.node))),
+                    c_comment(self.terminal_name(&into)),
+                );
+            }
+            let _ = writeln!(out, "}};");
+        }
         let noise = self.noise();
         if !noise.is_empty() {
             let _ = writeln!(out);
@@ -2876,7 +3157,7 @@ impl Model<'_> {
                 // instead would bypass an expression sensing that current.
                 let pair = match self.unknown(Unknown::Current(source.branch)) {
                     Some(index) => (index as u32, u32::MAX),
-                    None => (self.noise_node(from), self.noise_node(to)),
+                    None => (self.descriptor_node(from), self.descriptor_node(to)),
                 };
                 let name = source
                     .name
@@ -3120,6 +3401,7 @@ impl Model<'_> {
         let block = Block {
             model: self,
             callback: Callback::Setup(scope),
+            layout: None,
             prefix,
             indent: format!("{indent}    "),
             used: Used::default(),
@@ -3326,6 +3608,7 @@ impl Model<'_> {
                 let block = Block {
                     model: self,
                     callback: Callback::Setup(Scope::Model),
+                    layout: None,
                     prefix: "d",
                     indent: "        ".to_owned(),
                     used: Used::default(),
@@ -3394,6 +3677,7 @@ impl Model<'_> {
         let (setup_text, setup_used) = Block {
             model: self,
             callback: Callback::Setup(Scope::Instance),
+            layout: None,
             prefix: "s",
             indent: "    ".to_owned(),
             used: Used::default(),
@@ -3474,9 +3758,23 @@ impl Model<'_> {
             .iter()
             .any(|entry| !entry.head.checks.is_empty() || !entry.body.checks.is_empty());
         let fallible = !checks.is_empty() || loop_checks;
+        // Which pairs are one node, from conditions fixed from here on.
+        let pairs = self.lowered().collapsible();
+        let conditions: Vec<NodeId> = pairs.iter().filter_map(|pair| pair.when).collect();
+        let (collapse_text, collapse_used) = Block {
+            model: self,
+            callback: Callback::Setup(Scope::Instance),
+            layout: None,
+            prefix: "c",
+            indent: "    ".to_owned(),
+            used: Used::default(),
+        }
+        .write(&conditions, &[], "")
+        .map_err(|diagnostic| vec![diagnostic])?;
         // A local parameter's range may be the only use of the model data.
         let mut local_checks = String::new();
-        let mut uses_model = !instances.is_empty() || setup_used.model || loop_used.model;
+        let mut uses_model =
+            !instances.is_empty() || setup_used.model || collapse_used.model || loop_used.model;
         for local in &self.local_bounds {
             uses_model |= self
                 .write_range(local, None, Scope::Instance, &mut local_checks)?
@@ -3530,6 +3828,20 @@ impl Model<'_> {
             }
         }
         out.push_str(&analog_loops);
+        if !pairs.is_empty() {
+            let _ = writeln!(
+                out,
+                "    /* A pair is one node where its branch is the zero potential source (§5.1.9). */"
+            );
+            out.push_str(&collapse_text);
+            for (index, pair) in pairs.iter().enumerate() {
+                let collapsed = match pair.when {
+                    Some(condition) => format!("(c{} != 0.0)", condition.0),
+                    None => "true".to_owned(),
+                };
+                let _ = writeln!(out, "    in->collapsed[{index}] = {collapsed};");
+            }
+        }
         if instances.is_empty() && self.local_bounds.is_empty() {
             let _ = writeln!(out, "    compactc_report(res, 0, 0u);");
         } else {
@@ -3591,13 +3903,14 @@ impl Model<'_> {
                 let (text, read) = Block {
                     model: self,
                     callback: Callback::Setup(Scope::Instance),
+                    layout: None,
                     prefix: "s",
                     indent: indent.to_owned(),
                     used: Used::default(),
                 }
                 .write(roots, checks, "failed = 1")
                 .map_err(|diagnostic| vec![diagnostic])?;
-                used.extend(read);
+                used.model |= read.model;
                 Ok::<_, Vec<Diagnostic>>(text)
             };
             let _ = writeln!(out, "{indent}{{");
@@ -3699,10 +4012,11 @@ impl Model<'_> {
     /// report; and the fatal flag where a simulation parameter is missing.
     fn write_eval(
         &self,
+        layout: &Layout,
         p: &str,
         lim_base: usize,
         out: &mut String,
-    ) -> Result<(), Vec<Diagnostic>> {
+    ) -> Result<(), Diagnostic> {
         let jacobian = self.dag.jacobian();
         let nodes = self
             .unknowns()
@@ -3744,48 +4058,60 @@ impl Model<'_> {
             }))
             .collect::<Vec<_>>();
         let checks = self.lowered().checks();
-        let (text, mut used) = self.eval_block(&roots, &checks.analog, "v", "    ")?;
-        // The `$limit` calls run first, each once, and every expression
-        // reads what they stored.
+        let noise = self.noise();
+        let mut block = Block {
+            model: self,
+            callback: Callback::Eval,
+            layout: Some(layout),
+            prefix: "v",
+            indent: "    ".to_owned(),
+            used: Used::default(),
+        };
+        let mut functions = String::new();
+        let mut text = block.functions(&mut functions)?;
+        // The `$limit` calls run ahead of every value that reads one.
         let mut limit_text = String::new();
         let noise_only = self.noise_only_limits(&roots);
-        let read = self.write_limits(lim_base, &gradients, &noise_only, &mut limit_text)?;
-        used.extend(read);
-        // The arguments of the noise sources are computed under their flag
-        // alone, in a block of their own: a noise analysis alone reads them.
-        let noise = self.noise();
-        let noise_roots: Vec<NodeId> = noise
-            .iter()
-            .flat_map(|source| {
-                [Some(source.argument), source.exponent]
-                    .into_iter()
-                    .flatten()
-            })
-            .collect();
-        let (noise_text, noise_used) =
-            self.eval_block(&noise_roots, &checks.noise, "z", "        ")?;
-        used.extend(noise_used);
-        // Compute operating-point values only when CALC_OP is requested (§6.5.6).
-        let opvar_roots: Vec<NodeId> = self.opvars.iter().map(|opvar| opvar.value).collect();
-        let (opvar_text, opvar_used) = self.eval_block(&opvar_roots, &[], "o", "        ")?;
-        used.extend(opvar_used);
+        self.write_limits(
+            &mut block,
+            lim_base,
+            &gradients,
+            &noise_only,
+            &mut limit_text,
+        )?;
+        layout.statements(
+            "checks",
+            &checks.analog,
+            &mut functions,
+            &mut text,
+            |chunk, out| block.write_checks(chunk, "    ", out),
+        )?;
         let mut repeat_check = String::new();
         if self.checks_repeat() {
             let unknowns: Vec<_> = self.unknowns().map(|(index, _)| index).collect();
             self.write_repeat_check(&unknowns, &mut repeat_check);
-            used.nodes.extend(unknowns);
+            block.used.nodes.extend(unknowns);
         }
         let mut task_text = String::new();
         for message in messages {
-            used.extend(self.write_task(message, p, &mut task_text)?);
+            self.write_task(&mut block, message, p, &mut task_text)?;
         }
         // The step bound of `$bound_step` (§5.1.20): every evaluation starts
         // with no bound, and each call whose conditions hold lowers it.
         let steps = self.lowered().bound_steps();
         let mut bound_text = String::new();
-        for step in steps {
-            used.extend(self.write_bound_step(step, &mut bound_text)?);
-        }
+        layout.statements(
+            "bounds",
+            steps,
+            &mut functions,
+            &mut bound_text,
+            |chunk, out| {
+                for step in chunk {
+                    self.write_bound_step(&mut block, step, out)?;
+                }
+                Ok(())
+            },
+        )?;
         let scaled = self
             .opvars
             .iter()
@@ -3793,22 +4119,190 @@ impl Model<'_> {
             || !noise.is_empty()
             || !jacobian.entries().is_empty()
             || nodes.iter().any(|(_, residual)| residual.is_some());
+        // What a residual or an entry holds, multiplied by the multiplier: m
+        // devices in parallel draw m times the current and the charge.
+        let value = |block: &mut Block<'_>, part: Option<NodeId>| match part {
+            None => Ok::<_, Diagnostic>("0.0".to_owned()),
+            Some(part) if scaled => Ok(format!("mfactor * {}", block.value(part)?)),
+            Some(part) => block.value(part),
+        };
+        let stores = |block: &mut Block<'_>,
+                      flag: &str,
+                      field: &str,
+                      part: &dyn Fn(&Option<Residual>) -> Option<NodeId>| {
+            let mut text = String::new();
+            if nodes.iter().any(|(_, residual)| part(residual).is_some()) {
+                let _ = writeln!(text, "    if ((info->flags & {flag}) != 0u) {{");
+                for (index, residual) in &nodes {
+                    if part(residual).is_some() {
+                        let _ = writeln!(
+                            text,
+                            "        in->{field}[{index}] = {};",
+                            value(block, part(residual))?
+                        );
+                    }
+                }
+                let _ = writeln!(text, "    }}");
+            }
+            Ok::<_, Diagnostic>(text)
+        };
+        text.push_str(&stores(
+            &mut block,
+            "OSDI_CALC_RESIST_RESIDUAL",
+            "resist_residual",
+            &|residual| residual.as_ref().and_then(|r| r.static_part),
+        )?);
+        text.push_str(&stores(
+            &mut block,
+            "OSDI_CALC_REACT_RESIDUAL",
+            "react_residual",
+            &|residual| residual.as_ref().and_then(|r| r.charge),
+        )?);
+        // The terms of the limiting right-hand side (§2.4, §6.5.7-§6.5.8):
+        // for each call, the derivative of the residual of the row with
+        // respect to the call times the change the limiting function made,
+        // zero where the call did not run.
+        if self.has_limits() {
+            for (flag, field, charge) in [
+                ("OSDI_CALC_RESIST_LIM_RHS", "resist_limit_rhs", false),
+                ("OSDI_CALC_REACT_LIM_RHS", "react_limit_rhs", true),
+            ] {
+                let mut stores = String::new();
+                for (index, _) in &nodes {
+                    let terms: Vec<(NodeId, usize)> = gradients
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, rows)| {
+                            let (_, gradient) = rows.iter().find(|(row, _)| row == index)?;
+                            let part = if charge {
+                                gradient.charge
+                            } else {
+                                gradient.static_part
+                            }?;
+                            Some((part, self.limits()[slot].node.0))
+                        })
+                        .collect();
+                    if terms.is_empty() {
+                        continue;
+                    }
+                    let mut sum = Vec::with_capacity(terms.len());
+                    for (part, call) in terms {
+                        sum.push(format!("{} * dlim{call}", block.value(part)?));
+                    }
+                    let sum = sum.join(" + ");
+                    let _ = writeln!(stores, "        in->{field}[{index}] = mfactor * ({sum});");
+                }
+                if !stores.is_empty() {
+                    let _ = writeln!(text, "    if ((info->flags & {flag}) != 0u) {{");
+                    text.push_str(&stores);
+                    let _ = writeln!(text, "    }}");
+                }
+            }
+        }
+        // Every entry is stored, zero where it has no resistive part, as
+        // `load_jacobian_tran` adds `jacobian_resist` for all of them.
+        if !jacobian.entries().is_empty() {
+            let _ = writeln!(
+                text,
+                "    if ((info->flags & OSDI_CALC_RESIST_JACOBIAN) != 0u) {{"
+            );
+            for (index, entry) in jacobian.entries().iter().enumerate() {
+                let _ = writeln!(
+                    text,
+                    "        in->jacobian_resist[{index}] = {};",
+                    value(&mut block, entry.static_part)?
+                );
+            }
+            let _ = writeln!(text, "    }}");
+            let _ = writeln!(
+                text,
+                "    if ((info->flags & OSDI_CALC_REACT_JACOBIAN) != 0u) {{"
+            );
+            for (index, entry) in jacobian.entries().iter().enumerate() {
+                let _ = writeln!(
+                    text,
+                    "        in->jacobian_react[{index}] = {};",
+                    value(&mut block, entry.charge)?
+                );
+            }
+            let _ = writeln!(text, "    }}");
+        }
+        if !noise.is_empty() {
+            let _ = writeln!(text, "    if ((info->flags & OSDI_CALC_NOISE) != 0u) {{");
+            layout.statements(
+                "noise_checks",
+                &checks.noise,
+                &mut functions,
+                &mut text,
+                |chunk, out| block.write_checks(chunk, "        ", out),
+            )?;
+            for (index, source) in noise.iter().enumerate() {
+                // The noise power of m devices in parallel is m times ours.
+                let argument = block.value(source.argument)?;
+                let _ = writeln!(
+                    text,
+                    "        in->noise_argument[{index}] = mfactor * {argument};"
+                );
+                if let Some(exponent) = source.exponent {
+                    let exponent = block.value(exponent)?;
+                    let _ = writeln!(text, "        in->noise_exponent[{index}] = {exponent};");
+                }
+            }
+            let _ = writeln!(text, "    }}");
+        }
+        if !self.opvars.is_empty() {
+            let _ = writeln!(text, "    if ((info->flags & OSDI_CALC_OP) != 0u) {{");
+            for (position, opvar) in self.opvars.iter().enumerate() {
+                let node = block.value(opvar.value)?;
+                let value = match opvar.multiplicity {
+                    Multiplicity::None => node,
+                    Multiplicity::Multiply => format!("mfactor * {node}"),
+                    Multiplicity::Divide => format!("{node} / mfactor"),
+                };
+                let value = match opvar.ty {
+                    Type::Integer => format!("compactc_to_int({value})"),
+                    Type::Real => value,
+                };
+                let _ = writeln!(text, "        in->op_{position} = {value};");
+            }
+            let _ = writeln!(text, "    }}");
+        }
+        let used = block.used;
+        // What the functions of the values are given.
+        let _ = writeln!(out);
+        let _ = writeln!(out, "typedef struct {p}Eval {{");
+        let _ = writeln!(out, "    const {p}Model *m;");
+        let _ = writeln!(out, "    {p}Instance *in;");
+        let _ = writeln!(out, "    const OsdiSimInfo *info;");
+        if !nodes.is_empty() {
+            let _ = writeln!(
+                out,
+                "    double n[{}]; /* the local unknowns */",
+                nodes.len()
+            );
+        }
+        if !layout.slots.is_empty() {
+            let _ = writeln!(out, "    double *value; /* the values of eval */");
+            let _ = writeln!(out, "    bool *computed;");
+        }
+        for call in self.limits() {
+            let _ = writeln!(out, "    double lim{}; /* a limited value */", call.node.0);
+        }
+        let _ = writeln!(out, "    int first_repeat;");
+        let _ = writeln!(out, "    bool before_fatal;");
+        for id in &used.required_sim_params {
+            let _ = writeln!(out, "    bool need_sim_{id};");
+        }
+        let _ = writeln!(out, "}} {p}Eval;");
+        out.push_str(&functions);
         let _ = writeln!(out);
         let _ = writeln!(
             out,
             "static uint32_t {p}eval(void *handle, void *inst, void *model, OsdiSimInfo *info) {{"
         );
         let _ = writeln!(out, "    {p}Instance *in = inst;");
-        if used.model {
-            let _ = writeln!(out, "    const {p}Model *m = model;");
-        } else {
-            let _ = writeln!(out, "    (void)model;");
-        }
         if messages.is_empty() && used.required_sim_params.is_empty() {
             let _ = writeln!(out, "    (void)handle;");
-        }
-        for id in &used.required_sim_params {
-            let _ = writeln!(out, "    bool need_sim_{id} = false;");
         }
         let _ = writeln!(out, "    uint32_t flags = 0u; /* §6.6 */");
         if !steps.is_empty() {
@@ -3823,9 +4317,7 @@ impl Model<'_> {
                 "    const double mfactor = in->p_m; /* the multiplier of the instance: currents, charges and noise scale with it (6.3.6) */"
             );
         }
-        if used.nodes.is_empty() {
-            let _ = writeln!(out, "    (void)info;");
-        } else {
+        if !used.nodes.is_empty() {
             let _ = writeln!(
                 out,
                 "    const double *solve = info->prev_solve; /* §5.10.3 */"
@@ -3838,149 +4330,32 @@ impl Model<'_> {
             }
         }
         out.push_str(&repeat_check);
+        let _ = writeln!(out, "    {p}Eval context = {{0}};");
+        let _ = writeln!(out, "    {p}Eval *const c = &context;");
+        let _ = writeln!(out, "    c->m = model;");
+        let _ = writeln!(out, "    c->in = in;");
+        let _ = writeln!(out, "    c->info = info;");
+        for index in &used.nodes {
+            let _ = writeln!(out, "    c->n[{index}] = n{index};");
+        }
+        if self.checks_repeat() {
+            let _ = writeln!(out, "    c->first_repeat = first_repeat;");
+        }
         if used.before_fatal {
             let _ = writeln!(out, "    const bool before_fatal = !in->fatal_reported;");
+            let _ = writeln!(out, "    c->before_fatal = before_fatal;");
+        }
+        // The values are scratch of this call, so that an instance holds
+        // none and concurrent evaluations share none.
+        if !layout.slots.is_empty() {
+            let slots = layout.slots.len();
+            let _ = writeln!(out, "    double value[{slots}];");
+            let _ = writeln!(out, "    bool computed[{slots}] = {{false}};");
+            let _ = writeln!(out, "    c->value = value;");
+            let _ = writeln!(out, "    c->computed = computed;");
         }
         out.push_str(&limit_text);
         out.push_str(&text);
-        // What a residual or an entry holds, multiplied by the multiplier: m
-        // devices in parallel draw m times the current and the charge.
-        let value = |part: Option<NodeId>| match part {
-            None => "0.0".to_owned(),
-            Some(part) if scaled => format!("mfactor * v{}", part.0),
-            Some(part) => format!("v{}", part.0),
-        };
-        let stores =
-            |flag: &str, field: &str, part: &dyn Fn(&Option<Residual>) -> Option<NodeId>| {
-                let mut text = String::new();
-                if nodes.iter().any(|(_, residual)| part(residual).is_some()) {
-                    let _ = writeln!(text, "    if ((info->flags & {flag}) != 0u) {{");
-                    for (index, residual) in &nodes {
-                        if part(residual).is_some() {
-                            let _ = writeln!(
-                                text,
-                                "        in->{field}[{index}] = {};",
-                                value(part(residual))
-                            );
-                        }
-                    }
-                    let _ = writeln!(text, "    }}");
-                }
-                text
-            };
-        out.push_str(&stores(
-            "OSDI_CALC_RESIST_RESIDUAL",
-            "resist_residual",
-            &|residual| residual.as_ref().and_then(|r| r.static_part),
-        ));
-        out.push_str(&stores(
-            "OSDI_CALC_REACT_RESIDUAL",
-            "react_residual",
-            &|residual| residual.as_ref().and_then(|r| r.charge),
-        ));
-        // The terms of the limiting right-hand side (§2.4, §6.5.7-§6.5.8):
-        // for each call, the derivative of the residual of the row with
-        // respect to the call times the change the limiting function made,
-        // zero where the call did not run.
-        if self.has_limits() {
-            for (flag, field, charge) in [
-                ("OSDI_CALC_RESIST_LIM_RHS", "resist_limit_rhs", false),
-                ("OSDI_CALC_REACT_LIM_RHS", "react_limit_rhs", true),
-            ] {
-                let mut stores = String::new();
-                for (index, _) in &nodes {
-                    let terms: Vec<String> = gradients
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(slot, rows)| {
-                            let (_, gradient) = rows.iter().find(|(row, _)| row == index)?;
-                            let part = if charge {
-                                gradient.charge
-                            } else {
-                                gradient.static_part
-                            }?;
-                            Some(format!("v{} * dlim{}", part.0, self.limits()[slot].node.0))
-                        })
-                        .collect();
-                    if terms.is_empty() {
-                        continue;
-                    }
-                    let sum = terms.join(" + ");
-                    let _ = writeln!(stores, "        in->{field}[{index}] = mfactor * ({sum});");
-                }
-                if !stores.is_empty() {
-                    let _ = writeln!(out, "    if ((info->flags & {flag}) != 0u) {{");
-                    out.push_str(&stores);
-                    let _ = writeln!(out, "    }}");
-                }
-            }
-        }
-        // Every entry is stored, zero where it has no resistive part, as
-        // `load_jacobian_tran` adds `jacobian_resist` for all of them.
-        if !jacobian.entries().is_empty() {
-            let _ = writeln!(
-                out,
-                "    if ((info->flags & OSDI_CALC_RESIST_JACOBIAN) != 0u) {{"
-            );
-            for (index, entry) in jacobian.entries().iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "        in->jacobian_resist[{index}] = {};",
-                    value(entry.static_part)
-                );
-            }
-            let _ = writeln!(out, "    }}");
-            let _ = writeln!(
-                out,
-                "    if ((info->flags & OSDI_CALC_REACT_JACOBIAN) != 0u) {{"
-            );
-            for (index, entry) in jacobian.entries().iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "        in->jacobian_react[{index}] = {};",
-                    value(entry.charge)
-                );
-            }
-            let _ = writeln!(out, "    }}");
-        }
-        if !noise.is_empty() {
-            let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_NOISE) != 0u) {{");
-            out.push_str(&noise_text);
-            for (index, source) in noise.iter().enumerate() {
-                // The noise power of m devices in parallel is m times ours.
-                let _ = writeln!(
-                    out,
-                    "        in->noise_argument[{index}] = mfactor * z{};",
-                    source.argument.0
-                );
-                if let Some(exponent) = source.exponent {
-                    let _ = writeln!(
-                        out,
-                        "        in->noise_exponent[{index}] = z{};",
-                        exponent.0
-                    );
-                }
-            }
-            let _ = writeln!(out, "    }}");
-        }
-        if !self.opvars.is_empty() {
-            let _ = writeln!(out, "    if ((info->flags & OSDI_CALC_OP) != 0u) {{");
-            out.push_str(&opvar_text);
-            for (position, opvar) in self.opvars.iter().enumerate() {
-                let node = opvar.value.0;
-                let value = match opvar.multiplicity {
-                    Multiplicity::None => format!("o{node}"),
-                    Multiplicity::Multiply => format!("mfactor * o{node}"),
-                    Multiplicity::Divide => format!("o{node} / mfactor"),
-                };
-                let value = match opvar.ty {
-                    Type::Integer => format!("compactc_to_int({value})"),
-                    Type::Real => value,
-                };
-                let _ = writeln!(out, "        in->op_{position} = {value};");
-            }
-            let _ = writeln!(out, "    }}");
-        }
         out.push_str(&task_text);
         if !steps.is_empty() {
             let _ = writeln!(
@@ -3989,6 +4364,9 @@ impl Model<'_> {
             );
             out.push_str(&bound_text);
             let _ = writeln!(out, "    }}");
+        }
+        for id in &used.required_sim_params {
+            let _ = writeln!(out, "    const bool need_sim_{id} = c->need_sim_{id};");
         }
         self.write_sim_param_checks(Callback::Eval, used.required_sim_params, out);
         if self.logs_fatal_once() {
@@ -4016,12 +4394,12 @@ impl Model<'_> {
     /// read.
     fn write_limits(
         &self,
+        block: &mut Block<'_>,
         lim_base: usize,
         gradients: &[Vec<(usize, Residual)>],
         noise_only: &[bool],
         out: &mut String,
-    ) -> Result<Used, Vec<Diagnostic>> {
-        let mut used = Used::default();
+    ) -> Result<(), Diagnostic> {
         for (slot, call) in self.limits().iter().enumerate() {
             let NodeKind::Limit {
                 function,
@@ -4035,12 +4413,10 @@ impl Model<'_> {
             let node = call.node.0;
             let entry = lim_base + slot;
             let name = function.as_str();
-            let mut roots = vec![*value];
-            roots.extend(args.iter().copied());
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "    double lim{node} = 0.0; /* $limit({name}): the value every expression reads */"
+                "    c->lim{node} = 0.0; /* $limit({name}): the value every expression reads */"
             );
             // A call read only by operating-point outputs has state but no RHS term.
             let has_rhs = !gradients[slot].is_empty();
@@ -4071,22 +4447,19 @@ impl Model<'_> {
             // Short-circuit the path in source order, as the tasks and the
             // step bounds do: the call runs where every condition holds.
             for &(condition, when_true) in &call.conditions {
-                let (text, read) = self.eval_block(&[condition], &[], "t", "            ")?;
-                used.extend(read);
-                let _ = writeln!(out, "        {{");
-                out.push_str(&text);
+                let condition = block.value(condition)?;
                 let skip_if = if when_true { "==" } else { "!=" };
-                let _ = writeln!(
-                    out,
-                    "            if (t{} {skip_if} 0.0) break;",
-                    condition.0
-                );
-                let _ = writeln!(out, "        }}");
+                let _ = writeln!(out, "        if ({condition} {skip_if} 0.0) break;");
             }
-            let (text, read) = self.eval_block(&roots, &[], "a", "        ")?;
-            used.extend(read);
-            out.push_str(&text);
-            let _ = writeln!(out, "        lim{node} = a{};", value.0);
+            // Each is held in a local, named for its node, for the callback.
+            let mut locals = BTreeSet::new();
+            for operand in std::iter::once(*value).chain(args.iter().copied()) {
+                if locals.insert(operand) {
+                    let text = block.value(operand)?;
+                    let _ = writeln!(out, "        const double a{} = {text};", operand.0);
+                }
+            }
+            let _ = writeln!(out, "        c->lim{node} = a{};", value.0);
             let _ = writeln!(
                 out,
                 "        if ((info->flags & OSDI_ENABLE_LIM) != 0u && OSDI_LIM_TABLE[{entry}].func_ptr != 0 && info->prev_state != 0 && info->next_state != 0) {{ /* §6.5.9; §4.2.2: no callback, no limiting */"
@@ -4097,7 +4470,7 @@ impl Model<'_> {
             // what ngspice 47 reads (measured, 2026-12-28).
             let _ = write!(
                 out,
-                "            lim{node} = ((OsdiLimFn{})OSDI_LIM_TABLE[{entry}].func_ptr)((info->flags & OSDI_INIT_LIM) != 0u, &limited, a{}, info->prev_state[in->state_idx[{slot}]]",
+                "            c->lim{node} = ((OsdiLimFn{})OSDI_LIM_TABLE[{entry}].func_ptr)((info->flags & OSDI_INIT_LIM) != 0u, &limited, a{}, info->prev_state[in->state_idx[{slot}]]",
                 args.len(), value.0
             );
             for arg in args {
@@ -4105,7 +4478,7 @@ impl Model<'_> {
             }
             let _ = writeln!(out, ");");
             if has_rhs {
-                let _ = writeln!(out, "            dlim{node} = lim{node} - a{};", value.0);
+                let _ = writeln!(out, "            dlim{node} = c->lim{node} - a{};", value.0);
             }
             let _ = writeln!(
                 out,
@@ -4113,12 +4486,12 @@ impl Model<'_> {
             );
             let _ = writeln!(
                 out,
-                "            info->next_state[in->state_idx[{slot}]] = lim{node};"
+                "            info->next_state[in->state_idx[{slot}]] = c->lim{node};"
             );
             let _ = writeln!(out, "        }}");
             let _ = writeln!(out, "    }} while (0);");
         }
-        Ok(used)
+        Ok(())
     }
 
     /// Which `$limit` calls, by state slot, only the noise arguments read:
@@ -4127,14 +4500,6 @@ impl Model<'_> {
     /// the residuals, the Jacobian and the limiting right-hand side read.
     fn noise_only_limits(&self, roots: &[NodeId]) -> Vec<bool> {
         let lowered = self.lowered();
-        let mark = |seen: &mut BTreeSet<NodeId>, roots: Vec<NodeId>| {
-            let mut pending = roots;
-            while let Some(node) = pending.pop() {
-                if seen.insert(node) {
-                    pending.extend(lowered[node].kind.operands());
-                }
-            }
-        };
         let checks = lowered.checks();
         let mut elsewhere = roots.to_vec();
         elsewhere.extend_from_slice(&checks.analog);
@@ -4155,8 +4520,8 @@ impl Model<'_> {
             noise.extend(source.exponent);
         }
         let (mut read_elsewhere, mut read_by_noise) = (BTreeSet::new(), BTreeSet::new());
-        mark(&mut read_elsewhere, elsewhere);
-        mark(&mut read_by_noise, noise);
+        self.mark_dependencies(&mut read_elsewhere, elsewhere);
+        self.mark_dependencies(&mut read_by_noise, noise);
         // A call reads only calls of earlier slots, so one reverse pass
         // settles what each call reads in turn.
         let mut noise_only = vec![false; self.limits().len()];
@@ -4170,29 +4535,9 @@ impl Model<'_> {
             } else {
                 &mut read_elsewhere
             };
-            mark(seen, reads);
+            self.mark_dependencies(seen, reads);
         }
         noise_only
-    }
-
-    /// Evaluate a DAG block under its caller's guard. Its inputs are
-    /// included in the voltages and model data loaded by the eval prologue.
-    fn eval_block(
-        &self,
-        roots: &[NodeId],
-        checks: &[NodeId],
-        prefix: &'static str,
-        indent: &str,
-    ) -> Result<(String, Used), Vec<Diagnostic>> {
-        Block {
-            model: self,
-            callback: Callback::Eval,
-            prefix,
-            indent: indent.to_owned(),
-            used: Used::default(),
-        }
-        .write(roots, checks, "flags |= OSDI_EVAL_FATAL")
-        .map_err(|d| vec![d])
     }
 
     /// Only the first repeat of time and all local unknowns enables ordinary
@@ -4216,44 +4561,35 @@ impl Model<'_> {
     /// of a time-domain analysis runs it; no rule of repeat applies.
     fn write_bound_step(
         &self,
+        block: &mut Block<'_>,
         step: &ad::BoundStep,
         out: &mut String,
-    ) -> Result<Used, Vec<Diagnostic>> {
-        let mut used = Used::default();
+    ) -> Result<(), Diagnostic> {
         let _ = writeln!(out, "    do {{ /* $bound_step */");
         for &(condition, when_true) in &step.conditions {
-            let (text, read) = self.eval_block(&[condition], &[], "t", "            ")?;
-            used.extend(read);
-            let _ = writeln!(out, "        {{");
-            out.push_str(&text);
+            let value = block.value(condition)?;
             let skip_if = if when_true { "==" } else { "!=" };
-            let _ = writeln!(
-                out,
-                "            if (t{} {skip_if} 0.0) break;",
-                condition.0
-            );
-            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        if ({value} {skip_if} 0.0) break;");
         }
-        let (text, read) = self.eval_block(&[step.bound], &step.checks, "a", "        ")?;
-        used.extend(read);
-        out.push_str(&text);
+        let value = block.value(step.bound)?;
+        let _ = writeln!(out, "        const double step = {value};");
+        block.write_checks(&step.checks, "        ", out)?;
         // A negative step and one that is not a number bind nothing.
-        let bound = step.bound.0;
         let _ = writeln!(
             out,
-            "        if (a{bound} >= 0.0 && a{bound} < in->bound_step) in->bound_step = a{bound};"
+            "        if (step >= 0.0 && step < c->in->bound_step) c->in->bound_step = step;"
         );
         let _ = writeln!(out, "    }} while (0);");
-        Ok(used)
+        Ok(())
     }
 
     fn write_task(
         &self,
+        block: &mut Block<'_>,
         message: &Message,
         p: &str,
         out: &mut String,
-    ) -> Result<Used, Vec<Diagnostic>> {
-        let mut used = Used::default();
+    ) -> Result<(), Diagnostic> {
         let skip = if message.kind == TaskKind::Fatal {
             "in->fatal_reported"
         } else {
@@ -4261,20 +4597,12 @@ impl Model<'_> {
         };
         let _ = writeln!(out, "    do {{ /* {} */", message.kind.as_str());
         let _ = writeln!(out, "        if ({skip}) break;");
-        // Short-circuit the path in source order. Each condition's DAG
-        // temporaries are local to its block, even for a long else-if chain.
+        // Short-circuit the path in source order: a condition is computed
+        // only where those before it lead to it.
         for &(condition, when_true) in &message.conditions {
-            let (text, read) = self.eval_block(&[condition], &[], "t", "            ")?;
-            used.extend(read);
-            let _ = writeln!(out, "        {{");
-            out.push_str(&text);
+            let value = block.value(condition)?;
             let skip_if = if when_true { "==" } else { "!=" };
-            let _ = writeln!(
-                out,
-                "            if (t{} {skip_if} 0.0) break;",
-                condition.0
-            );
-            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        if ({value} {skip_if} 0.0) break;");
         }
         let level = match message.kind {
             TaskKind::Strobe | TaskKind::Display | TaskKind::Write => Some("OSDI_LOG_LVL_DISPLAY"),
@@ -4285,10 +4613,11 @@ impl Model<'_> {
             // Lowered to nothing: the interface carries no discontinuity.
             TaskKind::Discontinuity | TaskKind::Finish | TaskKind::Stop => None,
         };
-        let roots: Vec<_> = message.arguments().collect();
-        let (text, read) = self.eval_block(&roots, &message.checks, "a", "        ")?;
-        used.extend(read);
-        out.push_str(&text);
+        for node in message.arguments().collect::<BTreeSet<_>>() {
+            let value = block.value(node)?;
+            let _ = writeln!(out, "        const double a{} = {value};", node.0);
+        }
+        block.write_checks(&message.checks, "        ", out)?;
         if let Some(level) = level {
             write_task_text(message, level, p, "        ", out);
         }
@@ -4305,7 +4634,7 @@ impl Model<'_> {
             _ => {}
         }
         let _ = writeln!(out, "    }} while (0);");
-        Ok(used)
+        Ok(())
     }
 
     /// Writes the loads (§3.5-§3.14): the residuals into the right-hand side

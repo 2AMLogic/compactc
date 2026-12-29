@@ -1,0 +1,27 @@
+`include "disciplines.vams"
+
+// A diode with a series resistance at each terminal, each of which may be
+// zero, and a constant junction capacitance. The constants are written out so
+// that they are the ones ngspice uses for its built-in diode.
+module collapsible_diode(a, c);
+  inout a, c;
+  electrical a, c, ai, ci;
+  parameter real is = 1e-14 from (0:inf);
+  parameter real cj = 0 from [0:inf);
+  parameter real rs = 0 from [0:inf);
+  parameter real rc = 0 from [0:inf);
+  real current;
+  analog begin
+    if (rs > 0)
+      I(a, ai) <+ V(a, ai) / rs + white_noise(4 * 1.380649e-23 * $temperature / rs, "rs");
+    else
+      V(a, ai) <+ 0.0;
+    if (rc > 0)
+      I(ci, c) <+ V(ci, c) / rc + white_noise(4 * 1.380649e-23 * $temperature / rc, "rc");
+    else
+      V(ci, c) <+ 0.0;
+    current = is * (limexp(V(ai, ci) / (1.380649e-23 * $temperature / 1.602176634e-19)) - 1);
+    I(ai, ci) <+ current + ddt(cj * V(ai, ci));
+    I(ai, ci) <+ white_noise(2 * 1.602176634e-19 * abs(current), "shot");
+  end
+endmodule

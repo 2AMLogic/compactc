@@ -399,7 +399,7 @@ impl Lowered {
             let mut iteration = 0.0;
             while run {
                 iteration += 1.0;
-                if count.is_some_and(|count| !(iteration <= count)) {
+                if count.is_some_and(|count| count.is_nan() || iteration > count) {
                     break;
                 }
                 let mut mine = Vec::new();
