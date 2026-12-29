@@ -372,7 +372,7 @@ pub fn c_compiler() -> CCompiler {
             .join(std::ffi::OsStr::new(" "))
             .to_string_lossy()
             .into_owned(),
-        program: program.into(),
+        program,
     }
 }
 

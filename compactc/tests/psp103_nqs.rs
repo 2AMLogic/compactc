@@ -234,6 +234,14 @@ fn inverter(run: &mut Run, nmos: &Device, pmos: &Device, index: usize) {
         pmos.name
     ));
     body.push("CL out 0 5f".to_owned());
+    // The transient's starting point, under the strict convergence check.
+    run.case(
+        "op",
+        &format!("{case} op"),
+        &Analysis::Op,
+        &body,
+        &[("v(out)", TRAN_VOLTAGE), ("i(vdd)", TRAN_CURRENT)],
+    );
     run.case(
         "tran",
         &case,
@@ -307,7 +315,8 @@ fn activation(
     off: &Path,
     quasi_static: &[PathBuf; 2],
     departures: &mut Vec<Departure>,
-) {
+) -> BTreeMap<&'static str, [Sample; 2]> {
+    let mut stock = BTreeMap::new();
     let currents = CURRENTS.map(|v| (v, AC_CURRENT));
     for device in &DEVICES {
         let size = device.sizes[0];
@@ -341,6 +350,7 @@ fn activation(
         run.libraries = libraries;
 
         let Some(nqs) = nqs else { continue };
+        stock.insert(device.name, nqs);
         for (other, against, minimum) in [
             (toggled, "SWNQS=0", MIN_TOGGLE_DEPARTURE),
             (static_, "rfmode=0", MIN_QUASI_STATIC_DEPARTURE),
@@ -369,10 +379,26 @@ fn activation(
             }
         }
     }
+    stock
+}
+
+/// The departure of a library's i(vg) at `ACTIVATION_FREQUENCY` from its value
+/// at the stock count, which shows that an override reached the model.
+struct Override {
+    device: &'static str,
+    side: &'static str,
+    swnqs: u32,
+    departure: f64,
 }
 
 /// DC operating point and high-frequency AC at the other collocation counts.
-fn collocation(run: &mut Run, work: &Path) {
+/// `stock` holds each device's samples at the stock count and the same bias.
+fn collocation(
+    run: &mut Run,
+    work: &Path,
+    stock: &BTreeMap<&str, [Sample; 2]>,
+    overrides: &mut Vec<Override>,
+) {
     let staged = run.models.clone();
     let dc = CURRENTS.map(|v| (v, DC_CURRENT));
     let ac = CURRENTS.map(|v| (v, AC_CURRENT));
@@ -387,13 +413,37 @@ fn collocation(run: &mut Run, work: &Path) {
             run.case("op", &format!("{id} op {at}"), &Analysis::Op, &body, &dc);
             let body = circuit(run, device, size, 1, bias, "g");
             let case = format!("{id} ac on g {at}");
-            run.case("ac", &case, &gigahertz_ac(), &body, &ac);
+            let plots = run.case("ac", &case, &gigahertz_ac(), &body, &ac);
+            let (Some(samples), Some(stock)) = (activation_samples(plots), stock.get(device.name))
+            else {
+                run.fail(&case, "no i(vg) pair to check the override".to_owned());
+                continue;
+            };
+            for side in 0..2 {
+                let departure =
+                    (samples[side].re - stock[side].re).hypot(samples[side].im - stock[side].im);
+                if departure <= AC_CURRENT.bound(stock[side].re.hypot(stock[side].im)) {
+                    run.fail(
+                        &case,
+                        format!(
+                            "{} does not depart from SWNQS={STOCK_SWNQS}: {departure:e} A",
+                            SIDES[side]
+                        ),
+                    );
+                }
+                overrides.push(Override {
+                    device: device.name,
+                    side: SIDES[side],
+                    swnqs,
+                    departure,
+                });
+            }
         }
     }
     run.models = staged;
 }
 
-fn activation_report(departures: &[Departure]) -> (String, String) {
+fn activation_report(departures: &[Departure], overrides: &[Override]) -> (String, String) {
     let mut md = format!(
         "\n## NQS activation\n\ni(vg) for a 1 V gate excitation at {ACTIVATION_FREQUENCY:e} Hz, in A.\n\n\
          | Device | Library | Against | NQS | Other | Departure | Minimum |\n|---|---|---|---|---|---|---|\n"
@@ -428,6 +478,28 @@ fn activation_report(departures: &[Departure]) -> (String, String) {
             d.value(),
             d.minimum,
             d.passes()
+        );
+    }
+    let _ = write!(
+        md,
+        "\n## Collocation overrides\n\nDeparture of i(vg) at {ACTIVATION_FREQUENCY:e} Hz from SWNQS={STOCK_SWNQS}, in A.\n\n\
+         | Device | SWNQS | Library | Departure |\n|---|---|---|---|\n"
+    );
+    js.push_str("],\"collocation\":[");
+    for (index, o) in overrides.iter().enumerate() {
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | {:.3e} |",
+            o.device, o.swnqs, o.side, o.departure
+        );
+        let comma = if index == 0 { "" } else { "," };
+        let _ = write!(
+            js,
+            "{comma}{{\"device\":{},\"swnqs\":{},\"library\":{},\"departure\":{:e}}}",
+            json(o.device),
+            o.swnqs,
+            json(o.side),
+            o.departure
         );
     }
     js.push(']');
@@ -483,6 +555,7 @@ fn pspnqs103_compactc_matches_openvaf() {
     }
 
     let mut departures = Vec::new();
+    let mut overrides = Vec::new();
     if run.failures.is_empty() {
         for device in &DEVICES {
             for size in device.sizes {
@@ -495,8 +568,8 @@ fn pspnqs103_compactc_matches_openvaf() {
                 inverter(&mut run, &family[0], &family[1], index);
             }
         }
-        activation(&mut run, &off, &quasi_static, &mut departures);
-        collocation(&mut run, &work);
+        let stock = activation(&mut run, &off, &quasi_static, &mut departures);
+        collocation(&mut run, &work, &stock, &mut overrides);
     }
 
     let compiled: Vec<_> = [
@@ -512,7 +585,7 @@ fn pspnqs103_compactc_matches_openvaf() {
         })
     })
     .collect();
-    let (md, js) = activation_report(&departures);
+    let (md, js) = activation_report(&departures, &overrides);
     report(
         &work,
         &ReportNames {

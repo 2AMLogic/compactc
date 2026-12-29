@@ -126,9 +126,9 @@ impl Harness {
         self
     }
 
-    /// Rejects DC sweeps that report a failed stepping method or fall back to
-    /// a transient operating point, even if ngspice exits successfully and
-    /// writes every requested point.
+    /// Rejects DC sweeps and operating points that report a failed stepping
+    /// method or fall back to a transient operating point, even if ngspice
+    /// exits successfully and writes every requested point.
     pub fn strict_dc(mut self) -> Self {
         self.strict_dc = true;
         self
@@ -241,10 +241,10 @@ impl Harness {
                 output: output_text,
             });
         }
-        if self.strict_dc && matches!(analysis, Analysis::Dc { .. }) {
+        if self.strict_dc && matches!(analysis, Analysis::Op | Analysis::Dc { .. }) {
             if let Some(diagnostic) = dc_convergence_diagnostic([&output.stderr, &output.stdout]) {
                 return Err(Error::Failed {
-                    status: format!("an unreliable DC sweep: {diagnostic}"),
+                    status: format!("an unreliable DC solution: {diagnostic}"),
                     output: output_text,
                 });
             }
