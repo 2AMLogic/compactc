@@ -115,3 +115,29 @@ The command fails on a library that does not load, a run that aborts, stops
 early or exceeds the harness's 600 s timeout, a non-finite sample, a build
 that is not in steady oscillation, or a frequency difference above the limit.
 A failure prints the deck. Wall time is printed but never fails the command.
+
+### Record (2026-12-29)
+
+| Build | Frequency | Periods, spread | Amplitude, spread | Simulator wall time, runs 1 and 2 |
+|---|---|---|---|---|
+| OpenVAF | 1.736655399 GHz | 7, 3.2e-5 | 0.718478 V, 6.0e-5 | 1.85 s, 0.98 s |
+| compactc | 1.736655398 GHz | 7, 3.2e-5 | 0.718478 V, 6.0e-5 | 83.5 s, 79.2 s |
+
+The relative frequency difference was 2.7e-10 in both runs: **pass**.
+
+Wall time is for one whole run as the test sees it: the ngspice process,
+including the library load and the ASCII raw file, plus the harness reading
+that file. It does not include compiling the model. The host was heavily
+loaded by other work (1-minute load average 34 to 46 on 16 logical CPUs), so
+these times are not a benchmark. The gap between the builds is tracked in
+#151.
+
+| Item | Value |
+|---|---|
+| Command | `NGSPICE_BIN=/absolute/path/to/ngspice scripts/bsimcmg-ring.sh` |
+| compactc revision | `8c8c92e` (compiler and harness sources identical to `27fd69b`) |
+| C compiler | `cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` |
+| OpenVAF | OpenVAF-Reloaded v24.0.2mob (`--version` prints `OpenVAF-reloaded unknown`), `openvaf-r` SHA-256 `ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a` |
+| ngspice | 47, built by the [recipe above](#get-ngspice-47), executable SHA-256 `7e8ba9c5eb18766cb757c522305c99d5cb82c36ab408d2d7d743c157ddcbadb7` |
+| Test executable (run 1) | SHA-256 `7187b8a1d17c2201a937cd9fd92bc7890dbd10438a5d29b1442816fd70511f1d` |
+| Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, virtual machine, Linux x86_64 |
