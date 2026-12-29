@@ -153,6 +153,58 @@ fn an_idt_without_an_initial_value_has_one_equation_and_an_unused_arm_none() {
     }
 }
 
+#[test]
+fn an_idt_in_an_operand_runs_whether_the_operand_is_read() {
+    for expr in [
+        "(V(i) > 0.5) && (idt(V(i), 0.0) > 1.0)",
+        "(V(i) > 0.5) || (idt(V(i), 0.0) > 1.0)",
+        // A condition of `? :` around `idt` is constant: here the parameter
+        // `a`, zero, leaves the first arm unread and then the second.
+        "a != 0.0 ? idt(V(i), 0.0) : 0.0",
+        "a == 0.0 ? 0.0 : idt(V(i), 0.0)",
+    ] {
+        let source = INTEGRATOR.replace("idt(k * V(i), v0 + a * V(r) * V(r))", expr);
+        let (_scratch, library) = compiled("idt", "integrator", &source);
+        let descriptor = library.descriptor(0).unwrap();
+        let names: Vec<_> = descriptor
+            .nodes()
+            .map(|node| node.name().unwrap().to_owned())
+            .collect();
+        let at = |name: &str| names.iter().position(|found| found == name).unwrap();
+        let (i, y) = (at("i"), at("idt(0)"));
+        let mut device = Device::setup(descriptor, 300.0, &[], &[]).unwrap();
+        // One bias on each side of the condition.
+        for voltage in [0.25, 0.75] {
+            let mut bias = vec![0.0; names.len()];
+            (bias[i], bias[y]) = (voltage, 2.0);
+            let found = residuals(&mut device, Mode::SmallSignal, &bias)[y];
+            assert_eq!(found.resistive, -voltage, "{expr}");
+            assert_eq!(found.reactive, 2.0, "{expr}");
+        }
+    }
+}
+
+#[test]
+fn the_name_of_the_unknown_differs_from_every_net() {
+    let source = INTEGRATOR.replace(
+        "electrical i, o, r;",
+        "electrical i, o, r;\n  electrical \\IDT(0) , \\idt(0)_1 ;\n  \
+         analog V(\\IDT(0) ) <+ 7.0;\n  analog V(\\idt(0)_1 ) <+ 7.0;",
+    );
+    let (_scratch, library) = compiled("idt", "integrator", &source);
+    let names: Vec<_> = library
+        .descriptor(0)
+        .unwrap()
+        .nodes()
+        .map(|node| node.name().unwrap().to_ascii_lowercase())
+        .collect();
+    assert!(names.contains(&"idt(0)_2".to_owned()), "{names:?}");
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "{names:?}");
+}
+
 /// What the lowering reports for the contribution `I(a, b) <+ expr;`.
 fn lowered(expr: &str) -> (usize, String) {
     let text = format!(

@@ -469,8 +469,11 @@ ngspice 47 flags the operating point of its transient analysis
 `ANALYSIS_TRAN` alone. Without an initial value an operating point has
 `x = 0`, which needs a feedback path to give `y`; with none the matrix is
 singular and the simulator reports it (ngspice 47 then falls back to its
-pseudo-transient operating point, which gives a value). In an arm a parameter
-does not select, the equation is `y = 0`. A transient with `uic` skips the
+pseudo-transient operating point, which gives a value). In an arm of an `if`
+or a `case` that a parameter does not select, the equation is `y = 0`. The
+operands of `&&`, `||` and `? :` are all evaluated when the expression holds
+an analog operator (4.2.3), so an `idt` in one integrates whether or not the
+operand is read. A transient with `uic` skips the
 operating point and does not start from `ic`. `tests/idt.rs` checks the
 Jacobian against finite differences, and `tests/ngspice_idt.rs` DC, AC and
 transient against closed forms, with the tolerances it states.
@@ -499,7 +502,8 @@ is negative. The mathematical functions are those of libm, and `limexp` has
 one helper of its own. The unknowns of the descriptor are the terminals, in
 the order of the module header, then the internal nodes the analog block
 branches to, then the branch currents in declaration or first-access order,
-then the values of the `idt` calls, named `idt(0)` and so on.
+then the values of the `idt` calls, named `idt(0)` and so on, with a suffix
+(`idt(0)_1`) where a net of the module already has that name.
 A net declared as ground has no unknown. A current node has `is_flow` set
 (OSDI v0.3 §5.4) and takes the units of the flow of its branch's discipline,
 A for an electrical branch and W for a thermal one. Its residual units are

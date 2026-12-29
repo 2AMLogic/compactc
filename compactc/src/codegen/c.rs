@@ -786,9 +786,7 @@ impl<'a> Model<'a> {
 
     fn unknown_name(&self, unknown: Unknown) -> String {
         match unknown {
-            // No Verilog-A identifier has parentheses, so no node of the
-            // model has this name.
-            Unknown::Integral(index) => format!("idt({index})"),
+            Unknown::Integral(index) => self.integral_name(index),
             Unknown::Voltage(node) => self.source[node].name.name.clone(),
             Unknown::Current(branch) => {
                 let path = &self.source[branch];
@@ -802,6 +800,25 @@ impl<'a> Model<'a> {
                 }
             }
         }
+    }
+
+    /// `idt(k)`, with a suffix where a net of the model is already called
+    /// that: an escaped identifier can hold parentheses. The comparison
+    /// ignores case, as the names of ngspice do.
+    fn integral_name(&self, index: usize) -> String {
+        let base = format!("idt({index})");
+        let mut name = base.clone();
+        let mut suffix = 0;
+        while self
+            .source
+            .nodes
+            .iter()
+            .any(|node| node.name.name.eq_ignore_ascii_case(&name))
+        {
+            suffix += 1;
+            name = format!("{base}_{suffix}");
+        }
+        name
     }
 
     /// The noise sources of the module, in the order they are written.

@@ -89,8 +89,10 @@
 //! operating point, and the Jacobian has the derivatives through `ic` there.
 //! Without one the operating point has `x = 0`, which needs a feedback path
 //! through the circuit to give `y`; with none the matrix is singular and the
-//! simulator, not the lowering, fails. In an arm a parameter does not
-//! select, the row is `y = 0`. See [`Integral`].
+//! simulator, not the lowering, fails. In an arm of an `if` or a `case` that
+//! a parameter does not select, the row is `y = 0`. In an operand of `&&`,
+//! `||` or `? :` the integrator runs whether or not the operand is read
+//! (4.2.3). See [`Integral`].
 //!
 //! The initial value takes effect through the operating point alone: a
 //! transient that skips it, as ngspice's `uic` does, starts `y` from the
@@ -1929,6 +1931,10 @@ impl Form {
 struct Guard {
     condition: NodeId,
     when_true: bool,
+    /// Whether this is an operand of an expression rather than an arm of a
+    /// statement. An expression that holds an analog operator evaluates
+    /// every operand (4.2.3), so the equation of `idt` does not follow it.
+    operand: bool,
 }
 
 /// The value each variable holds at one point of the analog block.
@@ -2578,6 +2584,7 @@ impl<'a> Builder<'a> {
                                 self.guards.push(Guard {
                                     condition: equal,
                                     when_true: false,
+                                    operand: false,
                                 });
                                 condition = Some(match condition {
                                     None => equal,
@@ -2856,6 +2863,7 @@ impl<'a> Builder<'a> {
         self.guards.push(Guard {
             condition: enabled,
             when_true: true,
+            operand: false,
         });
         let mut taken = env.clone();
         for step in &steps.statements {
@@ -2957,12 +2965,14 @@ impl<'a> Builder<'a> {
         self.guards.push(Guard {
             condition,
             when_true: true,
+            operand: false,
         });
         self.statement(statement, &mut taken);
         self.guards.pop();
         self.guards.push(Guard {
             condition,
             when_true: false,
+            operand: false,
         });
         (condition, taken, self.sources.clone())
     }
@@ -3850,6 +3860,7 @@ impl<'a> Builder<'a> {
         self.guards.push(Guard {
             condition,
             when_true,
+            operand: true,
         });
         let form = self.expr(expr, env);
         self.guards.pop();
@@ -4024,8 +4035,10 @@ impl<'a> Builder<'a> {
     /// equation is `y - ic = 0` where the evaluation holds it: an operating
     /// point. Without one an operating point has `x = 0`, which only a loop
     /// through the circuit can solve for `y`; where there is none the matrix
-    /// is singular, and the simulator reports it. In an arm that does not
-    /// run, `y = 0`. The reset and the tolerance are reported.
+    /// is singular, and the simulator reports it. In an arm of a statement
+    /// that does not run, `y = 0`; the operands of `&&`, `||` and `? :` do
+    /// not count as arms, and the integrator runs whichever is read (4.2.3).
+    /// The reset and the tolerance are reported.
     fn idt(&mut self, args: &[Expr], span: Span, env: &Env) -> Form {
         for (index, part) in [
             (2, "a reset, its third argument"),
@@ -4058,11 +4071,15 @@ impl<'a> Builder<'a> {
             let difference = self.binary(BinaryOp::Sub, value, initial, span);
             static_part = self.select(holds, difference, static_part, span);
         }
-        // An arm that does not run leaves `y = 0`, and no singular row.
+        // An arm of a statement that does not run leaves `y = 0`, and no
+        // singular row. The operands of an expression all run (4.2.3).
+        let guards = self.guards.clone();
+        self.guards.retain(|guard| !guard.operand);
         for guard in (0..self.guards.len()).rev() {
             let Guard {
                 condition,
                 when_true,
+                ..
             } = self.guards[guard];
             static_part = if when_true {
                 self.select(condition, static_part, value, span)
@@ -4071,6 +4088,7 @@ impl<'a> Builder<'a> {
             };
         }
         let charge = self.guarded(value, span);
+        self.guards = guards;
         self.integrals.push(Integral {
             value,
             static_part,

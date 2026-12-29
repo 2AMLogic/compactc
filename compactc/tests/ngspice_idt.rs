@@ -145,3 +145,48 @@ fn ngspice_solves_the_integrator_without_an_initial_value_in_its_loop() {
         close(sample.im, -ratio * scale, EXACT, "AC, imaginary");
     }
 }
+
+/// The input steps at 2 us, when `k` times the time is already 2: an
+/// integrator that ran only while its operand was read would start there.
+#[test]
+fn ngspice_integrates_in_operands_that_are_not_read() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let scratch = Scratch::new("ngspice-idt-operands");
+    let library = library(
+        &scratch,
+        "operands",
+        include_str!("fixtures/idt/operands.va"),
+    );
+    let deck = [
+        ".model m va_operands",
+        "N1 i o p m",
+        "Vi i 0 PULSE(0 1 2u 1n 1n 10u 20u)",
+        ".options reltol=1e-6",
+    ]
+    .iter()
+    .fold(Deck::new("compactc idt"), |deck, line| deck.line(*line))
+    .saves(["v(o)", "v(p)"])
+    .pre_osdi(&library);
+    let analysis = Analysis::Tran {
+        step: 10e-9,
+        stop: 4e-6,
+    };
+    let plot = harness.run(&deck, &analysis).unwrap();
+    let (and, or) = (plot.signal("v(o)").unwrap(), plot.signal("v(p)").unwrap());
+    let mut after = 0;
+    for ((&time, and), or) in and.sweep.iter().zip(&and.samples).zip(&or.samples) {
+        let and_expected = if time < 2e-6 {
+            0.0
+        } else if time > 2.001e-6 {
+            after += 1;
+            1.0
+        } else {
+            continue;
+        };
+        close(and.re, and_expected, EXACT, "`&&`");
+        close(or.re, 1.0, EXACT, "`||`");
+    }
+    assert!(after > 100);
+}
