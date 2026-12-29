@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::diag::{Diagnostic, Diagnostics, Kind};
-use super::directives::{Open, VAMS_ENABLE};
+use super::directives::{Open, PREDEFINED};
 use super::scan::{self, Directive, Item};
 use super::search::{self, FileKey, Options};
 use super::source::{BytePos, FileId, Loc, SourceMap, Span};
@@ -522,8 +522,10 @@ impl<'o> Pass<'o> {
         if self.mode == Mode::All {
             // VAMS-2023 10.5 specifies presence, with no replacement text.
             let body = self.file_fragment(root).part(0..0);
-            Arc::make_mut(&mut self.macros)
-                .insert(VAMS_ENABLE.into(), Arc::new(Macro { params: None, body }));
+            let empty = Arc::new(Macro { params: None, body });
+            for name in PREDEFINED {
+                Arc::make_mut(&mut self.macros).insert(name.into(), empty.clone());
+            }
             self.predefine();
         }
         self.stack.push(ActiveFile {

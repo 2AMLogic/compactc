@@ -168,7 +168,9 @@ fn assigned(loop_stmt: &LoopStmt) -> BTreeSet<VarId> {
             StmtKind::Assignment { target, .. } => {
                 found.insert(*target);
             }
-            StmtKind::Block(statements) => stack.extend(statements),
+            StmtKind::Block(statements) | StmtKind::MessageIntegral(statements) => {
+                stack.extend(statements)
+            }
             StmtKind::If { arms, otherwise } => {
                 stack.extend(arms.iter().map(|arm| &arm.statement));
                 stack.extend(otherwise.as_deref());
@@ -361,7 +363,14 @@ impl<'a> Builder<'a> {
                 continue;
             }
             match self.nodes[node.0].kind {
-                NodeKind::Input(Input::Probe { .. }) | NodeKind::Limit { .. } => found.bias = true,
+                NodeKind::Input(
+                    Input::Probe { .. }
+                    | Input::Integral(_)
+                    | Input::HoldsInitialCondition
+                    | Input::SeedingHistory
+                    | Input::InitialStepSize,
+                )
+                | NodeKind::Limit { .. } => found.bias = true,
                 NodeKind::Input(Input::TaskPhase(_)) => found.task_phase = true,
                 NodeKind::Input(Input::Mfactor) => found.multiplier = true,
                 // Known at `setup_instance`, but refused deliberately, to

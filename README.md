@@ -40,6 +40,9 @@ oracle source code. The opt-in PSP103 comparison on the IHP SG13G2
 transistors, with its recorded run, is in
 [`docs/psp103-verification.md`](docs/psp103-verification.md).
 
+The opt-in BSIM-CMG 107 DC and ring-oscillator comparisons are described in
+[`docs/bsimcmg.md`](docs/bsimcmg.md).
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).

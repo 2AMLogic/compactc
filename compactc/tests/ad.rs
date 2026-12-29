@@ -1527,9 +1527,9 @@ fn what_the_lowering_does_not_take_is_reported_where_it_stands() {
         ),
         (
             "",
-            "I(a, b) <+ idt(V(a, b));",
-            "idt(",
-            "the analog operator `idt`",
+            "I(a, b) <+ slew(V(a, b), 1.0);",
+            "slew(",
+            "the analog operator `slew`",
         ),
         (
             "",
@@ -2221,7 +2221,7 @@ fn what_the_semantic_stage_left_out_is_reported_again() {
 
 #[test]
 fn the_diagnostic_list_is_bounded() {
-    let body = "    I(a, b) <+ idt(V(a, b));\n".repeat(5);
+    let body = "    I(a, b) <+ slew(V(a, b), 1.0);\n".repeat(5);
     let text = framed("", &body);
     let (_, _, lowered) = lower_any("bounded.va", &text, &ad::Options { max_diagnostics: 2 });
     assert!(lowered.has_errors());

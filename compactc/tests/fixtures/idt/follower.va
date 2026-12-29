@@ -1,0 +1,16 @@
+`include "disciplines.vams"
+
+// An integrator without an initial value in a negative feedback loop, a
+// first-order low pass (Accellera Verilog-AMS LRM, 4.5.4). `on = 0` selects
+// an arm without the integrator.
+module va_follow(i, o);
+  inout i, o;
+  electrical i, o;
+  parameter integer on = 1;
+  parameter real k = 1e6;
+  analog
+    if (on)
+      V(o) <+ idt(k * V(i, o));
+    else
+      V(o) <+ V(i);
+endmodule
