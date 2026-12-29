@@ -1,0 +1,256 @@
+//! Reduced #155 BSIM-CMG transient and step refinement. Run with
+//! `scripts/bsimcmg-transient.sh`; see `docs/bsimcmg-transient.md`.
+
+use compactc::codegen;
+use compactc_harness::{compile_openvaf, Compare, RawData, Signal, Tolerance};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const LIMIT: Tolerance = Tolerance::new(1e-9, 1e-4);
+const STEP: f64 = 5e-12;
+const POINTS: usize = 201;
+const TIME_EPS: f64 = 1e-21;
+
+fn required(name: &str) -> PathBuf {
+    std::env::var_os(name)
+        .unwrap_or_else(|| panic!("set {name} with scripts/bsimcmg-transient.sh"))
+        .into()
+}
+
+#[derive(Clone, Copy)]
+enum Grid {
+    Accepted,
+    FivePs { max_step: Option<&'static str> },
+}
+
+fn deck(build: &str, drain: &str, grid: Grid) -> String {
+    let (interp, cap) = match grid {
+        Grid::Accepted => ("", None),
+        Grid::FivePs { max_step } => (".option interp\n", max_step),
+    };
+    let cap = cap.map(|dt| format!(" 0 {dt}")).unwrap_or_default();
+    format!(
+        "smallest failing tran deck
+.control
+pre_osdi ../{build}.osdi
+set filetype=ascii
+run
+write tran.raw i(vd)
+rusage all
+quit
+.endc
+{interp}.temp 27
+.option reltol=1e-6 abstol=1e-15 vntol=1e-9 chgtol=1e-18
+.model cmg bsimcmg devtype=1
++ pvag=0
+N1 d g 0 0 cmg
+VD d 0 {drain}
+VG g 0 pulse(0 0.7 100p 50p 50p 400p 1n)
+.tran 5p 1n{cap}
+.save i(vd)
+.end
+"
+    )
+}
+
+fn timepoints(log: &str, field: &str) -> usize {
+    log.lines()
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(|| panic!("missing ngspice count '{field}'"))
+}
+
+fn run(results: &Path, case: &str, build: &str, drain: &str, grid: Grid) -> Signal {
+    let name = format!("{case}-{build}");
+    let dir = results.join(&name);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("deck.cir"), deck(build, drain, grid)).unwrap();
+    let log = fs::File::create(dir.join("ngspice.log")).unwrap();
+    let status = Command::new("timeout")
+        .arg("600")
+        .arg(required("NGSPICE_BIN"))
+        .args(["-n", "-b", "deck.cir"])
+        .env("OMP_THREAD_LIMIT", "1")
+        .current_dir(&dir)
+        .stderr(log.try_clone().unwrap())
+        .stdout(log)
+        .status()
+        .expect("start ngspice with GNU timeout");
+    let log = fs::read_to_string(dir.join("ngspice.log")).unwrap();
+    assert!(status.success(), "{name}: {status}, see {}", dir.display());
+    // A failed load or aborted transient can still return zero and write a plot.
+    for line in log.lines() {
+        let lower = line.to_ascii_lowercase();
+        assert!(
+            ![
+                "error",
+                "fatal",
+                "aborted",
+                "interrupted",
+                "no such command"
+            ]
+            .iter()
+            .any(|msg| lower.contains(msg)),
+            "{name}: {line}"
+        );
+    }
+    let accepted = timepoints(&log, "Accepted timepoints =");
+    let rejected = timepoints(&log, "Rejected timepoints =");
+    assert!(accepted > 0, "{name}: no accepted timepoints");
+    let bytes = fs::read(dir.join("tran.raw")).expect("read transient raw file");
+    let plot = RawData::parse(&bytes).expect("parse transient raw file");
+    assert_eq!(plot.plot_name(), "Transient Analysis", "{name}");
+    assert!(!plot.is_complex(), "{name}: expected real samples");
+    assert_eq!(plot.sweep_variable().unwrap().name, "time", "{name}");
+    let signal = plot.signal("i(vd)").expect("missing drain current");
+    let times = &signal.sweep;
+    let interp = matches!(grid, Grid::FivePs { .. });
+    assert_eq!(
+        times.len(),
+        if interp { POINTS } else { accepted },
+        "{name}"
+    );
+    assert_eq!(times.first(), Some(&0.0), "{name}");
+    assert!(
+        (times.last().unwrap() - 1e-9).abs() <= TIME_EPS,
+        "{name}: incomplete transient"
+    );
+    assert!(
+        times.windows(2).all(|w| w[0] < w[1]),
+        "{name}: unordered times"
+    );
+    for (i, (&t, current)) in times.iter().zip(&signal.samples).enumerate() {
+        assert!(
+            t.is_finite() && current.re.is_finite(),
+            "{name}: non-finite sample {i}"
+        );
+        if interp {
+            assert!(
+                (t - i as f64 * STEP).abs() <= TIME_EPS,
+                "{name}: off-grid time {t:e} at {i}"
+            );
+        }
+    }
+    println!(
+        "{name}: {} samples through {:.9e} s, accepted {accepted}, rejected {rejected}",
+        times.len(),
+        times.last().unwrap()
+    );
+    signal
+}
+
+/// Report the largest absolute error even when the comparison passes.
+fn compare(name: &str, reference: &Signal, observed: &Signal) -> bool {
+    assert_eq!(
+        reference.sweep, observed.sweep,
+        "{name}: different output grids"
+    );
+    let result = Compare::new(LIMIT).signals(reference, observed).unwrap();
+    let (index, error) = reference
+        .samples
+        .iter()
+        .zip(&observed.samples)
+        .map(|(r, o)| (r.re - o.re).abs())
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    let expected = reference.samples[index].re;
+    println!(
+        "{name}: {} of {} over bound ({}), max |error| {error:.9e} A at {:.9e} s, ref {expected:.12e} A, observed {:.12e} A, bound {:.9e} A",
+        result.mismatch_count, result.points, if result.passes() { "PASS" } else { "FAIL" },
+        reference.sweep[index], observed.samples[index].re, LIMIT.bound(expected)
+    );
+    result.passes()
+}
+
+#[test]
+#[ignore = "needs external downloads; run scripts/bsimcmg-transient.sh"]
+fn reduced_transient_and_refinement() {
+    let source = required("BSIMCMG_SOURCE");
+    let dir = required("BSIMCMG_RESULTS");
+    let text = fs::read_to_string(&source).unwrap();
+    codegen::compile_source(
+        source.to_str().unwrap(),
+        &text,
+        &dir.join("compactc.osdi"),
+        &codegen::Options::default(),
+    )
+    .unwrap_or_else(|err| panic!("compactc: {err:?}"));
+    compile_openvaf(required("OPENVAF_BIN"), &source, &dir.join("openvaf.osdi")).unwrap();
+
+    let pair =
+        |case, grid| ["openvaf", "compactc"].map(|build| run(&dir, case, build, "0.7", grid));
+    let original = Grid::FivePs { max_step: None };
+    let [reference, observed] = pair("original", original);
+    compare("original", &reference, &observed);
+
+    let [adaptive_ref, adaptive_obs] = pair("adaptive", Grid::Accepted);
+    // One binary64 step below 0.7 V. Only the diagnostic control changes VD.
+    let control = |case, grid| run(&dir, case, "openvaf", "0.6999999999999998", grid);
+    let adaptive_control = control("control", Grid::Accepted);
+    let interpolated_control = control("control-grid", original);
+    compare(
+        "OpenVAF bias perturbation",
+        &reference,
+        &interpolated_control,
+    );
+    compare(
+        "OpenVAF control vs original compactc",
+        &interpolated_control,
+        &observed,
+    );
+    if adaptive_control.sweep.len() == adaptive_obs.sweep.len() {
+        let max_dt = adaptive_control
+            .sweep
+            .iter()
+            .zip(&adaptive_obs.sweep)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        println!("OpenVAF control vs compactc: max accepted-time difference {max_dt:.6e} s");
+    }
+    if let Some(i) = adaptive_ref
+        .sweep
+        .iter()
+        .zip(&adaptive_obs.sweep)
+        .position(|(r, o)| (r - o).abs() > TIME_EPS)
+    {
+        println!("First accepted times differing by > {TIME_EPS:e} s at index {i}");
+        for (name, s) in [
+            ("openvaf", adaptive_ref),
+            ("compactc", adaptive_obs),
+            ("openvaf control", adaptive_control),
+        ] {
+            for j in [i - 1, i] {
+                if let (Some(t), Some(v)) = (s.sweep.get(j), s.samples.get(j)) {
+                    println!("{name}[{j}]: {t:.15e} s, {:.12e} A", v.re);
+                }
+            }
+        }
+    } else {
+        println!("No accepted times differ by > {TIME_EPS:e} s in the common prefix");
+    }
+
+    let [coarse_ref, coarse_obs] = pair(
+        "cap",
+        Grid::FivePs {
+            max_step: Some("0.05p"),
+        },
+    );
+    let [fine_ref, fine_obs] = pair(
+        "refined",
+        Grid::FivePs {
+            max_step: Some("0.025p"),
+        },
+    );
+    let checks = [
+        compare("0.05 ps", &coarse_ref, &coarse_obs),
+        compare("0.025 ps", &fine_ref, &fine_obs),
+        compare("OpenVAF refinement", &fine_ref, &coarse_ref),
+        compare("compactc refinement", &fine_obs, &coarse_obs),
+    ];
+    assert!(
+        checks.iter().all(|&pass| pass),
+        "capped transient or refinement exceeded the current bound"
+    );
+}

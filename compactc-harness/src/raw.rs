@@ -365,8 +365,14 @@ fn read_ascii(
 ) -> Result<Vec<f64>, ParseError> {
     let mut data = Vec::new();
     for point in 0..points {
-        for _ in 0..variables {
-            let raw = lines.next().ok_or_else(|| {
+        for variable in 0..variables {
+            // The interactive `write` command puts a blank line between points.
+            let raw = if point > 0 && variable == 0 {
+                lines.find(|raw| !raw.iter().all(u8::is_ascii_whitespace))
+            } else {
+                lines.next()
+            }
+            .ok_or_else(|| {
                 ParseError::new(
                     lines.line + 1,
                     format!("Values section ends early at point {point}"),
@@ -886,6 +892,23 @@ mod tests {
         let err = parse_error(&binary(&few, &REAL_VALUES));
         assert_eq!(err.line, REAL_HEADER.len());
         assert!(err.message.contains("malformed variable line"), "{err}");
+    }
+
+    #[test]
+    fn ascii_write_separates_complete_points_with_blank_lines() {
+        let mut bytes = text(REAL_HEADER);
+        bytes.extend_from_slice(
+            b"Values:\n 0\t0.0\n\t1.0\n\t0.0\n\n 1\t0.001\n\t0.63\n\t-0.00037\n\n",
+        );
+        let plot = RawData::parse(&bytes).unwrap();
+        assert_eq!(plot.sample(2, 1), Some(Sample::real(-0.00037)));
+
+        let mut missing = text(REAL_HEADER);
+        missing.extend_from_slice(b"Values:\n 0\t0.0\n\t1.0\n\n 1\t0.001\n\t0.63\n\t-0.00037\n");
+        assert_eq!(
+            parse_error(&missing).message,
+            "blank line in the Values section"
+        );
     }
 
     #[test]
