@@ -40,6 +40,9 @@ oracle source code.
 
 The opt-in BSIM-CMG 107 DC and ring-oscillator comparisons are described in
 [`docs/bsimcmg.md`](docs/bsimcmg.md).
+[`docs/psp103-strict-dc.md`](docs/psp103-strict-dc.md) explains why the opt-in
+strict DC gate sweep of the IHP SG13G2 PMOS through PSP103 stalls in ngspice's
+transient operating point fallback.
 
 ## Licence
 
