@@ -1,0 +1,13 @@
+`include "disciplines.vams"
+
+// An ideal integrator with an initial value (Accellera Verilog-AMS LRM,
+// 4.5.4): V(o) = ic + k times the time integral of V(i), with
+// ic = v0 + a V(r)^2.
+module va_integ(i, o, r);
+  inout i, o, r;
+  electrical i, o, r;
+  parameter real k = 1e6;
+  parameter real v0 = 2.0;
+  parameter real a = 0.0;
+  analog V(o) <+ idt(k * V(i), v0 + a * V(r) * V(r));
+endmodule

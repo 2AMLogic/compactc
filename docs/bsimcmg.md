@@ -142,6 +142,73 @@ these times are not a benchmark. The gap between the builds is tracked in
 | Test executable (run 1) | SHA-256 `7187b8a1d17c2201a937cd9fd92bc7890dbd10438a5d29b1442816fd70511f1d` |
 | Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, virtual machine, Linux x86_64 |
 
+## EOTACC at its closed lower bound
+
+BSIM-CMG 107.0.0 declares `EOTACC` in metres with `from [0.1n:inf)`.
+The ASAP7 160803 typical-corner nMOS card sets `eotacc = 1e-010`.
+[Model declaration](https://github.com/CedarEDA/CMC.jl/blob/548cc7aec3fabcc6765b38eaa8ecef1b2630607a/cmc_models/bsimcmg107/bsimcmg_body.include#L491) · [Published card](https://github.com/The-OpenROAD-Project/asap7_pdk_r1p7/blob/58d72c9d291e186a77468586ab0c43d8a21eda6a/models/hspice/7nm_TT_160803.pm#L35-L44)
+
+With just `devtype=1 eotacc=1e-10` overridden, drain and gate at 0.7 V,
+and source and bulk grounded, the unmodified model compiled by compactc
+(`6f06284`) completes the operating point in ngspice 47. With the same model
+compiled by OpenVAF-Reloaded v24.0.2mob, ngspice reports `EOTACC` out of
+bounds during model setup. [Operating point and executable hashes](https://github.com/2AMLogic/compactc/issues/154)
+
+To reproduce the difference with one parameter, save this as `bound.va`.
+
+```verilog
+`include "disciplines.vams"
+module bound(a, b);
+    inout a, b;
+    electrical a, b;
+    parameter real r = 1.0 from [0.1n:inf);
+    analog I(a, b) <+ V(a, b) / r;
+endmodule
+```
+
+Compile with `compactc bound.va -o compactc.osdi` and
+`openvaf-r bound.va -o openvaf.osdi`. Save the deck below as `bound.cir`.
+For each library, substitute its absolute path for `LIB.osdi` and run
+`ngspice -n -b -r bound.raw bound.cir`.
+
+```spice
+Closed lower bound operating point
+.control
+pre_osdi LIB.osdi
+.endc
+.model m bound r=1e-10
+N1 a 0 m
+v1 a 0 1e-10
+.op
+.save i(v1)
+.end
+```
+
+As a diagnostic control, change only `0.1n` to `1e-10` in `bound.va`,
+recompile and repeat. The `.model` overrides give these results in ngspice 47.
+
+| `r` override | compactc, `[0.1n:inf)` | OpenVAF, `[0.1n:inf)` | Both, `[1e-10:inf)` |
+|---|---|---|---|
+| `0.99e-10` | Out of bounds | Out of bounds | Out of bounds |
+| `1e-10` | `i(v1) = -1 A` | Out of bounds | `i(v1) = -1 A` |
+| `1.000000000000001e-10` | Accepted | Accepted | Accepted |
+
+The `n` suffix scales a real literal by 10⁻⁹, so `0.1n` and `1e-10`
+denote the same decimal value. The opening bracket includes the endpoint.
+compactc folds the suffix into the decimal exponent before converting once
+to binary64. [Verilog-AMS 2023 §2.6.2 and Table 2-1](https://www.accellera.org/images/downloads/standards/v-ams/VAMS-LRM-2023.pdf#page=28) · [§3.4.2 on parameter ranges](https://www.accellera.org/images/downloads/standards/v-ams/VAMS-LRM-2023.pdf#page=42)
+
+To measure the literal itself, use `analog I(a, b) <+ 0.1n;`, remove the
+`r` override and recompile both libraries. The magnitude of `i(v1)` in the
+binary raw file was `0x1.b7cdfd9d7bdbbp-34` A with compactc and
+`0x1.b7cdfd9d7bdbcp-34` A with OpenVAF, one binary64 step higher.
+Multiplying separately rounded `0.1` and `1e-9` would give the OpenVAF
+value. The black-box measurement leaves its internal calculation unknown.
+
+When comparing BSIM-CMG results, record any change to the model spelling or
+card value. For example, report a run with `eotacc=1.000000000000001e-10`
+as a modified card alongside the result at the published `1e-010`.
+
 ## Single-device transient
 
 The reduced `devtype=1 pvag=0` pulse test records the original drain-current

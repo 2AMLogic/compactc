@@ -132,7 +132,7 @@ impl Harness {
     /// Runs `analysis` on `deck` and parses the `.raw` file it writes.
     pub fn run(&self, deck: &Deck, analysis: &Analysis) -> Result<RawData, Error> {
         let format = match analysis {
-            Analysis::Tran { .. } => RawFormat::Ascii,
+            Analysis::Tran { .. } | Analysis::TranUic { .. } => RawFormat::Ascii,
             _ => self.format,
         };
         let caller = std::env::current_dir()

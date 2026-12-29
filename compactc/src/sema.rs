@@ -820,6 +820,9 @@ pub enum StmtKind {
     Null,
     /// A sequential block (5.3.1), with its statements.
     Block(Vec<Stmt>),
+    /// The equation of an integral in a message argument and the steps that
+    /// supply it. It runs on the enclosing analog path between reports.
+    MessageIntegral(Vec<Stmt>),
     /// An assignment to a variable (5.7), with the value converted to the
     /// type of the variable.
     Assignment {
@@ -3576,7 +3579,7 @@ impl Analyzer {
     fn break_recursion(&mut self, from: FunctionId, stmt: &mut Stmt, reaches: &[Vec<bool>]) {
         match &mut stmt.kind {
             StmtKind::Null | StmtKind::Invalid => {}
-            StmtKind::Block(statements) => {
+            StmtKind::Block(statements) | StmtKind::MessageIntegral(statements) => {
                 for statement in statements {
                     self.break_recursion(from, statement, reaches);
                 }
@@ -3734,7 +3737,7 @@ impl Analyzer {
             body_heights,
             call_depths,
             limit_sites: 0,
-            task_argument: false,
+            task_argument: None,
             nesting: 1, // `one` may group the analog statement and its calls in a block.
             diags: &mut self.diags,
             expansions: 0,
@@ -6317,7 +6320,7 @@ impl InlineNode<'_> {
                 },
                 Statement(statement) => match &statement.kind {
                     StmtKind::Null | StmtKind::Invalid => {}
-                    StmtKind::Block(stmts) => {
+                    StmtKind::Block(stmts) | StmtKind::MessageIntegral(stmts) => {
                         pending.extend(stmts.iter().map(|stmt| (Statement(stmt), child)));
                     }
                     // `one` may group the statement and its call steps.
@@ -6420,6 +6423,12 @@ fn copied(copies: &Copies, variable: VarId) -> VarId {
     copies.get(&variable).copied().unwrap_or(variable)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskArgument {
+    Message,
+    BoundStep,
+}
+
 /// Inlines the calls of the analog functions of a module into the
 /// statements of its analog blocks (Accellera Verilog-AMS LRM, 4.7.3), so
 /// that the HIR hands on no call.
@@ -6434,7 +6443,7 @@ struct Inliner<'a> {
     /// Number of distinct limiting calls in the expanded module so far.
     limit_sites: usize,
     /// Capture stateful calls in the task's phase-guarded argument steps.
-    task_argument: bool,
+    task_argument: Option<TaskArgument>,
     /// Depth at which the current body's statements are being inserted.
     nesting: usize,
     diags: &'a mut Diagnostics,
@@ -6544,6 +6553,7 @@ impl<'a> Inliner<'a> {
     fn statement(&mut self, stmt: &Stmt, copies: &Copies, depth: usize, out: &mut Vec<Stmt>) {
         let span = stmt.span;
         match &stmt.kind {
+            StmtKind::MessageIntegral(_) => unreachable!("created while inlining a message"),
             StmtKind::Null | StmtKind::Invalid => out.push(stmt.clone()),
             StmtKind::Block(block) => out.push(Stmt {
                 kind: StmtKind::Block(self.statements(block, copies, depth + 1)),
@@ -6611,7 +6621,7 @@ impl<'a> Inliner<'a> {
             StmtKind::Task(source) => {
                 let mut task = source.clone();
                 task.argument_steps.caller_variables = self.vars.len();
-                let outer = std::mem::replace(&mut self.task_argument, true);
+                let outer = self.task_argument.replace(TaskArgument::Message);
                 let arguments = self.eager_operands(
                     source.arguments(),
                     copies,
@@ -6629,7 +6639,7 @@ impl<'a> Inliner<'a> {
             }
             StmtKind::BoundStep { value, .. } => {
                 let caller_variables = self.vars.len();
-                let outer = std::mem::replace(&mut self.task_argument, true);
+                let outer = self.task_argument.replace(TaskArgument::BoundStep);
                 let (statements, value) = self.operand(value, copies, depth);
                 self.task_argument = outer;
                 out.push(Stmt {
@@ -6847,6 +6857,20 @@ impl<'a> Inliner<'a> {
         (steps, value)
     }
 
+    /// Evaluate an operand before selecting the result. In a logical or
+    /// conditional expression containing an analog operator (4.2.3), this
+    /// also puts state updates and integer checks on the enclosing path.
+    fn capture_operand(
+        &mut self,
+        expr: &Expr,
+        copies: &Copies,
+        depth: usize,
+        out: &mut Vec<Stmt>,
+    ) -> Box<Expr> {
+        let value = self.expression(expr, copies, depth, out);
+        Box::new(self.capture("operand", value, depth, out))
+    }
+
     /// Evaluate the operands in order, saving earlier values before later
     /// calls can change their variables. After the last call, the remaining
     /// expressions can be read directly by the enclosing operation.
@@ -6889,6 +6913,28 @@ impl<'a> Inliner<'a> {
         out: &mut Vec<Stmt>,
     ) -> Expr {
         let span = expr.span;
+        // Keep the whole integrand (including inlined calls and limiters)
+        // in source order, under any enclosing statement or missing-default
+        // guard. Only the message's reporting schedule is suspended.
+        if self.task_argument == Some(TaskArgument::Message)
+            && matches!(
+                expr.kind,
+                ExprKind::Call {
+                    function: Function::Operator(AnalogOperator::Idt),
+                    ..
+                }
+            )
+        {
+            let outer = self.task_argument.take();
+            let (mut steps, integral) = self.operand(expr, copies, depth);
+            self.task_argument = outer;
+            let read = self.capture("integral", integral, depth, &mut steps);
+            out.push(Stmt {
+                kind: StmtKind::MessageIntegral(steps),
+                span,
+            });
+            return read;
+        }
         let kind = match &expr.kind {
             ExprKind::Const(_)
             | ExprKind::Param(_)
@@ -6905,15 +6951,20 @@ impl<'a> Inliner<'a> {
                 to: *to,
                 operand: Box::new(self.expression(operand, copies, depth, out)),
             },
+            ExprKind::Binary {
+                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
+                lhs,
+                rhs,
+            } if expr.has_analog_operator() => ExprKind::Binary {
+                op: *op,
+                lhs: self.capture_operand(lhs, copies, depth, out),
+                rhs: self.capture_operand(rhs, copies, depth, out),
+            },
             ExprKind::Binary { op, lhs, rhs } => {
                 let mut lhs = self.expression(lhs, copies, depth, out);
                 let (steps, rhs) = self.operand(rhs, copies, depth);
                 if !steps.is_empty() {
-                    // 4.2.3 requires both operands when the original expression
-                    // contains an analog operator, including in call arguments.
-                    if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr)
-                        && !expr.has_analog_operator()
-                    {
+                    if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
                         let zero = Expr::zero(rhs.ty, rhs.span);
                         let rhs = (steps, Expr::comparison(BinaryOp::Ne, rhs, zero));
                         let short = (
@@ -6940,24 +6991,20 @@ impl<'a> Inliner<'a> {
                 condition,
                 then,
                 otherwise,
+            } if expr.has_analog_operator() => ExprKind::Conditional {
+                condition: self.capture_operand(condition, copies, depth, out),
+                then: self.capture_operand(then, copies, depth, out),
+                otherwise: self.capture_operand(otherwise, copies, depth, out),
+            },
+            ExprKind::Conditional {
+                condition,
+                then,
+                otherwise,
             } => {
-                if expr.has_analog_operator() {
-                    let operands = [condition.as_ref(), then.as_ref(), otherwise.as_ref()];
-                    let [condition, then, otherwise] = self
-                        .eager_operands(operands, copies, depth, out)
-                        .try_into()
-                        .expect("three conditional operands");
-                    ExprKind::Conditional {
-                        condition: Box::new(condition),
-                        then: Box::new(then),
-                        otherwise: Box::new(otherwise),
-                    }
-                } else {
-                    let condition = self.expression(condition, copies, depth, out);
-                    let taken = self.operand(then, copies, depth);
-                    let skipped = self.operand(otherwise, copies, depth);
-                    return self.select_value(condition, taken, skipped, depth, span, out);
-                }
+                let condition = self.expression(condition, copies, depth, out);
+                let taken = self.operand(then, copies, depth);
+                let skipped = self.operand(otherwise, copies, depth);
+                return self.select_value(condition, taken, skipped, depth, span, out);
             }
             ExprKind::Call {
                 function: Function::User(id),
@@ -6994,29 +7041,34 @@ impl<'a> Inliner<'a> {
             ExprKind::Limit(limit) => {
                 let args = self.eager_operands(&limit.args, copies, depth, out);
                 self.limit_sites += 1;
-                let kind = ExprKind::Limit(Limit {
+                ExprKind::Limit(Limit {
                     site: self.limit_sites,
                     function: limit.function,
                     probe: limit.probe.clone(),
                     args,
                     span: limit.span,
-                });
-                if self.task_argument {
-                    let value = Expr {
-                        kind,
-                        ty: expr.ty,
-                        span,
-                    };
-                    return self.capture("limited", value, depth, out);
-                }
-                kind
+                })
             }
         };
-        Expr {
+        let value = Expr {
             kind,
             ty: expr.ty,
             span,
+        };
+        // Other stateful task arguments follow the task's phase.
+        if self.task_argument.is_some() {
+            match value.kind {
+                ExprKind::Limit(_) => return self.capture("limited", value, depth, out),
+                ExprKind::Call {
+                    function: Function::Operator(AnalogOperator::Idt),
+                    ..
+                } => {
+                    return self.capture("integral", value, depth, out);
+                }
+                _ => {}
+            }
         }
+        value
     }
 
     /// Test the condition once, before either alternative can change it.
