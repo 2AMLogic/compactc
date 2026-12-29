@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use compactc::codegen;
 use compactc_harness::{
     compile_openvaf, AcScale, Analysis, Deck, Harness, Ngspice, RawData, Sample, Tolerance,
 };
@@ -48,7 +49,7 @@ const TRAN_OPTIONS: &str = "tnom=27 reltol=1e-5 abstol=1e-12 vntol=1e-6 chgtol=1
 /// Celsius.
 const TEMPERATURES: [f64; 3] = [-40.0, 27.0, 125.0];
 
-/// The most failures written out; all of them are counted.
+/// The most failures shown in the human-readable summary.
 const MAX_REPORTED: usize = 50;
 
 struct Device {
@@ -136,6 +137,11 @@ struct Quantity {
     relative: Worst,
 }
 
+struct Failure {
+    case: String,
+    reason: String,
+}
+
 struct Run {
     harness: Harness,
     libraries: [PathBuf; 2],
@@ -143,8 +149,7 @@ struct Run {
     quantities: BTreeMap<String, Quantity>,
     /// Simulation wall time and run count per analysis and side.
     times: BTreeMap<&'static str, ([Duration; 2], usize)>,
-    failures: Vec<String>,
-    failure_count: usize,
+    failures: Vec<Failure>,
 }
 
 /// The sample grid an analysis must produce.
@@ -193,9 +198,12 @@ fn samples(plot: &RawData, name: &str, expected: &[f64]) -> Result<Vec<Sample>, 
             expected.len()
         ));
     }
-    let span = (expected[expected.len() - 1] - expected[0]).abs();
     for (index, (&got, &want)) in signal.sweep.iter().zip(expected).enumerate() {
-        let slack = 1e-9 * want.abs().max(span / expected.len() as f64);
+        let slack = if want == 0.0 {
+            1e-15
+        } else {
+            1e-9 * want.abs()
+        };
         if !got.is_finite() || (got - want).abs() > slack {
             return Err(format!(
                 "{name} point {index} is at {got:e}, expected {want:e}"
@@ -213,12 +221,14 @@ fn samples(plot: &RawData, name: &str, expected: &[f64]) -> Result<Vec<Sample>, 
 }
 
 impl Run {
-    fn fail(&mut self, message: String) {
-        self.failure_count += 1;
+    fn fail(&mut self, case: &str, reason: String) {
         if self.failures.len() < MAX_REPORTED {
-            eprintln!("FAIL: {message}");
-            self.failures.push(message);
+            eprintln!("FAIL: {case}: {reason}");
         }
+        self.failures.push(Failure {
+            case: case.to_owned(),
+            reason,
+        });
     }
 
     /// Runs `body` with each library and compares `vectors`.
@@ -244,10 +254,10 @@ impl Run {
             self.times.entry(kind).or_default().0[side] += start.elapsed();
             match result {
                 Ok(plot) => plots[side] = Some(plot),
-                Err(err) => self.fail(format!(
-                    "{case}: simulation with the {} library: {err}",
-                    SIDES[side]
-                )),
+                Err(err) => self.fail(
+                    case,
+                    format!("simulation with the {} library: {err}", SIDES[side]),
+                ),
             }
         }
         self.times.entry(kind).or_default().1 += 1;
@@ -265,7 +275,7 @@ impl Run {
                 (r, c) => {
                     for (side, result) in [r, c].into_iter().enumerate() {
                         if let Err(err) = result {
-                            self.fail(format!("{case}: {} library: {err}", SIDES[side]));
+                            self.fail(case, format!("{} library: {err}", SIDES[side]));
                         }
                     }
                     continue;
@@ -309,9 +319,10 @@ impl Run {
                 }
             }
             if let Some(first) = first_bad {
-                self.fail(format!(
-                    "{case}: {name}: {bad} samples above the limit, first at {first}"
-                ));
+                self.fail(
+                    case,
+                    format!("{name}: {bad} samples above the limit, first at {first}"),
+                );
             }
         }
     }
@@ -529,6 +540,12 @@ fn psp103_compactc_matches_openvaf() {
     let source = work.join("pdk/verilog-a/psp103/psp103.va");
     let compactc = Path::new(env!("CARGO_BIN_EXE_compactc"));
     let libraries = SIDES.map(|side| work.join(format!("psp103-{side}.osdi")));
+    let options = codegen::Options::default();
+    let cc = options
+        .resolve_c_compiler()
+        .expect("select compactc's C compiler");
+    let cc_version = identify(&cc, &["--version"]);
+    let c_flags = options.effective_c_flags().join(std::ffi::OsStr::new(" "));
 
     let mut compile = [Duration::ZERO; 2];
     for library in &libraries {
@@ -540,6 +557,8 @@ fn psp103_compactc_matches_openvaf() {
     compile[0] = start.elapsed();
     let start = Instant::now();
     let status = Command::new(compactc)
+        .arg("--cc")
+        .arg(&cc)
         .arg(&source)
         .arg("-o")
         .arg(&libraries[1])
@@ -553,20 +572,22 @@ fn psp103_compactc_matches_openvaf() {
     );
 
     let mut run = Run {
-        harness: Harness::new(Ngspice::new(&ngspice)).timeout(Duration::from_secs(120)),
+        harness: Harness::new(Ngspice::new(&ngspice))
+            .timeout(Duration::from_secs(120))
+            .strict_dc(),
         libraries,
         models: work.join("pdk/ngspice/models"),
         quantities: BTreeMap::new(),
         times: BTreeMap::new(),
         failures: Vec::new(),
-        failure_count: 0,
     };
 
     // Each library must load and give all four devices before the matrix
     // starts; the harness reports a failed `pre_osdi` as an error.
-    for (side, library) in run.libraries.iter().enumerate() {
+    for (side, library) in run.libraries.clone().into_iter().enumerate() {
         for device in &DEVICES {
-            let mut deck = Deck::new("load check").pre_osdi(library);
+            let case = format!("{} load check for {}", SIDES[side], device.name);
+            let mut deck = Deck::new(&case).pre_osdi(&library);
             for line in run.header(27.0, STATIC_OPTIONS) {
                 deck = deck.line(line);
             }
@@ -575,27 +596,26 @@ fn psp103_compactc_matches_openvaf() {
                 .line("VD d 0 0.1")
                 .line(format!("X1 d d 0 0 {} w={w}u l={l}u", device.name))
                 .saves(["i(vd)"]);
-            run.harness.run(&deck, &Analysis::Op).unwrap_or_else(|err| {
-                panic!(
-                    "the {} library did not load for {}: {err}",
-                    SIDES[side], device.name
-                )
-            });
+            if let Err(err) = run.harness.run(&deck, &Analysis::Op) {
+                run.fail(&case, err.to_string());
+            }
         }
     }
 
-    for device in &DEVICES {
-        for size in device.sizes {
-            for temperature in TEMPERATURES {
-                run.single_device(device, size, temperature);
+    if run.failures.is_empty() {
+        for device in &DEVICES {
+            for size in device.sizes {
+                for temperature in TEMPERATURES {
+                    run.single_device(device, size, temperature);
+                }
             }
+            eprintln!("done: {}", device.name);
         }
-        eprintln!("done: {}", device.name);
-    }
-    for family in DEVICES.chunks(2) {
-        for index in 0..3 {
-            for temperature in TEMPERATURES {
-                run.inverter(&family[0], &family[1], index, temperature);
+        for family in DEVICES.chunks(2) {
+            for index in 0..3 {
+                for temperature in TEMPERATURES {
+                    run.inverter(&family[0], &family[1], index, temperature);
+                }
             }
         }
     }
@@ -611,13 +631,16 @@ fn psp103_compactc_matches_openvaf() {
             ),
         ),
         ("compactc_sha256", sha256(compactc)),
-        ("cc", identify("cc", &["--version"])),
+        ("cc", cc.to_string_lossy().into_owned()),
+        ("cc_version", cc_version),
+        ("cc_flags", c_flags.to_string_lossy().into_owned()),
         ("rustc", identify("rustc", &["--version"])),
         (
             "ngspice",
             format!(
-                "{}; configure {}; sha256 {}",
+                "{}; archive sha256 {}; configure {}; sha256 {}",
                 identify(&ngspice, &["-v"]),
+                std::env::var("PSP103_NGSPICE_ARCHIVE_SHA256").unwrap_or_default(),
                 std::env::var("PSP103_NGSPICE_CONFIGURE").unwrap_or_default(),
                 sha256(&ngspice)
             ),
@@ -636,10 +659,10 @@ fn psp103_compactc_matches_openvaf() {
     report(&work, &run, &identities, compile);
 
     assert!(
-        run.failure_count == 0,
+        run.failures.is_empty(),
         "{} failures; see {}",
-        run.failure_count,
-        work.join("report.md").display()
+        run.failures.len(),
+        work.join("report.json").display()
     );
 }
 
@@ -647,7 +670,7 @@ fn psp103_compactc_matches_openvaf() {
 /// latter.
 fn report(work: &Path, run: &Run, identities: &[(&str, String)], compile: [Duration; 2]) {
     let mut md = String::from("## Identities and host\n\n");
-    let mut js = String::from("{\"schema\":\"compactc.psp103-compare.v1\",\"identities\":{");
+    let mut js = String::from("{\"schema\":\"compactc.psp103-compare.v2\",\"identities\":{");
     for (index, (name, value)) in identities.iter().enumerate() {
         let _ = writeln!(md, "- {name}: {value}");
         let comma = if index == 0 { "" } else { "," };
@@ -688,7 +711,7 @@ fn report(work: &Path, run: &Run, identities: &[(&str, String)], compile: [Durat
         );
     }
 
-    md.push_str("\n## Deviations\n\n| Quantity | Samples | Limit (abs, rel) | Above limit | Worst absolute | at | Worst relative | at |\n|---|---|---|---|---|---|---|---|\n");
+    md.push_str("\n## Deviations\n\nWorst relative deviation divides the absolute difference by the larger magnitude. It excludes points where both magnitudes are at most the absolute limit.\n\n| Quantity | Samples | Limit (abs, rel) | Above limit | Worst absolute | at | Worst relative | at |\n|---|---|---|---|---|---|---|---|\n");
     js.push_str("},\"quantities\":{");
     for (index, (name, q)) in run.quantities.iter().enumerate() {
         let _ = writeln!(
@@ -727,23 +750,97 @@ fn report(work: &Path, run: &Run, identities: &[(&str, String)], compile: [Durat
         );
     }
 
-    let _ = writeln!(md, "\n## Failures: {}\n", run.failure_count);
-    for failure in &run.failures {
-        let _ = writeln!(md, "- {failure}");
-    }
-    let _ = write!(
-        js,
-        "}},\"failure_count\":{},\"failures_truncated\":{},\"failures\":[{}]}}",
-        run.failure_count,
-        run.failure_count > run.failures.len(),
-        run.failures
-            .iter()
-            .map(|f| json(f))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    js.push('}');
+    append_failures(&mut md, &mut js, &run.failures);
+    js.push('}');
 
     std::fs::write(work.join("report.md"), &md).expect("write report.md");
     std::fs::write(work.join("report.json"), js).expect("write report.json");
     println!("{md}");
+}
+
+fn append_failures(md: &mut String, js: &mut String, failures: &[Failure]) {
+    let _ = writeln!(md, "\n## Failures: {}\n", failures.len());
+    for failure in failures.iter().take(MAX_REPORTED) {
+        let _ = writeln!(md, "- {}: {}", failure.case, failure.reason);
+    }
+    if failures.len() > MAX_REPORTED {
+        let _ = writeln!(
+            md,
+            "\nShowing the first {MAX_REPORTED} failures. See report.json for the full list."
+        );
+    }
+    let _ = write!(js, ",\"failure_count\":{},\"failures\":[", failures.len());
+    for (index, failure) in failures.iter().enumerate() {
+        let comma = if index == 0 { "" } else { "," };
+        let _ = write!(
+            js,
+            "{comma}{{\"case\":{},\"reason\":{}}}",
+            json(&failure.case),
+            json(&failure.reason)
+        );
+    }
+    js.push(']');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise_plot(frequencies: &[f64]) -> RawData {
+        let mut raw = format!(
+            "Title: Noise grid probe\nPlotname: Noise Spectral Density Curves\nFlags: real\n\
+             No. Variables: 2\nNo. Points: {}\nVariables:\n\
+             \t0\tfrequency\tfrequency\n\t1\tonoise_spectrum\tvoltage-density\nValues:\n",
+            frequencies.len()
+        );
+        for (index, frequency) in frequencies.iter().enumerate() {
+            let _ = writeln!(raw, "{index}\t{frequency:e}\n\t1e-12");
+        }
+        RawData::parse(raw.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn noise_frequency_alignment_is_local_even_on_a_wide_log_sweep() {
+        let expected: Vec<_> = (0..=45).map(|i| 10f64.powf(f64::from(i) / 5.0)).collect();
+        assert!(samples(&noise_plot(&expected), "onoise_spectrum", &expected).is_ok());
+
+        let mut actual = expected.clone();
+        for frequency in [0.98, 1.02] {
+            actual[0] = frequency;
+            let error = samples(&noise_plot(&actual), "onoise_spectrum", &expected).unwrap_err();
+            assert!(error.contains("point 0"), "{error}");
+        }
+    }
+
+    #[test]
+    fn json_keeps_failed_cases_beyond_the_markdown_limit() {
+        let mut run = Run {
+            harness: Harness::new(Ngspice::new("unused")),
+            libraries: [PathBuf::new(), PathBuf::new()],
+            models: PathBuf::new(),
+            quantities: BTreeMap::new(),
+            times: BTreeMap::new(),
+            failures: Vec::new(),
+        };
+        for index in 0..MAX_REPORTED {
+            run.fail(&format!("device {index}"), "above limit".to_owned());
+        }
+        run.fail("late simulator case", "simulation timed out".to_owned());
+
+        let mut md = String::new();
+        let mut js = String::new();
+        append_failures(&mut md, &mut js, &run.failures);
+        assert_eq!(
+            md.lines().filter(|line| line.starts_with("- ")).count(),
+            MAX_REPORTED
+        );
+        assert!(!md.contains("late simulator case"));
+        assert!(md.contains("See report.json"));
+        assert!(js.contains("\"failure_count\":51"));
+        assert_eq!(js.matches("\"case\":").count(), MAX_REPORTED + 1);
+        assert!(
+            js.contains("{\"case\":\"late simulator case\",\"reason\":\"simulation timed out\"}")
+        );
+    }
 }

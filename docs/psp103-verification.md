@@ -11,11 +11,23 @@ against silicon or against the PSP reference equations.
 scripts/psp103-compare.sh
 ```
 
-Linux x86_64 with `curl`, `make`, a C/C++ compiler, `bison`, `flex` and
-`cargo`. It works in `target/psp103/` (override with `PSP103_WORK`), exits
-non-zero on any failure, and writes `report.md` and `report.json` (schema
-`compactc.psp103-compare.v1`; at most 50 failures listed, all counted). The
-ordinary `cargo test` skips the comparison and downloads nothing.
+Linux x86_64 with `curl`, `flock`, `make`, a C/C++ compiler, `bison`, `flex`
+and `cargo`. The script works in `target/psp103/` by default. If you set
+`PSP103_WORK`, its resolved path must use only ASCII letters, digits, dots,
+underscores, hyphens and slashes. ngspice splits library paths at whitespace
+in its `pre_osdi` command.
+
+The script exits non-zero on failure. The comparison writes `report.md` and
+`report.json` (`compactc.psp103-compare.v2`). The Markdown shows up to 50
+failures. JSON records every failure with its case and reason. The ordinary
+`cargo test` skips the matrix and downloads nothing.
+
+The ngspice cache entry is verified against a build stamp containing the
+release archive hash, configure arguments and installed executable hash.
+The script writes the stamp after a successful install and rebuilds ngspice
+if the stamp is missing or differs from the current inputs or executable.
+Set `CC` to select compactc's host C compiler. The report records the
+selected program, its version and the flags compactc supplies.
 
 | Input | Pin |
 |---|---|
@@ -60,10 +72,16 @@ Simulator options, otherwise ngspice defaults (SPARSE solver, trapezoidal):
 ## Pass rule
 
 A sample passes iff `|compactc - openvaf| <= abs + rel * |openvaf|`, using the
-modulus of the complex difference for AC. Where both magnitudes are at most
-`abs`, the point is excluded from the relative statistics. DC, AC and noise are
-compared point by point on the same sweep; transient on the grid `0, h, ...,
-800 h` (`.option interp`). A missing, misplaced or non-finite sample fails.
+modulus of the complex difference for AC. The table reports worst relative
+deviation as `|compactc - openvaf| / max(|compactc|, |openvaf|)`. Points where
+both magnitudes are at most `abs` are excluded from that statistic.
+
+DC, AC and noise are compared point by point on the specified sweep.
+Transient uses the grid `0, h, ..., 800 h` (`.option interp`). Each
+simulator coordinate must match its expected value within `1e-9 * |x|` for a
+nonzero coordinate `x` or `1e-15` in the axis units at zero. A missing,
+misplaced or non-finite sample fails. A DC sweep also fails if ngspice reports
+a failed stepping method or falls back to a transient operating point.
 
 | Quantity | abs | rel |
 |---|---|---|
@@ -76,30 +94,32 @@ compared point by point on the same sweep; transient on the grid `0, h, ...,
 
 ## Recorded run (2026-12-29)
 
-**0 failures.** The text below is the run's `report.md`. The host was shared
-and heavily loaded and the process was limited to one CPU, so the wall times
-are single observations, not a benchmark. Library hashes can differ between
-builds.
+**0 failures** in 90,486 sample comparisons across 522 cases per library.
+The run used `CC=clang scripts/psp103-compare.sh` with the verified ngspice
+cache. The wall times below are single observations from the shared host.
+Library hashes can differ between builds.
 
 ### Identities and host
 
 - openvaf: openvaf-r-v24.0.2mob-linux-x86_64 (archive sha256 b12b7b1726d103e18c2588c3a1f91f8475cf03df8a3bde14d919797d221e3110); --version says "OpenVAF-reloaded unknown"; sha256 ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a
-- compactc_sha256: 4fbbb53ddfe958287dfba27e342be86bf4e8c550dac927a8ea907389b381bc54
-- cc: cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
-- rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
-- ngspice: ngspice-47 : Circuit level simulation program; configure --enable-osdi --with-x=no --with-readline=no --disable-openmp --disable-debug; sha256 d66ff33fca86d9f89ca574c467d1bb7813a61139d730f05067406366b0801b30
+- compactc_sha256: 33badefa01e26811a29411028397485151110695417f8eb4506aef38b82436c7
+- cc: clang
+- cc_version: Ubuntu clang version 18.1.3 (1ubuntu1)
+- cc_flags: -std=c99 -O2 -fPIC -shared -ffp-contract=off -fmath-errno -lm
+- rustc: rustc 1.99.0 (b940084d7 2026-09-28)
+- ngspice: ngspice-47 : Circuit level simulation program; archive sha256 894e649651f1838a14095e5a5439e7d3aa63e87ede14d283173fda4fcdef675f; configure --enable-osdi --with-x=no --with-readline=no --disable-openmp --disable-debug; sha256 b2f0d66bfa0722cb01ba0364305b5a43de6d079c4b0e6741ace70bdc9f5e16c2
 - cpu: Intel(R) Xeon(R) Platinum 8488C
-- cpus_available: 1
+- cpus_available: 16
 - memory: 32306588 kB
 - kernel: Linux 7.0.0-1021-aws
-- load_average: 13.56 26.88 36.81 9/1815 3752136
+- load_average: 24.63 37.17 46.87 20/2310 860913
 
 ### Compilation
 
 | Compiler | Wall time (s) | Library (bytes) | Library sha256 |
 |---|---|---|---|
-| openvaf | 14.3 | 810448 | `994fccc96f6c5ab8dbba9cf8e1e11685a41c3b640b19ae07daad2702c888974e` |
-| compactc | 111.2 | 6696176 | `64229f26a9f05008bc929dcbcfabb069c5219b527065675fc46b7582cc2c60b0` |
+| openvaf | 12.3 | 810448 | `994fccc96f6c5ab8dbba9cf8e1e11685a41c3b640b19ae07daad2702c888974e` |
+| compactc | 118.1 | 5968880 | `49235e0c23bad54b3059d3830175397d366bb88868f828b4a1b30c785a17a82c` |
 
 ### Simulation wall time
 
@@ -107,12 +127,14 @@ Sum over runs, one ngspice process each, including model loading.
 
 | Analysis | Runs per library | openvaf (s) | compactc (s) |
 |---|---|---|---|
-| ac | 216 | 25.4 | 26.0 |
-| dc | 216 | 25.4 | 32.2 |
-| noise | 72 | 8.7 | 8.8 |
-| tran | 18 | 2.4 | 33.7 |
+| ac | 216 | 33.6 | 33.1 |
+| dc | 216 | 34.4 | 41.1 |
+| noise | 72 | 11.2 | 11.2 |
+| tran | 18 | 3.2 | 34.4 |
 
 ### Deviations
+
+Worst relative deviation divides the absolute difference by the larger magnitude. It excludes points where both magnitudes are at most the absolute limit.
 
 | Quantity | Samples | Limit (abs, rel) | Above limit | Worst absolute | at | Worst relative | at |
 |---|---|---|---|---|---|---|---|
@@ -130,6 +152,8 @@ Sum over runs, one ngspice process each, including model loading.
 | tran v(in) | 14418 | 1e-3, 1e-3 | 0 | 8.88e-15 | inverter sg13_hv_nmos W=10u L=10u / sg13_hv_pmos W=10u L=10u T=27C Vdd=3.3, t=4.2800e-7 s | 5.27e-14 | inverter sg13_hv_nmos W=10u L=10u / sg13_hv_pmos W=10u L=10u T=-40C Vdd=3.3, t=4.3900e-7 s |
 | tran v(out) | 14418 | 1e-3, 1e-3 | 0 | 4.14e-11 | inverter sg13_hv_nmos W=10u L=10u / sg13_hv_pmos W=10u L=10u T=-40C Vdd=3.3, t=4.4100e-7 s | 1.89e-9 | inverter sg13_lv_nmos W=10u L=10u / sg13_lv_pmos W=10u L=10u T=125C Vdd=1.2, t=9.6000e-8 s |
 
+### Failures: 0
+
 ## Above-limit cases seen with tighter solver settings
 
 The limits above were fixed before the matrix first ran and were not changed.
@@ -139,9 +163,11 @@ chgtol=1e-17`). It reported above-limit DC samples on `sg13_lv_pmos`
 W=10 µm, L=10 µm, and one timeout; it was stopped there, so it says nothing
 about the rest of the matrix.
 
-**Wrong samples in both libraries.** At -40 °C, Vd=-1.2 V, Vb=0,
-`.dc VG 0 -1.2 -0.05` fails gmin and source stepping on its first point. At
-Vg=-0.35 V the sweep then gives:
+**Wrong samples in both libraries.** At −40 °C, Vd = −1.2 V and Vb = 0,
+the OpenVAF sweep through Vg = −0.30 V completes without a stepping failure.
+Extending it to Vg = −0.35 V triggers failed gmin and source stepping and
+transient operating-point fallback. The full `.dc VG 0 -1.2 -0.05` returns
+25 rows and gives these values at Vg = −0.35 V:
 
 | Run | i(vd) (A) | i(vg) (A) |
 |---|---|---|
@@ -149,16 +175,12 @@ Vg=-0.35 V the sweep then gives:
 | `.dc`, OpenVAF | 2.403e-8 | 3.3e-8 |
 | `.dc`, compactc | 4.674e-9 | 1.3e-7 |
 
-Neither sweep value matches the operating point. With `abstol=1e-12
-vntol=1e-6 gmin=1e-12` there are no stepping failures and both sweeps give
-`i(vd) = 3.030353687e-8`. So these samples are unconverged solutions that
-ngspice accepted, not a difference in the model equations.
+Both sweep values disagree with their independent operating points.
+With `abstol=1e-12 vntol=1e-6 gmin=1e-12`, both sweeps complete without a
+stepping failure and give `i(vd) = 3.030353687e-8` at that bias.
 
 **Timeout with compactc only.** At 27 °C, Vb=+0.6 V, the same sweep finishes
 in 1.4 s with the OpenVAF library and did not finish in 500 s with compactc's.
 `.op` there agrees exactly. This difference is not explained and is tracked in
 [#143](https://github.com/2AMLogic/compactc/issues/143), which has the
 one-device deck.
-
-The comparison does not inspect ngspice's convergence messages: a point where
-both libraries were equally unconverged would pass.

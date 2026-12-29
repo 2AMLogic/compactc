@@ -61,6 +61,7 @@ pub struct Harness {
     ngspice: Ngspice,
     timeout: Duration,
     format: RawFormat,
+    strict_dc: bool,
 }
 
 impl Harness {
@@ -74,6 +75,7 @@ impl Harness {
             ngspice,
             timeout: Self::DEFAULT_TIMEOUT,
             format: RawFormat::Binary,
+            strict_dc: false,
         }
     }
 
@@ -121,6 +123,14 @@ impl Harness {
     /// announced points.
     pub fn raw_format(mut self, format: RawFormat) -> Self {
         self.format = format;
+        self
+    }
+
+    /// Rejects DC sweeps that report a failed stepping method or fall back to
+    /// a transient operating point, even if ngspice exits successfully and
+    /// writes every requested point.
+    pub fn strict_dc(mut self) -> Self {
+        self.strict_dc = true;
         self
     }
 
@@ -209,6 +219,14 @@ impl Harness {
                 output: output_text,
             });
         }
+        if self.strict_dc && matches!(analysis, Analysis::Dc { .. }) {
+            if let Some(diagnostic) = dc_convergence_diagnostic([&output.stderr, &output.stdout]) {
+                return Err(Error::Failed {
+                    status: format!("an unreliable DC sweep: {diagnostic}"),
+                    output: output_text,
+                });
+            }
+        }
         if !raw_path.is_file() {
             return Err(Error::NoRawFile {
                 output: output_text,
@@ -242,6 +260,33 @@ impl Harness {
         let reference = self.run(reference, analysis)?;
         let candidate = self.run(candidate, analysis)?;
         Ok(compare.plots(&reference, &candidate)?)
+    }
+}
+
+/// Keep the relevant diagnostics even when subsequent output pushes them
+/// out of the tail reported for errors.
+fn dc_convergence_diagnostic(streams: [&[u8]; 2]) -> Option<String> {
+    let mut stepping = None;
+    let mut transient = None;
+    for stream in streams {
+        for line in String::from_utf8_lossy(stream).split(['\r', '\n']) {
+            let line = line.trim();
+            match line.to_ascii_lowercase().as_str() {
+                "warning: dynamic gmin stepping failed"
+                | "warning: true gmin stepping failed"
+                | "warning: source stepping failed" => {
+                    stepping.get_or_insert_with(|| line.to_owned());
+                }
+                "note: transient op started" => {
+                    transient.get_or_insert_with(|| line.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    match (stepping, transient) {
+        (Some(stepping), Some(transient)) => Some(format!("{stepping}. {transient}")),
+        (stepping, transient) => stepping.or(transient),
     }
 }
 
@@ -279,6 +324,24 @@ mod tests {
             .compare(&Deck::new("t"), &Deck::new("t"), &Analysis::Op, &compare)
             .unwrap_err();
         assert!(matches!(err, Error::Io { .. }));
+    }
+
+    #[test]
+    fn dc_convergence_diagnostics_survive_a_successful_batch_and_a_long_log() {
+        let stdout = format!("Note: Transient op started\n{}", "log line\n".repeat(1000));
+        let stderr =
+            b"Note: Starting dynamic gmin stepping\n\rWarning: Dynamic gmin stepping failed\n";
+        assert_eq!(
+            dc_convergence_diagnostic([stderr, stdout.as_bytes()]).as_deref(),
+            Some("Warning: Dynamic gmin stepping failed. Note: Transient op started")
+        );
+        assert!(dc_convergence_diagnostic([stderr, b""]).is_some());
+        assert!(dc_convergence_diagnostic([b"", stdout.as_bytes()]).is_some());
+        assert!(dc_convergence_diagnostic([
+            b"Note: Starting source stepping\nNote: Source stepping completed\n",
+            b"No. of Data Rows : 25\n"
+        ])
+        .is_none());
     }
 
     #[test]
