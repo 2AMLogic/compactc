@@ -1,0 +1,49 @@
+// compactc test fixture: a parallel resistor and capacitor whose setup stands
+// under `@(initial_step)` (Accellera Verilog-AMS LRM, 5.10.2).
+//
+// The block reads parameters, `$param_given`, `$simparam`, the temperature,
+// a value an `analog initial` block gave, an analog function and a loop, and
+// reads no solution of the circuit. The test compares this model with the
+// same text with the event control removed. Written from scratch for the
+// compactc tests.
+
+`include "disciplines.vams"
+
+module initial_step_rc(a, b);
+  inout a, b;
+  electrical a, b;
+  parameter real r = 2k from (0:inf);
+  parameter real c = 1n from [0:inf);
+  parameter real tc = 4m;
+  parameter real boost = 3.0;
+
+  real base, g, cap, dt, gmin;
+  (* desc = "temperature factor" *) real factor;
+  integer k;
+
+  analog function real scaled;
+    input x, by;
+    real x, by;
+    scaled = x * by;
+  endfunction
+
+  analog initial base = 1.0 / r;
+
+  analog begin
+    @(initial_step("static", "dc", "ac", "noise", "tran")) begin : setup
+      real sum;
+      dt = $temperature - 300.15;
+      factor = 1.0 + tc * dt;
+      sum = 0.0;
+      for (k = 0; k < 3; k = k + 1)
+        sum = sum + factor;
+      g = scaled(base, 3.0 / sum);
+      if ($param_given(boost))
+        g = g * boost;
+      gmin = $simparam("gmin", 1e-12);
+    end
+    @(initial_step) cap = c * factor;
+
+    I(a, b) <+ (g + gmin) * V(a, b) + ddt(cap * V(a, b));
+  end
+endmodule

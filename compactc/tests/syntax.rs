@@ -1032,6 +1032,7 @@ fn statements<'a>(statement: &'a Stmt, out: &mut Vec<&'a Stmt>) {
                 statements(statement, out)
             }
         }),
+        StmtKind::InitialStep(event) => statements(&event.statement, out),
         StmtKind::Null | StmtKind::Invalid | StmtKind::Unsupported(_) => {}
         StmtKind::Assignment(_) | StmtKind::Contribution(_) | StmtKind::SystemTask(_) => {}
     }
@@ -1086,6 +1087,7 @@ fn outline(analog: &AnalogBlock) -> Vec<String> {
         .map(|statement| match &statement.kind {
             StmtKind::Null => ";".to_owned(),
             StmtKind::Invalid => "invalid".to_owned(),
+            StmtKind::InitialStep(_) => "initial_step".to_owned(),
             StmtKind::Unsupported(what) => format!("unsupported {what:?}"),
             StmtKind::SystemTask(task) => {
                 format!("{}({})", task.name.name, task.args.len())
