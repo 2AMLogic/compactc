@@ -6208,6 +6208,23 @@ fn a_loop_that_cannot_be_unrolled_or_run_at_setup_is_reported_where_it_stands() 
             "repeat",
             "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
         ),
+        // The store of a nested loop keeps no charge either.
+        (
+            "y = ddt(V(a, b)); x = 0.0; repeat (r) repeat (r) x = y;\n",
+            "repeat (r) repeat",
+            "the `repeat` loop depends on the bias, through `ddt`, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+        ),
+        // Run at setup, these could fail an instance that never reaches them.
+        (
+            "if (r > 0.0 && V(a, b) > 0.0) repeat (r) x = 1 % (r > 2.0);\n",
+            "repeat",
+            "the `repeat` loop stands under a condition that depends on the bias, through a branch signal, so it cannot run when an instance is set up",
+        ),
+        (
+            "repeat (r) if (V(a, b) > 0.0) repeat (r) x = x + 1.0;\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+        ),
         (
             "for (i = 0; i < 2000; i = i + 1) x = x + 1.0;\n",
             "for",
@@ -6235,7 +6252,7 @@ fn a_loop_that_cannot_be_unrolled_or_run_at_setup_is_reported_where_it_stands() 
         ),
     ] {
         let text = framed(
-            "  parameter real r = 1.0;\n  real x;\n  integer i, j;\n  analog function real twice; input u; real u; begin twice = 2*u; end endfunction\n",
+            "  parameter real r = 1.0;\n  real x, y;\n  integer i, j;\n  analog function real twice; input u; real u; begin twice = 2*u; end endfunction\n",
             &format!("    {body}"),
         );
         let (out, analyzed, lowered) = lower_any("m.va", &text, &ad::Options::default());
@@ -6252,7 +6269,7 @@ fn a_loop_on_what_an_instance_has_at_setup_is_accepted() {
         "repeat (r) x = x + 1.0;\n",
         "while (x < $temperature + $param_given(r)) x = x + 1.0;\n",
         "if (r > 0.0) i = 2; else i = 3;\n    while (i > 0) begin x = x + 1.0; i = i - 1; end\n",
-        "if (V(a, b) > 0.0) repeat (r) x = x + 1.0;\n",
+        "if (r > 0.0) repeat (r) x = x + 1.0;\n",
         "i = 0; while (i < 2 + r) i = i + 1;\n",
     ] {
         let text = framed(

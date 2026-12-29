@@ -373,9 +373,12 @@ every value it assigns, and the value each assigned variable holds before it
 may depend on constants, parameters, `$param_given`, `$temperature` and `$vt`.
 A loop that depends on a branch signal, `$mfactor`, a simulation parameter or
 `$port_connected`, and a system task in a loop that runs at setup, produce a
-diagnostic at the loop. The loop runs where the conditions on parameters and
-temperature that lead to it hold; a condition on the bias that leads to it is
-left out, and selects in `eval` whether its values are used. The loops of an
+diagnostic at the loop. The loop runs where the conditions that lead to it
+hold, so they must be decidable at setup too: a loop under a condition on the
+bias is reported, as running it could fail an instance, or spend its
+iterations, on a path no evaluation takes. The phase in which a system task
+runs does not count: a loop in a function such a task calls runs at setup where
+the other conditions hold. The loops of an
 instance may take 1,000,000 iterations in all (`ad::MAX_RUNTIME_ITERATIONS`);
 past that the setup reports a fatal error to the simulator.
 

@@ -124,9 +124,12 @@
 //! variable it assigns holds before it. One that reads a branch signal,
 //! `$mfactor`, a simulation parameter or `$port_connected` is reported where
 //! the outermost such loop stands. So is a system task in a loop that runs
-//! at setup. The loop runs where the conditions that lead to it hold, among
-//! those an instance can decide at setup; a condition on the bias is left
-//! out, so the loop runs whatever it chooses. The loops of an instance may
+//! at setup. The loop runs where the conditions that lead to it hold, so
+//! those must be decidable at setup too: a loop under a condition on the
+//! bias is reported, as running it could fail an instance, or spend its
+//! iterations, on a path no evaluation takes. The phase in which a system
+//! task runs is no such condition: a loop in a function such a task calls
+//! runs at setup where the other conditions hold. The loops of an instance may
 //! take [`MAX_RUNTIME_ITERATIONS`] iterations in all. Past that the setup
 //! reports a fatal error to the simulator, and [`Lowered::evaluate`] says
 //! the evaluation failed.
@@ -1929,6 +1932,9 @@ struct Builder<'a> {
     region: Vec<usize>,
     /// How many of them what is being lowered stands in.
     open_loops: usize,
+    /// Whether any loop of the nest being lowered stores a value that holds
+    /// a charge, which the stored value does not keep.
+    loop_holds_charge: bool,
     /// Set once a loop has been reported for running past [`MAX_ITERATIONS`],
     /// so that the loops nested in it and around it are not reported too.
     /// Every later loop that needs another iteration is left out unreported:
@@ -1983,6 +1989,7 @@ impl<'a> Builder<'a> {
             loops: Loops::default(),
             region: Vec::new(),
             open_loops: 0,
+            loop_holds_charge: false,
             exhausted: false,
             constants: HashMap::new(),
             checks: Checks::default(),
@@ -2161,6 +2168,7 @@ impl<'a> Builder<'a> {
             loops,
             region: Vec::new(),
             open_loops: 0,
+            loop_holds_charge: false,
             exhausted: false,
             constants: HashMap::new(),
             setup,
@@ -2558,6 +2566,7 @@ impl<'a> Builder<'a> {
                     let before = env.clone();
                     let checks = (self.checks.initial.len(), self.checks.analog.len());
                     let loops = (self.loops.all.len(), self.region.len());
+                    let unrolled = self.unrolled;
                     let Some(condition) = self.loop_test(loop_stmt, env, "condition") else {
                         return;
                     };
@@ -2570,6 +2579,7 @@ impl<'a> Builder<'a> {
                             self.checks.analog.truncate(checks.1);
                             self.loops.all.truncate(loops.0);
                             self.region.truncate(loops.1);
+                            self.unrolled = unrolled;
                             self.open_loops += 1;
                             self.runtime_loop(loop_stmt, env, span, None);
                             return;

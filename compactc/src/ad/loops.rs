@@ -84,7 +84,15 @@ impl RuntimeLoop {
         self.guards
             .iter()
             .map(|&(node, _)| node)
-            .chain(self.test.map(LoopTest::node))
+            .chain(self.value_roots())
+    }
+
+    /// The nodes that make the values the loop leaves: the roots without the
+    /// conditions that lead to it.
+    fn value_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.test
+            .map(LoopTest::node)
+            .into_iter()
             .chain(
                 self.vars
                     .iter()
@@ -111,6 +119,7 @@ pub(crate) struct Loops {
 #[derive(Default)]
 struct Unavailable<'a> {
     bias: bool,
+    task_phase: bool,
     multiplier: bool,
     connection: bool,
     sim_params: BTreeSet<&'a str>,
@@ -121,6 +130,9 @@ impl Unavailable<'_> {
         let mut depends = Vec::new();
         if self.bias {
             depends.push("the bias, through a branch signal".to_owned());
+        }
+        if self.task_phase {
+            depends.push("the phase in which a system task runs".to_owned());
         }
         if self.multiplier {
             depends.push("the instance multiplier `$mfactor`".to_owned());
@@ -198,10 +210,9 @@ impl<'a> Builder<'a> {
         let keyword = loop_stmt.kind.as_str();
         let id = self.loops.all.len();
         self.loops.all.push(RuntimeLoop::default());
-        let mut holds_ddt = false;
-        let mut value = |builder: &mut Self, var: VarId, form: Option<Form>| match form {
+        let value = |builder: &mut Self, var: VarId, form: Option<Form>| match form {
             Some(form) => {
-                holds_ddt |= form.charge.is_some();
+                builder.loop_holds_charge |= form.charge.is_some();
                 form.static_part.unwrap_or(builder.zero)
             }
             None => builder.setup_input(var).unwrap_or(builder.zero),
@@ -278,11 +289,15 @@ impl<'a> Builder<'a> {
             );
         }
 
-        let guards: Vec<_> = self
-            .path()
-            .into_iter()
-            .filter(|&(node, _)| self.unavailable([node]).describe().is_empty())
-            .collect();
+        // A system task runs in its phase whatever the instance, so the
+        // phase alone does not decide whether the loop is reached.
+        let mut guards = self.path();
+        guards.retain(|&(node, _)| {
+            !matches!(
+                self.nodes[node.0].kind,
+                NodeKind::Input(Input::TaskPhase(_))
+            )
+        });
         let entry = &mut self.loops.all[id];
         *entry = RuntimeLoop {
             guards,
@@ -296,15 +311,18 @@ impl<'a> Builder<'a> {
         if self.open_loops != 0 {
             return;
         }
+        let holds_charge = std::mem::take(&mut self.loop_holds_charge);
         let mut roots = Vec::new();
+        let mut conditions = Vec::new();
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             let entry = &self.loops.all[id];
-            roots.extend(entry.roots());
+            roots.extend(entry.value_roots());
+            conditions.extend(entry.guards.iter().map(|&(node, _)| node));
             pending.extend(entry.head.loops.iter().chain(&entry.body.loops));
         }
         let mut depends = self.unavailable(roots).describe();
-        if holds_ddt && depends.is_empty() {
+        if holds_charge && depends.is_empty() {
             depends.push("the bias, through `ddt`".to_owned());
         }
         if !depends.is_empty() {
@@ -312,6 +330,17 @@ impl<'a> Builder<'a> {
                 span,
                 format!(
                     "the `{keyword}` loop depends on {}, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+                    depends.join(" and ")
+                ),
+            );
+            return;
+        }
+        let depends = self.unavailable(conditions).describe();
+        if !depends.is_empty() {
+            self.unsupported(
+                span,
+                format!(
+                    "the `{keyword}` loop stands under a condition that depends on {}, so it cannot run when an instance is set up",
                     depends.join(" and ")
                 ),
             );
@@ -330,6 +359,7 @@ impl<'a> Builder<'a> {
             }
             match self.nodes[node.0].kind {
                 NodeKind::Input(Input::Probe { .. }) | NodeKind::Limit { .. } => found.bias = true,
+                NodeKind::Input(Input::TaskPhase(_)) => found.task_phase = true,
                 NodeKind::Input(Input::Mfactor) => found.multiplier = true,
                 NodeKind::Input(Input::Connected(_)) => found.connection = true,
                 NodeKind::Input(Input::SimParam(id)) | NodeKind::SimParamGiven(id) => {
@@ -342,7 +372,9 @@ impl<'a> Builder<'a> {
                 }
                 NodeKind::Input(Input::LoopStart { id, .. } | Input::LoopValue { id, .. }) => {
                     let entry = &self.loops.all[id];
-                    stack.extend(entry.roots());
+                    // A loop under a condition setup cannot decide is
+                    // reported for itself, not through what reads it.
+                    stack.extend(entry.value_roots());
                 }
                 ref kind => stack.extend(kind.operands()),
             }
