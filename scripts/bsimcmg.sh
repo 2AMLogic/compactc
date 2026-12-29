@@ -1,8 +1,9 @@
 #!/bin/sh
-# Opt-in BSIM-CMG 107 DC comparison of compactc and OpenVAF in ngspice.
+# Opt-in BSIM-CMG 107 DC, AC, noise and transient comparison of compactc and
+# OpenVAF in ngspice.
 # Usage and requirements: docs/bsimcmg.md.
 #
-#   NGSPICE_BIN=/path/to/ngspice-47 scripts/bsimcmg-dc.sh
+#   NGSPICE_BIN=/path/to/ngspice-47 scripts/bsimcmg.sh
 #
 # Downloads stay in a temporary directory, which is removed on exit.
 # scripts/bsimcmg-ring.sh runs this with BSIMCMG_TEST=bsimcmg_ring.
@@ -16,9 +17,12 @@ MODEL_SHA=7be9a1b7d7bff2c14d5391be4670ecd85cb5c266b55273c09d821055fcefc116
 VAF=openvaf-r-v24.0.2mob-linux-x86_64
 VAF_URL=https://github.com/OpenVAF/OpenVAF-Reloaded/releases/download/v24.0.2mob/$VAF.tar.gz
 VAF_SHA=b12b7b1726d103e18c2588c3a1f91f8475cf03df8a3bde14d919797d221e3110
+CARD_REV=58d72c9d291e186a77468586ab0c43d8a21eda6a
+CARD_URL=https://raw.githubusercontent.com/The-OpenROAD-Project/asap7_pdk_r1p7/$CARD_REV/models/hspice/7nm_TT.pm
+CARD_SHA=684708eec0f7d5960be1df6a045de811c8dd2d6b0e1ed7d0f805a3f697f262fc
 
 fail() {
-    echo "bsimcmg-dc: $*" >&2
+    echo "bsimcmg: $*" >&2
     exit 1
 }
 
@@ -42,10 +46,15 @@ fetch() {
 fetch "$MODEL_URL" "$MODEL_SHA" "$work/model"
 fetch "$VAF_URL" "$VAF_SHA" "$work/openvaf"
 
+curl -fsSL -o "$work/7nm_TT.pm" "$CARD_URL"
+echo "$CARD_SHA  $work/7nm_TT.pm" | sha256sum -c - >/dev/null || fail "hash mismatch for $CARD_URL"
+ASAP7_MODELCARD=$work/7nm_TT.pm
+
 BSIMCMG_SOURCE=$work/model/CMC.jl-$MODEL_REV/cmc_models/bsimcmg107/bsimcmg.va
 OPENVAF_BIN=$work/openvaf/$VAF/bin/openvaf-r
-export BSIMCMG_SOURCE OPENVAF_BIN NGSPICE_BIN
+export BSIMCMG_SOURCE OPENVAF_BIN NGSPICE_BIN ASAP7_MODELCARD
 
+echo "input SHA-256: model $MODEL_SHA, openvaf $VAF_SHA, cards $CARD_SHA"
 echo "compactc revision: $(git -C "$root" describe --always --dirty)"
 echo "C compiler: $("${CC:-cc}" --version | head -n 1)"
 sed -n 's/^model name[^:]*: /CPU: /p' /proc/cpuinfo | head -n 1
