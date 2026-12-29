@@ -49,7 +49,10 @@ pub struct Discrepancy {
 #[derive(Debug)]
 pub struct Check {
     pub bias: Vec<f64>,
+    /// The bound applied to the `dI/dV` comparisons.
     pub tolerance: Tolerance,
+    /// The bound applied to the `dQ/dV` comparisons.
+    pub reactive_tolerance: Tolerance,
     pub checked: usize,
     pub failures: usize,
     pub inconclusive: usize,
@@ -161,14 +164,28 @@ impl Device<'_> {
         bias: &[f64],
         tolerance: Tolerance,
     ) -> Result<Check, EvalError> {
-        if [tolerance.absolute, tolerance.relative]
+        self.check_jacobian_by_part(bias, tolerance, tolerance)
+    }
+
+    /// [`Self::check_jacobian`] with a bound of its own for each part. The
+    /// `absolute` term of `resistive` is in the units of `dI/dV` and that of
+    /// `reactive` in those of `dQ/dV`: a capacitance of a small transistor is
+    /// far below the default 1e-15, which would accept any value for it.
+    pub fn check_jacobian_by_part(
+        &mut self,
+        bias: &[f64],
+        resistive: Tolerance,
+        reactive: Tolerance,
+    ) -> Result<Check, EvalError> {
+        if [resistive, reactive]
             .iter()
-            .any(|t| !t.is_finite() || *t < 0.0)
+            .flat_map(|t| [t.absolute, t.relative])
+            .any(|t| !t.is_finite() || t < 0.0)
         {
             return Err(EvalError::InvalidTolerance);
         }
         let state = self.state().to_vec();
-        let check = self.compare_jacobian(&state, bias, tolerance);
+        let check = self.compare_jacobian(&state, bias, resistive, reactive);
         self.set_state(&state)?;
         check
     }
@@ -178,6 +195,7 @@ impl Device<'_> {
         state: &[f64],
         bias: &[f64],
         tolerance: Tolerance,
+        reactive_tolerance: Tolerance,
     ) -> Result<Check, EvalError> {
         let mut center = evaluate_from(self, state, bias)?;
         let matrix = center.jacobian()?;
@@ -186,6 +204,7 @@ impl Device<'_> {
         let mut check = Check {
             bias: bias.to_vec(),
             tolerance,
+            reactive_tolerance,
             checked: 0,
             failures: 0,
             inconclusive: 0,
@@ -207,6 +226,10 @@ impl Device<'_> {
                         Part::Reactive => value.reactive,
                     };
                     let stamp = entry.map_or(0.0, component);
+                    let tolerance = match part {
+                        Part::Resistive => tolerance,
+                        Part::Reactive => reactive_tolerance,
+                    };
                     let mid = component(base);
                     let slopes = |samples: &[Vec<Values>; 4], step| {
                         let values = samples.each_ref().map(|s| component(&s[row]));

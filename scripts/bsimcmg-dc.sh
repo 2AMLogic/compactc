@@ -6,6 +6,8 @@
 #
 # Downloads stay in a temporary directory, which is removed on exit.
 # scripts/bsimcmg-ring.sh runs this with BSIMCMG_TEST=bsimcmg_ring.
+# scripts/bsimcmg-jacobian.sh runs it with BSIMCMG_TEST=bsimcmg_jacobian,
+# which is in-process and needs neither ngspice nor OpenVAF.
 set -eu
 
 TEST=${BSIMCMG_TEST:-bsimcmg}
@@ -22,10 +24,15 @@ fail() {
     exit 1
 }
 
-[ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || fail "the pinned OpenVAF binary needs Linux x86_64"
-[ -n "${NGSPICE_BIN:-}" ] || fail "set NGSPICE_BIN to an ngspice 47 executable"
-[ -x "$NGSPICE_BIN" ] || fail "NGSPICE_BIN is not executable: $NGSPICE_BIN"
-NGSPICE_BIN=$(readlink -f "$NGSPICE_BIN")
+simulator=yes
+[ "$TEST" != bsimcmg_jacobian ] || simulator=
+
+if [ -n "$simulator" ]; then
+    [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || fail "the pinned OpenVAF binary needs Linux x86_64"
+    [ -n "${NGSPICE_BIN:-}" ] || fail "set NGSPICE_BIN to an ngspice 47 executable"
+    [ -x "$NGSPICE_BIN" ] || fail "NGSPICE_BIN is not executable: $NGSPICE_BIN"
+    NGSPICE_BIN=$(readlink -f "$NGSPICE_BIN")
+fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
@@ -40,19 +47,22 @@ fetch() {
     tar -xzf "$3.tar.gz" -C "$3"
 }
 fetch "$MODEL_URL" "$MODEL_SHA" "$work/model"
-fetch "$VAF_URL" "$VAF_SHA" "$work/openvaf"
+[ -z "$simulator" ] || fetch "$VAF_URL" "$VAF_SHA" "$work/openvaf"
 
 BSIMCMG_SOURCE=$work/model/CMC.jl-$MODEL_REV/cmc_models/bsimcmg107/bsimcmg.va
-OPENVAF_BIN=$work/openvaf/$VAF/bin/openvaf-r
-export BSIMCMG_SOURCE OPENVAF_BIN NGSPICE_BIN
+export BSIMCMG_SOURCE
 
 echo "compactc revision: $(git -C "$root" describe --always --dirty)"
 echo "C compiler: $("${CC:-cc}" --version | head -n 1)"
 sed -n 's/^model name[^:]*: /CPU: /p' /proc/cpuinfo | head -n 1
 echo "logical CPUs: $(nproc)"
-"$OPENVAF_BIN" --version
-sha256sum "$OPENVAF_BIN" "$NGSPICE_BIN"
-"$NGSPICE_BIN" -v | grep -E 'ngspice-|Creation Date'
+if [ -n "$simulator" ]; then
+    OPENVAF_BIN=$work/openvaf/$VAF/bin/openvaf-r
+    export OPENVAF_BIN NGSPICE_BIN
+    "$OPENVAF_BIN" --version
+    sha256sum "$OPENVAF_BIN" "$NGSPICE_BIN"
+    "$NGSPICE_BIN" -v | grep -E 'ngspice-|Creation Date'
+fi
 
 cd "$root"
 # The test binary holds the compactc compiler; record its hash too.
