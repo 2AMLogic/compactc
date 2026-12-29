@@ -356,6 +356,11 @@ fn run_output(
         .arg(path.with_extension("raw"))
         .arg(&path)
         .current_dir(scratch.path())
+        // ngspice evaluates device instances on OpenMP threads, whose
+        // `OSDI(level) instance: ` prefixes and messages can interleave on
+        // one line. One thread keeps each instance's lines whole.
+        // `OMP_NUM_THREADS` does not do this: ngspice sets its own count.
+        .env("OMP_THREAD_LIMIT", "1")
         .output()
         .expect("run ngspice");
     let log = format!(
