@@ -133,6 +133,25 @@ pub enum UnaryOp {
     Xnor,
 }
 
+impl UnaryOp {
+    /// The symbol the operator is written with.
+    /// [`UnaryOp::Xnor`] is given as `~^`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plus => "+",
+            Self::Minus => "-",
+            Self::LogicalNot => "!",
+            Self::BitNot => "~",
+            Self::ReduceAnd => "&",
+            Self::Nand => "~&",
+            Self::ReduceOr => "|",
+            Self::Nor => "~|",
+            Self::ReduceXor => "^",
+            Self::Xnor => "~^",
+        }
+    }
+}
+
 /// A binary operator (Accellera Verilog-AMS LRM, 4.2, Table 4-1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
@@ -184,6 +203,39 @@ pub enum BinaryOp {
     LogAnd,
     /// `||`
     LogOr,
+}
+
+impl BinaryOp {
+    /// The symbol the operator is written with.
+    /// [`BinaryOp::BitXnor`] is given as `~^`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::Pow => "**",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::Ashl => "<<<",
+            Self::Ashr => ">>>",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::CaseEq => "===",
+            Self::CaseNe => "!==",
+            Self::BitAnd => "&",
+            Self::BitXor => "^",
+            Self::BitXnor => "~^",
+            Self::BitOr => "|",
+            Self::LogAnd => "&&",
+            Self::LogOr => "||",
+        }
+    }
 }
 
 /// One `name = value` of an attribute instance (Accellera Verilog-AMS LRM,
