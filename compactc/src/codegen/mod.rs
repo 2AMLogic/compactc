@@ -242,6 +242,9 @@ pub struct Options {
     /// ngspice 47 and hangs 42; the density in `noise_dens` is enough for
     /// the simulator to take the logarithm itself.
     pub log_noise_density: bool,
+    /// Emit the experimental C entry point for batched DC evaluation alongside
+    /// each OSDI descriptor. See the batch experiment in the crate README.
+    pub experimental_batch: bool,
 }
 
 impl Default for Options {
@@ -253,6 +256,7 @@ impl Default for Options {
             c_flags: Vec::new(),
             max_diagnostics: 100,
             log_noise_density: false,
+            experimental_batch: false,
         }
     }
 }
@@ -410,7 +414,12 @@ fn generate(name: &str, text: &str, options: &Options) -> Result<(String, Vec<St
             )
         })
         .collect::<Result<Vec<_>, Vec<crate::preproc::Diagnostic>>>()
-        .and_then(|models| Ok((c::library(&models, name)?, models)))
+        .and_then(|models| {
+            Ok((
+                c::library(&models, name, options.experimental_batch)?,
+                models,
+            ))
+        })
         .map_err(|reported| {
             let mut diags = Diagnostics::with_limit(max_diagnostics);
             for diagnostic in reported {

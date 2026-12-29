@@ -27,6 +27,7 @@ Compile options:
                          (repeatable)
   --cc <PROGRAM>         C compiler [default: $CC, else cc, gcc or clang]
   --c-flag <FLAG>        Extra flag for the C compiler (repeatable)
+  --experimental-batch   Also emit the experimental batched DC evaluator
   --emit-c               Write the C text and run no C compiler
   --max-diagnostics <N>  Diagnostics recorded by one pass [default: 100]
 

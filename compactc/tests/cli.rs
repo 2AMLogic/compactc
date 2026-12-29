@@ -93,6 +93,9 @@ fn a_model_compiles_to_a_library_or_to_c_text() {
     succeed(dir, &["model.va"]);
     let c = succeed(dir, &["--emit-c", "model.va"]);
     assert!(c.contains("OSDI_DESCRIPTORS"), "{c}");
+    assert!(!c.contains("compactc_batch_"));
+    let batch = succeed(dir, &["--experimental-batch", "--emit-c", "model.va"]);
+    assert!(batch.contains("uint32_t compactc_batch_0_eval("));
     succeed(dir, &["model.va", "--emit-c", "-o", "out.c"]);
     assert_eq!(std::fs::read_to_string(dir.join("out.c")).unwrap(), c);
     // No compiler is run for the C text.

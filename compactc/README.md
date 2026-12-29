@@ -132,6 +132,126 @@ does not either.
 **`info` loads the library, which runs its code.** Give it only a file you
 trust.
 
+### Experimental batched DC evaluation
+
+`--experimental-batch` (Rust `codegen::Options::experimental_batch`) adds
+three C symbols per compiled module. This experiment measures one call over
+many instances of the same descriptor. The generated loop gathers each lane
+and runs the existing guarded C evaluator. It accepts different model
+parameters, instance overrides, temperatures and biases in the same call.
+`limexp` and bias-dependent conditionals use the scalar implementation.
+A module with a `$limit` callback, noise source or simulator message task
+produces a located diagnostic when this option is enabled.
+
+Run the experiment from the workspace root.
+
+```sh
+cargo run -p compactc -- --experimental-batch compactc/tests/fixtures/osdi/diode.va -o diode.osdi
+CC=cc COMPACTC_BATCH_BENCH=1 cargo test -p compactc --lib batch_matches_scalar -- --nocapture
+```
+
+For descriptor 0 the experimental signatures are below. Substitute the
+zero-based `OSDI_DESCRIPTORS` index for `0` in all three names.
+
+```c
+size_t compactc_batch_0_fields(void);
+void compactc_batch_0_pack(size_t n, size_t lane, double *setup,
+                          const void *instance, const void *model);
+uint32_t compactc_batch_0_eval(size_t n, const double *setup, const double *bias,
+                              const OsdiSimParas *paras, double *dst);
+```
+
+1. Run OSDI model and instance setup as usual, including parameter defaults,
+   range checks and `analog initial`. Allocate `fields() * n` doubles for
+   `setup`. Call `pack` once per lane `0 <= lane < n` with storage from
+   that descriptor. Each resolved field has a column of `n` values. Packing
+   copies the parameters, multiplier, temperature and other setup inputs
+   used by evaluation. Reuse the packed array across bias points. Repack a
+   lane after changing its setup. The column layout is private to the build.
+2. Let `U = num_nodes` and `J = num_jacobian_entries`. Fill `U * n`
+   doubles of finite bias in descriptor node order and allocate
+   `(2*U + 2*J) * n` doubles for `dst`. Each array uses
+   `column * n + lane` indexing. Use separate buffers and sizes that fit
+   in `size_t`. Supply the common OSDI simulation parameter table for
+   evaluation, or `NULL` for an empty table.
+3. Call `eval` once. It overwrites the output at the DC operating point
+   with limiting disabled and returns the bitwise OR of lane evaluation
+   flags. Use the output when the status is zero. An empty batch accepts
+   null pointers and returns zero.
+
+| Output column | Contents | Scalar comparison |
+| --- | --- | --- |
+| `u` | Resistive residual of descriptor node `u` | `residuals()[u].resistive` for independent nodes |
+| `U + u` | Reactive residual (charge) | `residuals()[u].reactive` for independent nodes |
+| `2*U + j` | Resistive part of sparse entry `j` | `jacobian_entries(1.0)[j].resistive` |
+| `2*U + J + j` | Unscaled reactive part of entry `j` | `jacobian_entries(1.0)[j].reactive` |
+
+The descriptor gives the row and column of each sparse entry. For a lane
+with collapsed nodes, expand the independent bias with `Device::index(u)`,
+using zero for ground. Sum the returned local residual rows by that same
+index and omit the ground row to match `Evaluation::residuals()`. Jacobian
+entries retain descriptor order across lanes.
+
+The parity test checks every output for batches of 1, 7, 8 and 1,000 on the
+resistor, diode, four-terminal MOSFET and EKV 2.6 fixtures. A fifth fixture
+uses a conductance set by `analog initial`. The resistor must match scalar
+bits including signed zero. Other outputs must be finite and satisfy
+`abs(batch - scalar) <= 1e-24 + 1e-12 * abs(scalar)`. Identical lane inputs
+must give identical output bits. The diode batch straddles `phi` with nonzero
+`cjo` and `tt`. The test samples floating-point exceptions around each
+scalar and batch sweep. Both paths must leave `FE_INVALID` clear, and
+both must also leave `FE_DIVBYZERO` clear for the diode. For the other
+fixtures the divide-by-zero flags must agree, since a C compiler can
+speculate a guarded division in the shared EKV evaluator.
+
+The benchmark times the generated libraries through C function pointers.
+Both paths read the same SoA bias and write the same four groups of output
+columns. The scalar measurement includes one OSDI evaluation and four load
+calls per lane, gathering bias, clearing additive destinations and scattering
+residuals. The batch measurement includes one call per sweep, lane gathers
+of packed setup and bias, evaluation, and output stores. Compilation, setup,
+packing, allocation, matrix pointer wiring and warm-up are outside the
+timer. Each rate uses the median of five samples in alternating order,
+each covering `ceil(1000000 / n)` complete sweeps.
+
+Native measurements on 2026-12-29 used an AMD EPYC 9V74 (x86_64) and an
+Arm Neoverse-V3 (arm64), each on an Ubuntu 24.04 GitHub runner. Both built
+the scalar reference and the batch library from revision
+`a47b41c5733e9cf7e6620ae05457823ccfbd5cd0` with GCC 13.3.0 and
+`-std=c99 -O2 -fPIC -shared -ffp-contract=off -fmath-errno -lm`.
+The command above reproduces the workload. The table reports **millions of
+instances per second**. The runner logs record the full rates and compiler
+builds. [x86_64 measurement](https://github.com/2AMLogic/compactc/actions/runs/52598747645/job/162758836810)
+and [arm64 measurement](https://github.com/2AMLogic/compactc/actions/runs/52598747645/job/162758836422).
+
+| Fixture | Lanes | x86_64 scalar | x86_64 batch | arm64 scalar | arm64 batch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| resistor | 1 | 55.17 | 51.41 | 94.22 | 68.33 |
+| resistor | 7 | 60.76 | 58.51 | 95.22 | 79.59 |
+| resistor | 8 | 61.50 | 58.62 | 96.24 | 79.84 |
+| resistor | 1,000 | 59.01 | 59.95 | 84.74 | 81.89 |
+| diode | 1 | 23.60 | 21.11 | 26.73 | 21.41 |
+| diode | 7 | 22.88 | 23.41 | 28.10 | 23.32 |
+| diode | 8 | 24.53 | 23.39 | 28.19 | 23.11 |
+| diode | 1,000 | 22.65 | 23.31 | 27.24 | 23.49 |
+| mosfet | 1 | 18.41 | 18.52 | 29.17 | 23.30 |
+| mosfet | 7 | 18.67 | 18.51 | 27.29 | 23.15 |
+| mosfet | 8 | 18.99 | 17.21 | 26.77 | 22.75 |
+| mosfet | 1,000 | 16.55 | 17.34 | 23.51 | 20.60 |
+| ekv26 | 1 | 2.48 | 2.40 | 2.61 | 2.53 |
+| ekv26 | 7 | 2.55 | 2.45 | 2.73 | 2.54 |
+| ekv26 | 8 | 2.55 | 2.44 | 2.72 | 2.53 |
+| ekv26 | 1,000 | 2.44 | 2.38 | 2.65 | 2.46 |
+
+At 1,000 lanes the x86_64 batch rate was higher for the resistor, diode
+and MOSFET. The scalar rate was higher for EKV on x86_64 and for every
+measured model and size on arm64.
+
+Before capsaicin or chronos adopts a batch interface, the projects need to
+agree on ownership and refresh of setup data, strides and alignment, handling
+of partial batches and collapsed nodes, per-lane state and failure reporting,
+and which analysis modes, callbacks and outputs a Rust backend must support.
+
 ## Verilog-A front end
 
 `compactc::preproc` reads the source files, expands `include` directives,
