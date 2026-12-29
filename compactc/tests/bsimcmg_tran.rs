@@ -48,6 +48,8 @@ pre_osdi ../{build}.osdi
 run
 write tran.raw i(vd)
 rusage all
+set numdgt=20
+print @vd[dc]
 quit
 .endc
 {interp}.temp 27
@@ -200,12 +202,12 @@ endmodule
         adaptive_ref == traced_ref && adaptive_obs == traced_obs,
         "probe changed an accepted time or drain current"
     );
-    // One binary64 step below 0.7 V. Only the diagnostic control changes VD.
-    let control = |case, grid| run(dir, case, "openvaf", "0.6999999999999998", grid);
+    // Same nominal VD. The log records how ngspice parsed each spelling.
+    let control = |case, grid| run(dir, case, "openvaf", "0.7000000000000000", grid);
     let adaptive_control = control("control", Trace::Accepted);
     let interpolated_control = control("control-grid", Trace::FivePs(None));
     compare(
-        "OpenVAF bias perturbation",
+        "OpenVAF VD spelling",
         reference,
         &interpolated_control,
     );
