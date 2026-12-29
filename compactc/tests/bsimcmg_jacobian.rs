@@ -29,12 +29,18 @@ const REACTIVE: Tolerance = Tolerance {
 /// 27 °C, in K.
 const TEMPERATURE: f64 = 300.15;
 
-/// The unknowns of the device with default parameters, in bias vector order.
+/// The source and drain diffusion resistances, 1 square of 1 kOhm each, set
+/// with `DEVTYPE` at every point. By default the two are 1 mOhm: the
+/// millivolts across them here would then drive amperes, and the 1e3 S on the
+/// diagonal of `di` and `si` would hide the channel from a relative bound.
+const SERIES: [(&str, f64); 3] = [("NRS", 1.0), ("NRD", 1.0), ("RSHS", 1000.0)];
+
+/// The unknowns of the device with these parameters, in bias vector order.
 const UNKNOWNS: [&str; 6] = ["d", "g", "s", "e", "di", "si"];
 
 struct Point {
     name: &'static str,
-    /// The only parameter set: 1 for n-type, 0 for p-type.
+    /// The parameter `DEVTYPE`: 1 for n-type, 0 for p-type.
     devtype: f64,
     /// The voltages in V, in the order of [`UNKNOWNS`].
     bias: [f64; 6],
@@ -90,7 +96,9 @@ fn the_jacobian_matches_finite_differences() {
         bias,
     } in POINTS
     {
-        let mut device = Device::setup(descriptor, TEMPERATURE, &[("DEVTYPE", devtype)], &[])
+        let mut parameters = vec![("DEVTYPE", devtype)];
+        parameters.extend(SERIES);
+        let mut device = Device::setup(descriptor, TEMPERATURE, &parameters, &[])
             .unwrap_or_else(|err| panic!("{name}: {err}"));
         let unknowns: Vec<_> = device
             .unknowns()
@@ -99,10 +107,12 @@ fn the_jacobian_matches_finite_differences() {
             .collect();
         assert_eq!(unknowns, UNKNOWNS, "{name}");
 
-        // The channel current, into `di` from the model, and the largest
-        // entry of each part show what the point exercises.
+        // The current the device draws at its drain, less that through the
+        // series resistance, and the largest entry of each part show what
+        // the point exercises.
         let mut center = device.evaluate(&bias).unwrap();
-        let current = center.residuals().unwrap()[4].resistive;
+        let residuals = center.residuals().unwrap();
+        let current = residuals[0].resistive + residuals[4].resistive;
         let matrix = center.jacobian().unwrap();
         let conductance = matrix.values().fold(0.0, |m, v| v.resistive.abs().max(m));
         let capacitance = matrix.values().fold(0.0, |m, v| v.reactive.abs().max(m));
@@ -115,9 +125,9 @@ fn the_jacobian_matches_finite_differences() {
             .zip(bias)
             .map(|(node, v)| format!("{node}={v}"))
             .collect();
-        println!("{name}: DEVTYPE={devtype}, V: {}", voltages.join(" "));
+        println!("{name}: {parameters:?}, V: {}", voltages.join(" "));
         println!(
-            "  I(di) = {current:.3e} A, max |dI/dV| = {conductance:.3e} S, \
+            "  channel current {current:.3e} A, max |dI/dV| = {conductance:.3e} S, \
              max |dQ/dV| = {capacitance:.3e} F"
         );
         println!(
