@@ -11,11 +11,15 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use compactc_harness::{AcScale, Analysis, Deck, Harness, Ngspice, RawData, Sample};
+use compactc_harness::{AcScale, Analysis, Deck, Harness, Ngspice, Sample};
 
 #[path = "common/psp103_compare.rs"]
 mod compare;
 use compare::*;
+
+#[cfg(all(test, unix))]
+#[path = "common/scratch.rs"]
+mod scratch;
 
 // ---------------------------------------------------------------------------
 // Declared departures of the activation check, in S: the modulus of the
@@ -275,15 +279,26 @@ fn override_swnqs(staged: &Path, work: &Path, swnqs: u32) -> PathBuf {
     dir
 }
 
-/// The i(vg) sample at `ACTIVATION_FREQUENCY` of each side.
-fn activation_samples(plots: Option<[RawData; 2]>) -> Option<[Sample; 2]> {
-    let [a, b] = plots?.map(|plot| {
-        let signal = plot.signal("i(vg)")?;
-        let last = *signal.sweep.last()?;
-        ((last - ACTIVATION_FREQUENCY).abs() <= 1e-9 * ACTIVATION_FREQUENCY)
-            .then(|| signal.samples.last().copied())?
-    });
-    Some([a?, b?])
+/// Runs the full AC current comparison and gives i(vg) at the last point of
+/// its grid, `ACTIVATION_FREQUENCY`.
+fn gate_samples(
+    run: &mut Run,
+    kind: &'static str,
+    case: &str,
+    body: &[String],
+) -> Option<[Sample; 2]> {
+    let currents = CURRENTS.map(|v| (v, AC_CURRENT));
+    let endpoints = run.case(kind, case, &gigahertz_ac(), body, &currents)?;
+    Some(endpoints["i(vg)"])
+}
+
+fn checked_departure(run: &mut Run, case: &str, side: &str, a: Sample, b: Sample) -> Option<f64> {
+    let value = (a.re - b.re).hypot(a.im - b.im);
+    if !value.is_finite() {
+        run.fail(case, format!("{side} i(vg) departure is not finite"));
+        return None;
+    }
+    Some(value)
 }
 
 struct Departure {
@@ -293,17 +308,18 @@ struct Departure {
     nqs: Sample,
     other: Sample,
     minimum: f64,
+    value: f64,
 }
 
 impl Departure {
-    fn value(&self) -> f64 {
-        (self.nqs.re - self.other.re).hypot(self.nqs.im - self.other.im)
+    /// The declared minimum, or the parity bound at this sample if larger.
+    fn required_minimum(&self) -> f64 {
+        self.minimum
+            .max(AC_CURRENT.bound(self.nqs.re.hypot(self.nqs.im)))
     }
 
-    /// The declared minimum, or the parity bound at this sample if larger.
     fn passes(&self) -> bool {
-        let parity = AC_CURRENT.bound(self.nqs.re.hypot(self.nqs.im));
-        self.value() > self.minimum.max(parity)
+        self.value > self.required_minimum()
     }
 }
 
@@ -317,7 +333,6 @@ fn activation(
     departures: &mut Vec<Departure>,
 ) -> BTreeMap<&'static str, [Sample; 2]> {
     let mut stock = BTreeMap::new();
-    let currents = CURRENTS.map(|v| (v, AC_CURRENT));
     for device in &DEVICES {
         let size = device.sizes[0];
         let bias = device.biases()[3];
@@ -328,15 +343,7 @@ fn activation(
                 "{} rfmode={rfmode} activation ac on g {at}",
                 label(device, size, swnqs)
             );
-            let samples =
-                activation_samples(run.case(kind, &case, &gigahertz_ac(), &body, &currents));
-            if samples.is_none() {
-                run.fail(
-                    &case,
-                    "no i(vg) sample at the activation frequency".to_owned(),
-                );
-            }
-            samples
+            gate_samples(run, kind, &case, &body)
         };
         let nqs = sample(run, 1, STOCK_SWNQS, "ac");
 
@@ -356,22 +363,26 @@ fn activation(
             (static_, "rfmode=0", MIN_QUASI_STATIC_DEPARTURE),
         ] {
             let Some(other) = other else { continue };
-            for side in 0..2 {
+            let case = format!("{} activation against {against}", device.name);
+            for (side, (nqs, other)) in SIDES.into_iter().zip(nqs.into_iter().zip(other)) {
+                let Some(value) = checked_departure(run, &case, side, nqs, other) else {
+                    continue;
+                };
                 let departure = Departure {
                     device: device.name,
-                    side: SIDES[side],
+                    side,
                     against,
-                    nqs: nqs[side],
-                    other: other[side],
+                    nqs,
+                    other,
                     minimum,
+                    value,
                 };
                 if !departure.passes() {
                     run.fail(
-                        &format!("{} activation", device.name),
+                        &case,
                         format!(
-                            "{} departs from {against} by {:e} S, not above {minimum:e} S",
-                            SIDES[side],
-                            departure.value()
+                            "{side} departure {value:e} S must exceed {:e} S",
+                            departure.required_minimum()
                         ),
                     );
                 }
@@ -401,7 +412,6 @@ fn collocation(
 ) {
     let staged = run.models.clone();
     let dc = CURRENTS.map(|v| (v, DC_CURRENT));
-    let ac = CURRENTS.map(|v| (v, AC_CURRENT));
     for swnqs in OTHER_SWNQS {
         run.models = override_swnqs(&staged, work, swnqs);
         for device in [&DEVICES[0], &DEVICES[3]] {
@@ -413,27 +423,23 @@ fn collocation(
             run.case("op", &format!("{id} op {at}"), &Analysis::Op, &body, &dc);
             let body = circuit(run, device, size, 1, bias, "g");
             let case = format!("{id} ac on g {at}");
-            let plots = run.case("ac", &case, &gigahertz_ac(), &body, &ac);
-            let (Some(samples), Some(stock)) = (activation_samples(plots), stock.get(device.name))
-            else {
-                run.fail(&case, "no i(vg) pair to check the override".to_owned());
+            let samples = gate_samples(run, "ac", &case, &body);
+            let (Some(samples), Some(stock)) = (samples, stock.get(device.name)) else {
                 continue;
             };
-            for side in 0..2 {
-                let departure =
-                    (samples[side].re - stock[side].re).hypot(samples[side].im - stock[side].im);
-                if departure <= AC_CURRENT.bound(stock[side].re.hypot(stock[side].im)) {
+            for (side, (sample, stock)) in SIDES.into_iter().zip(samples.into_iter().zip(*stock)) {
+                let Some(departure) = checked_departure(run, &case, side, sample, stock) else {
+                    continue;
+                };
+                if departure <= AC_CURRENT.bound(stock.re.hypot(stock.im)) {
                     run.fail(
                         &case,
-                        format!(
-                            "{} does not depart from SWNQS={STOCK_SWNQS}: {departure:e} A",
-                            SIDES[side]
-                        ),
+                        format!("{side} does not depart from SWNQS={STOCK_SWNQS}: {departure:e} A"),
                     );
                 }
                 overrides.push(Override {
                     device: device.name,
-                    side: SIDES[side],
+                    side,
                     swnqs,
                     departure,
                 });
@@ -460,7 +466,7 @@ fn activation_report(departures: &[Departure], overrides: &[Override]) -> (Strin
             d.nqs.im,
             d.other.re,
             d.other.im,
-            d.value(),
+            d.value,
             d.minimum
         );
         let comma = if index == 0 { "" } else { "," };
@@ -475,7 +481,7 @@ fn activation_report(departures: &[Departure], overrides: &[Override]) -> (Strin
             d.nqs.im,
             d.other.re,
             d.other.im,
-            d.value(),
+            d.value,
             d.minimum,
             d.passes()
         );
@@ -604,4 +610,67 @@ fn pspnqs103_compactc_matches_openvaf() {
         run.failures.len(),
         work.join("psp103-nqs-report.json").display()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_finite_activation_samples_leave_a_parseable_failure_report() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = scratch::Scratch::new("psp103-nqs-report");
+    let expected = grid(&gigahertz_ac()).unwrap();
+    let mut script = format!(
+        "#!/bin/sh\ncat > \"$4\" <<'PLOT'\nPlotname: AC Analysis\nFlags: complex\n\
+         No. Variables: 5\nNo. Points: {}\nVariables:\n\
+         0 frequency frequency\n1 i(vd) current\n2 i(vg) current\n\
+         3 i(vs) current\n4 i(vb) current\nValues:\n",
+        expected.len()
+    );
+    for (point, frequency) in expected.iter().enumerate() {
+        let gate = if point + 1 == expected.len() {
+            "NaN"
+        } else {
+            "0"
+        };
+        writeln!(script, "{point}\t{frequency:e},0\n0,0\n{gate},0\n0,0\n0,0").unwrap();
+    }
+    script.push_str("PLOT\n");
+    let simulator = scratch.write("ngspice", &script);
+    fs::set_permissions(&simulator, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let libraries = SIDES.map(|side| scratch.path().join(format!("{side}.osdi")));
+    let mut run = Run {
+        harness: Harness::new(Ngspice::new(simulator)).strict_dc(),
+        libraries: libraries.clone(),
+        models: scratch.path().to_path_buf(),
+        quantities: BTreeMap::new(),
+        times: BTreeMap::new(),
+        failures: Vec::new(),
+    };
+    let mut departures = Vec::new();
+    let stock = activation(&mut run, scratch.path(), &libraries, &mut departures);
+    assert!(stock.is_empty());
+    let (md, js) = activation_report(&departures, &[]);
+    report(
+        scratch.path(),
+        &ReportNames {
+            stem: "psp103-nqs-report",
+            schema: "compactc.psp103-nqs-compare.v1",
+        },
+        &run,
+        &[],
+        &[],
+        (&md, &js),
+    );
+    let json = fs::read(scratch.path().join("psp103-nqs-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let failures = report["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), DEVICES.len() * 3 * SIDES.len());
+    assert_eq!(report["failure_count"], failures.len());
+    assert!(failures.iter().all(|failure| failure["reason"]
+        .as_str()
+        .unwrap()
+        .contains("i(vg) is not finite at 1e11")));
+    assert!(report["activation"].as_array().unwrap().is_empty());
 }

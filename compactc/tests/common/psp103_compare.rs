@@ -174,7 +174,7 @@ pub fn samples(plot: &RawData, name: &str, expected: &[f64]) -> Result<Vec<Sampl
     if let Some(index) = signal
         .samples
         .iter()
-        .position(|s| !s.re.is_finite() || !s.im.is_finite())
+        .position(|s| !s.re.hypot(s.im).is_finite())
     {
         return Err(format!("{name} is not finite at {:e}", sweep[index]));
     }
@@ -192,16 +192,16 @@ impl Run {
         });
     }
 
-    /// Runs `body` with each library and compares `vectors`. Gives both plots,
-    /// reference first, when both runs finished.
-    pub fn case(
+    /// Runs `body` with each library and compares `vectors`. If the case
+    /// passes, returns the last sample of each vector, reference first.
+    pub fn case<'a>(
         &mut self,
         kind: &'static str,
         case: &str,
         analysis: &Analysis,
         body: &[String],
-        vectors: &[(&str, Tolerance)],
-    ) -> Option<[RawData; 2]> {
+        vectors: &[(&'a str, Tolerance)],
+    ) -> Option<BTreeMap<&'a str, [Sample; 2]>> {
         let mut plots: [Option<RawData>; 2] = [None, None];
         // Alternate which library runs first, so neither is always timed cold.
         let first = self.times.get(kind).map_or(0, |t| t.1 % 2);
@@ -233,6 +233,8 @@ impl Run {
                 return None;
             }
         };
+        let failures_before_comparison = self.failures.len();
+        let mut endpoints = BTreeMap::new();
         for &(name, limit) in vectors {
             let pair = (
                 samples(&reference_plot, name, &expected),
@@ -269,12 +271,14 @@ impl Run {
                     _ => format!("f={x:.4e} Hz"),
                 };
                 quantity.samples += 1;
-                quantity.absolute.offer(difference, case, &coordinate);
-                let scale = magnitude.max(c.re.hypot(c.im));
-                if scale > limit.abs_tol {
-                    quantity
-                        .relative
-                        .offer(difference / scale, case, &coordinate);
+                if difference.is_finite() {
+                    quantity.absolute.offer(difference, case, &coordinate);
+                    let scale = magnitude.max(c.re.hypot(c.im));
+                    if scale > limit.abs_tol {
+                        quantity
+                            .relative
+                            .offer(difference / scale, case, &coordinate);
+                    }
                 }
                 if difference > limit.bound(magnitude) {
                     bad += 1;
@@ -293,8 +297,11 @@ impl Run {
                     format!("{name}: {bad} samples above the limit, first at {first}"),
                 );
             }
+            if let (Some(&r), Some(&c)) = (reference.last(), candidate.last()) {
+                endpoints.insert(name, [r, c]);
+            }
         }
-        Some([reference_plot, candidate_plot])
+        (self.failures.len() == failures_before_comparison).then_some(endpoints)
     }
 
     pub fn header(&self, temperature: f64, options: &str) -> Vec<String> {

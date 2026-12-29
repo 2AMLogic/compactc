@@ -92,8 +92,9 @@ DC, AC and noise are compared point by point on the specified sweep.
 Transient uses the grid `0, h, ..., 800 h` (`.option interp`). Each
 simulator coordinate must match its expected value within `1e-9 * |x|` for a
 nonzero coordinate `x` or `1e-15` in the axis units at zero. A missing,
-misplaced or non-finite sample fails. A DC sweep also fails if ngspice reports
-a failed stepping method or falls back to a transient operating point.
+misplaced or non-finite sample fails. Each analysis that computes a DC
+solution also fails if ngspice reports a failed stepping method or falls
+back to a transient operating point.
 
 | Quantity | abs | rel |
 |---|---|---|
@@ -259,9 +260,10 @@ parity bound.
 
 Solver options, the sample alignment rule and the parity limits (abs, rel) are
 those of the quasi-static comparison above; `i(vin)` uses the transient
-current limit. A DC sweep or operating point that reports a failed stepping
-method or a transient operating point fallback fails. Other analyses fail
-when ngspice exits unsuccessfully, exceeds 300 s or omits a sample.
+current limit. Operating point, DC, AC, noise and transient runs each check
+their own solver output for failed DC stepping or a transient operating-point
+fallback. A run also fails when ngspice exits unsuccessfully, exceeds 300 s or
+omits a sample.
 
 ### NQS activation
 
@@ -273,8 +275,10 @@ each device, the complex `i(vg)` of each library must differ
   1e-4 S,
 
 and by more than the AC parity bound `1e-15 + 1e-6 |i(vg)|` at that sample. All
-runs use the AC grid above. `rfmode=0` also changes parameters other than
-`SWNQS`, so only the first comparison isolates the collocation equations.
+runs use the AC grid above. Activation and collocation departures use the final
+`i(vg)` samples from cases that passed the full AC comparison. `rfmode=0` also
+changes parameters other than `SWNQS`, so only the first comparison isolates
+the collocation equations.
 
 The limits and departures were committed before the first run of this matrix
 and were not changed. The operating point convergence check, the operating
