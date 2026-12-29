@@ -269,22 +269,60 @@ fn ngspice_gives_the_finger_count_loop_the_operating_point_of_the_loop_written_o
     }
 }
 
-/// Loops in analog functions, which the condition of a loop and the argument
-/// of a system task call.
+/// Loops in analog functions, which the condition of a loop and an
+/// assignment call.
 #[test]
-fn loops_in_functions_of_a_condition_and_of_a_task_argument_compile() {
+fn loops_in_functions_of_a_condition_and_of_an_assignment_compile() {
     let scratch = Scratch::new("loops-functions");
     let text = "`include \"disciplines.vams\"\n\
          module m(p, n);\ninout p, n;\nelectrical p, n;\n\
-         parameter integer k = 2;\ninteger i;\n\
+         parameter integer k = 2;\ninteger i, s;\n\
          analog function integer count;\ninput n; integer n;\ninteger t;\n\
          begin t = 0; repeat (600) t = t + 1; count = n + t; end\nendfunction\n\
          analog function integer sum;\ninput n; integer n;\ninteger t;\n\
          begin t = 0; repeat (n) t = t + 1; sum = t; end\nendfunction\n\
          analog begin\ni = 0;\nwhile (i < count(k)) i = i + 1;\n\
-         $strobe(\"%d\", sum(k));\nI(p, n) <+ i * V(p, n);\nend\nendmodule\n";
+         s = sum(k);\n$strobe(\"%d\", s);\nI(p, n) <+ i * V(p, n);\nend\nendmodule\n";
     let library = Library::open(compile(&scratch, "functions", text)).unwrap();
     let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
     let (residuals, _) = evaluate(&mut device, &[1.0, 0.0]);
     assert_eq!(residuals[0].0, 602.0);
+}
+
+/// A loop under a false condition computes neither its count nor the
+/// conditions inside that one.
+#[test]
+fn a_loop_that_is_not_reached_computes_nothing() {
+    let scratch = Scratch::new("loops-unreached");
+    for (name, body) in [
+        ("count", "if (enable) repeat (sqrt(a)) x = x + 1.0;"),
+        (
+            "guard",
+            "if (enable) if (sqrt(a) > 0.0) repeat (k) x = x + 1.0;",
+        ),
+    ] {
+        let text = format!(
+            "`include \"disciplines.vams\"\n\
+             module m(p, n);\ninout p, n;\nelectrical p, n;\n\
+             parameter integer enable = 0, k = 2;\nparameter real a = -1.0;\nreal x;\n\
+             analog begin\nx = 1.0;\n{body}\nI(p, n) <+ x * V(p, n);\nend\nendmodule\n"
+        );
+        let library = Library::open(compile(&scratch, name, &text)).unwrap();
+        // SAFETY: `feclearexcept` and `fetestexcept` only touch the
+        // floating point flags of this thread.
+        unsafe { feclearexcept(FE_INVALID) };
+        let mut device = Device::setup(library.descriptor(0).unwrap(), 300.15, &[], &[]).unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { fetestexcept(FE_INVALID) }, 0, "{name}");
+        let (residuals, _) = evaluate(&mut device, &[1.0, 0.0]);
+        assert_eq!(residuals[0].0, 1.0, "{name}");
+    }
+}
+
+/// `FE_INVALID` of `<fenv.h>`.
+const FE_INVALID: std::ffi::c_int = 0x01;
+
+extern "C" {
+    fn feclearexcept(excepts: std::ffi::c_int) -> std::ffi::c_int;
+    fn fetestexcept(excepts: std::ffi::c_int) -> std::ffi::c_int;
 }

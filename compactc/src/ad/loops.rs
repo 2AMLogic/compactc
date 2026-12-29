@@ -293,15 +293,9 @@ impl<'a> Builder<'a> {
             );
         }
 
-        // A system task runs in its phase whatever the instance, so the
-        // phase alone does not decide whether the loop is reached.
-        let mut guards = self.path();
-        guards.retain(|&(node, _)| {
-            !matches!(
-                self.nodes[node.0].kind,
-                NodeKind::Input(Input::TaskPhase(_))
-            )
-        });
+        // The phase of a system task is among them: setup cannot tell
+        // whether the task runs, and a loop can fail.
+        let guards = self.path();
         let entry = &mut self.loops.all[id];
         *entry = RuntimeLoop {
             guards,
@@ -316,7 +310,9 @@ impl<'a> Builder<'a> {
             return;
         }
         let holds_charge = std::mem::take(&mut self.loop_holds_charge);
-        let mut roots = Vec::new();
+        let limits = std::mem::take(&mut self.loop_limits);
+        // Every value assigned counts, one a later assignment replaces too.
+        let mut roots = std::mem::take(&mut self.loop_assigned);
         let mut conditions = Vec::new();
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
@@ -325,7 +321,10 @@ impl<'a> Builder<'a> {
             conditions.extend(entry.guards.iter().map(|&(node, _)| node));
             pending.extend(entry.head.loops.iter().chain(&entry.body.loops));
         }
-        let mut depends = self.unavailable(roots).describe();
+        let mut found = self.unavailable(roots);
+        // A `$limit` call runs in `eval` even where nothing reads it.
+        found.bias |= limits;
+        let mut depends = found.describe();
         if holds_charge && depends.is_empty() {
             depends.push("the bias, through `ddt`".to_owned());
         }
@@ -404,34 +403,29 @@ impl Lowered {
         let mut failed = false;
         for &id in loops {
             let entry = &self.loops.all[id];
-            let conditions = entry.guards.iter().map(|&(node, _)| node);
+            // Each condition is evaluated where those before it hold, and
+            // the values before the loop and the count where all do.
+            let read = |values: &[Option<f64>], node: NodeId| values[node.0].unwrap_or(f64::NAN);
+            let reached = entry.guards.iter().all(|&(node, when_true)| {
+                self.reach_noting(std::iter::once(node), inputs, values, touched);
+                (read(values, node) != 0.0) == when_true
+            });
             let count = match entry.test {
-                Some(LoopTest::Repeat(count)) => Some(count),
+                Some(LoopTest::Repeat(count)) if reached => Some(count),
                 _ => None,
             };
-            self.reach_noting(
-                entry
+            let mut state = vec![0.0; entry.vars.len()];
+            if reached {
+                let entries = entry.vars.iter().map(|var| var.entry);
+                self.reach_noting(entries.chain(count), inputs, values, touched);
+                state = entry
                     .vars
                     .iter()
-                    .map(|var| var.entry)
-                    .chain(conditions)
-                    .chain(count),
-                inputs,
-                values,
-                touched,
-            );
-            let read = |values: &[Option<f64>], node: NodeId| values[node.0].unwrap_or(f64::NAN);
-            let mut state: Vec<f64> = entry
-                .vars
-                .iter()
-                .map(|var| read(values, var.entry))
-                .collect();
+                    .map(|var| read(values, var.entry))
+                    .collect();
+            }
             let count = count.map(|count| read(values, count));
-            let mut run = entry.test.is_some()
-                && entry
-                    .guards
-                    .iter()
-                    .all(|&(node, when_true)| (read(values, node) != 0.0) == when_true);
+            let mut run = reached && entry.test.is_some();
             let mut iteration = 0.0;
             while run {
                 iteration += 1.0;

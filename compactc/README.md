@@ -390,8 +390,10 @@ diagnostic at the loop. The loop runs where the conditions that lead to it
 hold, so they must be decidable at setup too: a loop under a condition on the
 bias is reported, as running it could fail an instance, or spend its
 iterations, on a path no evaluation takes. The phase in which a system task
-runs does not count: a loop in a function such a task calls runs at setup where
-the other conditions hold. The loops of an
+runs is such a condition: a loop in a function called for a task's argument
+alone is reported, and assigning the result to a variable first avoids this.
+A `$limit` call in a loop, and a value assigned in it that a later assignment
+replaces, count as what the loop reads. The loops of an
 instance may take 1,000,000 iterations in all (`ad::MAX_RUNTIME_ITERATIONS`);
 past that the setup reports a fatal error to the simulator.
 

@@ -128,8 +128,10 @@
 //! those must be decidable at setup too: a loop under a condition on the
 //! bias is reported, as running it could fail an instance, or spend its
 //! iterations, on a path no evaluation takes. The phase in which a system
-//! task runs is no such condition: a loop in a function such a task calls
-//! runs at setup where the other conditions hold. The loops of an instance may
+//! task runs is such a condition: a loop in a function called for a task's
+//! argument alone is reported. A `$limit` call in a loop, and a value
+//! assigned in it that a later assignment replaces, count as what the loop
+//! reads. The loops of an instance may
 //! take [`MAX_RUNTIME_ITERATIONS`] iterations in all. Past that the setup
 //! reports a fatal error to the simulator, and [`Lowered::evaluate`] says
 //! the evaluation failed.
@@ -1941,6 +1943,10 @@ struct Builder<'a> {
     /// Whether any loop of the nest being lowered stores a value that holds
     /// a charge, which the stored value does not keep.
     loop_holds_charge: bool,
+    /// Whether a `$limit` call stands in the loops being lowered for setup.
+    loop_limits: bool,
+    /// The values assigned in them.
+    loop_assigned: Vec<NodeId>,
     /// Set once a loop has been reported for running past [`MAX_ITERATIONS`],
     /// so that the loops nested in it and around it are not reported too.
     /// Every later loop that needs another iteration is left out unreported:
@@ -1998,6 +2004,8 @@ impl<'a> Builder<'a> {
             region: Vec::new(),
             open_loops: 0,
             loop_holds_charge: false,
+            loop_limits: false,
+            loop_assigned: Vec::new(),
             exhausted: false,
             constants: HashMap::new(),
             checks: Checks::default(),
@@ -2189,6 +2197,8 @@ impl<'a> Builder<'a> {
             region: Vec::new(),
             open_loops: 0,
             loop_holds_charge: false,
+            loop_limits: false,
+            loop_assigned: Vec::new(),
             exhausted: false,
             constants: HashMap::new(),
             setup,
@@ -2407,6 +2417,10 @@ impl<'a> Builder<'a> {
             }
             StmtKind::Assignment { target, value } => {
                 let form = self.expr(value, env);
+                if self.open_loops != 0 {
+                    self.loop_assigned.extend(form.static_part);
+                    self.loop_holds_charge |= form.charge.is_some();
+                }
                 env[target.0] = Some(form);
             }
             StmtKind::Contribution {
@@ -3449,6 +3463,7 @@ impl<'a> Builder<'a> {
                 // The access function is lowered as any probe, in the
                 // orientation it is written in, and the call runs where the
                 // statements that lead to it hold.
+                self.loop_limits |= self.open_loops != 0;
                 let value = self.probe(&limit.probe);
                 let Some(args) = self.arguments(&limit.args, "$limit", env) else {
                     return Form::zero();

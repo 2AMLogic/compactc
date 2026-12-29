@@ -6251,6 +6251,21 @@ fn a_loop_that_cannot_be_unrolled_or_run_at_setup_is_reported_where_it_stands() 
             "repeat",
             "the `repeat` loop runs when an instance is set up, and a system task in it is not supported",
         ),
+        (
+            "repeat (r) begin x = $limit(V(a, b), \"fetlim\", 0.5); x = 2.0; end\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+        ),
+        (
+            "repeat (r) begin x = V(a, b); x = 2.0; end\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through a branch signal, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+        ),
+        (
+            "y = ddt(V(a, b));\nrepeat (r) begin x = y; x = 2.0; end\n",
+            "repeat",
+            "the `repeat` loop depends on the bias, through `ddt`, so it can neither be unrolled when the module is compiled nor run when an instance is set up",
+        ),
     ] {
         let text = framed(
             "  parameter real r = 1.0;\n  real x, y;\n  integer i, j;\n  analog function real twice; input u; real u; begin twice = 2*u; end endfunction\n",
@@ -6260,6 +6275,25 @@ fn a_loop_that_cannot_be_unrolled_or_run_at_setup_is_reported_where_it_stands() 
         assert!(!analyzed.has_errors(), "{body}: {}", analyzed.render(&out));
         let diagnostic = only_diagnostic(&out, &lowered, "m.va", &text, needle);
         assert_eq!(diagnostic.message, message, "{body}");
+    }
+}
+
+/// The loop could fail where the task never runs, in DC for a step bound.
+#[test]
+fn a_loop_run_at_setup_for_a_system_task_alone_is_reported() {
+    for task in ["$bound_step(trips(r));", "$strobe(\"%g\", trips(r));"] {
+        let text = framed(
+            "  parameter real r = 2.0;\n  analog function real trips; input u; real u; begin trips = 1.0; repeat (u) trips = trips + 1.0; end endfunction\n",
+            &format!("    {task}\n"),
+        );
+        let (out, analyzed, lowered) = lower_any("m.va", &text, &ad::Options::default());
+        assert!(!analyzed.has_errors(), "{}", analyzed.render(&out));
+        let diagnostic = only_diagnostic(&out, &lowered, "m.va", &text, "repeat");
+        assert_eq!(
+            diagnostic.message,
+            "the `repeat` loop stands under a condition that depends on the phase in which a system task runs, so it cannot run when an instance is set up",
+            "{task}"
+        );
     }
 }
 

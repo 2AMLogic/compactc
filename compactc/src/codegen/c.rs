@@ -4079,33 +4079,41 @@ impl Model<'_> {
                 let _ = writeln!(out, "{inner}double count{id};");
                 let _ = writeln!(out, "{inner}double turn{id} = 1.0;");
             }
+            // Each condition is tested before what follows it is computed,
+            // and the values before the loop and the count only where the
+            // loop is reached.
+            let _ = writeln!(out, "{inner}run{id} = false;");
+            for var in &entry.vars {
+                let _ = writeln!(out, "{inner}lv{id}_{} = 0.0;", var.var.0);
+            }
+            if count.is_some() {
+                let _ = writeln!(out, "{inner}count{id} = 0.0;");
+            }
+            let _ = writeln!(out, "{inner}{{");
+            let mut depth = deeper.clone();
+            for &(node, when_true) in &entry.guards {
+                out.push_str(&block(&depth, used, &[node], &[])?);
+                let relation = if when_true { "!=" } else { "==" };
+                let _ = writeln!(out, "{depth}if (s{} {relation} 0.0) {{", node.0);
+                depth.push_str("    ");
+            }
             let roots: Vec<NodeId> = entry
                 .vars
                 .iter()
                 .map(|var| var.entry)
-                .chain(entry.guards.iter().map(|&(node, _)| node))
                 .chain(count)
                 .collect();
-            let _ = writeln!(out, "{inner}{{");
-            out.push_str(&block(&deeper, used, &roots, &[])?);
+            out.push_str(&block(&depth, used, &roots, &[])?);
             for var in &entry.vars {
-                let _ = writeln!(out, "{deeper}lv{id}_{} = s{};", var.var.0, var.entry.0);
+                let _ = writeln!(out, "{depth}lv{id}_{} = s{};", var.var.0, var.entry.0);
             }
-            let guards: Vec<String> = entry
-                .guards
-                .iter()
-                .map(|&(node, when_true)| {
-                    format!("(s{} {} 0.0)", node.0, if when_true { "!=" } else { "==" })
-                })
-                .collect();
-            let guards = if guards.is_empty() {
-                "true".to_owned()
-            } else {
-                guards.join(" && ")
-            };
-            let _ = writeln!(out, "{deeper}run{id} = {guards};");
             if let Some(count) = count {
-                let _ = writeln!(out, "{deeper}count{id} = s{};", count.0);
+                let _ = writeln!(out, "{depth}count{id} = s{};", count.0);
+            }
+            let _ = writeln!(out, "{depth}run{id} = true;");
+            for _ in &entry.guards {
+                depth.truncate(depth.len() - 4);
+                let _ = writeln!(out, "{depth}}}");
             }
             let _ = writeln!(out, "{inner}}}");
             let more = if count.is_some() {
