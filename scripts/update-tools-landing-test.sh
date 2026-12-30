@@ -92,7 +92,7 @@ RESYNC=(resync)'
 interleave() { # $1 = landing guide, $2 = update guide
   local alloc snapshot stage land run first second
   alloc="$(block "$2" 'mktemp -d "${TMPDIR')"
-  snapshot="$(block "$1" 'comm -13')"
+  snapshot="$(block "$1" 'post-content.txt"; then')"
   stage="$(block "$1" 'git -C "$APPLY" --literal-pathspecs add')"
   land="$(block "$1" '"$LAND_SHAPE" = "tooling"')"
 
@@ -147,7 +147,7 @@ fixture() {
 
 refusals() { # $1 = guide
   local snapshot stage land shim dir base peer
-  snapshot="$(block "$1" 'comm -13')"
+  snapshot="$(block "$1" 'post-content.txt"; then')"
   stage="$(block "$1" 'git -C "$APPLY" --literal-pathspecs add')"
   land="$(block "$1" '"$LAND_SHAPE" = "tooling"')"
   rm -rf "$SCRATCH"/staged* "$SCRATCH"/switched* "$SCRATCH"/midway* "$SCRATCH"/late-switch* "$SCRATCH"/advanced* "$SCRATCH"/ignored* "$SCRATCH"/peer* "$SCRATCH"/direct* "$SCRATCH"/shared* "$SCRATCH"/installed*
@@ -289,7 +289,7 @@ HOOK
   git -C "$direct" branch other
   echo new > "$direct/metadata"
   git -C "$direct" add metadata
-  echo metadata > "$dir/changed.txt"
+  printf 'metadata\0' > "$dir/changed.txt"
   cat > "$SCRATCH/direct-repo/.git/hooks/pre-commit" <<'HOOK'
 #!/bin/sh
 git switch -q other
@@ -341,9 +341,9 @@ HOOK
 }
 
 direct_index() {
-  local before snapshot stage land shape dir base checkout run
+  local before snapshot stage land shape dir base checkout run spaced='roles/guide notes.md'
   before=$(block "$1" '> "<landing-dir>/pre.txt"')
-  snapshot=$(block "$1" 'comm -13')
+  snapshot=$(block "$1" 'post-content.txt"; then')
   stage=$(block "$1" '--literal-pathspecs add')
   for shape in default feature tooling; do
     run="index-$shape"
@@ -355,12 +355,21 @@ direct_index() {
       git -C "$checkout" branch -d tooling >/dev/null
     fi
     land=$(block "$1" "\"\$LAND_SHAPE\" = \"$shape\"")
+    mkdir "$checkout/roles"
+    echo old > "$checkout/$spaced"
+    git -C "$checkout" add -- "$spaced"
+    git -C "$checkout" commit -qm spaced
+    base="$(git -C "$checkout" rev-parse HEAD)"
+    git -C "$SCRATCH/$run-stage" checkout -q --detach "$base"
+    DIRECT_APPLY="$checkout" run_block "$before" "$run" "$dir"
     echo mine > "$checkout/local-notes.txt"
     git -C "$checkout" add local-notes.txt
-    DIRECT_APPLY="$checkout" run_block "$before" "$run" "$dir"
     echo new > "$checkout/metadata"
+    echo new > "$checkout/$spaced"
     DIRECT_APPLY="$checkout" run_block "$snapshot" "$run" "$dir"
-    [[ "$(cat "$dir/changed.txt")" == metadata ]] || fail "incorrect direct snapshot"
+    printf '%s\0' metadata local-notes.txt "$spaced" | LC_ALL=C sort -z > "$dir/expected"
+    LC_ALL=C sort -z "$dir/changed.txt" | cmp -s - "$dir/expected" || fail "incorrect direct snapshot"
+    printf '%s\0' metadata "$spaced" > "$dir/changed.txt"
     if DIRECT_APPLY="$checkout" run_block "$stage" "$run" "$dir" 2>/dev/null; then
       fail "$1: $shape staged over unrelated work"
     fi
@@ -380,8 +389,48 @@ direct_index() {
       git -C "$checkout" branch -d 'tooling/update-<tool>-<new>' >/dev/null
     fi
     DIRECT_APPLY="$checkout" SHAPE="$shape" run_block "$land" "$run" "$dir"
-    [[ "$(git -C "$checkout" diff --name-only HEAD^ HEAD)" == metadata ]] || fail "$shape retry included other files"
+    [[ "$(git -C "$checkout" diff --name-only HEAD^ HEAD)" == $'metadata\n'"$spaced" ]] ||
+      fail "$shape retry did not commit exactly the update"
   done
+}
+
+# A direct update must not start over a local edit it may also write, and must
+# not silently drop its own change to a file that was already untracked.
+overlap() { # $1 = guide
+  local before snapshot stage land dir base checkout="$SCRATCH/overlap"
+  before=$(block "$1" '> "<landing-dir>/pre.txt"')
+  snapshot=$(block "$1" 'post-content.txt"; then')
+  stage=$(block "$1" '--literal-pathspecs add')
+  land=$(block "$1" '"$LAND_SHAPE" = "feature"')
+  rm -rf "$SCRATCH"/overlap*
+  fixture overlap
+  printf '<!-- v0.31.11 -->\n\n\n\n\nbody\n' > "$checkout/AGENTS.md"
+  git -C "$checkout" add AGENTS.md
+  git -C "$checkout" commit -qm marker
+  echo note >> "$checkout/AGENTS.md"
+  if DIRECT_APPLY="$checkout" run_block "$before" overlap "$dir" 2>/dev/null; then
+    fail "$1: allowed an update over a local AGENTS.md edit"
+  fi
+  [[ "$(tail -n 1 "$checkout/AGENTS.md")" == note ]] || fail "$1: lost the local edit"
+  git -C "$checkout" commit -qam note
+  base="$(git -C "$checkout" rev-parse HEAD)"
+
+  echo mine > "$checkout/untracked notes"
+  DIRECT_APPLY="$checkout" run_block "$before" overlap "$dir"
+  sed 's/v0.31.11/v0.31.12/' "$checkout/AGENTS.md" > "$dir/agents"
+  cp "$dir/agents" "$checkout/AGENTS.md"
+  echo installer >> "$checkout/untracked notes"
+  if DIRECT_APPLY="$checkout" run_block "$snapshot" overlap "$dir" 2>/dev/null; then
+    fail "$1: accepted an installer write to an untracked file"
+  fi
+  echo mine > "$checkout/untracked notes"
+  DIRECT_APPLY="$checkout" run_block "$snapshot" overlap "$dir"
+  DIRECT_APPLY="$checkout" run_block "$stage" overlap "$dir"
+  DIRECT_APPLY="$checkout" SHAPE=feature run_block "$land" overlap "$dir"
+  [[ "$(git -C "$checkout" diff --name-only "$base" HEAD)" == AGENTS.md ]] ||
+    fail "$1: did not commit exactly the version marker"
+  [[ "$(git -C "$checkout" show HEAD:AGENTS.md)" == *v0.31.12* ]] || fail "$1: omitted the new marker"
+  [[ "$(cat "$checkout/untracked notes")" == mine ]] || fail "$1: changed the untracked file"
 }
 
 for tool_root in .claude .agents; do
@@ -397,6 +446,7 @@ for tool_root in .claude .agents; do
   previews "$ROOT/$update"
   interleave "$ROOT/$landing" "$ROOT/$update"
   direct_index "$ROOT/$landing"
+  overlap "$ROOT/$landing"
   refusals "$ROOT/$landing"
   echo "ok: $tool_root update-tools previews and landings"
 done

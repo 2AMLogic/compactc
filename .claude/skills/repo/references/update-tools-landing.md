@@ -2,17 +2,37 @@
 
 Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 4, before applying the update, then finish the remaining landing procedure in step 5. The default landing behavior and explicit confirmation for pushing the `tooling/…` branch stay inline in the command.
 
-1. **Isolate the installer's footprint.** Snapshot `$LAND`'s working tree
-   *before* running the installer so a pre-existing dirty tree is never folded
-   into the update commit (a direct update's rule; Loom's staged form needs no
-   snapshot — see below).
+1. **Isolate the installer's footprint.** Snapshot `$LAND` *before* running
+   the installer so pre-existing local work is never folded into the update
+   commit (a direct update's rule; Loom's staged form needs no snapshot — see
+   below).
+
+   A direct update needs every tracked file in `$LAND` to be clean. A local
+   edit in a file the installer also writes (a note in `AGENTS.md` beside the
+   version marker) cannot be separated from the update by filename: the commit
+   would either take the edit or omit the installer's change. **If this block
+   exits non-zero, do not run the installer.** Have the operator commit or set
+   aside the listed changes, then start again. Untracked files may stay; their
+   contents are recorded, and the landing stops if the installer changes one.
 
    Use the same `<landing-dir>` reserved in step 4 before previewing the
-   update. Keep the literal path through staging, inspection, and landing.
+   update. Keep the literal path through staging, inspection, and landing. The
+   file lists are NUL-delimited, so every pathname reaches the commit unquoted.
 
    ```bash
    if [ "$APPLY" = "$LAND" ]; then
-     git -C "$LAND" status --porcelain --untracked-files=all | sed 's/^...//' | sort > "<landing-dir>/pre.txt"
+     dirty=$(git -C "$LAND" status --porcelain --untracked-files=no) || exit 1
+     if [ -n "$dirty" ]; then
+       printf 'Local changes in %s; the update was not applied:\n%s\n' "$LAND" "$dirty" >&2
+       exit 1
+     fi
+     git -C "$LAND" ls-files -z --others --exclude-standard > "<landing-dir>/pre.txt" || exit 1
+     ( cd "$LAND" || exit 1
+       while IFS= read -r -d '' path; do
+         if [ -L "$path" ]; then readlink "$path"
+         elif [ -f "$path" ]; then git hash-object -- "$path"
+         else echo absent-or-directory; fi
+       done < "<landing-dir>/pre.txt" ) > "<landing-dir>/pre-content.txt" || exit 1
    fi
    ```
 
@@ -22,7 +42,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    staged through `--output` into a disposable worktree (step 4's resync
    block). The footprint is read from that checkout and from nowhere else:
 
-   - **A direct update in `$LAND`** keeps `post − pre`, exactly as before.
+   - **A direct update in `$LAND`** takes every tracked change
+     plus the untracked files that were not there before.
    - **Loom's staged update** needs no subtraction. `$APPLY` is a fresh
      detached checkout of `$LAND`'s HEAD, so everything dirty in it *is* this
      apply's output — its own status is the footprint, complete. A path that
@@ -32,20 +53,38 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      local edit stays in `$LAND`, untouched, and it is the fast-forward below
      that refuses the overlap.
 
-   Each snapshot spells out `--untracked-files=all`: a bare `status
+   The lists come from `ls-files --others`, which names every untracked file.
+   A bare `status
    --porcelain` obeys the operator's `status.showUntrackedFiles`, and set to
    `no` it hides every file the installer just created — the commit landed
    without it and the run reported success (repo#1616).
 
    ```bash
-   if [ "$APPLY" != "$LAND" ]; then
-     # Staged Loom: a fresh checkout, so its own status is the whole footprint.
-     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > "<landing-dir>/changed.txt"
-   else
-     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > "<landing-dir>/post.txt"
-     # Paths the installer actually changed = post minus pre:
-     comm -13 "<landing-dir>/pre.txt" "<landing-dir>/post.txt" > "<landing-dir>/changed.txt"
+   if [ "$APPLY" = "$LAND" ]; then
+     ( cd "$LAND" || exit 1
+       while IFS= read -r -d '' path; do
+         if [ -L "$path" ]; then readlink "$path"
+         elif [ -f "$path" ]; then git hash-object -- "$path"
+         else echo absent-or-directory; fi
+       done < "<landing-dir>/pre.txt" ) > "<landing-dir>/post-content.txt" || exit 1
+     if ! cmp -s "<landing-dir>/pre-content.txt" "<landing-dir>/post-content.txt"; then
+       echo "The updater changed a file that was already untracked in $LAND. Nothing was staged or committed; inspect it." >&2
+       exit 1
+     fi
    fi
+   # A direct update started with clean tracked files, and a staged Loom
+   # checkout is fresh, so every tracked change belongs to the update.
+   git -C "$APPLY" diff -z --name-only --no-renames HEAD -- > "<landing-dir>/changed.txt" || exit 1
+   git -C "$APPLY" ls-files -z --others --exclude-standard > "<landing-dir>/post.txt" || exit 1
+   while IFS= read -r -d '' path; do
+     known=false
+     if [ "$APPLY" = "$LAND" ]; then
+       while IFS= read -r -d '' old; do
+         if [ "$old" = "$path" ]; then known=true; fi
+       done < "<landing-dir>/pre.txt"
+     fi
+     if [ "$known" = false ]; then printf '%s\0' "$path" >> "<landing-dir>/changed.txt"; fi
+   done < "<landing-dir>/post.txt"
    ```
 
    Stage only the paths recorded for this invocation.
@@ -60,7 +99,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    if [ ! -s "<landing-dir>/changed.txt" ]; then
      echo "No update paths to stage."
    else
-     git -C "$APPLY" --literal-pathspecs add --pathspec-from-file="<landing-dir>/changed.txt" \
+     git -C "$APPLY" --literal-pathspecs add --pathspec-from-file="<landing-dir>/changed.txt" --pathspec-file-nul \
        || { echo "ERROR: could not stage the updater's footprint in $APPLY — nothing was committed; inspect it." >&2; exit 1; }
    fi
    ```
@@ -76,8 +115,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    this block. This applies to local work in a direct checkout and to files
    staged by checkout hooks in a fresh worktree (repo#1622).
 
-   **For a direct update this recipe is unchanged whether step 4 ran a resync
-   or a full installer re-run for a `layout_version` bump** — `post − pre`
+   **This recipe is the same for a direct update whether step 4 ran a resync
+   or a full installer re-run for a `layout_version` bump** — it
    captures whatever the installer actually touched either way, moved/new/
    rewired files included; a real Repo Skills `layout_version` re-run staged
    39 files this way with no change to the recipe itself.

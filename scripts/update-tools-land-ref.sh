@@ -53,13 +53,19 @@ if [[ $name != update-tools-land-ref.sh ]]; then
     # Check the proposed commit, including changes made by pre-commit,
     # before Git publishes it. A dirty index after staging must not widen it.
     if [[ $touched == true && -n ${UPDATE_TOOLS_PATHS:-} ]]; then
-      paths=$(git diff-tree --no-commit-id --no-renames --name-only -r "$UPDATE_TOOLS_BASE" "$tip" --)
-      while IFS= read -r path; do
-        if ! grep -Fxq -- "$path" "$UPDATE_TOOLS_PATHS"; then
+      # Both lists are NUL-delimited: no quoting or splitting of pathnames.
+      proposed="${UPDATE_TOOLS_RECEIPT%/*}/paths"
+      git diff-tree -z --no-commit-id --no-renames --name-only -r "$UPDATE_TOOLS_BASE" "$tip" -- > "$proposed"
+      while IFS= read -r -d '' path; do
+        listed=false
+        while IFS= read -r -d '' wanted; do
+          [[ $wanted != "$path" ]] || listed=true
+        done < "$UPDATE_TOOLS_PATHS"
+        if [[ $listed != true ]]; then
           echo "Refused unexpected update path: $path" >&2
           exit 1
         fi
-      done <<< "$paths"
+      done < "$proposed"
     fi
     if [[ -x "$original" ]]; then "$original" "$@" <<< "$records"; fi
     if [[ $touched == true ]]; then printf '%s\n' "$tip" > "$UPDATE_TOOLS_RECEIPT"; fi
