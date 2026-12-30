@@ -1597,13 +1597,56 @@ struct Layout {
     prefix: String,
     /// The slots, in the order of the DAG.
     slots: BTreeMap<NodeId, Slot>,
-    /// What `eval` computes in order, ahead of every reader of an output:
-    /// the values the residuals, the Jacobian and the checks of the analog
-    /// block read, each with when it is read.
-    order: Vec<(NodeId, dag::Guard)>,
-    /// For each node of the DAG, its place in `order`, `usize::MAX` for one
-    /// that is not there.
-    position: Vec<usize>,
+    /// What `eval` computes in order.
+    order: Order,
+}
+
+/// What `eval` computes in order, ahead of every reader of an output: the
+/// values the residuals, the Jacobian and the checks of the analog block
+/// read, each with when it is read.
+///
+/// A value can be read under alternative conditions, one of which reads the
+/// value in turn, as in two branches that share a term while one of their
+/// conditions depends on the other's result. It then has an entry for the
+/// alternatives whose conditions are there, and a later one for each of the
+/// others, so that no condition is computed ahead of its place for it.
+struct Order {
+    /// The entries, in the order they are computed: a value and when this
+    /// entry computes it.
+    entries: Vec<(NodeId, dag::Guard)>,
+    /// For each node of the DAG, the places of its entries, ascending.
+    places: Vec<Vec<usize>>,
+}
+
+impl Order {
+    /// Whether the entries before place `before` have computed `node` for
+    /// every evaluation that `guard` describes: all of its entries are among
+    /// them, or each conjunction of `guard` implies one of those that are.
+    fn has(&self, node: NodeId, before: usize, guard: &[Vec<Arm>]) -> bool {
+        let places = &self.places[node.0];
+        match places.last() {
+            None => false,
+            Some(&last) if last < before => true,
+            Some(_) => {
+                !guard.is_empty() && guard.iter().all(|term| self.covers(node, before, term))
+            }
+        }
+    }
+
+    /// Whether an entry before place `before` computes `node` wherever the
+    /// arms of `term` were chosen.
+    fn covers(&self, node: NodeId, before: usize, term: &[Arm]) -> bool {
+        self.places[node.0]
+            .iter()
+            .take_while(|&&place| place < before)
+            .flat_map(|&place| &self.entries[place].1)
+            .any(|held| held.iter().all(|arm| term.contains(arm)))
+    }
+
+    fn push(&mut self, node: NodeId, guard: dag::Guard) {
+        self.places[node.0].push(self.entries.len());
+        self.entries.push((node, guard));
+    }
 }
 
 impl Layout {
@@ -1646,11 +1689,13 @@ struct Block<'a> {
     callback: Callback,
     /// The values of `eval`; `None` in the setup routines.
     layout: Option<&'a Layout>,
-    /// The places of [`Layout::order`] whose values are there to take from
+    /// The places of [`Order::entries`] whose values are there to take from
     /// the array, those before this one: the place being written while those
     /// values are, `usize::MAX` once all are, when only what every
     /// evaluation reads is known to be among them, and zero where none is.
     before: usize,
+    /// When the statement being written in order runs; empty elsewhere.
+    guard: dag::Guard,
     /// The prefix of the C names of the nodes.
     prefix: &'a str,
     /// The indentation of every line.
@@ -1940,7 +1985,7 @@ impl<'a> Block<'a> {
             Some(layout) => match layout.slots.get(&node) {
                 Some(slot)
                     if !self.inline(node)
-                        && layout.position[node.0] < self.before
+                        && layout.order.has(node, self.before, &self.guard)
                         && (self.before < usize::MAX || slot.eager) =>
                 {
                     Ok(format!("c->value[{}]", slot.index))
@@ -2023,7 +2068,7 @@ impl<'a> Block<'a> {
                 chunk += 1;
             }
         };
-        for run in layout.order.chunk_by(|(_, a), (_, b)| a == b) {
+        for run in layout.order.entries.chunk_by(|(_, a), (_, b)| a == b) {
             let comparisons = run[0].1.iter().map(Vec::len).sum::<usize>();
             // A guard that leaves no room for its value was already omitted
             // from the schedule, so even a single guarded value fits.
@@ -2040,11 +2085,12 @@ impl<'a> Block<'a> {
         }
         flush(&mut body);
         self.before = 0;
+        self.guard.clear();
         Ok(calls)
     }
 
-    /// Writes values of [`Layout::order`] read at the same times, the first
-    /// of which is at place `first`.
+    /// Writes entries of [`Order::entries`] with the same guard, the first of
+    /// which is at place `first`.
     fn write_in_order(
         &mut self,
         layout: &Layout,
@@ -2064,6 +2110,7 @@ impl<'a> Block<'a> {
         let mut indent = "    ";
         if guarded {
             self.before = first;
+            self.guard.clear();
             // Parentheses only where they group: compilers warn of a
             // comparison in two pairs of them.
             let alone = guard.len() == 1;
@@ -2091,6 +2138,7 @@ impl<'a> Block<'a> {
             let _ = writeln!(out, "    if ({condition}) {{");
             indent = "        ";
         }
+        self.guard = guard.to_vec();
         for (place, &(node, _)) in (first..).zip(run) {
             let Some(&slot) = layout.slots.get(&node) else {
                 continue;
@@ -2112,7 +2160,7 @@ impl<'a> Block<'a> {
         Ok(())
     }
 
-    /// A condition as a guard of [`Layout::order`] tests it, after the arms
+    /// A condition as a guard of [`Order::entries`] tests it, after the arms
     /// `tested`, in statements from place `first` on. It is taken from the
     /// array where those arms show that it has been computed, and otherwise
     /// only `eval` can tell.
@@ -2123,12 +2171,7 @@ impl<'a> Block<'a> {
         tested: &[Arm],
         node: NodeId,
     ) -> Result<String, Diagnostic> {
-        let place = layout.position[node.0];
-        let there = place < first
-            && layout.order[place]
-                .1
-                .iter()
-                .any(|term| term.iter().all(|arm| tested.contains(arm)));
+        let there = layout.order.covers(node, first, tested);
         match layout.slots.get(&node) {
             Some(slot) if !there && !self.inline(node) => Ok(format!(
                 "(c->computed[{0}] ? c->value[{0}] : {1}v{2}(c))",
@@ -2969,10 +3012,12 @@ impl Model<'_> {
         }
         let mut reached = BTreeSet::new();
         self.mark_dependencies(&mut reached, some.clone());
-        let (order, position) = self.order(&always);
+        let order = self.order(&always);
+        // An unconditional entry is the only one of its value.
         let eager = |node: NodeId| {
-            let at = position[node.0];
-            at != usize::MAX && order[at].1.iter().any(Vec::is_empty)
+            order.places[node.0]
+                .iter()
+                .any(|&at| order.entries[at].1.iter().any(Vec::is_empty))
         };
         // The functions that can be called before the values are all
         // computed: what a `$limit` call reads, as it runs ahead of them,
@@ -2982,21 +3027,17 @@ impl Model<'_> {
             pending.extend(lowered[call.node].kind.operands());
             pending.extend(call.conditions.iter().map(|&(condition, _)| condition));
         }
-        for (place, (node, guard)) in order.iter().enumerate() {
+        for (place, (node, guard)) in order.entries.iter().enumerate() {
             pending.extend(
                 dag::operands(&lowered[*node].kind)
                     .into_iter()
-                    .filter(|&read| position[read.0] >= place || dag::inline(&lowered[read].kind)),
+                    .filter(|&read| {
+                        !order.has(read, place, guard) || dag::inline(&lowered[read].kind)
+                    }),
             );
             for term in guard {
                 for (at, arm) in term.iter().enumerate() {
-                    let read = position[arm.condition.0];
-                    let there = read < place
-                        && order[read]
-                            .1
-                            .iter()
-                            .any(|held| held.iter().all(|a| term[..at].contains(a)));
-                    if !there {
+                    if !order.covers(arm.condition, place, &term[..at]) {
                         pending.push(arm.condition);
                     }
                 }
@@ -3037,22 +3078,43 @@ impl Model<'_> {
             prefix: prefix.to_owned(),
             slots,
             order,
-            position,
         }
     }
 
-    /// What `eval` computes in order to give `roots` their values, and the
-    /// place of each node there. A node follows what it reads, its
-    /// conditions included, except where those read it in turn. A value
-    /// whose guard is not known is left out.
-    fn order(&self, roots: &[NodeId]) -> (Vec<(NodeId, dag::Guard)>, Vec<usize>) {
+    /// What `eval` computes in order to give `roots` their values. A node
+    /// follows what it reads, its conditions included, except where those
+    /// read it in turn. Then the alternatives of its guard whose conditions
+    /// are there come first, and each other one follows its conditions. A
+    /// value whose guard is not known is left out.
+    fn order(&self, roots: &[NodeId]) -> Order {
         let lowered = self.lowered();
         let mut guards = dag::guards(lowered, roots, CHUNK - 1);
         let count = guards.len();
         let is_root: BTreeSet<NodeId> = roots.iter().copied().collect();
-        let mut order = Vec::new();
-        let mut position = vec![usize::MAX; count];
+        // The conditions an entry can wait for: those that will have one.
+        let awaited: Vec<bool> = guards
+            .iter()
+            .enumerate()
+            .map(|(index, guard)| guard.is_some() && !dag::inline(&lowered[NodeId(index)].kind))
+            .collect();
+        let mut order = Order {
+            entries: Vec::new(),
+            places: vec![Vec::new(); count],
+        };
+        // The alternatives still to be entered, and by the value or condition
+        // they lack which of them wait for it.
+        let mut deferred: Vec<(NodeId, dag::Guard)> = Vec::new();
+        let mut waiting: Vec<Vec<usize>> = vec![Vec::new(); count];
         let mut seen = vec![false; count];
+        // What an entry of `node` under `term` reads and must be entered
+        // after.
+        let lacking = |order: &Order, node: NodeId, term: &[Arm]| -> Vec<NodeId> {
+            dag::operands(&lowered[node].kind)
+                .into_iter()
+                .chain(term.iter().map(|arm| arm.condition))
+                .filter(|read| awaited[read.0] && order.places[read.0].is_empty())
+                .collect()
+        };
         // Depth first, without recursion: `true` once what the node reads
         // has been visited.
         let mut stack: Vec<(NodeId, bool)> = roots.iter().rev().map(|&n| (n, false)).collect();
@@ -3061,9 +3123,43 @@ impl Model<'_> {
                 if dag::inline(&lowered[node].kind) && !is_root.contains(&node) {
                     continue;
                 }
-                if let Some(guard) = guards[node.0].take() {
-                    position[node.0] = order.len();
-                    order.push((node, guard));
+                let Some(guard) = guards[node.0].take() else {
+                    continue;
+                };
+                let mut now = Vec::new();
+                let mut later = Vec::new();
+                for term in guard {
+                    let lacking = lacking(&order, node, &term);
+                    if lacking.is_empty() {
+                        now.push(term);
+                        continue;
+                    }
+                    for read in lacking {
+                        waiting[read.0].push(deferred.len());
+                    }
+                    later.push(term);
+                }
+                if !later.is_empty() {
+                    deferred.push((node, later));
+                }
+                if now.is_empty() {
+                    continue;
+                }
+                order.push(node, now);
+                // Enter what waited for this value, and for what that
+                // enters, operands first.
+                let mut ready: BTreeSet<usize> = waiting[node.0].drain(..).collect();
+                while let Some(index) = ready.pop_first() {
+                    let (held, terms) = &mut deferred[index];
+                    let held = *held;
+                    let (now, later): (dag::Guard, dag::Guard) = std::mem::take(terms)
+                        .into_iter()
+                        .partition(|term| lacking(&order, held, term).is_empty());
+                    *terms = later;
+                    if !now.is_empty() {
+                        order.push(held, now);
+                        ready.extend(waiting[held.0].drain(..));
+                    }
                 }
                 continue;
             }
@@ -3076,7 +3172,27 @@ impl Model<'_> {
             let operands = dag::operands(&lowered[node].kind);
             stack.extend(operands.into_iter().rev().map(|n| (n, false)));
         }
-        (order, position)
+        // What still waits reads itself in turn. It is entered in the order
+        // it was reached, operands first, and reads on demand what is not
+        // there.
+        for index in 0..deferred.len() {
+            let mut ready = BTreeSet::from([index]);
+            let mut forced = true;
+            while let Some(index) = ready.pop_first() {
+                let (held, terms) = &mut deferred[index];
+                let held = *held;
+                let (now, later): (dag::Guard, dag::Guard) = std::mem::take(terms)
+                    .into_iter()
+                    .partition(|term| forced || lacking(&order, held, term).is_empty());
+                forced = false;
+                *terms = later;
+                if !now.is_empty() {
+                    order.push(held, now);
+                    ready.extend(waiting[held.0].drain(..));
+                }
+            }
+        }
+        order
     }
 
     /// Writes the module: its data, its tables and its routines.
@@ -3710,6 +3826,7 @@ impl Model<'_> {
             model: self,
             callback: Callback::Setup(scope),
             layout: None,
+            guard: Vec::new(),
             before: 0,
             prefix,
             indent: format!("{indent}    "),
@@ -3973,6 +4090,7 @@ impl Model<'_> {
                     model: self,
                     callback: Callback::Setup(Scope::Model),
                     layout: None,
+                    guard: Vec::new(),
                     before: 0,
                     prefix: "d",
                     indent: "        ".to_owned(),
@@ -4070,6 +4188,7 @@ impl Model<'_> {
             model: self,
             callback: Callback::Setup(Scope::Instance),
             layout: None,
+            guard: Vec::new(),
             before: 0,
             prefix: "s",
             indent: "    ".to_owned(),
@@ -4162,6 +4281,7 @@ impl Model<'_> {
             model: self,
             callback: Callback::Setup(Scope::Instance),
             layout: None,
+            guard: Vec::new(),
             before: 0,
             prefix: "c",
             indent: "    ".to_owned(),
@@ -4316,6 +4436,7 @@ impl Model<'_> {
                     model: self,
                     callback: Callback::Setup(Scope::Instance),
                     layout: None,
+                    guard: Vec::new(),
                     before: 0,
                     prefix,
                     indent: indent.to_owned(),
@@ -4497,6 +4618,7 @@ impl Model<'_> {
             model: self,
             callback: Callback::Eval,
             layout: Some(layout),
+            guard: Vec::new(),
             before: 0,
             prefix: "v",
             indent: "    ".to_owned(),
