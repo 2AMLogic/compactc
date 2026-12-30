@@ -257,6 +257,29 @@ fn the_fixture_loads_with_its_version_and_metadata() {
 }
 
 #[test]
+fn opening_a_library_preserves_an_installed_log_callback() {
+    use compactc::osdi::{symbol, OsdiLogFn};
+    use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" fn installed(_: *mut c_void, _: *mut c_char, _: u32) {}
+
+    let scratch = Scratch::new("installed-log");
+    let path = common::compile(scratch.path(), "preset_log", &fixture_source(), &[]);
+    // SAFETY: this private fixture exports a writable §4.1.1
+    // slot. The raw handle keeps it mapped and no device is running.
+    unsafe {
+        let raw = libloading::Library::new(&path).unwrap();
+        let slot = *raw
+            .get::<*mut Option<OsdiLogFn>>(symbol::LOG.as_bytes())
+            .unwrap();
+        *slot = Some(installed);
+        let _library = Library::open(&path).unwrap();
+        let current = (*slot).unwrap();
+        assert!(std::ptr::fn_addr_eq(current, installed as OsdiLogFn));
+    }
+}
+
+#[test]
 fn the_setup_routines_initialise_the_model_and_the_instance() {
     let (_scratch, path) = fixture();
     let library = Library::open(path).unwrap();
