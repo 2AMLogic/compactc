@@ -1573,21 +1573,11 @@ impl Differentiated {
         &self.jacobian
     }
 
-    /// Lowers `expressions` into the DAG: constant expressions of the
-    /// module's parameters, such as the default of a parameter or the bound
-    /// of one of its ranges (Accellera Verilog-AMS LRM, 3.4.2), which a
-    /// stage after this one evaluates when a simulator sets a model or an
-    /// instance up. The DAG gives the node of each expression in order, and
-    /// the evaluation reaches them as it reaches the contributions and the
-    /// entries of the Jacobian. What the lowering does not take is reported
-    /// where it stands, in the diagnostics of the DAG.
-    pub fn with_expressions(self, module: &Module, expressions: &[&Expr]) -> (Self, Vec<NodeId>) {
-        let (dag, expressions) = self.with_checked_expressions(module, expressions);
-        (dag, expressions.into_iter().map(|(node, _)| node).collect())
-    }
-
-    /// Also returns each expression's checks so setup can execute only the
-    /// defaults and bounds it actually reads.
+    /// Lowers parameter defaults and range bounds (Accellera Verilog-AMS LRM,
+    /// 3.4.2) into the DAG for model or instance setup. Returns each expression's
+    /// node and checks in input order so setup can run checks only for the
+    /// expressions it reads. Lowering errors appear in [`Lowered::diagnostics`]
+    /// at the source of the error.
     pub(crate) fn with_checked_expressions(
         mut self,
         module: &Module,
