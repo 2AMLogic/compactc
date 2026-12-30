@@ -227,6 +227,7 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     exit 1
   fi
   LAND="$WT"
+  TOOL_BASE=$(git -C "$WT" rev-parse --verify "refs/heads/$BRANCH^{commit}") || exit 1
 fi
 # $APPLY is the checkout the updater writes into, which step 5's snapshots,
 # staging and commit follow: $LAND for every tool but Loom's on the tooling
@@ -307,7 +308,7 @@ if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
   STAGING_ROOT="$(mktemp -d /tmp/update-tools-loom-XXXXXXXX)" \
     || { echo "ERROR: could not reserve a Loom staging directory under /tmp — stopping before any update." >&2; exit 1; }
   APPLY="$STAGING_ROOT/worktree"
-  RESYNC+=("--output" "$APPLY")
+  RESYNC+=("--output" "$APPLY" "--base" "$TOOL_BASE")
 fi
 ```
 

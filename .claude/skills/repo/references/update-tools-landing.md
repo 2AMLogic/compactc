@@ -237,38 +237,62 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        # worktree; every other tool's into $LAND itself ($APPLY = $LAND there).
        # A refused commit STOPS the run (repo#1614): the update is intact in
        # $APPLY's index, and nothing below may remove that checkout.
-       git -C "$APPLY" commit -m "$MSG" \
-         || { echo "ERROR: the commit was refused. The update is staged, intact, in $APPLY — fix the cause, then re-run this block; the paths are still staged there. Nothing was removed." >&2; exit 1; }
-       update_commit=$(git -C "$APPLY" rev-parse HEAD) || exit 1
        land_ref="refs/heads/$BRANCH"
+       commit_ref="$land_ref"
+       if [ "$APPLY" != "$LAND" ]; then commit_ref=HEAD; fi
+       helper="<this-repo>/scripts/update-tools-land-ref.sh"
+       update_commit=$("$helper" "$APPLY" "$commit_ref" "$TOOL_BASE" commit -m "$MSG") || {
+         echo "Commit refused. Inspect the staged update in $APPLY." >&2
+         exit 1
+       }
+
        if [ "$APPLY" != "$LAND" ]; then
-         # The staged commit is one child of the original tooling tip. Check
-         # again after commit hooks have run, then advance the named ref with
-         # that parent as the expected old value. Never merge into $LAND's HEAD.
-         base=$(git -C "$APPLY" rev-parse "$update_commit^") || exit 1
-         land_branch=$(git -C "$LAND" branch --show-current) || exit 1
-         if [ "$land_branch" != "$BRANCH" ] ||
-            [ "$(git -C "$LAND" rev-parse HEAD)" != "$base" ]; then
-           echo "ERROR: '$LAND' left '$BRANCH' or its tip changed. The detached update $update_commit is kept in $APPLY." >&2
+         # First check out the completed update without advancing a branch.
+         # An ordinary switch preserves local edits and refuses collisions.
+         if [ "$(git -C "$LAND" symbolic-ref -q HEAD)" != "$land_ref" ] ||
+            [ "$(git -C "$LAND" rev-parse HEAD)" != "$TOOL_BASE" ]; then
+           echo "Landing checkout changed. Update $update_commit is kept in $APPLY." >&2
            exit 1
          fi
+         git -C "$LAND" switch --detach --no-overwrite-ignore "$update_commit" || {
+           echo "Checkout refused. Update $update_commit is kept in $APPLY." >&2
+           exit 1
+         }
 
-         # Update the working tree and index without moving any branch.
-         # A normal switch preserves local edits and refuses collisions, with
-         # --no-overwrite-ignore covering ignored files too.
-         git -C "$LAND" switch --detach --no-overwrite-ignore "$update_commit" \
-           || { echo "ERROR: could not check out $update_commit in $LAND. Inspect $LAND and the update kept in $APPLY." >&2; exit 1; }
-         git -C "$LAND" update-ref --no-deref -m "update-tools: fast-forward $BRANCH" "$land_ref" "$update_commit" "$base" \
-           || { echo "ERROR: could not advance '$BRANCH' from $base. Inspect $LAND and the update $update_commit kept in $APPLY." >&2; exit 1; }
-
-         # Reattach only if $LAND still holds the detached commit we put there.
-         land_branch=$(git -C "$LAND" branch --show-current) || exit 1
-         if [ -n "$land_branch" ] || [ "$(git -C "$LAND" rev-parse HEAD)" != "$update_commit" ]; then
-           echo "ERROR: '$BRANCH' advanced, but $LAND switched during landing. The update $update_commit is kept in $APPLY." >&2
+         # Acquire the existing branch through Git's worktree ownership check.
+         # If a peer took it, keep the detached commit and never touch the peer.
+         holder="<landing-dir>/publisher"
+         git -C "$APPLY" worktree add --no-guess-remote "$holder" "$BRANCH" || {
+           echo "Could not acquire '$BRANCH'. Update $update_commit is kept in $APPLY for manual landing." >&2
+           exit 1
+         }
+         if [ "$(git -C "$LAND" rev-parse HEAD)" != "$update_commit" ] ||
+            [ -n "$(git -C "$LAND" branch --show-current)" ]; then
+           echo "Landing checkout switched. Inspect $LAND, $holder and $update_commit in $APPLY." >&2
            exit 1
          fi
-         git -C "$LAND" switch --no-guess --no-overwrite-ignore "$BRANCH" \
-           || { echo "ERROR: '$BRANCH' advanced, but reattaching $LAND failed. The update $update_commit is kept in $APPLY." >&2; exit 1; }
+         if [ "$(git -C "$holder" symbolic-ref -q HEAD)" != "$land_ref" ] ||
+            [ "$(git -C "$holder" rev-parse HEAD)" != "$TOOL_BASE" ]; then
+           echo "Publisher checkout changed. Inspect $holder and the update $update_commit in $APPLY." >&2
+           exit 1
+         fi
+         # Fast-forward through the owning checkout, keeping its index and
+         # files in sync. The transaction rechecks the branch and old tip.
+         "$helper" "$holder" "$land_ref" "$TOOL_BASE" \
+           merge --ff-only --no-autostash --no-overwrite-ignore "$update_commit" || {
+           echo "Fast-forward refused. Inspect $holder and the update $update_commit in $APPLY." >&2
+           exit 1
+         }
+         git -C "$APPLY" -c status.showUntrackedFiles=all worktree remove "$holder" || exit 1
+         if [ "$(git -C "$LAND" rev-parse HEAD)" != "$update_commit" ] ||
+            [ -n "$(git -C "$LAND" branch --show-current)" ]; then
+           echo "Landing checkout switched after publication. Update $update_commit is kept in $APPLY." >&2
+           exit 1
+         fi
+         git -C "$LAND" switch --no-guess --no-overwrite-ignore "$BRANCH" || {
+           echo "Could not reattach $LAND. Inspect '$BRANCH' and $update_commit in $APPLY." >&2
+           exit 1
+         }
        fi
 
        if ! git -C "$LAND" merge-base --is-ancestor "$update_commit" "$land_ref"; then
@@ -289,16 +313,17 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    fi
    ```
 
-   For a staged Loom update, the detached checkout of the new commit keeps
-   unrelated local edits and refuses a collision with a local edit or
-   untracked file, including ignored files. The named-ref write requires
-   the original tooling tip, so it cannot advance a different branch or
-   overwrite a newer tooling tip. A failed landing keeps the complete update
-   commit in `$APPLY`. Inspect both checkouts before resuming, as `$LAND` may
-   be detached. If the branch already contains the saved commit, reattach the
-   checkout when ready. Otherwise, land that commit on `$BRANCH` by SHA after
-   resolving any local conflicts. Remove the staging worktree with a plain
-   `git worktree remove` after the update is on the branch.
+   Direct commits and staged fast-forwards use the repository's
+   `scripts/update-tools-land-ref.sh`. It checks the actual ref and old SHA
+   while Git holds the transaction locks and forwards the repository's
+   normal hooks.
+
+   For staged Loom, the publisher checks out the tooling branch before it
+   fast-forwards. If another worktree acquires the branch first, report the
+   saved SHA and stop before the push prompt. The owner can fast-forward or
+   cherry-pick that SHA when ready. After a refusal, inspect the named
+   worktrees and remove clean temporary ones with plain `git worktree remove`
+   once the update is safely on the selected branch.
 
    **Pushing the `tooling/…` branch and opening the PR happens only on
    explicit operator confirmation — never automatically:**

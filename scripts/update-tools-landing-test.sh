@@ -4,6 +4,8 @@
 # preservation of updates and local changes when tooling landings race.
 #
 # usage: scripts/update-tools-landing-test.sh
+# Block markers and hook fixtures below intentionally contain literal shell variables.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,9 +33,11 @@ block() {
 }
 
 run_block() { # $1 = script, $2 = run name, $3 = its landing directory
-  LAND="$SCRATCH/$2" APPLY="$SCRATCH/$2-stage" LAND_SHAPE=tooling BRANCH=tooling \
+  local code=${1//<this-repo>/$ROOT}
+  LAND="$SCRATCH/$2" APPLY="${DIRECT_APPLY:-$SCRATCH/$2-stage}" LAND_SHAPE=tooling BRANCH=tooling \
+    TOOL_BASE="$(git -C "$SCRATCH/$2-stage" rev-parse HEAD)" \
     CUR=main PROTECTION_SOURCE=test MSG=update \
-    bash -e -c "${1//<landing-dir>/$3}" >/dev/null
+    bash -e -c "${code//<landing-dir>/$3}" >/dev/null
 }
 
 previews() { # $1 = update guide
@@ -141,11 +145,11 @@ fixture() {
 }
 
 refusals() { # $1 = guide
-  local snapshot stage land shim dir base advanced
+  local snapshot stage land shim dir base peer
   snapshot="$(block "$1" 'comm -13')"
   stage="$(block "$1" 'git -C "$APPLY" add --')"
   land="$(block "$1" '"$LAND_SHAPE" = "tooling"')"
-  rm -rf "$SCRATCH"/staged* "$SCRATCH"/switched* "$SCRATCH"/midway* "$SCRATCH"/late-switch* "$SCRATCH"/advanced* "$SCRATCH"/ignored*
+  rm -rf "$SCRATCH"/staged* "$SCRATCH"/switched* "$SCRATCH"/midway* "$SCRATCH"/late-switch* "$SCRATCH"/advanced* "$SCRATCH"/ignored* "$SCRATCH"/peer* "$SCRATCH"/direct*
 
   # A hook staged its own version of a path the update also writes.
   fixture staged
@@ -197,44 +201,101 @@ HOOK
   [[ "$(git -C "$SCRATCH/midway-stage" show HEAD:metadata)" == new ]] ||
     fail "$1: did not keep the detached update commit"
 
-  # A branch switch at the point of the ref write cannot redirect it.
+  # A peer acquires the branch after LAND detaches. The publisher must
+  # refuse before moving the ref or changing the peer's index or files.
+  fixture peer
+  run_block "$snapshot" peer "$dir"
+  run_block "$stage" peer "$dir"
+  shim='git() {
+    command git "$@" || return
+    if [[ $1 == -C && $2 == "$LAND" && $3 == switch && $4 == --detach ]]; then
+      command git -C "$LAND" worktree add -q "$LAND-peer" tooling
+    fi
+  }'
+  if run_block "$shim"$'\n'"$land" peer "$dir" 2>/dev/null; then fail "landed under a peer"; fi
+  peer="$SCRATCH/peer-peer"
+  [[ "$(git -C "$peer" rev-parse HEAD)" == "$base" && -z "$(git -C "$peer" status --porcelain)" ]] ||
+    fail "$1: the peer inherited a staged reversal"
+  echo mine > "$peer/mine"
+  git -C "$peer" add mine
+  git -C "$peer" commit -qm mine
+  [[ "$(git -C "$peer" diff --name-only HEAD^ HEAD)" == mine ]] || fail "peer commit included update files"
+  [[ "$(git -C "$SCRATCH/peer-stage" show HEAD:metadata)" == new ]] || fail "lost the detached update"
+
+  # A post-checkout hook on the publisher changes LAND after branch acquisition.
   fixture late-switch
   run_block "$snapshot" late-switch "$dir"
   run_block "$stage" late-switch "$dir"
   git -C "$SCRATCH/late-switch" branch other
-  shim='git() {
-    if [[ "$1" == -C && "$2" == "$LAND" && "$3" == update-ref ]]; then
-      command git -C "$LAND" switch -q other || return
-    fi
-    command git "$@"
-  }'
-  if run_block "$shim"$'\n'"$land" late-switch "$dir" 2>/dev/null; then
-    fail "$1: claimed the landing checkout was reattached after a late switch"
-  fi
-  [[ "$(git -C "$SCRATCH/late-switch" rev-parse other)" == "$base" ]] ||
-    fail "$1: the late switch redirected the ref write to the other branch"
-  [[ "$(git -C "$SCRATCH/late-switch" rev-parse tooling)" == "$(git -C "$SCRATCH/late-switch-stage" rev-parse HEAD)" ]] ||
-    fail "$1: the late switch lost the chosen ref or its staged commit"
+  cat > "$SCRATCH/late-switch-repo/.git/hooks/post-checkout" <<'HOOK'
+#!/usr/bin/env bash
+if [[ "$PWD" == */publisher ]]; then
+  unset $(git rev-parse --local-env-vars)
+  git -C "$LAND" switch -q other
+fi
+HOOK
+  chmod +x "$SCRATCH/late-switch-repo/.git/hooks/post-checkout"
+  if run_block "$land" late-switch "$dir" 2>/dev/null; then fail "landed after a late switch"; fi
+  [[ "$(git -C "$SCRATCH/late-switch" branch --show-current)" == other ]] || fail "late switch did not run"
+  [[ "$(git -C "$SCRATCH/late-switch" rev-parse other)" == "$base" &&
+     "$(git -C "$SCRATCH/late-switch" rev-parse tooling)" == "$base" ]] || fail "late switch moved a branch"
+  [[ "$(git -C "$SCRATCH/late-switch-stage" show HEAD:metadata)" == new ]] || fail "lost interrupted update"
 
-  # An advance of the selected ref after the checkout must win over this
-  # invocation's attempt to land a commit based on the old tip.
+  # A concurrent real commit on tooling must survive. Even a fast-forwardable
+  # or tree-identical tip cannot replace the selected old value.
   fixture advanced
   run_block "$snapshot" advanced "$dir"
   run_block "$stage" advanced "$dir"
-  advanced="$(git -C "$SCRATCH/advanced" commit-tree "$base^{tree}" -p "$base" -m concurrent)"
   shim='git() {
-    if [[ "$1" == -C && "$2" == "$LAND" && "$3" == update-ref ]]; then
-      command git -C "$LAND" update-ref refs/heads/tooling "$CONCURRENT_TIP" || return
+    command git "$@" || return
+    if [[ $1 == -C && $2 == "$LAND" && $3 == switch && $4 == --detach ]]; then
+      command git -C "$LAND" worktree add -q "$LAND-writer" tooling || return
+      command git -C "$LAND-writer" commit -q --allow-empty -m concurrent || return
+      command git -C "$LAND" worktree remove "$LAND-writer"
     fi
-    command git "$@"
   }'
-  if CONCURRENT_TIP="$advanced" run_block "$shim"$'\n'"$land" advanced "$dir" 2>/dev/null; then
-    fail "$1: overwrote a newer tooling tip"
+  if run_block "$shim"$'\n'"$land" advanced "$dir" 2>/dev/null; then fail "overwrote a newer tip"; fi
+  [[ "$(git -C "$SCRATCH/advanced" log -1 --format=%s tooling)" == concurrent ]] || fail "lost concurrent commit"
+  [[ "$(git -C "$SCRATCH/advanced-stage" show HEAD:metadata)" == new ]] || fail "lost detached update"
+
+  # Direct Repo Skills updates are committed in LAND. Switch the actual
+  # committing worktree during pre-commit, after the entry branch check.
+  fixture direct
+  local direct="$SCRATCH/direct"
+  git -C "$direct" branch other
+  echo new > "$direct/metadata"
+  git -C "$direct" add metadata
+  echo metadata > "$dir/changed.txt"
+  cat > "$SCRATCH/direct-repo/.git/hooks/pre-commit" <<'HOOK'
+#!/bin/sh
+git switch -q other
+HOOK
+  chmod +x "$SCRATCH/direct-repo/.git/hooks/pre-commit"
+  if DIRECT_APPLY="$direct" run_block "$land" direct "$dir" 2>/dev/null; then fail "committed on other"; fi
+  [[ "$(git -C "$direct" branch --show-current)" == other ]] || fail "pre-commit switch did not run"
+  [[ "$(git -C "$direct" rev-parse tooling)" == "$base" && "$(git -C "$direct" rev-parse other)" == "$base" ]] ||
+    fail "a switched direct commit advanced a branch"
+  [[ "$(git -C "$direct" show :metadata)" == new ]] || fail "lost direct update index"
+
+  # Preserve an existing reference-transaction hook's veto and stdin, even
+  # under a custom hooksPath. After removing the veto the same index commits.
+  git -C "$direct" switch -q tooling
+  mkdir "$dir/custom hooks"
+  git -C "$direct" config core.hooksPath "$dir/custom hooks"
+  cat > "$dir/custom hooks/reference-transaction" <<'HOOK'
+#!/bin/sh
+if [ "$1" = prepared ]; then cat > "$RECORDS"; exit 1; fi
+HOOK
+  chmod +x "$dir/custom hooks/reference-transaction"
+  if RECORDS="$dir/input" DIRECT_APPLY="$direct" run_block "$land" direct "$dir" 2>/dev/null; then
+    fail "bypassed the reference hook"
   fi
-  [[ "$(git -C "$SCRATCH/advanced" rev-parse tooling)" == "$advanced" ]] ||
-    fail "$1: did not preserve the concurrent tooling tip"
-  [[ "$(git -C "$SCRATCH/advanced-stage" show HEAD:metadata)" == new ]] ||
-    fail "$1: did not retain the update after the compare-and-swap refused it"
+  grep -q ' refs/heads/tooling$' "$dir/input" || fail "existing hook missed the branch transaction"
+  [[ "$(git -C "$direct" rev-parse tooling)" == "$base" ]] || fail "ignored hook veto"
+  mv "$dir/custom hooks/reference-transaction" "$dir/veto"
+  DIRECT_APPLY="$direct" run_block "$land" direct "$dir"
+  [[ "$(git -C "$direct" show tooling:metadata)" == new && "$(git -C "$direct" rev-parse other)" == "$base" ]] ||
+    fail "direct retry did not land on tooling"
 
   # A file that becomes tracked in the update must not replace an ignored
   # local file on checkout.

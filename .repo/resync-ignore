@@ -1,7 +1,7 @@
 # Repo-owned exceptions to the installed Repo Skills (PR #76).
 #
 # Both update-tools guides carry local fixes for private preview and landing
-# files and for a named-ref fast-forward of staged Loom updates. They also
+# files and worktree-owned commits and fast-forwards on tooling branches. They also
 # preserve the upstream overwrite parser (repo#1619) and hook-staged index
 # check (repo#1622). Resync and reinstall preserve these copies.
 #
