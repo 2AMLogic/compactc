@@ -10,8 +10,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REFERENCES=skills/repo/references
-SCRATCH="$(mktemp -d)"
-trap 'rm -rf "$SCRATCH"' EXIT
+# The fixture repositories execute their own installer and Git hooks.
+scratch_root="$(mktemp -d "$ROOT/.update-tools-test.XXXXXXXX")"
+trap 'rm -rf "$scratch_root"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
@@ -30,15 +31,6 @@ block() {
     inside { body = body $0 "\n" }
     END { if (found != 1) exit 1; printf "%s", out }
   ' "$1" || fail "$1: expected exactly one bash block containing: $2"
-}
-
-run_block() { # $1 = script, $2 = run name, $3 = its landing directory
-  local code=${1//<this-repo>/$ROOT}
-  LAND="$SCRATCH/$2" APPLY="${DIRECT_APPLY:-$SCRATCH/$2-stage}" LAND_SHAPE="${SHAPE:-tooling}" BRANCH=tooling \
-    PRIVATE_LAND="${PRIVATE_LAND:-0}" \
-    TOOL_BASE="$(git -C "$SCRATCH/$2-stage" rev-parse HEAD)" \
-    CUR=tooling DEFAULT=trunk PROTECTION_SOURCE=test MSG=update \
-    bash -e -c "${code//<landing-dir>/$3}" >/dev/null
 }
 
 previews() { # $1 = update guide
@@ -89,364 +81,393 @@ RESYNC=(resync)'
   [[ ! -e "$refused/overwrites.txt" ]] || fail "$1: a failed preview produced an overwrite list"
 }
 
-interleave() { # $1 = landing guide, $2 = update guide
-  local alloc snapshot stage land run first second
-  alloc="$(block "$2" 'mktemp -d "${TMPDIR')"
-  snapshot="$(block "$1" 'post-content.txt"; then')"
-  stage="$(block "$1" 'git -C "$APPLY" --literal-pathspecs add')"
-  land="$(block "$1" '"$LAND_SHAPE" = "tooling"')"
-
-  rm -rf "$SCRATCH"/first* "$SCRATCH"/second*
-  for run in first second; do
-    git init -q -b tooling "$SCRATCH/$run"
-    echo old > "$SCRATCH/$run/metadata"
-    echo old > "$SCRATCH/$run/hook"
-    git -C "$SCRATCH/$run" add metadata hook
-    git -C "$SCRATCH/$run" commit -qm base
-    git -C "$SCRATCH/$run" worktree add -q --detach "$SCRATCH/$run-stage"
-    echo new > "$SCRATCH/$run-stage/metadata"
-  done
-  echo new > "$SCRATCH/first-stage/hook"
-  echo local > "$SCRATCH/second/hook"
-
-  first="$(TMPDIR="$SCRATCH" bash -e -c "$alloc")"
-  second="$(TMPDIR="$SCRATCH" bash -e -c "$alloc")"
-  # The second run records and lands while the first sits between its
-  # snapshot and its staging.
-  run_block "$snapshot" first "$first"
-  run_block "$snapshot" second "$second"
-  run_block "$stage" second "$second"
-  PRIVATE_LAND=1 run_block "$land" second "$second"
-  run_block "$stage" first "$first"
-  PRIVATE_LAND=1 run_block "$land" first "$first"
-
-  [[ "$(git -C "$SCRATCH/first" diff --name-only HEAD^ HEAD)" == $'hook\nmetadata' ]] ||
-    fail "$1: the first landing did not commit exactly hook and metadata"
-  [[ "$(git -C "$SCRATCH/second" diff --name-only HEAD^ HEAD)" == metadata ]] ||
-    fail "$1: the second landing did not commit exactly metadata"
-  [[ "$(cat "$SCRATCH/second/hook")" == local ]] ||
-    fail "$1: the second landing lost its unrelated local edit"
-  for run in first second; do
-    [[ ! -e "$SCRATCH/$run-stage" ]] || fail "$1: $run left its staging worktree"
-  done
+# Substitute the published instructions, then run each block in a fresh Bash.
+run_block() {
+  local code="$bind"$'\n'"$1"
+  code=${code//<this-repo>/$ROOT}
+  code=${code//<landing-dir>/$dir}
+  code=${code//<tool-root>/${tool_root:-.test-tool}}
+  bash -e -o pipefail -c "$code"
 }
 
-# $1 = fixture name: a tooling branch beside a staging worktree that holds an
-# update of `metadata`, with its own landing directory in $dir.
 fixture() {
-  git init -q -b main "$SCRATCH/$1-repo"
-  echo old > "$SCRATCH/$1-repo/metadata"
-  git -C "$SCRATCH/$1-repo" add metadata
-  git -C "$SCRATCH/$1-repo" commit -qm base
-  git -C "$SCRATCH/$1-repo" worktree add -q -b tooling "$SCRATCH/$1"
-  git -C "$SCRATCH/$1" worktree add -q --detach "$SCRATCH/$1-stage"
-  echo new > "$SCRATCH/$1-stage/metadata"
-  dir="$(mktemp -d "$SCRATCH/dir.XXXXXXXX")"
-  base="$(git -C "$SCRATCH/$1" rev-parse HEAD)"
+  local name=$1
+  LAND_SHAPE=${2:-tooling}
+  LAND="$SCRATCH/$name"
+  BRANCH=tooling
+  case $LAND_SHAPE in default) BRANCH=trunk ;; feature|uncommitted) BRANCH=feature ;; esac
+  git init -q -b "$BRANCH" "$LAND"
+  mkdir -p "$LAND/roles" "$LAND/.test-tool/scripts"
+  echo unrelated > "$LAND/untouched"
+  echo old > "$LAND/metadata"
+  echo 'version 1' > "$LAND/AGENTS.md"
+  echo old > "$LAND/roles/guide notes.md"
+  cat > "$LAND/.test-tool/scripts/resync-installed.sh" <<'INSTALL'
+#!/usr/bin/env bash
+set -eu
+if [[ ${1:-} == --dry-run ]]; then
+  echo '  would sync AGENTS.md'
+  echo '  would sync roles/guide notes.md'
+  exit 2
+fi
+if [[ ${NOTES_DURING_APPLY:-0} == 1 ]]; then
+  # A separate writer saves a draft in the destination during installation.
+  echo 'still mine' > "$LAND/local-notes.txt"
+fi
+echo new > metadata
+echo 'version 2' > AGENTS.md
+echo new > 'roles/guide notes.md'
+if [[ ${NEW_COMMAND:-0} == 1 ]]; then
+  mkdir -p .claude/commands/repo
+  echo upstream > .claude/commands/repo/branches.md
+fi
+INSTALL
+  chmod +x "$LAND/.test-tool/scripts/resync-installed.sh"
+  git -C "$LAND" add .
+  git -C "$LAND" commit -qm base
+  TOOL_BASE=$(git -C "$LAND" rev-parse HEAD)
+  dir=$(TMPDIR="$SCRATCH" bash -e -c "$allocate")
+  APPLY="$dir/worktree"
+  export LAND LAND_SHAPE BRANCH TOOL_BASE APPLY PRIVATE_LAND=1 MSG=update
 }
 
-refusals() { # $1 = guide
-  local snapshot stage land shim dir base peer
-  snapshot="$(block "$1" 'post-content.txt"; then')"
-  stage="$(block "$1" 'git -C "$APPLY" --literal-pathspecs add')"
-  land="$(block "$1" '"$LAND_SHAPE" = "tooling"')"
-  rm -rf "$SCRATCH"/staged* "$SCRATCH"/switched* "$SCRATCH"/midway* "$SCRATCH"/late-switch* "$SCRATCH"/advanced* "$SCRATCH"/ignored* "$SCRATCH"/peer* "$SCRATCH"/direct* "$SCRATCH"/shared* "$SCRATCH"/installed*
+install_update() { run_block "$prepare" && run_block "$apply_block"; }
+inspect_update() { run_block "$stage" && run_block "$inspect" >/dev/null; }
+land_update() { run_block "$land"; }
 
-  # A hook staged its own version of a path the update also writes.
-  fixture staged
-  echo hook > "$SCRATCH/staged-stage/metadata"
-  git -C "$SCRATCH/staged-stage" add metadata
-  echo new > "$SCRATCH/staged-stage/metadata"
-  run_block "$snapshot" staged "$dir"
-  if run_block "$stage" staged "$dir" 2>/dev/null; then
-    fail "$1: staged over a hook-staged index"
-  fi
-  [[ "$(git -C "$SCRATCH/staged-stage" show :metadata)" == hook ]] ||
-    fail "$1: the hook-staged version was replaced"
+must_refuse() {
+  if "$@" >"$dir/output" 2>&1; then fail "unexpected success: $*"; fi
+}
 
-  # The landing checkout left the selected branch before the landing block.
-  fixture switched
-  run_block "$snapshot" switched "$dir"
-  run_block "$stage" switched "$dir"
-  git -C "$SCRATCH/switched" switch -q -c other
-  if run_block "$land" switched "$dir" 2>/dev/null; then
-    fail "$1: landed with the checkout on another branch"
-  fi
-  [[ "$(git -C "$SCRATCH/switched" rev-parse other)" == "$base" ]] ||
-    fail "$1: the other branch moved"
-  [[ "$(git -C "$SCRATCH/switched-stage" diff --cached --name-only)" == metadata ]] ||
-    fail "$1: the staged update was not kept"
+assert_complete() {
+  local changed
+  changed=$(git -C "$LAND" diff --name-only "$TOOL_BASE" "$BRANCH")
+  [[ $changed == $'AGENTS.md\nmetadata\nroles/guide notes.md' ]] || fail "unexpected landed paths: $changed"
+  [[ $(git -C "$LAND" show "$BRANCH:AGENTS.md") == 'version 2' ]] || fail 'missing version marker'
+  [[ $(git -C "$LAND" show "$BRANCH:roles/guide notes.md") == new ]] || fail 'lost path containing spaces'
+  [[ ! -e $APPLY ]] || fail 'left the installer worktree after success'
+}
 
-  # A post-commit hook switches the landing checkout while the update is
-  # being committed. Both branches must stay at base and the detached
-  # commit must remain available.
-  fixture midway
-  run_block "$snapshot" midway "$dir"
-  run_block "$stage" midway "$dir"
-  git -C "$SCRATCH/midway" branch other
-  cat > "$SCRATCH/midway-repo/.git/hooks/post-commit" <<'HOOK'
+# A second invocation stages and lands while the first still holds its own
+# output. All paths must come from the respective updater.
+interleaved_installs() {
+  fixture first
+  install_update
+  echo first-only > "$APPLY/first-only"
+  (
+    fixture second
+    install_update
+    inspect_update
+    land_update
+    assert_complete
+  )
+  inspect_update
+  land_update
+  [[ $(git -C "$LAND" show HEAD:first-only) == first-only ]] || fail 'lost first installation'
+  [[ ! -e $SCRATCH/second/first-only && ! -e $APPLY ]] || fail 'installations were mixed'
+}
+
+direct_updates() {
+  local shape expected
+  for shape in default feature tooling; do
+    fixture "concurrent-$shape" "$shape"
+    NOTES_DURING_APPLY=1 install_update
+    inspect_update
+    expected=$(cat "$dir/inspected-tree")
+    land_update
+    assert_complete
+    [[ $(git -C "$LAND" rev-parse 'HEAD^{tree}') == "$expected" ]] || fail 'landed tree differs'
+    [[ $(git -C "$LAND" status --porcelain) == '?? local-notes.txt' &&
+       $(cat "$LAND/local-notes.txt") == 'still mine' ]] || fail 'consumed concurrent draft'
+  done
+}
+
+collisions() {
+  local mode shape command=.claude/commands/repo/branches.md
+  for mode in untracked ignored; do
+    for shape in default uncommitted; do
+      fixture "collision-$mode-$shape" "$shape"
+      mkdir -p "$LAND/.claude/commands/repo"
+      printf 'untracked draft\0with arbitrary bytes\377\n' > "$dir/original"
+      cp "$dir/original" "$LAND/$command"
+      NEW_COMMAND=1 install_update
+      inspect_update
+      # .git/info/exclude is shared with the installer worktree. Ignore the
+      # draft at landing time, after the private output has been inspected.
+      [[ $mode != ignored ]] || echo "$command" >> "$LAND/.git/info/exclude"
+      must_refuse land_update
+      cmp "$dir/original" "$LAND/$command" || fail 'lost an existing draft'
+      [[ $(git -C "$LAND" rev-parse HEAD) == "$TOOL_BASE" &&
+         $(cat "$LAND/metadata") == old && $(cat "$APPLY/$command") == upstream ]] ||
+        fail 'collision partially landed the update'
+      # Resolve the collision by moving the original draft aside, then retry
+      # the same installation (including an already-created detached commit).
+      mv "$LAND/$command" "$dir/saved-draft"
+      land_update
+      [[ $(cat "$LAND/$command") == upstream && ! -e $APPLY ]] || fail 'retry did not deliver installer output'
+      if [[ $shape == uncommitted ]]; then
+        [[ $(git -C "$LAND" rev-parse HEAD) == "$TOOL_BASE" ]] || fail 'committed --no-commit output'
+        git -C "$LAND" diff --cached --quiet || fail 'staged --no-commit output'
+      fi
+    done
+  done
+
+  fixture tracked-overlap feature
+  echo 'local note' >> "$LAND/AGENTS.md"
+  install_update
+  inspect_update
+  must_refuse land_update
+  [[ $(cat "$LAND/AGENTS.md") == $'version 1\nlocal note' && $(cat "$LAND/metadata") == old &&
+     $(git -C "$APPLY" show HEAD:AGENTS.md) == 'version 2' ]] || fail 'partially installed over a tracked edit'
+}
+
+inspect_hooks() {
+  local change hook
+  for change in remove replace add; do
+    fixture "pre-commit-$change"
+    install_update
+    inspect_update
+    hook="$LAND/.git/hooks/pre-commit"
+    cat > "$hook" <<'HOOK'
 #!/usr/bin/env bash
-unset $(git rev-parse --local-env-vars)
-git -C "$LAND" switch -q other
+set -eu
+case "$HOOK_CHANGE" in
+  remove) git restore --staged AGENTS.md ;;
+  replace) echo 'wrong version' > AGENTS.md; git add AGENTS.md ;;
+  add) echo unrelated > hook-output; git add hook-output ;;
+esac
 HOOK
-  chmod +x "$SCRATCH/midway-repo/.git/hooks/post-commit"
-  if PRIVATE_LAND=1 run_block "$land" midway "$dir" 2>/dev/null; then
-    fail "$1: claimed success after the post-commit branch switch"
-  fi
-  [[ "$(git -C "$SCRATCH/midway" branch --show-current)" == other ]] ||
-    fail "$1: the post-commit branch switch did not run"
-  [[ "$(git -C "$SCRATCH/midway" rev-parse other)" == "$base" ]] ||
-    fail "$1: moved the other branch during landing"
-  [[ "$(git -C "$SCRATCH/midway" rev-parse tooling)" == "$base" ]] ||
-    fail "$1: advanced tooling after detecting the branch switch"
-  [[ "$(git -C "$SCRATCH/midway-stage" show HEAD:metadata)" == new ]] ||
-    fail "$1: did not keep the detached update commit"
+    chmod +x "$hook"
+    HOOK_CHANGE="$change" must_refuse land_update
+    grep -Fq 'differs from the inspected installer output' "$dir/output" || fail "missed $change during commit"
+    [[ $(git -C "$LAND" rev-parse HEAD) == "$TOOL_BASE" &&
+       $(git -C "$APPLY" rev-parse HEAD) == "$TOOL_BASE" ]] || fail 'published an uninspected tree'
+  done
 
-  # A peer takes tooling during the detached commit. Refuse publication
-  # without touching the peer's index or switching the original checkout.
-  fixture peer
-  run_block "$snapshot" peer "$dir"
-  run_block "$stage" peer "$dir"
-  cat > "$SCRATCH/peer-repo/.git/hooks/post-commit" <<'HOOK'
+  fixture staged-index
+  install_update
+  echo hook > "$APPLY/metadata"
+  git -C "$APPLY" add metadata
+  echo new > "$APPLY/metadata"
+  must_refuse inspect_update
+  [[ $(git -C "$APPLY" show :metadata) == hook ]] || fail 'overwrote hook-staged file'
+
+  fixture destination-index feature
+  install_update
+  inspect_update
+  echo staged > "$LAND/mine"
+  git -C "$LAND" add mine
+  must_refuse land_update
+  [[ $(git -C "$LAND" diff --cached --name-only) == mine && $(git -C "$LAND" show :mine) == staged ]] ||
+    fail 'changed destination index'
+}
+
+branches() {
+  local event state
+  for event in switched peer advanced late-default; do
+    fixture "$event" default
+    git -C "$LAND" branch other-work
+    install_update
+    inspect_update
+    # Switch the destination from a separate Git process just as the detached
+    # commit finishes. A peer can acquire the old branch in its own worktree.
+    cat > "$LAND/.git/hooks/post-commit" <<'HOOK'
 #!/usr/bin/env bash
+set -eu
 unset $(git rev-parse --local-env-vars)
-git -C "$LAND" switch -qc ordinary
-git -C "$LAND" worktree add -q "$LAND-peer" tooling
+case "$EVENT" in
+  switched|peer)
+    git -C "$LAND" switch -q other-work
+    if [[ $EVENT == peer ]]; then git -C "$LAND" worktree add -q "$LAND-peer" "$BRANCH"; fi ;;
+  advanced) git -C "$LAND" -c core.hooksPath=/dev/null commit -q --allow-empty -m concurrent ;;
+esac
 HOOK
-  chmod +x "$SCRATCH/peer-repo/.git/hooks/post-commit"
-  if PRIVATE_LAND=1 run_block "$land" peer "$dir" 2>/dev/null; then fail "landed under a peer"; fi
-  peer="$SCRATCH/peer-peer"
-  [[ "$(git -C "$SCRATCH/peer" branch --show-current)" == ordinary ]] || fail "changed peer selection"
-  [[ "$(git -C "$peer" rev-parse HEAD)" == "$base" && -z "$(git -C "$peer" status --porcelain)" ]] ||
-    fail "$1: the peer inherited a staged reversal"
-  echo mine > "$peer/mine"
-  git -C "$peer" add mine
-  git -C "$peer" -c core.hooksPath=/dev/null commit -qm mine
-  [[ "$(git -C "$peer" diff --name-only HEAD^ HEAD)" == mine ]] || fail "peer commit included update files"
-  [[ "$(git -C "$SCRATCH/peer-stage" show HEAD:metadata)" == new ]] || fail "lost the detached update"
-
-  # Switch immediately after reading the shared checkout's entry branch.
-  # Even a stale successful check must never switch it back or advance a tip.
-  fixture late-switch
-  run_block "$snapshot" late-switch "$dir"
-  run_block "$stage" late-switch "$dir"
-  git -C "$SCRATCH/late-switch" branch ordinary
-  shim='git() {
-    command git "$@" || return
-    if [[ $1 == -C && $2 == "$LAND" && $3 == symbolic-ref ]]; then
-      command git -C "$LAND" switch -q ordinary
+    chmod +x "$LAND/.git/hooks/post-commit"
+    if [[ $event == late-default ]]; then
+      # Switch in a second process immediately before the fast-forward's
+      # Git command, after the landing helper has finished its branch checks.
+      mkdir "$dir/bin"
+      cat > "$dir/bin/git" <<'SHIM'
+#!/usr/bin/env bash
+set -eu
+if [[ ${1:-} == -C && ${2:-} == "$LAND" && ${3:-} == -c &&
+      ( ${5:-} == update-ref || ${5:-} == merge ) ]]; then
+  "$REAL_GIT" -C "$LAND" switch -q other-work
+fi
+exec "$REAL_GIT" "$@"
+SHIM
+      chmod +x "$dir/bin/git"
+      REAL_GIT=$(type -P git) PATH="$dir/bin:$PATH" EVENT="$event" must_refuse land_update
+    else
+      EVENT="$event" must_refuse land_update
     fi
-  }'
-  if PRIVATE_LAND=0 run_block "$shim"$'\n'"$land" late-switch "$dir" 2>/dev/null; then fail "landed after a late switch"; fi
-  [[ "$(git -C "$SCRATCH/late-switch" branch --show-current)" == ordinary ]] || fail "overrode developer selection"
-  [[ "$(git -C "$SCRATCH/late-switch" rev-parse ordinary)" == "$base" &&
-     "$(git -C "$SCRATCH/late-switch" rev-parse tooling)" == "$base" ]] || fail "late switch moved a branch"
-  [[ "$(git -C "$SCRATCH/late-switch-stage" show HEAD:metadata)" == new ]] || fail "lost interrupted update"
+    [[ $(git -C "$APPLY" show HEAD:metadata) == new ]] || fail "$event discarded installer commit"
+    if [[ $event == advanced ]]; then
+      [[ $(git -C "$LAND" log -1 --format=%s) == concurrent ]] || fail 'overwrote concurrent commit'
+    else
+      state=$(git -C "$LAND" status --porcelain)
+      [[ $(git -C "$LAND" branch --show-current) == other-work && -z $state &&
+         $(git -C "$LAND" rev-parse other-work) == "$TOOL_BASE" &&
+         $(git -C "$LAND" rev-parse "$BRANCH") == "$TOOL_BASE" ]] || fail "$event wrote to a switched checkout"
+    fi
+    if [[ $event == peer ]]; then
+      [[ -z $(git -C "$LAND-peer" status --porcelain) ]] || fail 'dirtied peer checkout'
+      echo mine > "$LAND-peer/mine"
+      git -C "$LAND-peer" add mine
+      git -C "$LAND-peer" -c core.hooksPath=/dev/null commit -qm peer
+      [[ $(git -C "$LAND-peer" diff --name-only HEAD^ HEAD) == mine ]] || fail 'peer committed a reversal'
+    fi
+  done
 
-  # A managed checkout stays untouched even when it is still on tooling.
+  fixture before-commit
+  install_update
+  inspect_update
+  git -C "$LAND" switch -qc other-work
+  must_refuse land_update
+  [[ $(git -C "$APPLY" rev-parse HEAD) == "$TOOL_BASE" ]] || fail 'committed after an entry branch switch'
+
   fixture shared
-  run_block "$snapshot" shared "$dir"
-  run_block "$stage" shared "$dir"
-  if PRIVATE_LAND=0 run_block "$land" shared "$dir" 2>"$dir/result"; then fail "published in shared checkout"; fi
-  grep -Fq "$(git -C "$SCRATCH/shared-stage" rev-parse HEAD)" "$dir/result" || fail "missing manual SHA"
-  [[ "$(git -C "$SCRATCH/shared" branch --show-current)" == tooling &&
-     "$(git -C "$SCRATCH/shared" rev-parse HEAD)" == "$base" &&
-     -z "$(git -C "$SCRATCH/shared" status --porcelain)" ]] || fail "changed shared checkout"
+  install_update
+  inspect_update
+  PRIVATE_LAND=0 must_refuse land_update
+  grep -Fq "$(git -C "$APPLY" rev-parse HEAD)" "$dir/output" || fail 'missing manual landing SHA'
+  [[ $(git -C "$LAND" rev-parse HEAD) == "$TOOL_BASE" && -z $(git -C "$LAND" status --porcelain) ]] ||
+    fail 'changed a reused managed checkout'
 
-  # A concurrent real commit on tooling must survive.
-  fixture advanced
-  run_block "$snapshot" advanced "$dir"
-  run_block "$stage" advanced "$dir"
-  cat > "$SCRATCH/advanced-repo/.git/hooks/post-commit" <<'HOOK'
-#!/usr/bin/env bash
-unset $(git rev-parse --local-env-vars)
-git -C "$LAND" -c core.hooksPath=/dev/null commit -q --allow-empty -m concurrent
-HOOK
-  chmod +x "$SCRATCH/advanced-repo/.git/hooks/post-commit"
-  if PRIVATE_LAND=1 run_block "$land" advanced "$dir" 2>/dev/null; then fail "overwrote a newer tip"; fi
-  [[ "$(git -C "$SCRATCH/advanced" log -1 --format=%s tooling)" == concurrent ]] || fail "lost concurrent commit"
-  [[ "$(git -C "$SCRATCH/advanced-stage" show HEAD:metadata)" == new ]] || fail "lost detached update"
-
-  # The fast-forward itself installs a repository-relative hook.
-  fixture installed
-  git -C "$SCRATCH/installed" config core.hooksPath .githooks
-  mkdir "$SCRATCH/installed-stage/.githooks"
-  cat > "$SCRATCH/installed-stage/.githooks/post-merge" <<'HOOK'
-#!/bin/sh
-echo "$1 $(git rev-parse HEAD)" >> "$NOTICE"
-HOOK
-  chmod +x "$SCRATCH/installed-stage/.githooks/post-merge"
-  run_block "$snapshot" installed "$dir"
-  run_block "$stage" installed "$dir"
-  PRIVATE_LAND=1 NOTICE="$dir/notice" run_block "$land" installed "$dir"
-  [[ "$(cat "$dir/notice")" == "0 $(git -C "$SCRATCH/installed" rev-parse HEAD)" ]] ||
-    fail "$1: missed the new post-merge hook or invoked it twice"
-
-  # Direct Repo Skills updates are committed in LAND. Switch the actual
-  # committing worktree during pre-commit, after the entry branch check.
-  fixture direct
-  local direct="$SCRATCH/direct"
-  git -C "$direct" branch other
-  echo new > "$direct/metadata"
-  git -C "$direct" add metadata
-  printf 'metadata\0' > "$dir/changed.txt"
-  cat > "$SCRATCH/direct-repo/.git/hooks/pre-commit" <<'HOOK'
-#!/bin/sh
-git switch -q other
-HOOK
-  chmod +x "$SCRATCH/direct-repo/.git/hooks/pre-commit"
-  if DIRECT_APPLY="$direct" run_block "$land" direct "$dir" 2>/dev/null; then fail "committed on other"; fi
-  [[ "$(git -C "$direct" branch --show-current)" == other ]] || fail "pre-commit switch did not run"
-  [[ "$(git -C "$direct" rev-parse tooling)" == "$base" && "$(git -C "$direct" rev-parse other)" == "$base" ]] ||
-    fail "a switched direct commit advanced a branch"
-  [[ "$(git -C "$direct" show :metadata)" == new ]] || fail "lost direct update index"
-
-  # Preserve an existing reference-transaction hook's veto and stdin, even
-  # under a custom hooksPath. After removing the veto the same index commits.
-  git -C "$direct" switch -q tooling
+  fixture veto
+  install_update
+  inspect_update
   mkdir "$dir/custom hooks"
-  git -C "$direct" config core.hooksPath "$dir/custom hooks"
+  git -C "$LAND" config core.hooksPath "$dir/custom hooks"
   cat > "$dir/custom hooks/reference-transaction" <<'HOOK'
 #!/bin/sh
 if [ "$1" = prepared ]; then cat > "$RECORDS"; exit 1; fi
 HOOK
   chmod +x "$dir/custom hooks/reference-transaction"
-  if RECORDS="$dir/input" DIRECT_APPLY="$direct" run_block "$land" direct "$dir" 2>/dev/null; then
-    fail "bypassed the reference hook"
-  fi
-  grep -q ' refs/heads/tooling$' "$dir/input" || fail "existing hook missed the branch transaction"
-  [[ "$(git -C "$direct" rev-parse tooling)" == "$base" ]] || fail "ignored hook veto"
+  RECORDS="$dir/records" must_refuse land_update
+  grep -q ' HEAD$' "$dir/records" || fail 'custom hook missed transaction stdin'
+  [[ $(git -C "$APPLY" rev-parse HEAD) == "$TOOL_BASE" ]] || fail 'ignored transaction veto'
   mv "$dir/custom hooks/reference-transaction" "$dir/veto"
-  DIRECT_APPLY="$direct" run_block "$land" direct "$dir"
-  [[ "$(git -C "$direct" show tooling:metadata)" == new && "$(git -C "$direct" rev-parse other)" == "$base" ]] ||
-    fail "direct retry did not land on tooling"
+  land_update
+  assert_complete
 
-  # A file that becomes tracked in the update must not replace an ignored
-  # local file on checkout.
-  fixture ignored
-  echo tracked > "$SCRATCH/ignored-stage/local"
-  run_block "$snapshot" ignored "$dir"
-  run_block "$stage" ignored "$dir"
-  echo local > "$SCRATCH/ignored-repo/.git/info/exclude"
-  echo preserve > "$SCRATCH/ignored/local"
-  if PRIVATE_LAND=1 run_block "$land" ignored "$dir" 2>/dev/null; then
-    fail "$1: landed over an ignored file"
-  fi
-  [[ "$(cat "$SCRATCH/ignored/local")" == preserve ]] ||
-    fail "$1: replaced an ignored file"
-  [[ "$(git -C "$SCRATCH/ignored" rev-parse tooling)" == "$base" ]] ||
-    fail "$1: advanced tooling despite the ignored file collision"
-  [[ "$(git -C "$SCRATCH/ignored-stage" show HEAD:local)" == tracked ]] ||
-    fail "$1: did not keep the update after the ignored file collision"
+  fixture installed-hook
+  git -C "$LAND" config core.hooksPath .githooks
+  install_update
+  mkdir "$APPLY/.githooks"
+  cat > "$APPLY/.githooks/post-merge" <<'HOOK'
+#!/bin/sh
+echo "$1 $(git rev-parse HEAD)" >> "$NOTICE"
+HOOK
+  chmod +x "$APPLY/.githooks/post-merge"
+  inspect_update
+  NOTICE="$dir/notice" land_update
+  [[ $(cat "$dir/notice") == "0 $(git -C "$LAND" rev-parse HEAD)" ]] || fail 'missed or repeated installed hook'
 }
 
-direct_index() {
-  local before snapshot stage land shape dir base checkout run spaced='roles/guide notes.md'
-  before=$(block "$1" '> "<landing-dir>/pre.txt"')
-  snapshot=$(block "$1" 'post-content.txt"; then')
-  stage=$(block "$1" '--literal-pathspecs add')
-  for shape in default feature tooling; do
-    run="index-$shape"
-    rm -rf "${SCRATCH:?}/$run"*
-    fixture "$run"
-    checkout="$SCRATCH/$run"
-    if [[ $shape == default ]]; then
-      git -C "$checkout" switch -qc trunk
-      git -C "$checkout" branch -d tooling >/dev/null
+working_files() {
+  fixture file-types default
+  install_update
+  mkdir "$APPLY/new"
+  mv "$APPLY/roles/guide notes.md" "$APPLY/new/[guide]"$'\n''notes'
+  printf '\0\1\377' > "$APPLY/new/blob"
+  chmod +x "$APPLY/new/blob"
+  ln -s metadata "$APPLY/link"
+  echo local > "$LAND/untouched"
+  inspect_update
+  land_update
+  [[ $(git -C "$LAND" rev-parse 'HEAD^{tree}') == "$(cat "$dir/inspected-tree")" &&
+     $(git -C "$LAND" diff --name-only) == untouched &&
+     $(cat "$LAND/untouched") == local && $(readlink "$LAND/link") == metadata &&
+     -x "$LAND/new/blob" && ! -e "$LAND/roles/guide notes.md" ]] || fail 'failed file-type transfer'
+  printf '\0\1\377' | cmp - "$LAND/new/blob" || fail 'changed binary contents'
+
+  fixture checkout-hook
+  cat > "$LAND/.git/hooks/post-checkout" <<'HOOK'
+#!/bin/sh
+echo hook > metadata
+git add metadata
+HOOK
+  chmod +x "$LAND/.git/hooks/post-checkout"
+  must_refuse run_block "$prepare"
+  [[ $(git -C "$APPLY" show :metadata) == hook && $(cat "$LAND/metadata") == old ]] ||
+    fail 'lost checkout hook output'
+
+  fixture ff-veto default
+  install_update
+  inspect_update
+  cat > "$LAND/.git/hooks/reference-transaction" <<'HOOK'
+#!/bin/sh
+if [ "$1" = prepared ] && grep -q ' refs/heads/trunk$'; then exit 1; fi
+HOOK
+  chmod +x "$LAND/.git/hooks/reference-transaction"
+  must_refuse land_update
+  [[ -z $(git -C "$LAND" status --porcelain) && $(git -C "$LAND" rev-parse HEAD) == "$TOOL_BASE" &&
+     $(git -C "$APPLY" show HEAD:metadata) == new ]] || fail 'veto dirtied the destination'
+
+  fixture noop
+  run_block "$prepare"
+  inspect_update
+  land_update
+  [[ ! -e $APPLY && $(git -C "$LAND" rev-parse HEAD) == "$TOOL_BASE" ]] || fail 'no-op made a commit'
+}
+
+loom_output() {
+  local code tool_root=.loom
+  for code in 75 3; do
+    fixture "loom-$code" feature
+    mkdir -p "$LAND/.loom/scripts"
+    cat > "$LAND/.loom/scripts/resync-installed.sh" <<'LOOM'
+#!/bin/sh
+set -eu
+[ "$1" = --output ] && [ "$2" = "$APPLY" ] && [ "$3" = --base ] && [ "$4" = "$TOOL_BASE" ] || exit 1
+git worktree add -q --detach "$2" "$4"
+echo resynced > "$2/metadata"
+exit "$LOOM_RC"
+LOOM
+    chmod +x "$LAND/.loom/scripts/resync-installed.sh"
+    git -C "$LAND" add .loom
+    git -C "$LAND" commit -qm loom
+    TOOL_BASE=$(git -C "$LAND" rev-parse HEAD)
+    run_block "$prepare"
+    [[ ! -e $APPLY ]] || fail 'precreated a Loom --output worktree'
+    if [[ $code == 75 ]]; then
+      LOOM_RC=$code run_block "$apply_block"
+      inspect_update
+      land_update
+      [[ $(git -C "$LAND" show HEAD:metadata) == resynced ]] || fail 'missed staged Loom update'
+    else
+      LOOM_RC=$code must_refuse run_block "$apply_block"
+      [[ $(git -C "$LAND" rev-parse HEAD) == "$TOOL_BASE" && -e $APPLY/metadata && ! -e $dir/inspected-tree ]] ||
+        fail 'landed partial Loom resync'
     fi
-    land=$(block "$1" "\"\$LAND_SHAPE\" = \"$shape\"")
-    mkdir "$checkout/roles"
-    echo old > "$checkout/$spaced"
-    git -C "$checkout" add -- "$spaced"
-    git -C "$checkout" commit -qm spaced
-    base="$(git -C "$checkout" rev-parse HEAD)"
-    git -C "$SCRATCH/$run-stage" checkout -q --detach "$base"
-    DIRECT_APPLY="$checkout" run_block "$before" "$run" "$dir"
-    echo mine > "$checkout/local-notes.txt"
-    git -C "$checkout" add local-notes.txt
-    echo new > "$checkout/metadata"
-    echo new > "$checkout/$spaced"
-    DIRECT_APPLY="$checkout" run_block "$snapshot" "$run" "$dir"
-    printf '%s\0' metadata local-notes.txt "$spaced" | LC_ALL=C sort -z > "$dir/expected"
-    LC_ALL=C sort -z "$dir/changed.txt" | cmp -s - "$dir/expected" || fail "incorrect direct snapshot"
-    printf '%s\0' metadata "$spaced" > "$dir/changed.txt"
-    if DIRECT_APPLY="$checkout" run_block "$stage" "$run" "$dir" 2>/dev/null; then
-      fail "$1: $shape staged over unrelated work"
-    fi
-    [[ "$(git -C "$checkout" diff --cached --name-only)" == local-notes.txt ]] || fail "changed local index"
-    git -C "$checkout" restore --staged local-notes.txt
-    DIRECT_APPLY="$checkout" run_block "$stage" "$run" "$dir"
-    git -C "$checkout" add local-notes.txt
-    if DIRECT_APPLY="$checkout" SHAPE="$shape" run_block "$land" "$run" "$dir" 2>"$dir/refusal"; then
-      fail "$1: $shape consumed a late index addition"
-    fi
-    grep -Fq "Refused unexpected update path: local-notes.txt" "$dir/refusal" || fail "$shape missed the path guard"
-    [[ "$(git -C "$checkout" rev-parse HEAD)" == "$base" &&
-       "$(git -C "$checkout" show :local-notes.txt)" == mine ]] || fail "lost unrelated staged work"
-    git -C "$checkout" restore --staged local-notes.txt
-    if [[ $shape == default ]]; then
-      git -C "$checkout" switch -q trunk
-      git -C "$checkout" branch -d 'tooling/update-<tool>-<new>' >/dev/null
-    fi
-    DIRECT_APPLY="$checkout" SHAPE="$shape" run_block "$land" "$run" "$dir"
-    [[ "$(git -C "$checkout" diff --name-only HEAD^ HEAD)" == $'metadata\n'"$spaced" ]] ||
-      fail "$shape retry did not commit exactly the update"
   done
 }
 
-# A direct update must not start over a local edit it may also write, and must
-# not silently drop its own change to a file that was already untracked.
-overlap() { # $1 = guide
-  local before snapshot stage land dir base checkout="$SCRATCH/overlap"
-  before=$(block "$1" '> "<landing-dir>/pre.txt"')
-  snapshot=$(block "$1" 'post-content.txt"; then')
-  stage=$(block "$1" '--literal-pathspecs add')
-  land=$(block "$1" '"$LAND_SHAPE" = "feature"')
-  rm -rf "$SCRATCH"/overlap*
-  fixture overlap
-  printf '<!-- v0.31.11 -->\n\n\n\n\nbody\n' > "$checkout/AGENTS.md"
-  git -C "$checkout" add AGENTS.md
-  git -C "$checkout" commit -qm marker
-  echo note >> "$checkout/AGENTS.md"
-  if DIRECT_APPLY="$checkout" run_block "$before" overlap "$dir" 2>/dev/null; then
-    fail "$1: allowed an update over a local AGENTS.md edit"
-  fi
-  [[ "$(tail -n 1 "$checkout/AGENTS.md")" == note ]] || fail "$1: lost the local edit"
-  git -C "$checkout" commit -qam note
-  base="$(git -C "$checkout" rev-parse HEAD)"
-
-  echo mine > "$checkout/untracked notes"
-  DIRECT_APPLY="$checkout" run_block "$before" overlap "$dir"
-  sed 's/v0.31.11/v0.31.12/' "$checkout/AGENTS.md" > "$dir/agents"
-  cp "$dir/agents" "$checkout/AGENTS.md"
-  echo installer >> "$checkout/untracked notes"
-  if DIRECT_APPLY="$checkout" run_block "$snapshot" overlap "$dir" 2>/dev/null; then
-    fail "$1: accepted an installer write to an untracked file"
-  fi
-  echo mine > "$checkout/untracked notes"
-  DIRECT_APPLY="$checkout" run_block "$snapshot" overlap "$dir"
-  DIRECT_APPLY="$checkout" run_block "$stage" overlap "$dir"
-  DIRECT_APPLY="$checkout" SHAPE=feature run_block "$land" overlap "$dir"
-  [[ "$(git -C "$checkout" diff --name-only "$base" HEAD)" == AGENTS.md ]] ||
-    fail "$1: did not commit exactly the version marker"
-  [[ "$(git -C "$checkout" show HEAD:AGENTS.md)" == *v0.31.12* ]] || fail "$1: omitted the new marker"
-  [[ "$(cat "$checkout/untracked notes")" == mine ]] || fail "$1: changed the untracked file"
-}
-
-for tool_root in .claude .agents; do
-  update="$tool_root/$REFERENCES/update-tools-update.md"
-  landing="$tool_root/$REFERENCES/update-tools-landing.md"
-  for rel in "$update" "$landing"; do
-    grep -qxF -- "$rel" "$ROOT/.repo/resync-ignore" ||
-      fail "$rel is not pinned in .repo/resync-ignore"
-    if grep -qE '/tmp/update-tools-(dryrun|would-update|pre|post|changed)\.txt' "$ROOT/$rel"; then
-      fail "$rel writes a shared file list"
-    fi
+for runtime in .claude .agents; do
+  SCRATCH="$scratch_root/$runtime"
+  mkdir "$SCRATCH"
+  update="$runtime/$REFERENCES/update-tools-update.md"
+  landing="$runtime/$REFERENCES/update-tools-landing.md"
+  entry=.claude/commands/repo/update-tools.md
+  [[ $runtime != .agents ]] || entry=.agents/skills/repo-update-tools/SKILL.md
+  for rel in "$update" "$landing" "$entry"; do
+    grep -qxF -- "$rel" "$ROOT/.repo/resync-ignore" || fail "missing pin for $rel"
   done
+  allocate=$(block "$ROOT/$update" 'mktemp -d "${TMPDIR')
+  bind=$(block "$ROOT/$update" 'TOOL_ROOT="<tool-root>"')
+  prepare=$(block "$ROOT/$update" 'worktree add --detach "$APPLY"')
+  apply_block=$(block "$ROOT/$update" 'run_in="$APPLY"')
+  stage=$(block "$ROOT/$landing" 'landing.sh" stage')
+  inspect=$(block "$ROOT/$landing" '/inspected-tree")')
+  land=$(block "$ROOT/$landing" 'landing.sh" land')
   previews "$ROOT/$update"
-  interleave "$ROOT/$landing" "$ROOT/$update"
-  direct_index "$ROOT/$landing"
-  overlap "$ROOT/$landing"
-  refusals "$ROOT/$landing"
-  echo "ok: $tool_root update-tools previews and landings"
+  interleaved_installs
+  direct_updates
+  collisions
+  inspect_hooks
+  branches
+  working_files
+  loom_output
+  echo "ok: $runtime update-tools previews and landings"
 done

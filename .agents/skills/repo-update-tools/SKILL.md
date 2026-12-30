@@ -233,18 +233,12 @@ For each non-dev tool selected for update — whether it was reported `STALE`
 (version drift) or `current, but N commits behind source HEAD` (commit drift) —
 in this order:
 
-1. **Select the landing checkout before anything is previewed, applied or
-   staged.** The tool's updater, the footprint snapshot and the commit must all
-   run in **one checkout**, `$LAND`, decided once **before the first
-   `--dry-run`**. If the block stopped with an `ERROR:` line, report it and do
-   not run the update: nothing has been applied or committed yet.
-2. **Update the source clone first, then preview the update in `$LAND`.**
-   If the source clone has local modifications or `--ff-only` fails, report it
-   and skip that tool rather than resolving on your own. Prefer a tool's C7
-   resync over its installer. A `layout_version` bump needs the installer
-   re-run, not resync. Run the `--dry-run` where supported, report its output
-   and stop at the preview. **The resync rows resolve their target from cwd,
-   not from an argument**.
+1. **Select the landing checkout.** Record `$LAND`, its branch and its tip
+   before the first preview. Reserve a private directory for this update.
+2. **Update the source clone, then preview.** Stop if the source has local
+   changes or the fast-forward fails. Prefer the tool's C7 resync for content
+   drift. Use the installer for a `layout_version` bump as described in the
+   update guide. Run the dry-run where supported and report its output.
 3. **Between the dry-run and the apply: flag repo-local modifications.** Report
    the flagged set as its own block **before** the confirmation prompt, naming
    what would be lost. **The confirmation prompt must list these files by name
@@ -258,19 +252,13 @@ in this order:
    fallback**, used only when resync cannot resolve the drift. Confirm that
    separately with the user; do not escalate to it just because a resync pass
    exited non-zero — see the re-run caveat first.
-4. **Take the pre-update footprint snapshot before applying.** For the
-   default commit flow, read item 1 of
-   `.claude/skills/repo/references/update-tools-landing.md` (or
-   `.agents/skills/repo/references/update-tools-landing.md`) now and run its
-   pre-update snapshot command in `$LAND`.
-5. **Apply the confirmed update.** Only now run the tool's own updater or
-   installer in `$LAND`. Never hand-copy files. If the operator chose
-   **apply and re-patch**, re-apply the local modification immediately.
-
-After updating, re-read each metadata file to confirm the new version and show
-a summary of what changed (`git status --short`). Unless `--no-commit` was
-passed, complete step 5 for this tool before starting the next one so its
-pre-update snapshot is still available.
+4. **Apply the confirmed update in a private worktree.** Follow the update
+   guide to create `$APPLY` at the recorded tip. Loom resync creates it with
+   `--output`. Run the updater there and re-apply any confirmed local patch
+   there. Check the resulting receipts and status in `$APPLY`.
+5. **Deliver this tool's update before starting another.** Follow the
+   landing guide for every shape, including `--no-commit`. Keep the private
+   worktree if the update cannot be delivered.
 
 **Read before running this step:** `.claude/skills/repo/references/update-tools-update.md` (or `.agents/skills/repo/references/update-tools-update.md`) — the landing-checkout selection blocks, the per-tool update commands, the `layout_version` rule, the repo-local modification check and Loom's destructive fallback.
 
@@ -286,19 +274,11 @@ when the default branch turns out to be PR-protected, or `--branch` was
 passed: pushing *that* branch (never the default branch itself) to open a PR
 is the only way to land anything there at all, and even then only on explicit
 operator confirmation. Pass `--no-commit` (alias
-`--stage-only`) to skip this step and leave the working-tree changes
-uncommitted for manual review instead (the old behavior).
+`--stage-only`) to deliver the inspected changes for manual review without
+making a commit.
 
-Land each tool's bump as its own commit, **in the landing checkout `$LAND`
-that step 4 selected**:
-
-1. **Isolate the installer's footprint.** Use the pre-update snapshot taken
-   in step 4, then take the post-update snapshot and compare the two so a
-   pre-existing dirty tree is never folded into the update commit. Stage
-   **only** the paths the installer actually changed — never `git add -A`.
-   (Loom's staged form on the `tooling` shape is the one exception: its
-   staging checkout is fresh, so its own status is the footprint — the guide
-   says why.)
+1. **Isolate the installer's footprint.** Stage its changes in the private
+   worktree using the landing guide. The helper records the tree to inspect.
 2. **Cross-check the flagged set before committing.** **Any file from step 4's
    `LOCAL MODIFICATIONS` set whose net delta is negative must be called out by
    name in the landing summary** — never let it land silently. If the operator
@@ -306,11 +286,11 @@ that step 4 selected**:
    and re-run the cross-check until that file is no longer net-negative; if the
    patch will not re-apply cleanly, stop and report rather than committing the
    loss.
-3. **Commit + land on the checkout step 4 selected — without ever committing
-   straight to the default branch.** Exactly one of three blocks fires, keyed
-   on `$LAND_SHAPE`: `default`, `feature` or `tooling`. **Loom's commit subject
-   is not negotiable**: `chore(loom): resync installed Loom to v<new>`; every
-   other tool uses `chore(tooling): update <tool> <old>→<new>`.
+3. **Land the inspected tree.** The landing guide commits in the detached
+   worktree and fast-forwards the selected branch from its original tip.
+   Use `chore(loom): resync installed Loom to v<new>` for Loom and
+   `chore(tooling): update <tool> <old>→<new>` for other tools. With
+   `--no-commit`, apply the inspected patch in the destination checkout.
 
    **Pushing the `tooling/…` branch and opening the PR happens only on
    explicit operator confirmation — never automatically:**
@@ -339,7 +319,7 @@ that step 4 selected**:
    shape's PR, once opened, is already shared; report its URL instead of a
    push reminder.
 
-**Read before running this step:** `.claude/skills/repo/references/update-tools-landing.md` (or `.agents/skills/repo/references/update-tools-landing.md`) — the footprint snapshot, the net-line cross-check and the three landing-shape commit blocks.
+**Read before running this step:** `.claude/skills/repo/references/update-tools-landing.md` (or `.agents/skills/repo/references/update-tools-landing.md`) — the private installer tree, the net-line cross-check and the landing command.
 
 ## Safety Rules
 

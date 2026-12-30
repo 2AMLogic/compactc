@@ -1,9 +1,8 @@
 # Repo-owned exceptions to the installed Repo Skills (PR #76).
 #
-# Both update-tools guides carry local fixes for private preview and landing
-# files and worktree-owned commits and fast-forwards on tooling branches. They also
-# preserve the upstream overwrite parser (repo#1619) and hook-staged index
-# check (repo#1622). Resync and reinstall preserve these copies.
+# The two command entries and their references share the private installer
+# worktree, inspected-tree check and branch landing procedure. The preview
+# also preserves the upstream overwrite parser (repo#1619).
 #
 # Remove the pins and refresh the guides once the released guides cover these
 # cases. The regression is scripts/update-tools-landing-test.sh.
@@ -11,3 +10,5 @@
 .agents/skills/repo/references/update-tools-update.md
 .claude/skills/repo/references/update-tools-landing.md
 .agents/skills/repo/references/update-tools-landing.md
+.claude/commands/repo/update-tools.md
+.agents/skills/repo-update-tools/SKILL.md

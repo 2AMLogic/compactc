@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a commit or fast-forward and print the SHA from its ref transaction.
-# Usage: update-tools-land-ref.sh WORKTREE REF OLD_SHA commit|merge ARGS...
+# Usage: update-tools-land-ref.sh WORKTREE REF OLD_SHA commit TREE MESSAGE | merge COMMIT
 # Git calls the prepared hook after resolving and locking the destination.
 set -eu
 
@@ -17,27 +17,31 @@ if [[ $name != update-tools-land-ref.sh ]]; then
   original="$(git rev-parse --path-format=absolute --git-path hooks)/$name"
   if [[ $name == reference-transaction && $1 == prepared ]]; then
     records=$(cat)
-    # Git also writes per-worktree bookkeeping refs such as ORIG_HEAD.
-    # Gate the HEAD/branch transaction and pass bookkeeping to existing hooks.
-    touched=false
+    # Git includes HEAD in a named branch transaction in its owning checkout.
+    # Require both records before changing files: both refs are then locked.
+    seen_head=false
     seen_ref=false
+    tip=
     while read -r old new ref; do
       case "$ref" in
         HEAD|refs/heads/*)
-          touched=true
           if [[ $old != "$UPDATE_TOOLS_BASE" || ( $ref != HEAD && $ref != "$UPDATE_TOOLS_REF" ) ]]; then
             echo "Refused unexpected update of $ref from $old." >&2
             exit 1
           fi
-          [[ "$ref" != "$UPDATE_TOOLS_REF" ]] || seen_ref=true
+          [[ $ref != HEAD ]] || seen_head=true
+          [[ $ref != "$UPDATE_TOOLS_REF" ]] || seen_ref=true
           tip=$new
           ;;
       esac
     done <<< "$records"
-    if [[ $touched == true ]]; then
+    if [[ -n $tip ]]; then
+      if [[ $seen_head != true || $seen_ref != true ]]; then
+        echo "Refused transaction outside the owning worktree for $UPDATE_TOOLS_REF." >&2
+        exit 1
+      fi
       if actual=$(git symbolic-ref --quiet HEAD); then
-        # Normal worktree operations cannot acquire an occupied branch.
-        # Also refuse a branch already checked out twice with --force.
+        # Also refuse a branch already checked out twice using --force.
         worktrees=$(git worktree list --porcelain)
         owners=$(grep -Fxc "branch $actual" <<< "$worktrees") || exit 1
         [[ $owners == 1 ]] || { echo "Multiple worktrees own $actual." >&2; exit 1; }
@@ -45,30 +49,35 @@ if [[ $name != update-tools-land-ref.sh ]]; then
         [[ $? == 1 ]] || exit 1
         actual=HEAD
       fi
-      if [[ $actual != "$UPDATE_TOOLS_REF" || $seen_ref != true ]]; then
-        echo "Refused a commit or fast-forward outside $UPDATE_TOOLS_REF." >&2
+      [[ $actual == "$UPDATE_TOOLS_REF" ]] || exit 1
+      if [[ -n ${UPDATE_TOOLS_TREE:-} ]]; then
+        if [[ $(git rev-parse --verify "$tip^{tree}") != "$UPDATE_TOOLS_TREE" ]]; then
+          echo "Refused commit: its tree differs from the inspected installer output." >&2
+          exit 1
+        fi
+      elif [[ $tip != "$UPDATE_TOOLS_COMMIT" ]]; then
+        echo "Refused fast-forward to an unexpected commit." >&2
         exit 1
       fi
     fi
-    # Check the proposed commit, including changes made by pre-commit,
-    # before Git publishes it. A dirty index after staging must not widen it.
-    if [[ $touched == true && -n ${UPDATE_TOOLS_PATHS:-} ]]; then
-      # Both lists are NUL-delimited: no quoting or splitting of pathnames.
-      proposed="${UPDATE_TOOLS_RECEIPT%/*}/paths"
-      git diff-tree -z --no-commit-id --no-renames --name-only -r "$UPDATE_TOOLS_BASE" "$tip" -- > "$proposed"
-      while IFS= read -r -d '' path; do
-        listed=false
-        while IFS= read -r -d '' wanted; do
-          [[ $wanted != "$path" ]] || listed=true
-        done < "$UPDATE_TOOLS_PATHS"
-        if [[ $listed != true ]]; then
-          echo "Refused unexpected update path: $path" >&2
-          exit 1
-        fi
-      done < "$proposed"
-    fi
     if [[ -x "$original" ]]; then "$original" "$@" <<< "$records"; fi
-    if [[ $touched == true ]]; then printf '%s\n' "$tip" > "$UPDATE_TOOLS_RECEIPT"; fi
+    if [[ -n $tip ]]; then
+      if [[ -n ${UPDATE_TOOLS_COMMIT:-} ]]; then
+        # Ordinary merge updates the index before locking the branch. Apply
+        # this delta only after the branch and HEAD are locked and all vetoes
+        # have cleared. --index requires the affected working files to match.
+        for operation in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer; do
+          state=$(git rev-parse --git-path "$operation")
+          [[ ! -e "$state" ]] || { echo "Git operation in progress: $state" >&2; exit 1; }
+        done
+        git diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD -- ||
+          { echo "Refused fast-forward over a changed index." >&2; exit 1; }
+        git apply --index --whitespace=nowarn -- "$UPDATE_TOOLS_PATCH"
+        [[ $(git write-tree) == "$(git rev-parse "$tip^{tree}")" ]] ||
+          { echo "Index differs from installer tree. Inspect the checkout." >&2; exit 1; }
+      fi
+      printf '%s\n' "$tip" > "$UPDATE_TOOLS_RECEIPT"
+    fi
   elif [[ -x "$original" ]]; then
     exec "$original" "$@"
   fi
@@ -76,9 +85,27 @@ if [[ $name != update-tools-land-ref.sh ]]; then
 fi
 
 checkout=$1
-export UPDATE_TOOLS_REF=$2 UPDATE_TOOLS_BASE=$3
+export UPDATE_TOOLS_REF=$2
+UPDATE_TOOLS_BASE=$(git -C "$checkout" rev-parse --verify --end-of-options "$3^{commit}")
+export UPDATE_TOOLS_BASE
 shift 3
-case "$1" in commit|merge) ;; *) echo "Expected commit or merge." >&2; exit 2 ;; esac
+unset UPDATE_TOOLS_TREE UPDATE_TOOLS_COMMIT
+case "$1" in
+  commit)
+    export UPDATE_TOOLS_TREE=${2:?expected tree}
+    set -- commit -m "${3:?commit subject}"
+    ;;
+  merge)
+    UPDATE_TOOLS_COMMIT=$(git -C "$checkout" rev-parse --verify --end-of-options "${2:?expected commit}^{commit}")
+    export UPDATE_TOOLS_COMMIT
+    [[ $UPDATE_TOOLS_REF == refs/heads/* ]] || { echo "Expected a branch ref." >&2; exit 1; }
+    git check-ref-format "$UPDATE_TOOLS_REF" || exit 1
+    git -C "$checkout" merge-base --is-ancestor "$UPDATE_TOOLS_BASE" "$UPDATE_TOOLS_COMMIT" ||
+      { echo "Expected a fast-forward." >&2; exit 1; }
+    set -- update-ref -m "merge $UPDATE_TOOLS_COMMIT: Fast-forward" --stdin
+    ;;
+  *) echo "Expected commit or merge." >&2; exit 2 ;;
+esac
 export UPDATE_TOOLS_GIT_PARAMS=${GIT_CONFIG_PARAMETERS-}
 # Keep the temporary hooks on the repository filesystem, including when the
 # file lists under TMPDIR are on a noexec mount.
@@ -95,11 +122,21 @@ if [[ ! -x "$guard/reference-transaction" ]]; then
   echo "Cannot execute the transaction hook in $guard. Inspect $checkout." >&2
   exit 1
 fi
-# Install dispatchers for events, even when the current checkout has no
-# hook yet. A fast-forward can install post-merge or change its target.
-for hook in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite \
-            pre-merge-commit post-merge post-index-change; do
+# Forward hooks invoked during commit using their original configuration.
+for hook in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite post-index-change; do
   ln -s reference-transaction "$guard/$hook"
 done
-git -C "$checkout" -c core.hooksPath="$guard" "$@" >&2
+if [[ -n ${UPDATE_TOOLS_COMMIT:-} ]]; then
+  export UPDATE_TOOLS_PATCH="$guard/update.patch"
+  git -C "$checkout" diff --binary --full-index --no-ext-diff --no-textconv --no-renames \
+    --src-prefix=a/ --dst-prefix=b/ "$UPDATE_TOOLS_BASE" "$UPDATE_TOOLS_COMMIT" -- > "$UPDATE_TOOLS_PATCH"
+  git -C "$checkout" -c core.hooksPath="$guard" "$@" >&2 <<TRANSACTION
+update $UPDATE_TOOLS_REF $UPDATE_TOOLS_COMMIT $UPDATE_TOOLS_BASE
+update ORIG_HEAD $UPDATE_TOOLS_BASE
+TRANSACTION
+  # Resolve post-merge against the newly installed tree.
+  git -C "$checkout" hook run --ignore-missing post-merge -- 0 >&2 || true
+else
+  git -C "$checkout" -c core.hooksPath="$guard" "$@" >&2
+fi
 cat "$UPDATE_TOOLS_RECEIPT"
