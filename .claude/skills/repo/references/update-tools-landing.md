@@ -7,21 +7,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    into the update commit (a direct update's rule; Loom's staged form needs no
    snapshot — see below).
 
-   Before applying the update, reserve one private directory for its file
-   lists outside both checkouts. Use an absolute temporary root (the default
-   is `/tmp`), run this command once, and save the path it prints. Stop if
-   allocation fails.
-
-   ```bash
-   mktemp -d "${TMPDIR:-/tmp}/repo-landing.XXXXXXXX"
-   ```
-
-   Replace `<landing-dir>` throughout steps 4 and 5 with that exact path,
-   including when using the `/tmp` fallback. Use the literal path in each
-   redirection so Loom's guard can resolve its destination. Keep the directory
-   through staging, inspection, and landing. A retry of the same landing uses
-   its saved directory. After a successful landing, the three lists and their
-   directory can be removed.
+   Use the same `<landing-dir>` reserved in step 4 before previewing the
+   update. Keep the literal path through staging, inspection, and landing.
 
    ```bash
    if [ "$APPLY" = "$LAND" ]; then
@@ -224,10 +211,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
 
    ```bash
    if [ "$LAND_SHAPE" = "tooling" ]; then
-     # $LAND must still be on $BRANCH, the branch step 4 selected (repo#1622).
-     # A switch in that checkout since then would take the commit — for a staged
-     # Loom run, the fast-forward — onto whatever branch it finds, and report
-     # "Landed on '$BRANCH'". Nothing is committed until that is verified.
+     # Refuse a checkout already off the branch selected in step 4.
      land_branch=$(git -C "$LAND" symbolic-ref --quiet --short HEAD 2>/dev/null) || land_branch=
      if [ -z "${BRANCH:-}" ] || [ "$land_branch" != "$BRANCH" ]; then
        if [ "$APPLY" != "$LAND" ]; then
@@ -255,26 +239,41 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        # $APPLY's index, and nothing below may remove that checkout.
        git -C "$APPLY" commit -m "$MSG" \
          || { echo "ERROR: the commit was refused. The update is staged, intact, in $APPLY — fix the cause, then re-run this block; the paths are still staged there. Nothing was removed." >&2; exit 1; }
-       # A staged Loom run committed in $APPLY — a detached worktree based on
-       # $LAND's HEAD — so bring that commit onto the tooling branch by a
-       # fast-forward, then drop the staging worktree.
-       # --no-autostash: under merge.autoStash git would stash $LAND's edit,
-       # land the commit and exit 0 with the re-application left as an index
-       # conflict. --no-overwrite-ignore: by default git silently replaces an
-       # ignored local file with the update's (repo#1616).
+       update_commit=$(git -C "$APPLY" rev-parse HEAD) || exit 1
+       land_ref="refs/heads/$BRANCH"
        if [ "$APPLY" != "$LAND" ]; then
-         git -C "$LAND" merge --ff-only --no-autostash --no-overwrite-ignore "$(git -C "$APPLY" rev-parse HEAD)" \
-           || { echo "ERROR: '$BRANCH' refused the fast-forward. Nothing was lost: $LAND keeps its own uncommitted changes — an ignored file too — and the complete update commit is in $APPLY (git -C $APPLY show --stat HEAD). Inspect it (git -C $APPLY status --untracked-files=all), resolve $LAND's edits (commit or stash them, or move an ignored file aside), then retry the merge (keep --no-autostash --no-overwrite-ignore) or cherry-pick that commit by sha. Do not remove $APPLY until the update has landed." >&2; exit 1; }
+         # The staged commit is one child of the original tooling tip. Check
+         # again after commit hooks have run, then advance the named ref with
+         # that parent as the expected old value. Never merge into $LAND's HEAD.
+         base=$(git -C "$APPLY" rev-parse "$update_commit^") || exit 1
+         land_branch=$(git -C "$LAND" branch --show-current) || exit 1
+         if [ "$land_branch" != "$BRANCH" ] ||
+            [ "$(git -C "$LAND" rev-parse HEAD)" != "$base" ]; then
+           echo "ERROR: '$LAND' left '$BRANCH' or its tip changed. The detached update $update_commit is kept in $APPLY." >&2
+           exit 1
+         fi
+
+         # Update the working tree and index without moving any branch.
+         # A normal switch preserves local edits and refuses collisions, with
+         # --no-overwrite-ignore covering ignored files too.
+         git -C "$LAND" switch --detach --no-overwrite-ignore "$update_commit" \
+           || { echo "ERROR: could not check out $update_commit in $LAND. Inspect $LAND and the update kept in $APPLY." >&2; exit 1; }
+         git -C "$LAND" update-ref --no-deref -m "update-tools: fast-forward $BRANCH" "$land_ref" "$update_commit" "$base" \
+           || { echo "ERROR: could not advance '$BRANCH' from $base. Inspect $LAND and the update $update_commit kept in $APPLY." >&2; exit 1; }
+
+         # Reattach only if $LAND still holds the detached commit we put there.
+         land_branch=$(git -C "$LAND" branch --show-current) || exit 1
+         if [ -n "$land_branch" ] || [ "$(git -C "$LAND" rev-parse HEAD)" != "$update_commit" ]; then
+           echo "ERROR: '$BRANCH' advanced, but $LAND switched during landing. The update $update_commit is kept in $APPLY." >&2
+           exit 1
+         fi
+         git -C "$LAND" switch --no-guess --no-overwrite-ignore "$BRANCH" \
+           || { echo "ERROR: '$BRANCH' advanced, but reattaching $LAND failed. The update $update_commit is kept in $APPLY." >&2; exit 1; }
        fi
-       # $BRANCH must hold the update commit before the landing is claimed or
-       # $APPLY is removed (repo#1622): a switch of $LAND between the check at
-       # the top of this block and the merge lands it on another branch.
-       update_commit=$(git -C "$APPLY" rev-parse HEAD)
-       if ! git -C "$LAND" merge-base --is-ancestor "$update_commit" "refs/heads/$BRANCH" 2>/dev/null; then
-         now_branch=$(git -C "$LAND" symbolic-ref --quiet --short HEAD 2>/dev/null) || now_branch=
-         kept=""
-         if [ "$APPLY" != "$LAND" ]; then kept=" The staging worktree at $APPLY is kept."; fi
-         echo "ERROR: '$BRANCH' does not hold the update commit $update_commit, so nothing is reported as landed: $LAND is on '${now_branch:-a detached HEAD}', and the commit went there. Switch '$LAND' back to '$BRANCH' and cherry-pick $update_commit onto it, or fast-forward it from wherever it sits.$kept" >&2; exit 1
+
+       if ! git -C "$LAND" merge-base --is-ancestor "$update_commit" "$land_ref"; then
+         echo "ERROR: '$BRANCH' does not contain $update_commit. Inspect $LAND and $APPLY before retrying." >&2
+         exit 1
        fi
        if [ "$APPLY" != "$LAND" ]; then
          # A PLAIN remove: the worktree is clean once its commit is on the branch.
@@ -290,39 +289,16 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    fi
    ```
 
-   The fast-forward is refused when `$LAND` moved after the resync was staged
-   against its HEAD, or when `$LAND` carries an uncommitted edit — or an
-   untracked file, an *ignored* one included — on a path the update also
-   changes (repo#1614, repo#1616). The two flags are what make that hold
-   under an operator's git config: under `merge.autoStash` git would stash the
-   edit, land the commit and exit 0 with the re-application left as an index
-   conflict, and by default it silently replaces an ignored file. Nothing is
-   lost either way: `$LAND` keeps its own changes, and the complete update
-   commit exists in the staging worktree, which is kept. Inspect it first
-   (`git -C "$APPLY" status --untracked-files=all` to see what it holds,
-   `git -C "$APPLY" show --stat HEAD` for the update), then commit or stash
-   `$LAND`'s edits — or move the ignored file aside — and retry the
-   `merge --ff-only --no-autostash --no-overwrite-ignore`, or cherry-pick that
-   commit onto `$BRANCH` by sha; remove `$APPLY` — with a plain
-   `worktree remove`, never `--force` — only after the update has landed.
-
-   The tooling block first verifies that `$LAND` is still on `$BRANCH`, the
-   branch step 4 selected (repo#1622). A switch in that checkout since then
-   would take the commit — for a staged Loom run, the fast-forward — onto
-   whatever branch it finds, and still report `Landed on '$BRANCH'`. Off the
-   branch nothing is committed or landed: the update stays intact in
-   `$APPLY`'s working tree and index, and the stop names the branch it found.
-   Put `$LAND` back on `$BRANCH` and re-run the block. After the fast-forward
-   the block verifies that `$BRANCH` holds the update commit before it
-   reports the landing or removes `$APPLY`: a switch of `$LAND` in between
-   lands the commit on another branch, and the stop names that branch and the
-   commit to cherry-pick onto `$BRANCH`.
-
-   Fast-forward-merging into local `$DEFAULT` here would be worse than useless
-   — the commit would exist only where the operator cannot push it, and
-   recovering means exactly the manual cherry-pick-and-reset repo#530
-   describes. Skipping straight to a branch avoids ever creating that
-   unpushable commit.
+   For a staged Loom update, the detached checkout of the new commit keeps
+   unrelated local edits and refuses a collision with a local edit or
+   untracked file, including ignored files. The named-ref write requires
+   the original tooling tip, so it cannot advance a different branch or
+   overwrite a newer tooling tip. A failed landing keeps the complete update
+   commit in `$APPLY`. Inspect both checkouts before resuming, as `$LAND` may
+   be detached. If the branch already contains the saved commit, reattach the
+   checkout when ready. Otherwise, land that commit on `$BRANCH` by SHA after
+   resolving any local conflicts. Remove the staging worktree with a plain
+   `git worktree remove` after the update is on the branch.
 
    **Pushing the `tooling/…` branch and opening the PR happens only on
    explicit operator confirmation — never automatically:**

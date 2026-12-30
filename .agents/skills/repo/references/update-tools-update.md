@@ -264,13 +264,25 @@ For each non-dev tool selected for update — whether it was reported `STALE`
 update the source clone first and preview the drift **in the landing checkout
 `$LAND`**. Check the `layout_version` rule below to choose the update
 mechanism. For every tool, even one without a resync, decide first where its
-updater's writes land, and for a C7 resync tool which form of the resync
-command all three of its runs (preview, local-modification check, apply)
-share:
+updater's writes land. For a C7 resync tool, use the same command for the
+preview and apply.
+
+Before the first preview or footprint snapshot, reserve one private directory
+outside both checkouts for this tool update. Use an absolute temporary root
+(the default is `/tmp`), run this command once, and save the path it prints.
+Stop if allocation fails.
 
 ```bash
-# One resync invocation per tool, bound here once, so the preview, the
-# local-modification check and the apply below all run the same command.
+mktemp -d "${TMPDIR:-/tmp}/repo-landing.XXXXXXXX"
+```
+
+Replace `<landing-dir>` in steps 4 and 5 with the literal path in every
+redirection so Loom's guard can resolve it. Keep the directory through
+confirmation and landing, including any retry of the same landing. Remove
+its files and directory when the update is complete or skipped.
+
+```bash
+# Bind the resync command once for the preview and apply.
 # $APPLY is the checkout the updater writes into, which step 5's snapshots,
 # staging and commit follow: $LAND for every tool but the one rebound here.
 RESYNC=("$LAND/<tool-root>/scripts/resync-installed.sh")
@@ -299,26 +311,18 @@ if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
 fi
 ```
 
-Stop at the preview for C7 resync tools:
+Prepare the source and enter the landing checkout:
 
 ```bash
 git -C <source> pull --ff-only
-# The resync rows resolve their target from cwd (see below), so enter the
-# landing checkout first.
+# The resync rows resolve their target from cwd (see below).
 cd "$LAND"
-# C7 resync tools — Loom (<tool-root> = .loom) and Repo Skills (<tool-root> =
-# .claude/skills/repo); $RESYNC is the same command for either, staged or not.
-# Exit 2 = drift found. Any other status is not an answer — in particular
-# Loom's exit 1 "Refusing to run: invoked from a linked git worktree" means
-# $LAND is a linked worktree on a shape the block above does not stage
-# (<this-repo> itself is one, on the feature / default / uncommitted shape):
-# report it and land the update through the tooling shape instead (--branch).
-"${RESYNC[@]}" --dry-run    # preview drift (exit 2 = drift found)
 ```
 
-Report the preview (where supported), check for repo-local modifications
-using the procedure below, and obtain the operator's choice. For the default
-commit flow, read the landing guide and take its pre-update snapshot in
+For C7 resync tools, run the captured dry-run under **Between the dry-run
+and the apply** below. Report that preview and its flagged paths, then
+obtain the operator's choice. For the default commit flow, read the landing
+guide and take its pre-update snapshot in
 `$LAND` before running any of the apply commands (it applies to a direct
 update; Loom's staged form is read from its staging checkout instead). Never
 hand-copy files.
@@ -492,45 +496,51 @@ across the board:**
 
 #### Between the dry-run and the apply: flag repo-local modifications
 
-**A `would update` path that upstream never touched is a repo-local
-modification about to be destroyed — diff the dry-run against upstream before
-applying.** A resync rewrites managed files wholesale, so any repo-local patch
-to one of them is silently reverted. That has already eaten the same
-`.loom/roles/guide.md` patch three times in this repo, and the third time the
-only thing that caught it was a session memory note — nothing in this flow
-(repo#405). The signal was in the dry-run output every time, and reading it
-costs one `git diff --name-only` per candidate file:
+A path the resync would overwrite is a repo-local modification if upstream
+left that file unchanged since installation.
+Compare the preview's overwrite paths against upstream before asking for
+confirmation, so the operator can preserve an edit that the resync would
+erase (repo#405, repo#1619).
 
-1. **Capture the dry-run's `would update` set.** Exit `2` means drift was
-   found; the preview lines have the shape `  would update <rel>` (alongside
-   `would create` and `would remove`). Only `would update` can destroy local
-   content — a `would create` has nothing to overwrite yet. Run the same
-   `$RESYNC` the preview ran — on the `tooling` shape that is Loom's staged
-   form, without which its dry-run refuses — and read the dry-run's own exit
-   status before filtering: in a pipeline it is `sed`'s `0` that survives, so
-   a refused or failed dry-run reads as an **empty** flagged set, i.e. "no
-   local modifications" (repo#1611). Anything but `0` (in sync) or `2` (drift)
-   is no answer at all: report it and stop.
+1. **Capture the preview and extract its overwrite paths.** Each resync
+   prints its own records:
+
+   | Record | Loom | Repo Skills |
+   |---|---|---|
+   | Overwrite | `would update <rel>` | `would sync <path>` |
+   | New file | `would create <rel>` | `would add <path>` |
+   | Retired file | `would remove <rel>` | `would drop <path>` |
+
+   Extract the path before any detail, such as `(execute bit missing)`.
+   Repo Skills' root `CLAUDE.md` and `AGENTS.md` records only restamp the
+   version token inside the managed block. They have no upstream file to
+   compare and preserve the surrounding content.
 
    ```bash
-   ( cd "$LAND" && "${RESYNC[@]}" --dry-run ) > /tmp/update-tools-dryrun.txt 2>&1; rc=$?
-   # 0 = in sync, 2 = drift found — both are answers. Anything else leaves the
-   # flagged set UNKNOWN (not empty): stop, and show what the dry-run said.
+   rc=0
+   ( cd "$LAND" && "${RESYNC[@]}" --dry-run ) > "<landing-dir>/dry-run.txt" 2>&1 || rc=$?
    case "$rc" in
      0|2) ;;
      *)
-       echo "ERROR: the resync --dry-run exited $rc — the local-modification set is unknown, not empty — stopping before the apply:" >&2
-       sed 's/^/  /' /tmp/update-tools-dryrun.txt >&2
+       echo "ERROR: resync preview exited $rc. Stopping before apply." >&2
+       cat "<landing-dir>/dry-run.txt" >&2
        exit 1 ;;
    esac
-   sed -n 's/^[[:space:]]*would update[[:space:]]*//p' /tmp/update-tools-dryrun.txt \
-     > /tmp/update-tools-would-update.txt
+   sed -nE '
+     /^[[:space:]]*would sync[[:space:]]+(CLAUDE|AGENTS)\.md$/d
+     /^[[:space:]]*would (update|sync)[[:space:]]+/ {
+       s/^[[:space:]]*would (update|sync)[[:space:]]+//
+       s/[[:space:]]+\([^)]*\)$//
+       p
+     }
+   ' "<landing-dir>/dry-run.txt" > "<landing-dir>/overwrites.txt" || exit 1
    ```
 
-   Both streams are captured — Loom's refusal explains itself on stderr — and
-   redirecting to a file already disables the script's ANSI colors, so the
-   captured lines are plain paths; strip escapes yourself if you teed the run
-   through a TTY.
+   Use the saved `dry-run.txt` for the preview report and `overwrites.txt`
+   for the comparisons below. The capture preserves the resync's own status
+   (0 for in sync and 2 for drift) and captures refusals on stderr. If Loom
+   refuses a linked checkout, report it and use the tooling shape
+   (`--branch`), which stages the resync through `--output`.
 
 2. **Map each `<rel>` back to a path in the source clone.** The two trees
    mirror each other, but the prefix is per tool and is documented in that
@@ -556,7 +566,7 @@ costs one `git diff --name-only` per candidate file:
    file since the installed commit, yet the resync still wants to rewrite it —
    the only way both can be true is that the *installed* copy diverged
    locally. **Non-empty output is an ordinary upstream update**: leave it in
-   the normal `would update` list and do not flag it. This is the distinction
+   the normal overwrite list and do not flag it. This is the distinction
    the whole check turns on; a genuine upstream change must never be reported
    as a local modification, or the flag becomes noise the operator learns to
    click through.
@@ -625,7 +635,7 @@ bash commands/repo/tests/test-work-log-docs-pr-self-loop.sh   # must pass again
 - A file that upstream changed **and** carries a repo-local patch has a
   non-empty diff, so it is reported as an ordinary update. Step 5's
   net-negative-lines cross-check is the backstop for that case.
-- `would remove` lines (a payload file retired upstream) delete the installed
+- Retirement records (`would remove` or `would drop`) delete the installed
   copy outright rather than rewriting it. If such a file holds repo-local
   content, save it before applying — the diff check above says nothing about
   it.

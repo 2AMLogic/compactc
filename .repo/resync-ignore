@@ -1,13 +1,13 @@
 # Repo-owned exceptions to the installed Repo Skills (PR #76).
 #
-# Both landing guides carry a local patch: each update-tools run keeps its file
-# lists in a private directory, where v0.31.11 uses fixed /tmp paths that
-# concurrent runs overwrite. A resync or reinstall would undo the patch.
-# They also carry two checks from upstream v0.31.16 (c38bde2, repo#1622): stop
-# on a hook-staged index, and never land on a branch other than the selected one.
+# Both update-tools guides carry local fixes for private preview and landing
+# files and for a named-ref fast-forward of staged Loom updates. They also
+# preserve the upstream overwrite parser (repo#1619) and hook-staged index
+# check (repo#1622). Resync and reinstall preserve these copies.
 #
-# Remove both pins once an upstream release carries the private file lists, then refresh the
-# guides. While pinned, they receive no upstream changes.
-# Regression: scripts/update-tools-landing-test.sh
+# Remove the pins and refresh the guides once the released guides cover these
+# cases. The regression is scripts/update-tools-landing-test.sh.
+.claude/skills/repo/references/update-tools-update.md
+.agents/skills/repo/references/update-tools-update.md
 .claude/skills/repo/references/update-tools-landing.md
 .agents/skills/repo/references/update-tools-landing.md
