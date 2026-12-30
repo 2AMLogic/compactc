@@ -18,12 +18,11 @@ use super::abi::{
     OsdiNode, OsdiNodePair, OsdiNoiseSource, OsdiParamOpvar, Version,
 };
 
-// Multiple opens of the same file can share a single §4.1.1 callback slot.
-// Exclude writes to that slot while a device can call through it.
-pub(super) static LOG_SLOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
-// The same holds for the §4.2.2 table of `$limit` functions: an
-// installation excludes an evaluation that reads the table, and the other
-// way round.
+// Opens of the same file can share the §4.1.1 log slot. Serialize the
+// check and installation so an empty slot is filled before a device can
+// use it. Subsequent opens only read it.
+static LOG_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Installing a §4.2.2 `$limit` function excludes evaluations reading the table.
 pub(super) static LIM_SLOT: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// A loaded OSDI device library.
@@ -650,7 +649,7 @@ impl Library {
             descriptors: exports.descriptors,
             lim_functions: exports.lim_functions,
         };
-        library.install_log(super::eval::record, false);
+        library.install_log();
         Ok(library)
     }
 
@@ -732,36 +731,22 @@ impl Library {
         installed
     }
 
-    /// Installs `log` as the library's `osdi_log` callback (§4.1), through
-    /// which the library reports the messages its Verilog-A code emits.
-    ///
-    /// This replaces the default recorder for all opens of the same library.
-    /// The callback must treat evaluator handles as opaque and must not
-    /// reenter the loader while the slot is in use.
-    ///
-    /// Returns `false` when the library does not export the callback, which it
-    /// may when its code emits no messages (§4).
-    pub fn set_log_callback(&self, log: OsdiLogFn) -> bool {
-        self.install_log(log, true)
-    }
-
-    fn install_log(&self, log: OsdiLogFn, replace: bool) -> bool {
-        let _guard = LOG_SLOT.write().unwrap();
+    fn install_log(&self) {
         // SAFETY: `osdi_log` is a function pointer slot of the library's own
         // making (§4.1.1); writing a function into it is its purpose.
         let Ok(slot) = (unsafe {
             self.handle
                 .get::<*mut Option<OsdiLogFn>>(symbol::LOG.as_bytes())
         }) else {
-            return false;
+            return;
         };
-        // SAFETY: as above; the slot is written only while `self` keeps the
-        // library mapped.
+        let _guard = LOG_SLOT.lock().unwrap();
+        // SAFETY: the mutex serializes initialization and `self` keeps the
+        // slot mapped.
         unsafe {
-            if replace || (**slot).is_none() {
-                **slot = Some(log);
+            if (**slot).is_none() {
+                **slot = Some(super::eval::record);
             }
         }
-        true
     }
 }
