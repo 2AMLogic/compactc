@@ -3,8 +3,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::PathBuf;
 
 use common::Scratch;
 use compactc::osdi::{
@@ -41,16 +40,11 @@ fn fixture_source() -> PathBuf {
         .join("synthetic.rs")
 }
 
-/// Builds the synthetic fixture once for this test binary.
-fn fixture() -> &'static Path {
-    static FIXTURE: OnceLock<(Scratch, PathBuf)> = OnceLock::new();
-    &FIXTURE
-        .get_or_init(|| {
-            let scratch = Scratch::new("fixture");
-            let library = common::compile(scratch.path(), "synthetic", &fixture_source(), &[]);
-            (scratch, library)
-        })
-        .1
+/// Builds the synthetic fixture in a scratch directory owned by the test.
+fn fixture() -> (Scratch, PathBuf) {
+    let scratch = Scratch::new("fixture");
+    let library = common::compile(scratch.path(), "synthetic", &fixture_source(), &[]);
+    (scratch, library)
 }
 
 /// Builds the fixture with one part of its descriptor broken.
@@ -139,8 +133,9 @@ fn close(actual: f64, expected: f64, what: &str) {
 
 #[test]
 fn the_fixture_loads_with_its_version_and_metadata() {
-    let library = Library::open(fixture()).unwrap();
-    assert_eq!(library.path(), fixture());
+    let (_scratch, path) = fixture();
+    let library = Library::open(&path).unwrap();
+    assert_eq!(library.path(), path);
     assert_eq!(library.version(), Version::V0_3);
     assert_eq!(library.version().to_string(), "0.3");
     assert_eq!(library.len(), 1);
@@ -263,7 +258,8 @@ fn the_fixture_loads_with_its_version_and_metadata() {
 
 #[test]
 fn the_setup_routines_initialise_the_model_and_the_instance() {
-    let library = Library::open(fixture()).unwrap();
+    let (_scratch, path) = fixture();
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     let mut device =
         Device::setup(descriptor, 300.15, &[("rs", 250.0), ("cj", 4e-7)], &[]).unwrap();
@@ -294,7 +290,8 @@ fn the_setup_routines_initialise_the_model_and_the_instance() {
 
 #[test]
 fn the_step_bound_belongs_to_the_evaluated_bias() {
-    let library = Library::open(fixture()).unwrap();
+    let (_scratch, path) = fixture();
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
     for (bias, expected) in [([1.0, 0.5], 1.5e-3), ([1.0, 1.0], 2e-3)] {
@@ -309,7 +306,8 @@ fn the_step_bound_belongs_to_the_evaluated_bias() {
 
 #[test]
 fn eval_residuals_jacobian_and_operating_point_match_the_closed_forms() {
-    let library = Library::open(fixture()).unwrap();
+    let (_scratch, path) = fixture();
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     const GM_VALUE: f64 = 2e-3;
     const BETA_VALUE: f64 = 1e-2;
@@ -439,7 +437,8 @@ fn the_spice_rhs_loads_add_jacobian_times_solution_minus_residual() {
 
 #[test]
 fn a_collapsed_instance_has_no_series_branch() {
-    let library = Library::open(fixture()).unwrap();
+    let (_scratch, path) = fixture();
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     const VOLTAGES: [f64; 3] = [1.0, 0.0, 1.0];
     let mut device = Device::setup(descriptor, 300.15, &[("rs", 100.0)], &[("rs", 0.0)]).unwrap();
@@ -479,7 +478,8 @@ fn a_collapsed_instance_has_no_series_branch() {
 
 #[test]
 fn out_of_bounds_parameters_are_reported() {
-    let library = Library::open(fixture()).unwrap();
+    let (_scratch, path) = fixture();
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
 
     // The messages the setup logged before it failed stay with the error.
@@ -788,7 +788,8 @@ endmodule
 
 #[test]
 fn finite_differences_cover_both_parts_including_unlisted_pairs() {
-    let library = Library::open(fixture()).unwrap();
+    let (_scratch, path) = fixture();
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     for rs in [500.0, 0.0] {
         let mut device = Device::setup(
@@ -833,7 +834,8 @@ fn finite_differences_cover_both_parts_including_unlisted_pairs() {
 
 #[test]
 fn each_part_of_the_jacobian_is_held_to_its_own_tolerance() {
-    let library = Library::open(fixture()).unwrap();
+    let (_scratch, path) = fixture();
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     let mut device = Device::setup(
         descriptor,
@@ -1066,7 +1068,8 @@ fn unsafe_layouts_and_unavailable_loads_return_errors() {
 
 #[test]
 fn invalid_samples_cannot_pass_the_check() {
-    let library = Library::open(fixture()).unwrap();
+    let (_scratch, path) = fixture();
+    let library = Library::open(path).unwrap();
     let descriptor = library.descriptor(0).unwrap();
     let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
     for n in [1, 3] {
