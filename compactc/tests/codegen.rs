@@ -1888,6 +1888,41 @@ fn a_value_and_a_condition_that_depends_on_it_are_each_computed_where_read() {
 }
 
 #[test]
+fn a_nested_condition_with_a_later_entry_is_taken_from_the_array() {
+    // `e` is a condition under `V > 0`, tested there by a nested guard, and
+    // is read again under `t > 1.5`, so it has a second, later entry.
+    let text = "`include \"disciplines.vams\"\n\
+         module nested_guard(p, n);\n\
+         inout p, n;\n\
+         electrical p, n;\n\
+         real e, t, y;\n\
+         analog begin\n\
+         e = V(p, n) > 1.0;\n\
+         if (V(p, n) > 0.0) t = e ? 2.0 * V(p, n) : 1.0;\n\
+         else t = 3.0 * V(p, n) + 5.0;\n\
+         if (t > 1.5) y = 2.0 * e; else y = 0.0;\n\
+         I(p, n) <+ y + t;\n\
+         end\n\
+         endmodule\n";
+    // Loading resolves every symbol, so a call of an unwritten function fails.
+    let (_scratch, library) = compiled("nested_guard", text);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (v, current, conductance) in [
+        (-2.0, -1.0, 3.0),
+        (-1.0, 2.0, 3.0),
+        (0.5, 1.0, 0.0),
+        (2.0, 6.0, 2.0),
+    ] {
+        let mut point = device.evaluate(&[v, 0.0]).unwrap();
+        let what = format!("at {v} V");
+        near(point.residuals().unwrap()[0].resistive, current, &what);
+        let entry = point.jacobian().unwrap()[&(0, 0)];
+        near(entry.resistive, conductance, &what);
+    }
+}
+
+#[test]
 fn param_given_and_the_scope_of_a_parameter_are_kept() {
     let scratch = Scratch::new("codegen-given");
     let output = scratch.path().join("given.osdi");

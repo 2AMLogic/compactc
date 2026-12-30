@@ -2173,10 +2173,17 @@ impl<'a> Block<'a> {
     ) -> Result<String, Diagnostic> {
         let there = layout.order.covers(node, first, tested);
         match layout.slots.get(&node) {
-            Some(slot) if !there && !self.inline(node) => Ok(format!(
-                "(c->computed[{0}] ? c->value[{0}] : {1}v{2}(c))",
-                slot.index, layout.prefix, node.0
-            )),
+            // `value` cannot be asked: it knows the guard of the statement,
+            // not these arms, and would call a function that is not written
+            // for a condition with a later entry.
+            Some(slot) if !self.inline(node) => Ok(if there {
+                format!("c->value[{}]", slot.index)
+            } else {
+                format!(
+                    "(c->computed[{0}] ? c->value[{0}] : {1}v{2}(c))",
+                    slot.index, layout.prefix, node.0
+                )
+            }),
             _ => self.value(node),
         }
     }
