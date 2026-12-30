@@ -315,12 +315,87 @@ from 4.0 MB to 3.8 MB.
 | ngspice | 47, executable SHA-256 `e12148baf532d879d2e2053cecc5b498680bd4156a0dc3f69ce4f83e741e1314` |
 | Reference compiler | OpenVAF-Reloaded v24.0.2mob, as above |
 
-### What remains
+### What remained
 
-`compactc` is still about 23 times slower than OpenVAF on this ring. Close to
-half of the samples are still in values computed on demand: the guards of some
-values read one another, so no one order has every condition before its use,
-and whatever is not yet there is computed by calls.
+At `a580e04`, `compactc` was still about 23 times slower than OpenVAF on this
+ring. Close to half of the samples were still in values computed on demand,
+because the guards of some values read one another. The next section removes
+the largest such case.
+
+## Conditions that depend on their own values (2026-12-30)
+
+One value of this model is read under either of two conditions, and one of
+those conditions depends on the value through the branch of the other. No
+single place in an ordered evaluation is after both conditions and ahead of
+every reader. The order broke the loop at a condition, which `eval` then
+computed, with everything under it, by on-demand calls.
+
+Such a value now has one entry for the alternatives whose conditions and
+operands are already there, and later entries for the others. The same ring
+at the base `da30340` and the change `2c64d98`, on one host:
+
+### Profile
+
+`scripts/bsimcmg-profile.sh`, the two libraries alternated:
+
+| Part | Base, run 1 | Base, run 2 | Change, run 1 | Change, run 2 |
+|---|---:|---:|---:|---:|
+| Library: values computed on demand | 28.3 % | 30.5 % | 13.3 % | 14.4 % |
+| Library: values computed in order | 56.1 % | 52.5 % | 68.6 % | 65.7 % |
+| Library: `eval` itself and the rest | 1.4 % | 2.0 % | 1.9 % | 2.3 % |
+| `libm` | 11.0 % | 10.4 % | 10.5 % | 12.4 % |
+| Matrix load time | 1.693 s | 1.620 s | 0.921 s | 1.120 s |
+| Samples | 1605 | 1573 | 932 | 1103 |
+
+What is still computed on demand is mostly values that no ordered entry
+covers, such as noise arguments, operating-point variables and values whose
+guard is too large to keep.
+
+### Ring wall time and checks
+
+`scripts/bsimcmg-ring.sh`, alternated as base, change, in four rounds:
+
+| Build | Run 1 | Run 2 | Run 3 | Run 4 |
+|---|---:|---:|---:|---:|
+| OpenVAF, beside base | 1.18 s | 0.79 s | 0.89 s | 0.79 s |
+| compactc base | 15.4 s | 7.37 s | 7.16 s | 6.89 s |
+| OpenVAF, beside change | 1.32 s | 0.87 s | 1.05 s | 1.10 s |
+| compactc change | 10.4 s | 5.79 s | 7.90 s | 5.47 s |
+
+The host was loaded by other work (1-minute load average 13 to 47 on 16
+logical CPUs) and the process was limited to one CPU of time, so these wall
+times vary too much to give a speed ratio. Every run passed, with a relative
+frequency difference of 6.4e-11. `scripts/bsimcmg-dc.sh` at `2c64d98` passed
+with no difference from OpenVAF at any of the 34 points.
+
+### Compile time
+
+`compactc bsimcmg.va -o compactc.osdi` with each already-built release
+compiler, alternated:
+
+| Build | Run 1 | Run 2 | Library size |
+|---|---:|---:|---:|
+| Base | 53.5 s | 52.9 s | 3458112 bytes |
+| Change | 59.0 s | 54.9 s | 3430320 bytes |
+
+| Item | Value |
+|---|---|
+| Hardware | Intel Xeon Platinum 8488C, 16 logical CPUs, virtual machine, Linux x86_64 |
+| C compiler | `cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` |
+| Rust compiler | `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
+| ngspice | 47, executable SHA-256 `e12148baf532d879d2e2053cecc5b498680bd4156a0dc3f69ce4f83e741e1314`, `OMP_THREAD_LIMIT=1` |
+| Reference compiler | OpenVAF-Reloaded v24.0.2mob, `openvaf-r` SHA-256 `ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a` |
+| `compactc` executables | base `3c0da1c107ff037574287ca1600ed5d62889f03dc478796f4f4dbad0a28fe5af`, change `992978b7b5dd0cd75410c9f2b788c1685893e09f4f5109480c751977c6f2c809` |
+
+The commands, run from a checkout of each revision, with `NGSPICE_BIN` set:
+
+```sh
+cargo build --release -p compactc
+target/release/compactc bsimcmg.va -o compactc.osdi
+scripts/bsimcmg-profile.sh compactc.osdi
+scripts/bsimcmg-ring.sh
+scripts/bsimcmg-dc.sh
+```
 
 ## EOTACC at its closed lower bound
 

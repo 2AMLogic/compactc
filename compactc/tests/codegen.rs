@@ -1842,6 +1842,87 @@ fn a_value_assigned_before_the_selection_that_reads_it_is_guarded_after_its_cond
 }
 
 #[test]
+fn a_value_and_a_condition_that_depends_on_it_are_each_computed_where_read() {
+    // `e` is read under `V > 0` or under `t > 1.5`, and `t` reads `e` under
+    // the first. No one place for `e` is both after the conditions it is read
+    // under and ahead of what reads it.
+    let text = "`include \"disciplines.vams\"\n\
+         module split_guard(p, n);\n\
+         inout p, n;\n\
+         electrical p, n;\n\
+         real e, t, y;\n\
+         analog begin\n\
+         e = exp(V(p, n));\n\
+         if (V(p, n) > 0.0) t = 2.0 * e; else t = 3.0 * V(p, n) + 5.0;\n\
+         if (t > 1.5) y = sqrt(e); else y = 0.0;\n\
+         I(p, n) <+ y + t;\n\
+         end\n\
+         endmodule\n";
+    // Both entries of `e` are in order, so nothing is left to compute on
+    // demand.
+    let c = codegen::c_source_text("split_guard.va", text, &Options::default()).unwrap();
+    assert_eq!(occurrences(&c, "= exp("), 2);
+    assert_eq!(occurrences(&c, "if (!c->computed["), 0);
+    let (_scratch, library) = compiled("split_guard", text);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    // Each way of the two conditions that a bias can take.
+    for v in [-2.0_f64, -1.0, 0.5] {
+        let e = v.exp();
+        let (t, slope) = if v > 0.0 {
+            (2.0 * e, 2.0 * e)
+        } else {
+            (3.0 * v + 5.0, 3.0)
+        };
+        let (y, dy) = if t > 1.5 {
+            (e.sqrt(), 0.5 * e.sqrt())
+        } else {
+            (0.0, 0.0)
+        };
+        let mut point = device.evaluate(&[v, 0.0]).unwrap();
+        let what = format!("at {v} V");
+        near(point.residuals().unwrap()[0].resistive, y + t, &what);
+        let entry = point.jacobian().unwrap()[&(0, 0)];
+        near(entry.resistive, dy + slope, &what);
+    }
+}
+
+#[test]
+fn a_nested_condition_with_a_later_entry_is_taken_from_the_array() {
+    // `e` is a condition under `V > 0`, tested there by a nested guard, and
+    // is read again under `t > 1.5`, so it has a second, later entry.
+    let text = "`include \"disciplines.vams\"\n\
+         module nested_guard(p, n);\n\
+         inout p, n;\n\
+         electrical p, n;\n\
+         real e, t, y;\n\
+         analog begin\n\
+         e = V(p, n) > 1.0;\n\
+         if (V(p, n) > 0.0) t = e ? 2.0 * V(p, n) : 1.0;\n\
+         else t = 3.0 * V(p, n) + 5.0;\n\
+         if (t > 1.5) y = 2.0 * e; else y = 0.0;\n\
+         I(p, n) <+ y + t;\n\
+         end\n\
+         endmodule\n";
+    // Loading resolves every symbol, so a call of an unwritten function fails.
+    let (_scratch, library) = compiled("nested_guard", text);
+    let descriptor = library.descriptor(0).unwrap();
+    let mut device = Device::setup(descriptor, 300.15, &[], &[]).unwrap();
+    for (v, current, conductance) in [
+        (-2.0, -1.0, 3.0),
+        (-1.0, 2.0, 3.0),
+        (0.5, 1.0, 0.0),
+        (2.0, 6.0, 2.0),
+    ] {
+        let mut point = device.evaluate(&[v, 0.0]).unwrap();
+        let what = format!("at {v} V");
+        near(point.residuals().unwrap()[0].resistive, current, &what);
+        let entry = point.jacobian().unwrap()[&(0, 0)];
+        near(entry.resistive, conductance, &what);
+    }
+}
+
+#[test]
 fn param_given_and_the_scope_of_a_parameter_are_kept() {
     let scratch = Scratch::new("codegen-given");
     let output = scratch.path().join("given.osdi");
