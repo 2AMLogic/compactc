@@ -148,6 +148,7 @@ it selects nothing:
 ```bash
 # The one checkout the preview, apply, staging and commit ALL run in.
 LAND="<this-repo>"
+PRIVATE_LAND=0  # Loom may return a checkout already in use.
 if [ "${NO_COMMIT:-0}" = "1" ]; then
   LAND_SHAPE="uncommitted"        # --no-commit / --stage-only: nothing is landed
 elif [ "${FORCE_BRANCH:-0}" = "1" ]; then
@@ -195,9 +196,12 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     # repo, otherwise a sibling scratch directory. `git worktree add -b`
     # takes the name literally — no prefix is applied on this path.
     WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
-    WT="$WT_ROOT/tooling-update-<tool>-<new>"
+    mkdir -p "$WT_ROOT" || exit 1
+    private_root=$(mktemp -d "$WT_ROOT/tooling-update-XXXXXXXX") || exit 1
+    WT="$private_root/worktree"
     git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
       || { echo "ERROR: could not create the tooling worktree $WT — stopping before any update." >&2; exit 1; }
+    PRIVATE_LAND=1
   fi
   # Either arm: $WT must be an existing checkout that is its own repo root.
   # `git -C` on any other existing directory under <this-repo> walks UP into
@@ -420,9 +424,10 @@ checkout that will be committed.
   selects that form on the `tooling` shape (where the bare form cannot run at
   all), into a staging path private to the invocation, and step 5 lands it:
   the staging checkout's own status is staged there, the commit is made with
-  the subject above, and it fast-forwards onto `$LAND`'s branch because `<dir>`
-  was based on `$LAND`'s HEAD; the tooling block then removes the worktree and
-  its parent directory. Run by hand, the script prints the `git add` /
+  the subject above. Only a private checkout created by this run can
+  fast-forward automatically and release the staging worktree. For a managed
+  checkout, stop with the detached commit and staging path for manual landing.
+  Run by hand, the script prints the `git add` /
   `git commit` / `git push` sequence from `<dir>` instead; with `--base`, it
   points at `git cherry-pick <sha>`.
   **Each invocation gets its own staging parent** (`mktemp -d`; the resync

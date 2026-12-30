@@ -51,23 +51,18 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    Stage only the paths recorded for this invocation.
 
    ```bash
-   if [ "$APPLY" != "$LAND" ]; then
-     # But a checkout hook may have STAGED content when that checkout was
-     # created, and Loom withholds its own commit recipe when the index
-     # differs from HEAD (repo#1622). `git add` would stage the update on top
-     # of it — replacing a staged version of any path the update touches —
-     # and `git commit` carries whatever is staged. So the index must still
-     # be HEAD's before anything is staged.
-     index_state=0
-     git -C "$APPLY" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD -- || index_state=$?
-     if [ "$index_state" -eq 1 ]; then
-       echo "ERROR: the staging worktree $APPLY already holds STAGED changes that are not this update's — a checkout hook left them. Nothing was staged or committed, and $APPLY is kept. Inspect its index (git -C $APPLY diff --cached) and working tree (git -C $APPLY diff); commit the update there by hand, or unstage the hook's paths and re-run step 5 from this block." >&2; exit 1
-     elif [ "$index_state" -ne 0 ]; then
-       echo "ERROR: the index of the staging worktree $APPLY could not be compared with HEAD (git diff --cached exited $index_state). Nothing was staged or committed, and $APPLY is kept — inspect it (git -C $APPLY status --untracked-files=all)." >&2; exit 1
-     fi
+   # Every commit shape uses the index. Refuse existing staged content
+   # before adding anything, including a hook's version of an updated file.
+   if ! git -C "$APPLY" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD --; then
+     echo "Cannot verify a clean index in $APPLY. Inspect git diff --cached there before staging the update." >&2
+     exit 1
    fi
-   git -C "$APPLY" add -- $(cat "<landing-dir>/changed.txt") \
-     || { echo "ERROR: could not stage the updater's footprint in $APPLY — nothing was committed; inspect it." >&2; exit 1; }
+   if [ ! -s "<landing-dir>/changed.txt" ]; then
+     echo "No update paths to stage."
+   else
+     git -C "$APPLY" --literal-pathspecs add --pathspec-from-file="<landing-dir>/changed.txt" \
+       || { echo "ERROR: could not stage the updater's footprint in $APPLY — nothing was committed; inspect it." >&2; exit 1; }
+   fi
    ```
 
    If `<landing-dir>/changed.txt` is empty the installer was
@@ -76,17 +71,10 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    the now-idle staging worktree with a plain `worktree remove`, which
    refuses one that is not clean instead of discarding it.
 
-   On the staged path the block first requires the staging index to still be
-   `HEAD`'s (repo#1622). A checkout hook may have staged content when the
-   staging worktree was created, and Loom withholds its own commit recipe for
-   exactly that index. `git add` used to stage the update on top of it and
-   `git commit` carried whatever was staged: the hook's content rode along in
-   the update commit, and a staged version of a path the update touches was
-   replaced. The block now stops instead: nothing staged, nothing committed,
-   the staging worktree kept and named. Inspect its index
-   (`git -C "$APPLY" diff --cached`) against its working tree
-   (`git -C "$APPLY" diff`), then commit the update there by hand, or unstage
-   the hook's paths and re-run the block.
+   If the index already holds changes, stop and leave them intact. Inspect
+   `git -C "$APPLY" diff --cached` and resolve them separately before retrying
+   this block. This applies to local work in a direct checkout and to files
+   staged by checkout hooks in a fresh worktree (repo#1622).
 
    **For a direct update this recipe is unchanged whether step 4 ran a resync
    or a full installer re-run for a `layout_version` bump** — `post − pre`
@@ -100,10 +88,10 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    touched:
 
    ```bash
-   git -C "$APPLY" diff --stat --cached -- $(cat "<landing-dir>/changed.txt")
+   git -C "$APPLY" diff --stat --cached --
    # Net line delta per changed file (added - removed), most-negative first —
    # a resync that dropped a local patch shows up as a large negative number:
-   git -C "$APPLY" diff --numstat --cached -- $(cat "<landing-dir>/changed.txt") \
+   git -C "$APPLY" diff --numstat --cached -- \
      | awk '{printf "%+d\t%s\n", $(1) - $(2), $(3)}' | sort -n
    ```
 
@@ -143,7 +131,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    the checkout *before* the update ran: on the `tooling` shape the updater,
    the footprint snapshot and the commit all happen in the worktree — for
    Loom, in the `--output` staging worktree its resync wrote into, whose
-   commit the block below fast-forwards onto the tooling branch — so neither
+   commit is kept for manual landing in a shared checkout — so neither
    local `$DEFAULT` nor the feature branch the run started on is ever written
    to, and for Loom nor is the primary checkout. Exactly one of the three
    blocks below fires, keyed on `$LAND_SHAPE`:
@@ -175,19 +163,25 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    because the regex has no sha form. (Companion issue proposing a
    content-based guard: rjwalters/loom#12618.)
 
-   **Shape `default` — unprotected, and on the default branch — the original
-   flow, unchanged:**
+   Each commit passes the absolute path of `changed.txt` to the helper. It checks the
+   proposed commit during the ref transaction and refuses any extra paths,
+   including files added by a pre-commit hook.
+
+   **Shape `default` — unprotected, and on the default branch:**
 
    ```bash
-   if [ "$LAND_SHAPE" = "default" ]; then
+   if [ "$LAND_SHAPE" = "default" ] && [ -s "<landing-dir>/changed.txt" ]; then
+     helper="<this-repo>/scripts/update-tools-land-ref.sh"
+     paths="<landing-dir>/changed.txt"
      # On the default branch, and it takes a plain push: commit on a
      # short-lived branch, then fast-forward merge it in — lands on the
      # default branch without a straight-to-main commit.
      tmp="tooling/update-<tool>-<new>"
-     git -C "$LAND" checkout -b "$tmp"
-     git -C "$LAND" commit -m "$MSG"
-     git -C "$LAND" checkout "$DEFAULT"
-     git -C "$LAND" merge --ff-only "$tmp"
+     base=$(git -C "$LAND" rev-parse HEAD) || exit 1
+     git -C "$LAND" checkout -b "$tmp" || exit 1
+     UPDATE_TOOLS_PATHS="$paths" "$helper" "$LAND" "refs/heads/$tmp" "$base" commit -m "$MSG" || exit 1
+     git -C "$LAND" checkout "$DEFAULT" || exit 1
+     git -C "$LAND" merge --ff-only "$tmp" || exit 1
      git -C "$LAND" branch -d "$tmp"
    fi
    ```
@@ -195,10 +189,13 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    **Shape `feature` — on a feature branch, and no `--branch` was passed:**
 
    ```bash
-   if [ "$LAND_SHAPE" = "feature" ]; then
+   if [ "$LAND_SHAPE" = "feature" ] && [ -s "<landing-dir>/changed.txt" ]; then
+     helper="<this-repo>/scripts/update-tools-land-ref.sh"
+     paths="<landing-dir>/changed.txt"
      # Commit here and report where it landed — do NOT switch branches
      # mid-session and disturb the user's working state.
-     git -C "$LAND" commit -m "$MSG"
+     base=$(git -C "$LAND" rev-parse HEAD) || exit 1
+     UPDATE_TOOLS_PATHS="$paths" "$helper" "$LAND" "refs/heads/$CUR" "$base" commit -m "$MSG" || exit 1
      echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
    fi
    ```
@@ -211,6 +208,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
 
    ```bash
    if [ "$LAND_SHAPE" = "tooling" ]; then
+     helper="<this-repo>/scripts/update-tools-land-ref.sh"
+     paths="<landing-dir>/changed.txt"
      # Refuse a checkout already off the branch selected in step 4.
      land_branch=$(git -C "$LAND" symbolic-ref --quiet --short HEAD 2>/dev/null) || land_branch=
      if [ -z "${BRANCH:-}" ] || [ "$land_branch" != "$BRANCH" ]; then
@@ -240,57 +239,23 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        land_ref="refs/heads/$BRANCH"
        commit_ref="$land_ref"
        if [ "$APPLY" != "$LAND" ]; then commit_ref=HEAD; fi
-       helper="<this-repo>/scripts/update-tools-land-ref.sh"
-       update_commit=$("$helper" "$APPLY" "$commit_ref" "$TOOL_BASE" commit -m "$MSG") || {
+       update_commit=$(UPDATE_TOOLS_PATHS="$paths" "$helper" "$APPLY" "$commit_ref" "$TOOL_BASE" commit -m "$MSG") || {
          echo "Commit refused. Inspect the staged update in $APPLY." >&2
          exit 1
        }
 
        if [ "$APPLY" != "$LAND" ]; then
-         # First check out the completed update without advancing a branch.
-         # An ordinary switch preserves local edits and refuses collisions.
-         if [ "$(git -C "$LAND" symbolic-ref -q HEAD)" != "$land_ref" ] ||
+         # A managed worktree may belong to another session. Never switch
+         # its branch or merge into it. Keep the commit reachable for its owner.
+         if [ "${PRIVATE_LAND:-0}" != 1 ] ||
+            [ "$(git -C "$LAND" symbolic-ref -q HEAD)" != "$land_ref" ] ||
             [ "$(git -C "$LAND" rev-parse HEAD)" != "$TOOL_BASE" ]; then
-           echo "Landing checkout changed. Update $update_commit is kept in $APPLY." >&2
+           echo "Manual landing required. Update $update_commit is kept in $APPLY. Inspect $LAND and '$BRANCH' before fast-forwarding." >&2
            exit 1
          fi
-         git -C "$LAND" switch --detach --no-overwrite-ignore "$update_commit" || {
-           echo "Checkout refused. Update $update_commit is kept in $APPLY." >&2
-           exit 1
-         }
-
-         # Acquire the existing branch through Git's worktree ownership check.
-         # If a peer took it, keep the detached commit and never touch the peer.
-         holder="<landing-dir>/publisher"
-         git -C "$APPLY" worktree add --no-guess-remote "$holder" "$BRANCH" || {
-           echo "Could not acquire '$BRANCH'. Update $update_commit is kept in $APPLY for manual landing." >&2
-           exit 1
-         }
-         if [ "$(git -C "$LAND" rev-parse HEAD)" != "$update_commit" ] ||
-            [ -n "$(git -C "$LAND" branch --show-current)" ]; then
-           echo "Landing checkout switched. Inspect $LAND, $holder and $update_commit in $APPLY." >&2
-           exit 1
-         fi
-         if [ "$(git -C "$holder" symbolic-ref -q HEAD)" != "$land_ref" ] ||
-            [ "$(git -C "$holder" rev-parse HEAD)" != "$TOOL_BASE" ]; then
-           echo "Publisher checkout changed. Inspect $holder and the update $update_commit in $APPLY." >&2
-           exit 1
-         fi
-         # Fast-forward through the owning checkout, keeping its index and
-         # files in sync. The transaction rechecks the branch and old tip.
-         "$helper" "$holder" "$land_ref" "$TOOL_BASE" \
+         "$helper" "$LAND" "$land_ref" "$TOOL_BASE" \
            merge --ff-only --no-autostash --no-overwrite-ignore "$update_commit" || {
-           echo "Fast-forward refused. Inspect $holder and the update $update_commit in $APPLY." >&2
-           exit 1
-         }
-         git -C "$APPLY" -c status.showUntrackedFiles=all worktree remove "$holder" || exit 1
-         if [ "$(git -C "$LAND" rev-parse HEAD)" != "$update_commit" ] ||
-            [ -n "$(git -C "$LAND" branch --show-current)" ]; then
-           echo "Landing checkout switched after publication. Update $update_commit is kept in $APPLY." >&2
-           exit 1
-         fi
-         git -C "$LAND" switch --no-guess --no-overwrite-ignore "$BRANCH" || {
-           echo "Could not reattach $LAND. Inspect '$BRANCH' and $update_commit in $APPLY." >&2
+           echo "Fast-forward refused. Inspect $LAND and the update $update_commit in $APPLY." >&2
            exit 1
          }
        fi
@@ -318,12 +283,13 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    while Git holds the transaction locks and forwards the repository's
    normal hooks.
 
-   For staged Loom, the publisher checks out the tooling branch before it
-   fast-forwards. If another worktree acquires the branch first, report the
-   saved SHA and stop before the push prompt. The owner can fast-forward or
-   cherry-pick that SHA when ready. After a refusal, inspect the named
-   worktrees and remove clean temporary ones with plain `git worktree remove`
-   once the update is safely on the selected branch.
+   For staged Loom, only the private checkout created by this invocation
+   fast-forwards automatically. For a managed checkout, stop before the push
+   prompt and report the saved SHA and staging path. Once the owner has
+   confirmed the selected branch and original tip in `$LAND`, they can run
+   `git -C "$LAND" merge --ff-only --no-autostash --no-overwrite-ignore "$update_commit"`.
+   Remove the clean staging checkout with plain `git worktree remove` after
+   verifying the update is on the selected branch.
 
    **Pushing the `tooling/…` branch and opening the PR happens only on
    explicit operator confirmation — never automatically:**

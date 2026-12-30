@@ -34,9 +34,10 @@ block() {
 
 run_block() { # $1 = script, $2 = run name, $3 = its landing directory
   local code=${1//<this-repo>/$ROOT}
-  LAND="$SCRATCH/$2" APPLY="${DIRECT_APPLY:-$SCRATCH/$2-stage}" LAND_SHAPE=tooling BRANCH=tooling \
+  LAND="$SCRATCH/$2" APPLY="${DIRECT_APPLY:-$SCRATCH/$2-stage}" LAND_SHAPE="${SHAPE:-tooling}" BRANCH=tooling \
+    PRIVATE_LAND="${PRIVATE_LAND:-0}" \
     TOOL_BASE="$(git -C "$SCRATCH/$2-stage" rev-parse HEAD)" \
-    CUR=main PROTECTION_SOURCE=test MSG=update \
+    CUR=tooling DEFAULT=trunk PROTECTION_SOURCE=test MSG=update \
     bash -e -c "${code//<landing-dir>/$3}" >/dev/null
 }
 
@@ -92,7 +93,7 @@ interleave() { # $1 = landing guide, $2 = update guide
   local alloc snapshot stage land run first second
   alloc="$(block "$2" 'mktemp -d "${TMPDIR')"
   snapshot="$(block "$1" 'comm -13')"
-  stage="$(block "$1" 'git -C "$APPLY" add --')"
+  stage="$(block "$1" 'git -C "$APPLY" --literal-pathspecs add')"
   land="$(block "$1" '"$LAND_SHAPE" = "tooling"')"
 
   rm -rf "$SCRATCH"/first* "$SCRATCH"/second*
@@ -115,9 +116,9 @@ interleave() { # $1 = landing guide, $2 = update guide
   run_block "$snapshot" first "$first"
   run_block "$snapshot" second "$second"
   run_block "$stage" second "$second"
-  run_block "$land" second "$second"
+  PRIVATE_LAND=1 run_block "$land" second "$second"
   run_block "$stage" first "$first"
-  run_block "$land" first "$first"
+  PRIVATE_LAND=1 run_block "$land" first "$first"
 
   [[ "$(git -C "$SCRATCH/first" diff --name-only HEAD^ HEAD)" == $'hook\nmetadata' ]] ||
     fail "$1: the first landing did not commit exactly hook and metadata"
@@ -147,9 +148,9 @@ fixture() {
 refusals() { # $1 = guide
   local snapshot stage land shim dir base peer
   snapshot="$(block "$1" 'comm -13')"
-  stage="$(block "$1" 'git -C "$APPLY" add --')"
+  stage="$(block "$1" 'git -C "$APPLY" --literal-pathspecs add')"
   land="$(block "$1" '"$LAND_SHAPE" = "tooling"')"
-  rm -rf "$SCRATCH"/staged* "$SCRATCH"/switched* "$SCRATCH"/midway* "$SCRATCH"/late-switch* "$SCRATCH"/advanced* "$SCRATCH"/ignored* "$SCRATCH"/peer* "$SCRATCH"/direct*
+  rm -rf "$SCRATCH"/staged* "$SCRATCH"/switched* "$SCRATCH"/midway* "$SCRATCH"/late-switch* "$SCRATCH"/advanced* "$SCRATCH"/ignored* "$SCRATCH"/peer* "$SCRATCH"/direct* "$SCRATCH"/shared* "$SCRATCH"/installed*
 
   # A hook staged its own version of a path the update also writes.
   fixture staged
@@ -189,7 +190,7 @@ unset $(git rev-parse --local-env-vars)
 git -C "$LAND" switch -q other
 HOOK
   chmod +x "$SCRATCH/midway-repo/.git/hooks/post-commit"
-  if run_block "$land" midway "$dir" 2>/dev/null; then
+  if PRIVATE_LAND=1 run_block "$land" midway "$dir" 2>/dev/null; then
     fail "$1: claimed success after the post-commit branch switch"
   fi
   [[ "$(git -C "$SCRATCH/midway" branch --show-current)" == other ]] ||
@@ -201,62 +202,85 @@ HOOK
   [[ "$(git -C "$SCRATCH/midway-stage" show HEAD:metadata)" == new ]] ||
     fail "$1: did not keep the detached update commit"
 
-  # A peer acquires the branch after LAND detaches. The publisher must
-  # refuse before moving the ref or changing the peer's index or files.
+  # A peer takes tooling during the detached commit. Refuse publication
+  # without touching the peer's index or switching the original checkout.
   fixture peer
   run_block "$snapshot" peer "$dir"
   run_block "$stage" peer "$dir"
-  shim='git() {
-    command git "$@" || return
-    if [[ $1 == -C && $2 == "$LAND" && $3 == switch && $4 == --detach ]]; then
-      command git -C "$LAND" worktree add -q "$LAND-peer" tooling
-    fi
-  }'
-  if run_block "$shim"$'\n'"$land" peer "$dir" 2>/dev/null; then fail "landed under a peer"; fi
+  cat > "$SCRATCH/peer-repo/.git/hooks/post-commit" <<'HOOK'
+#!/usr/bin/env bash
+unset $(git rev-parse --local-env-vars)
+git -C "$LAND" switch -qc ordinary
+git -C "$LAND" worktree add -q "$LAND-peer" tooling
+HOOK
+  chmod +x "$SCRATCH/peer-repo/.git/hooks/post-commit"
+  if PRIVATE_LAND=1 run_block "$land" peer "$dir" 2>/dev/null; then fail "landed under a peer"; fi
   peer="$SCRATCH/peer-peer"
+  [[ "$(git -C "$SCRATCH/peer" branch --show-current)" == ordinary ]] || fail "changed peer selection"
   [[ "$(git -C "$peer" rev-parse HEAD)" == "$base" && -z "$(git -C "$peer" status --porcelain)" ]] ||
     fail "$1: the peer inherited a staged reversal"
   echo mine > "$peer/mine"
   git -C "$peer" add mine
-  git -C "$peer" commit -qm mine
+  git -C "$peer" -c core.hooksPath=/dev/null commit -qm mine
   [[ "$(git -C "$peer" diff --name-only HEAD^ HEAD)" == mine ]] || fail "peer commit included update files"
   [[ "$(git -C "$SCRATCH/peer-stage" show HEAD:metadata)" == new ]] || fail "lost the detached update"
 
-  # A post-checkout hook on the publisher changes LAND after branch acquisition.
+  # Switch immediately after reading the shared checkout's entry branch.
+  # Even a stale successful check must never switch it back or advance a tip.
   fixture late-switch
   run_block "$snapshot" late-switch "$dir"
   run_block "$stage" late-switch "$dir"
-  git -C "$SCRATCH/late-switch" branch other
-  cat > "$SCRATCH/late-switch-repo/.git/hooks/post-checkout" <<'HOOK'
-#!/usr/bin/env bash
-if [[ "$PWD" == */publisher ]]; then
-  unset $(git rev-parse --local-env-vars)
-  git -C "$LAND" switch -q other
-fi
-HOOK
-  chmod +x "$SCRATCH/late-switch-repo/.git/hooks/post-checkout"
-  if run_block "$land" late-switch "$dir" 2>/dev/null; then fail "landed after a late switch"; fi
-  [[ "$(git -C "$SCRATCH/late-switch" branch --show-current)" == other ]] || fail "late switch did not run"
-  [[ "$(git -C "$SCRATCH/late-switch" rev-parse other)" == "$base" &&
+  git -C "$SCRATCH/late-switch" branch ordinary
+  shim='git() {
+    command git "$@" || return
+    if [[ $1 == -C && $2 == "$LAND" && $3 == symbolic-ref ]]; then
+      command git -C "$LAND" switch -q ordinary
+    fi
+  }'
+  if PRIVATE_LAND=0 run_block "$shim"$'\n'"$land" late-switch "$dir" 2>/dev/null; then fail "landed after a late switch"; fi
+  [[ "$(git -C "$SCRATCH/late-switch" branch --show-current)" == ordinary ]] || fail "overrode developer selection"
+  [[ "$(git -C "$SCRATCH/late-switch" rev-parse ordinary)" == "$base" &&
      "$(git -C "$SCRATCH/late-switch" rev-parse tooling)" == "$base" ]] || fail "late switch moved a branch"
   [[ "$(git -C "$SCRATCH/late-switch-stage" show HEAD:metadata)" == new ]] || fail "lost interrupted update"
 
-  # A concurrent real commit on tooling must survive. Even a fast-forwardable
-  # or tree-identical tip cannot replace the selected old value.
+  # A managed checkout stays untouched even when it is still on tooling.
+  fixture shared
+  run_block "$snapshot" shared "$dir"
+  run_block "$stage" shared "$dir"
+  if PRIVATE_LAND=0 run_block "$land" shared "$dir" 2>"$dir/result"; then fail "published in shared checkout"; fi
+  grep -Fq "$(git -C "$SCRATCH/shared-stage" rev-parse HEAD)" "$dir/result" || fail "missing manual SHA"
+  [[ "$(git -C "$SCRATCH/shared" branch --show-current)" == tooling &&
+     "$(git -C "$SCRATCH/shared" rev-parse HEAD)" == "$base" &&
+     -z "$(git -C "$SCRATCH/shared" status --porcelain)" ]] || fail "changed shared checkout"
+
+  # A concurrent real commit on tooling must survive.
   fixture advanced
   run_block "$snapshot" advanced "$dir"
   run_block "$stage" advanced "$dir"
-  shim='git() {
-    command git "$@" || return
-    if [[ $1 == -C && $2 == "$LAND" && $3 == switch && $4 == --detach ]]; then
-      command git -C "$LAND" worktree add -q "$LAND-writer" tooling || return
-      command git -C "$LAND-writer" commit -q --allow-empty -m concurrent || return
-      command git -C "$LAND" worktree remove "$LAND-writer"
-    fi
-  }'
-  if run_block "$shim"$'\n'"$land" advanced "$dir" 2>/dev/null; then fail "overwrote a newer tip"; fi
+  cat > "$SCRATCH/advanced-repo/.git/hooks/post-commit" <<'HOOK'
+#!/usr/bin/env bash
+unset $(git rev-parse --local-env-vars)
+git -C "$LAND" -c core.hooksPath=/dev/null commit -q --allow-empty -m concurrent
+HOOK
+  chmod +x "$SCRATCH/advanced-repo/.git/hooks/post-commit"
+  if PRIVATE_LAND=1 run_block "$land" advanced "$dir" 2>/dev/null; then fail "overwrote a newer tip"; fi
   [[ "$(git -C "$SCRATCH/advanced" log -1 --format=%s tooling)" == concurrent ]] || fail "lost concurrent commit"
   [[ "$(git -C "$SCRATCH/advanced-stage" show HEAD:metadata)" == new ]] || fail "lost detached update"
+
+  # The fast-forward itself installs a repository-relative hook.
+  fixture installed
+  git -C "$SCRATCH/installed" config core.hooksPath .githooks
+  mkdir "$SCRATCH/installed-stage/.githooks"
+  cat > "$SCRATCH/installed-stage/.githooks/post-merge" <<'HOOK'
+#!/bin/sh
+echo "$1 $(git rev-parse HEAD)" >> "$NOTICE"
+HOOK
+  chmod +x "$SCRATCH/installed-stage/.githooks/post-merge"
+  run_block "$snapshot" installed "$dir"
+  run_block "$stage" installed "$dir"
+  PRIVATE_LAND=1 NOTICE="$dir/notice" run_block "$land" installed "$dir"
+  [[ "$(cat "$dir/notice")" == "0 $(git -C "$SCRATCH/installed" rev-parse HEAD)" ]] ||
+    fail "$1: missed the new post-merge hook or invoked it twice"
 
   # Direct Repo Skills updates are committed in LAND. Switch the actual
   # committing worktree during pre-commit, after the entry branch check.
@@ -305,7 +329,7 @@ HOOK
   run_block "$stage" ignored "$dir"
   echo local > "$SCRATCH/ignored-repo/.git/info/exclude"
   echo preserve > "$SCRATCH/ignored/local"
-  if run_block "$land" ignored "$dir" 2>/dev/null; then
+  if PRIVATE_LAND=1 run_block "$land" ignored "$dir" 2>/dev/null; then
     fail "$1: landed over an ignored file"
   fi
   [[ "$(cat "$SCRATCH/ignored/local")" == preserve ]] ||
@@ -314,6 +338,50 @@ HOOK
     fail "$1: advanced tooling despite the ignored file collision"
   [[ "$(git -C "$SCRATCH/ignored-stage" show HEAD:local)" == tracked ]] ||
     fail "$1: did not keep the update after the ignored file collision"
+}
+
+direct_index() {
+  local before snapshot stage land shape dir base checkout run
+  before=$(block "$1" '> "<landing-dir>/pre.txt"')
+  snapshot=$(block "$1" 'comm -13')
+  stage=$(block "$1" '--literal-pathspecs add')
+  for shape in default feature tooling; do
+    run="index-$shape"
+    rm -rf "${SCRATCH:?}/$run"*
+    fixture "$run"
+    checkout="$SCRATCH/$run"
+    if [[ $shape == default ]]; then
+      git -C "$checkout" switch -qc trunk
+      git -C "$checkout" branch -d tooling >/dev/null
+    fi
+    land=$(block "$1" "\"\$LAND_SHAPE\" = \"$shape\"")
+    echo mine > "$checkout/local-notes.txt"
+    git -C "$checkout" add local-notes.txt
+    DIRECT_APPLY="$checkout" run_block "$before" "$run" "$dir"
+    echo new > "$checkout/metadata"
+    DIRECT_APPLY="$checkout" run_block "$snapshot" "$run" "$dir"
+    [[ "$(cat "$dir/changed.txt")" == metadata ]] || fail "incorrect direct snapshot"
+    if DIRECT_APPLY="$checkout" run_block "$stage" "$run" "$dir" 2>/dev/null; then
+      fail "$1: $shape staged over unrelated work"
+    fi
+    [[ "$(git -C "$checkout" diff --cached --name-only)" == local-notes.txt ]] || fail "changed local index"
+    git -C "$checkout" restore --staged local-notes.txt
+    DIRECT_APPLY="$checkout" run_block "$stage" "$run" "$dir"
+    git -C "$checkout" add local-notes.txt
+    if DIRECT_APPLY="$checkout" SHAPE="$shape" run_block "$land" "$run" "$dir" 2>"$dir/refusal"; then
+      fail "$1: $shape consumed a late index addition"
+    fi
+    grep -Fq "Refused unexpected update path: local-notes.txt" "$dir/refusal" || fail "$shape missed the path guard"
+    [[ "$(git -C "$checkout" rev-parse HEAD)" == "$base" &&
+       "$(git -C "$checkout" show :local-notes.txt)" == mine ]] || fail "lost unrelated staged work"
+    git -C "$checkout" restore --staged local-notes.txt
+    if [[ $shape == default ]]; then
+      git -C "$checkout" switch -q trunk
+      git -C "$checkout" branch -d 'tooling/update-<tool>-<new>' >/dev/null
+    fi
+    DIRECT_APPLY="$checkout" SHAPE="$shape" run_block "$land" "$run" "$dir"
+    [[ "$(git -C "$checkout" diff --name-only HEAD^ HEAD)" == metadata ]] || fail "$shape retry included other files"
+  done
 }
 
 for tool_root in .claude .agents; do
@@ -328,6 +396,7 @@ for tool_root in .claude .agents; do
   done
   previews "$ROOT/$update"
   interleave "$ROOT/$landing" "$ROOT/$update"
+  direct_index "$ROOT/$landing"
   refusals "$ROOT/$landing"
   echo "ok: $tool_root update-tools previews and landings"
 done

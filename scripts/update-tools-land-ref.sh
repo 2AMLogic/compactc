@@ -13,7 +13,8 @@ if [[ $name != update-tools-land-ref.sh ]]; then
   else
     unset GIT_CONFIG_PARAMETERS
   fi
-  original="$UPDATE_TOOLS_HOOKS/$name"
+  # Relative hooksPath can point into the tree just installed by a merge.
+  original="$(git rev-parse --path-format=absolute --git-path hooks)/$name"
   if [[ $name == reference-transaction && $1 == prepared ]]; then
     records=$(cat)
     # Git also writes per-worktree bookkeeping refs such as ORIG_HEAD.
@@ -49,6 +50,17 @@ if [[ $name != update-tools-land-ref.sh ]]; then
         exit 1
       fi
     fi
+    # Check the proposed commit, including changes made by pre-commit,
+    # before Git publishes it. A dirty index after staging must not widen it.
+    if [[ $touched == true && -n ${UPDATE_TOOLS_PATHS:-} ]]; then
+      paths=$(git diff-tree --no-commit-id --no-renames --name-only -r "$UPDATE_TOOLS_BASE" "$tip" --)
+      while IFS= read -r path; do
+        if ! grep -Fxq -- "$path" "$UPDATE_TOOLS_PATHS"; then
+          echo "Refused unexpected update path: $path" >&2
+          exit 1
+        fi
+      done <<< "$paths"
+    fi
     if [[ -x "$original" ]]; then "$original" "$@" <<< "$records"; fi
     if [[ $touched == true ]]; then printf '%s\n' "$tip" > "$UPDATE_TOOLS_RECEIPT"; fi
   elif [[ -x "$original" ]]; then
@@ -61,8 +73,7 @@ checkout=$1
 export UPDATE_TOOLS_REF=$2 UPDATE_TOOLS_BASE=$3
 shift 3
 case "$1" in commit|merge) ;; *) echo "Expected commit or merge." >&2; exit 2 ;; esac
-hooks=$(git -C "$checkout" rev-parse --path-format=absolute --git-path hooks)
-export UPDATE_TOOLS_HOOKS=$hooks UPDATE_TOOLS_GIT_PARAMS=${GIT_CONFIG_PARAMETERS-}
+export UPDATE_TOOLS_GIT_PARAMS=${GIT_CONFIG_PARAMETERS-}
 # Keep the temporary hooks on the repository filesystem, including when the
 # file lists under TMPDIR are on a noexec mount.
 git_dir=$(git -C "$checkout" rev-parse --absolute-git-dir)
@@ -78,10 +89,11 @@ if [[ ! -x "$guard/reference-transaction" ]]; then
   echo "Cannot execute the transaction hook in $guard. Inspect $checkout." >&2
   exit 1
 fi
-for hook in "$hooks"/*; do
-  if [[ -f "$hook" && -x "$hook" && ${hook##*/} != reference-transaction ]]; then
-    ln -s reference-transaction "$guard/${hook##*/}"
-  fi
+# Install dispatchers for events, even when the current checkout has no
+# hook yet. A fast-forward can install post-merge or change its target.
+for hook in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite \
+            pre-merge-commit post-merge post-index-change; do
+  ln -s reference-transaction "$guard/$hook"
 done
 git -C "$checkout" -c core.hooksPath="$guard" "$@" >&2
 cat "$UPDATE_TOOLS_RECEIPT"
