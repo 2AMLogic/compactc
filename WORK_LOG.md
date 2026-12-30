@@ -10,7 +10,47 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-30
+
+- **Issue #163** (closed): BSIM-CMG 107: reduce time spent computing values on demand
+- **PR #176**: Reduce BSIM-CMG 107 on-demand value computation by splitting guard entries
+
 ### 2026-12-29
+
+- **Issue #170** (closed): Compile and differentially verify IHP SG13G2 non-quasi-static PSPNQS103VA (psp103_nqs.va) against OpenVAF in ngspice
+- **PR #174**: Verify PSPNQS103VA (psp103_nqs.va) against OpenVAF in ngspice
+- **Issue #168** (closed): Guard scalar EKV derivatives against speculative divide-by-zero on arm64 macOS
+- **PR #171**: Keep guarded divisions from raising FE_DIVBYZERO under clang
+- **Issue #172** (closed): test: extend pdk_sg13g2 differential comparison to IHP SG13G2 cap_cmomi and cap_cmomf RF MoM capacitors
+- **PR #173**: test: compare the SG13G2 MoM capacitors; fix transient load rounding
+- **Issue #136** (closed): Evaluate many instances of a model in one call: first slice of the batched backend
+- **PR #167**: feat: add an experimental batched DC evaluator
+- **Issue #140** (closed): Qualify the BSIM-CMG 107 Jacobian by finite differences at ten bias points
+- **Issue #151** (closed): BSIM-CMG 107 model evaluation is much slower in the compactc library than in the OpenVAF one
+- **PR #164**: perf: compute eval's values in order under their guards (BSIM-CMG 3.4x faster)
+- **Issue #161** (closed): BSIM-CMG 107 subthreshold dI/dV is inconclusive in the finite-difference check: residual noise at the fixed step
+- **PR #166**: Resolve subthreshold Jacobian checks under residual cancellation
+- **Issue #139** (closed): Compare BSIM-CMG 107 DC, AC, noise and transient results between compactc and OpenVAF
+- **PR #156**: Compare BSIM-CMG 107 DC, AC, noise and transient results with OpenVAF
+- **Issue #155** (closed): BSIM-CMG asap7-n transient differs between builds under chgtol=1e-18
+- **PR #158**: Trace and qualify the BSIM-CMG single-device transient
+- **Issue #135** (closed): Compare PSP103 compiled by compactc with OpenVAF on the IHP SG13G2 transistors
+- **PR #145**: Compare compactc PSP103 with OpenVAF on the IHP SG13G2 transistors
+- **Issue #143** (closed): compactc PSP103 library stalls ngspice's transient-op fallback where the OpenVAF library finishes
+- **PR #159**: Record the PSP103 strict DC sweep stall and its controls
+- **PR #162**: Add the BSIM-CMG 107 finite-difference Jacobian check (does not pass in subthreshold yet)
+- **Issue #154** (closed): Value at a scaled closed range bound is accepted by compactc and rejected by OpenVAF
+- **PR #157**: test: cover model overrides at a scaled closed lower bound
+- **Issue #134** (closed): Compile the idt operator, which PSP103 with non-quasi-static effects needs
+- **PR #142**: Compile the idt operator, which PSP103 with non-quasi-static effects needs
+- **Issue #141** (closed): Compare a nine-stage BSIM-CMG 107 ring oscillator between compactc and OpenVAF builds
+- **PR #152**: Compare a BSIM-CMG 107 ring oscillator between compactc and OpenVAF
+- **Issue #147** (closed): Predefine __VAMS_COMPACT_MODELING__: CMC models compiled with default settings take the generic macro branches
+- **PR #150**: Predefine __VAMS_COMPACT_MODELING__
+- **Issue #137** (closed): Compare VBIC, R3_CMC and MOSVAR compiled by compactc with OpenVAF on IHP SG13G2 devices
+- **PR #148**: test: compare the IHP SG13G2 VBIC, R3_CMC and MOSVAR models with OpenVAF in ngspice
+- **Issue #138** (closed): Compare BSIM-CMG 107 compiled by compactc with OpenVAF in ngspice
+- **PR #144**: Fix NaN Jacobian of pow at a zero base (BSIM-CMG DC failure)
 
 - **Issue #119** (closed): Share OSDI fixture compilation and loading across codegen and opvars tests
 - **PR #129**: test: share OSDI fixture compilation and loading
