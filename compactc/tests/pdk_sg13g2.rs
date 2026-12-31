@@ -19,7 +19,8 @@
 //! `compactc/ihp-sg13g2` under `$XDG_CACHE_HOME` or `~/.cache` by default.
 //! A failed download, hash, compilation, library load or simulation fails
 //! the test naming the input or case. `COMPACTC_PDK_ONLY` restricts the run
-//! to the cases whose name contains its value. The limits, the decks and
+//! to the cases whose name contains its value, and fails if there is none.
+//! The limits, the decks and
 //! the results of a run are recorded in `docs/pdk-comparisons/ihp-sg13g2.md`.
 
 mod common;
@@ -363,14 +364,10 @@ fn the_sg13g2_models_match_openvaf_in_ngspice() {
     report.decks(&cases);
 
     let only = std::env::var("COMPACTC_PDK_ONLY").ok();
+    let selected = select_cases(&cases, only.as_deref()).unwrap_or_else(|err| panic!("{err}"));
     let started = Instant::now();
     let mut failures = Vec::new();
-    let mut skipped = 0;
-    for case in &cases {
-        if only.as_ref().is_some_and(|only| !case.name.contains(only)) {
-            skipped += 1;
-            continue;
-        }
+    for case in &selected {
         match run_case(&harness, case) {
             Ok(outcome) => {
                 report.case(&outcome);
@@ -383,12 +380,50 @@ fn the_sg13g2_models_match_openvaf_in_ngspice() {
             }
         }
     }
-    report.finished(cases.len() - skipped, started.elapsed(), &failures);
+    report.finished(selected.len(), started.elapsed(), &failures);
     assert!(
         failures.is_empty(),
         "{} case(s) above the limits:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// The cases whose name contains `only`, or all of them without a filter.
+/// A filter that matches no case is an error: the run would compare nothing.
+fn select_cases<'a>(cases: &'a [Case], only: Option<&str>) -> Result<Vec<&'a Case>, String> {
+    let selected: Vec<&Case> = cases
+        .iter()
+        .filter(|case| only.is_none_or(|only| case.name.contains(only)))
+        .collect();
+    match only {
+        Some(only) if selected.is_empty() => Err(format!(
+            "COMPACTC_PDK_ONLY={only:?} matches none of the {} case names",
+            cases.len()
+        )),
+        _ => Ok(selected),
+    }
+}
+
+#[test]
+fn a_case_filter_that_matches_nothing_is_an_error() {
+    let case = Case {
+        name: "gummel temp=27".to_owned(),
+        compactc: PathBuf::new(),
+        openvaf: PathBuf::new(),
+        deck: Rc::new(|_| Deck::new("unused")),
+        analysis: Analysis::Op,
+        derived: Vec::new(),
+        zero_resistors: false,
+        shape: None,
+    };
+    let cases = [case];
+    let count = |only| select_cases(&cases, only).map(|selected| selected.len());
+    assert_eq!(count(None), Ok(1));
+    assert_eq!(count(Some("gummel")), Ok(1));
+    assert_eq!(
+        count(Some("aligned=0")),
+        Err("COMPACTC_PDK_ONLY=\"aligned=0\" matches none of the 1 case names".to_owned())
     );
 }
 

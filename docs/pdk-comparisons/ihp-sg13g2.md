@@ -169,9 +169,10 @@ In the zero-resistance DC sweeps the largest absolute differences are
 2.2e-12 A in `output`, all within 1e-11 A + 1e-6 relative.
 
 The current gain in the zero-resistance Gummel sweeps deviates by up to
-1.1e-2 relative at Vbe 0.64 V, where `|Ib|` is near the current floor and a
-gain of 3009 is the ratio of two such currents; with the PDK resistances the
-largest deviation of the gain is 5.5e-8.
+1.1e-2 relative at Vbe 0.64 V (27 °C). The gain is 3009 there: `|Ic|`, about
+385 nA, is 38,500 times the 0.01 nA absolute floor, but `|Ib|`, about
+0.128 nA, is only 13 times it, so the sensitivity comes from the denominator.
+With the PDK resistances the largest deviation of the gain is 5.5e-8.
 
 With the five-terminal node free and self-heating on, both libraries give a
 temperature rise of 84.15 K (Vbe 1.0 V, Vce 1.5 V).
@@ -332,7 +333,7 @@ COMPACTC_PDK_SG13G2=1 NGSPICE_BIN=/path/to/ngspice \
 `OPENVAF_BIN` names another OpenVAF binary instead of the pinned release;
 `COMPACTC_OPENVAF_ARCHIVE` a copy of the pinned archive on disk;
 `COMPACTC_PDK_CACHE` the download directory; `COMPACTC_PDK_ONLY=<text>`
-runs the cases whose name contains `<text>`, for example
+runs the cases whose name contains `<text>` (and fails if none does), for example
 `COMPACTC_PDK_ONLY=thermal-node-5t` for the five-terminal cases and
 `COMPACTC_PDK_ONLY=cmom` for the MoM capacitors. The
 report, with one deck per family and every case's widest deviations, goes
