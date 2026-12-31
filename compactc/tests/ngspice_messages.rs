@@ -11,7 +11,7 @@ mod common;
 
 use std::f64::consts::TAU;
 
-use common::{relative, Scratch};
+use common::{ngspice, relative, Scratch};
 use compactc::codegen;
 use compactc_harness::{AcScale, Analysis, Deck, Harness, RawData, RawFormat};
 
@@ -343,26 +343,7 @@ fn run_output(
     analysis: &Analysis,
 ) -> (std::process::ExitStatus, String) {
     let text = deck.render(analysis, RawFormat::Ascii).unwrap();
-    let path = scratch.write(name, &text);
-    let output = std::process::Command::new(harness.ngspice().path())
-        // ngspice 42 can interleave a message's prefix and payload with
-        // those of another instance when it evaluates them in parallel.
-        .env("OMP_THREAD_LIMIT", "1")
-        .args(["-n", "-b", "-r"])
-        .arg(path.with_extension("raw"))
-        .arg(&path)
-        .current_dir(scratch.path())
-        // ngspice evaluates device instances on OpenMP threads, whose
-        // `OSDI(level) instance: ` prefixes and messages can interleave on
-        // one line. One thread keeps each instance's lines whole.
-        // `OMP_NUM_THREADS` does not do this: ngspice sets its own count.
-        .env("OMP_THREAD_LIMIT", "1")
-        .output()
-        .expect("run ngspice");
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let (_, output) = ngspice::batch(harness, scratch, name, &text);
+    let log = ngspice::console(&output);
     (output.status, log)
 }

@@ -23,9 +23,8 @@
 mod common;
 
 use std::path::Path;
-use std::process::Command;
 
-use common::Scratch;
+use common::{ngspice, Scratch};
 use compactc::codegen;
 use compactc_harness::{Analysis, Deck, Harness, RawData, RawFormat};
 
@@ -52,21 +51,13 @@ fn run(harness: &Harness, deck: &Deck, analysis: &Analysis) -> (RawData, String)
         .replace(".end\n", ".option acct\n.end\n");
     assert!(text.contains(".option acct"), "{text}");
     let scratch = Scratch::new("ngspice-limit");
-    let deck_path = scratch.write("deck.cir", &text);
-    let raw_path = scratch.path().join("plot.raw");
-    let output = Command::new(harness.ngspice().path())
-        .args(["-n", "-b", "-r"])
-        .arg(&raw_path)
-        .arg(&deck_path)
-        .output()
-        .expect("run ngspice");
-    let printed = String::from_utf8_lossy(&output.stdout).to_string()
-        + &String::from_utf8_lossy(&output.stderr);
+    let (raw_path, output) = ngspice::batch(harness, &scratch, "deck.cir", &text);
+    let printed = ngspice::console(&output);
     assert!(
         output.status.success(),
         "ngspice failed on\n{text}\n{printed}"
     );
-    let bytes = std::fs::read(&raw_path).expect("ngspice writes the plot");
+    let bytes = std::fs::read(raw_path).expect("ngspice writes the plot");
     let plot = RawData::parse(&bytes).expect("the plot reads");
     eprintln!("{}", printed.trim());
     (plot, printed)
@@ -115,17 +106,7 @@ fn ngspice_limits_the_stiff_diode_to_the_operating_point_it_finds_without_limiti
     let Some(harness) = Harness::for_test() else {
         return;
     };
-    let version = Command::new(harness.ngspice().path())
-        .arg("-v")
-        .output()
-        .expect("run ngspice -v");
-    let banner = String::from_utf8_lossy(&version.stdout).to_string()
-        + &String::from_utf8_lossy(&version.stderr);
-    let release = banner
-        .lines()
-        .find(|line| line.contains("ngspice-"))
-        .unwrap_or("ngspice, version unknown");
-    eprintln!("limiting check: {}", release.trim());
+    eprintln!("limiting check: {}", ngspice::release(&harness));
 
     let scratch = Scratch::new("ngspice-limit-libraries");
     let compile = |name: &str, text: &str| {
@@ -237,4 +218,33 @@ fn ngspice_limits_the_stiff_diode_to_the_operating_point_it_finds_without_limiti
             &format!("v(b) at {source} V with and without $limit"),
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_batch_accepts_relative_ngspice_and_tmpdir() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let caller = Scratch::new("ngspice-relative-paths");
+    let binary = std::path::absolute(harness.ngspice().path()).unwrap();
+    std::os::unix::fs::symlink(binary, caller.path().join("simulator")).unwrap();
+
+    // Run the limiting test in its own process so the relative paths exercise
+    // simulator discovery, deck and plot I/O, and OSDI loading.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ngspice_limits_the_stiff_diode_to_the_operating_point_it_finds_without_limiting",
+            "--nocapture",
+        ])
+        .current_dir(caller.path())
+        .env("NGSPICE_BIN", "./simulator")
+        .env("TMPDIR", ".")
+        .env("COMPACTC_REQUIRE_NGSPICE", "1")
+        .output()
+        .unwrap();
+    let log = ngspice::console(&output);
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("limiting check:"), "{log}");
 }

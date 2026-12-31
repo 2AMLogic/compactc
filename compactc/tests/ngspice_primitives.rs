@@ -61,9 +61,8 @@
 mod common;
 
 use std::path::PathBuf;
-use std::process::Command;
 
-use common::Scratch;
+use common::{ngspice, Scratch};
 use compactc::codegen;
 use compactc_harness::{AcScale, Analysis, Compare, Deck, Harness, RawData, Tolerance};
 
@@ -106,24 +105,15 @@ impl Bench {
     /// `None` when there is no ngspice to compare with.
     fn new(device: Device) -> Option<Self> {
         let harness = Harness::for_test()?;
-        let path = harness.ngspice().path().to_owned();
-        let version = Command::new(&path)
-            .arg("-v")
-            .output()
-            .unwrap_or_else(|err| panic!("cannot run {}: {err}", path.display()));
-        let banner = String::from_utf8_lossy(&version.stdout).to_string()
-            + &String::from_utf8_lossy(&version.stderr);
-        let release = banner
-            .lines()
-            .find(|line| line.contains("ngspice-"))
-            .unwrap_or_else(|| {
-                panic!(
-                    "{} does not identify itself as ngspice; set NGSPICE_BIN to an ngspice \
-                     built with OSDI v0.3 support. It printed:\n{banner}",
-                    path.display()
-                )
-            });
-        eprintln!("{}: {}; {OPTIONS}", device.name, release.trim());
+        let banner = ngspice::banner(&harness);
+        let release = ngspice::release_line(&banner).unwrap_or_else(|| {
+            panic!(
+                "{} does not identify itself as ngspice; set NGSPICE_BIN to an ngspice \
+                 built with OSDI v0.3 support. It printed:\n{banner}",
+                harness.ngspice().path().display()
+            )
+        });
+        eprintln!("{}: {}; {OPTIONS}", device.name, release);
 
         let scratch = Scratch::new("ngspice-primitives");
         let library = scratch.path().join(format!("{}.osdi", device.name));

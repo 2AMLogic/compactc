@@ -22,9 +22,8 @@ mod common;
 
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use common::Scratch;
+use common::{ngspice, Scratch};
 use compactc::codegen;
 use compactc_harness::{AcScale, Analysis, Compare, Comparison, Deck, Harness, RawData, Tolerance};
 
@@ -202,22 +201,6 @@ fn device(
         .saves(["i(vd)", "i(vs)", "i(vg)", "i(vb)"])
 }
 
-/// The ngspice release of the harness, for the record.
-fn release(harness: &Harness) -> String {
-    let output = Command::new(harness.ngspice().path())
-        .arg("-v")
-        .output()
-        .expect("run ngspice -v");
-    let banner = String::from_utf8_lossy(&output.stdout).to_string()
-        + &String::from_utf8_lossy(&output.stderr);
-    banner
-        .lines()
-        .find(|line| line.contains("ngspice-"))
-        .unwrap_or("ngspice, version unknown")
-        .trim()
-        .to_owned()
-}
-
 /// Compiles the fixture once, and prints the conditions of the comparisons.
 fn compiled() -> (Scratch, PathBuf) {
     let scratch = Scratch::new("ngspice-mosfet");
@@ -267,7 +250,7 @@ fn ngspice_gives_the_compiled_mosfet_the_drain_current_of_its_level_1_one_in_dc(
         return;
     };
     let (_scratch, library) = compiled();
-    eprintln!("mosfet comparison: {}", release(&harness));
+    eprintln!("mosfet comparison: {}", ngspice::release(&harness));
 
     // 1e-13 A is above the gmin current of the junctions, 7e-15 A at the
     // largest drain-bulk voltage of 7 V, and 1e-9 relative is far below the
@@ -343,7 +326,7 @@ fn ngspice_gives_the_compiled_mosfet_the_terminal_currents_of_its_level_1_one_un
         return;
     };
     let (_scratch, library) = compiled();
-    eprintln!("mosfet comparison: {}", release(&harness));
+    eprintln!("mosfet comparison: {}", ngspice::release(&harness));
 
     // The built-in device keeps the channel charge of the Meyer model: in
     // saturation 2/3 of its 3.5e-22 F oxide capacitance from the gate to
@@ -510,7 +493,7 @@ fn ngspice_gives_a_cmos_inverter_of_compiled_mosfets_the_output_of_one_of_level_
         return;
     };
     let (_scratch, library) = compiled();
-    eprintln!("mosfet comparison: {}", release(&harness));
+    eprintln!("mosfet comparison: {}", ngspice::release(&harness));
     eprintln!(
         "inverter: supply {SUPPLY} V, load {} kOhm and 100 pF, \
          input 0 to {SUPPLY} V with 20 ns edges at 200 ns and 1 µs",

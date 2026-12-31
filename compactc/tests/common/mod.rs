@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+pub mod ngspice;
 mod scratch;
 
 use std::ffi::OsString;
