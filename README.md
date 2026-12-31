@@ -49,6 +49,11 @@ and transient matrix. All 24 analysis cells passed, including the transient
 with the adjusted ASAP7 nMOS card. Only the published-card load check failed.
 OpenVAF rejected its `EOTACC` value and compactc accepted it.
 
+The [BSIM-CMG 111.2.1 checks](docs/bsimcmg111.md) build the unmodified model,
+check its Jacobian at 24 points and compare DC, AC, noise, transient and a
+ring oscillator with the OpenVAF build for both polarities, at the shipped
+defaults. The recorded run passed.
+
 The [DIODE_CMC comparison](docs/diode-cmc.md) covers forward and reverse DC,
 AC capacitance, noise and switching. Both cards passed all five checks at
 27 °C and 85 °C.

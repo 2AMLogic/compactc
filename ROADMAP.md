@@ -54,6 +54,10 @@ and loads libraries in-process and skips the external ngspice checks.
   accepted on a reduced deck. The currents met their bounds with two tighter
   step caps. [Matrix and device measurements](docs/bsimcmg.md) ·
   [Reduced transient](docs/bsimcmg-transient.md)
+- **BSIM-CMG 111.2.1.** The unmodified model builds, and on 2026-12-31 its
+  Jacobian check and its DC, AC, noise, transient and ring-oscillator
+  comparisons with OpenVAF passed for both polarities at the shipped defaults
+  (#202). No foundry card was run. [Checks and record](docs/bsimcmg111.md)
 - **Other IHP SG13G2 devices.** The comparison covers VBIC 1.3, the R3_CMC
   resistor and the MOSVAR varactor (#137), plus two MoM capacitors (#172).
   With both compilers at their defaults, all 227 cases of the recorded run
@@ -92,8 +96,8 @@ above. No sequence has been set for these items.
 - Plan item 3 includes numerical conditioning beyond `limexp`, such as
   smooth clamping. Correlated noise, table inputs from arrays or files, and
   the timing of noise derivatives also remain open.
-- Plan item 4 names BSIM-CMG 111 and OSDI v0.4. The recorded BSIM-CMG
-  comparisons use version 107, and `compactc` emits OSDI v0.3.
+- Plan item 4 names OSDI v0.4, and `compactc` emits OSDI v0.3. BSIM-CMG 111
+  has been checked at its defaults only.
 - Plan item 5 calls for a structure-of-arrays Rust SIMD backend. Its timing
   and the capsaicin/chronos interface remain undecided.
 
@@ -134,8 +138,7 @@ Ruled out by the repository's own rules:
    build that loads OpenVAF-Reloaded’s v0.4 output and an ngspice 42 build
    that refuses it. [Harness compatibility measurements](compactc-harness/README.md)
 2. **Model scope (narrowed).** Work has already reached the long-channel EKV
-   fixture, PSP103, BSIM-CMG 107 and VBIC. BSIM-CMG 111 is named in plan
-   item 4. Do HICUM and MEXTRAM, named in the README’s motivation, also
+   fixture, PSP103, BSIM-CMG 107 and 111 and VBIC. Do HICUM and MEXTRAM, named in the README’s motivation, also
    belong in the verification plan? [README](README.md#why-build-this)
 3. What is the acceptance bar for ngspice parity? Plan item 4 says
    “verified bit-for-bit.” The primitive suite uses absolute bounds of
