@@ -27,8 +27,8 @@ use std::mem::{size_of, MaybeUninit};
 use std::ptr::null_mut;
 
 use super::{
-    access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, Descriptor, OsdiInitInfo,
-    OsdiSimInfo, OsdiSimParas, NO_OFFSET,
+    access_flag, calc, eval_ret, init_error, jacobian_entry, log, param, Descriptor,
+    LoadResidualFn, OsdiInitInfo, OsdiSimInfo, OsdiSimParas, NO_OFFSET,
 };
 
 extern "C" {
@@ -890,31 +890,13 @@ impl Evaluation<'_, '_> {
     /// end, as [`Self::load_residuals`] adds the residuals. `load_spice_rhs`
     /// adds the same terms among its own.
     pub fn load_limit_rhs(&mut self, r: &mut [f64], q: &mut [f64]) -> Result<(), EvalError> {
-        if r.len() < self.solution.len() || q.len() < self.solution.len() {
-            return Err(EvalError::ShortDestination);
-        }
         let raw = self.device.descriptor.raw();
-        let resist = raw
-            .load_limit_rhs_resist
-            .ok_or(EvalError::MissingCallback("load_limit_rhs_resist"))?;
-        let react = raw
-            .load_limit_rhs_react
-            .ok_or(EvalError::MissingCallback("load_limit_rhs_react"))?;
-        // SAFETY: §§3.8–3.9 add to initialized arrays covering all mapped
-        // slots, after eval requested both limit terms.
-        unsafe {
-            resist(
-                self.device.instance_ptr(),
-                self.device.model_ptr(),
-                r.as_mut_ptr(),
-            );
-            react(
-                self.device.instance_ptr(),
-                self.device.model_ptr(),
-                q.as_mut_ptr(),
-            );
-        }
-        Ok(())
+        self.load_pair(
+            r,
+            q,
+            (raw.load_limit_rhs_resist, "load_limit_rhs_resist"),
+            (raw.load_limit_rhs_react, "load_limit_rhs_react"),
+        )
     }
 
     /// Residuals assembled by the library, in independent unknown order.
@@ -936,18 +918,34 @@ impl Evaluation<'_, '_> {
     /// Add both residuals into existing vectors in independent unknown order,
     /// with one additional slot at the end for ground.
     pub fn load_residuals(&mut self, r: &mut [f64], q: &mut [f64]) -> Result<(), EvalError> {
+        let raw = self.device.descriptor.raw();
+        self.load_pair(
+            r,
+            q,
+            (raw.load_residual_resist, "load_residual_resist"),
+            (raw.load_residual_react, "load_residual_react"),
+        )
+    }
+
+    /// Runs a resistive and a reactive load of OSDI v0.3 §§3.6–3.9, each
+    /// given with the name an error reports it by. Nothing is written unless
+    /// both destinations are long enough and both callbacks are present.
+    /// The callbacks shall be one such pair of this device's descriptor.
+    fn load_pair(
+        &mut self,
+        r: &mut [f64],
+        q: &mut [f64],
+        (resist, resist_name): (Option<LoadResidualFn>, &'static str),
+        (react, react_name): (Option<LoadResidualFn>, &'static str),
+    ) -> Result<(), EvalError> {
         if r.len() < self.solution.len() || q.len() < self.solution.len() {
             return Err(EvalError::ShortDestination);
         }
-        let raw = self.device.descriptor.raw();
-        let resist = raw
-            .load_residual_resist
-            .ok_or(EvalError::MissingCallback("load_residual_resist"))?;
-        let react = raw
-            .load_residual_react
-            .ok_or(EvalError::MissingCallback("load_residual_react"))?;
-        // SAFETY: §§3.6–3.7 add to initialized arrays covering all mapped
-        // slots including ground, after eval requested both residuals.
+        let resist = resist.ok_or(EvalError::MissingCallback(resist_name))?;
+        let react = react.ok_or(EvalError::MissingCallback(react_name))?;
+        // SAFETY: §§3.6–3.9 add to initialized arrays covering all mapped
+        // slots including ground, after eval requested both residuals and
+        // both limit terms.
         unsafe {
             resist(
                 self.device.instance_ptr(),
