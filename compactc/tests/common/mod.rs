@@ -14,7 +14,7 @@ use std::process::Command;
 use compactc::codegen::{self, Options};
 use compactc::osdi::Library;
 
-pub type Scratch = scratch::Scratch;
+pub use scratch::Scratch;
 
 /// The crate directory: where the fixture and the ABI declarations live.
 pub fn crate_dir() -> PathBuf {
