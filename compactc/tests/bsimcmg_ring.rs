@@ -7,13 +7,16 @@
 //! measurement rules that the constants below implement.
 
 mod common;
+#[path = "common/ring.rs"]
+mod oscillation;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::Scratch;
 use compactc::codegen;
-use compactc_harness::{compile_openvaf, Analysis, Deck, Harness, Ngspice, RawData, RawFormat};
+use compactc_harness::{compile_openvaf, Analysis, Deck, Harness, Ngspice, RawFormat};
+use oscillation::{measure, samples, Oscillation};
 
 const STAGES: usize = 9;
 const VDD: f64 = 0.7;
@@ -22,19 +25,8 @@ const STEP: f64 = 1e-12;
 const STOP: f64 = 6e-9;
 /// Start of the measurement window, which ends at [`STOP`].
 const WINDOW: f64 = 1.5e-9;
-/// Steady oscillation: at least this many full periods in the window,
-const MIN_PERIODS: usize = 5;
-/// every period this close to the mean period, relative to it,
-const PERIOD_SPREAD: f64 = 5e-3;
-/// every cycle reaching above `HIGH` and below `LOW`,
-const HIGH: f64 = 0.9 * VDD;
-const LOW: f64 = 0.1 * VDD;
-/// and every peak-to-peak amplitude this close to the mean amplitude, with no
-/// more than a period after the last rising crossing.
-const AMPLITUDE_SPREAD: f64 = 1e-2;
 /// The bound on `|f_compactc - f_openvaf| / f_openvaf`.
 const FREQUENCY_LIMIT: f64 = 1e-3;
-
 /// The path an environment variable must name.
 fn required(name: &str) -> PathBuf {
     std::env::var_os(name)
@@ -61,101 +53,6 @@ fn ring(library: &Path) -> Deck {
     deck.line(".ic v(n1)=0").saves(["v(n1)"])
 }
 
-/// A steady oscillation measured in the window.
-struct Oscillation {
-    frequency: f64,
-    periods: usize,
-    period_spread: f64,
-    amplitude: f64,
-    amplitude_spread: f64,
-}
-
-/// The largest deviation from the mean, relative to it, and the mean.
-fn spread(values: &[f64]) -> (f64, f64) {
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    let worst = values
-        .iter()
-        .map(|value| (value - mean).abs() / mean)
-        .fold(0.0, f64::max);
-    (worst, mean)
-}
-
-/// Frequency from the rising crossings of `VDD / 2`, each placed by linear
-/// interpolation, as whole periods over the time they span. An error says
-/// which part of the steady-oscillation definition the samples miss.
-fn measure(time: &[f64], voltage: &[f64]) -> Result<Oscillation, String> {
-    let middle = VDD / 2.0;
-    // Each crossing with the index of the first sample at or above the middle.
-    let mut crossings = Vec::new();
-    for index in 1..time.len() {
-        let (before, after) = (voltage[index - 1], voltage[index]);
-        if before < middle && after >= middle {
-            let fraction = (middle - before) / (after - before);
-            let at = time[index - 1] + fraction * (time[index] - time[index - 1]);
-            if at >= WINDOW {
-                crossings.push((at, index));
-            }
-        }
-    }
-    let periods = crossings.len().saturating_sub(1);
-    if periods < MIN_PERIODS {
-        return Err(format!(
-            "no steady oscillation: {periods} full periods in the window, need {MIN_PERIODS}"
-        ));
-    }
-    let mut lengths = Vec::new();
-    let mut amplitudes = Vec::new();
-    for pair in crossings.windows(2) {
-        let cycle = &voltage[pair[0].1..pair[1].1];
-        let high = cycle.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let low = cycle.iter().copied().fold(f64::INFINITY, f64::min);
-        if high < HIGH || low > LOW {
-            return Err(format!(
-                "no steady oscillation: a cycle spans only {low} V to {high} V"
-            ));
-        }
-        lengths.push(pair[1].0 - pair[0].0);
-        amplitudes.push(high - low);
-    }
-    let (period_spread, period) = spread(&lengths);
-    // A ring that stops inside the window leaves a tail without crossings.
-    let tail = time[time.len() - 1] - crossings[crossings.len() - 1].0;
-    if tail > (1.0 + PERIOD_SPREAD) * period {
-        return Err(format!(
-            "no steady oscillation: no rising crossing in the last {tail:e} s"
-        ));
-    }
-    let (amplitude_spread, amplitude) = spread(&amplitudes);
-    if period_spread > PERIOD_SPREAD {
-        return Err(format!(
-            "no steady oscillation: periods vary by {period_spread:.3e}, limit {PERIOD_SPREAD:e}"
-        ));
-    }
-    if amplitude_spread > AMPLITUDE_SPREAD {
-        return Err(format!(
-            "no steady oscillation: amplitudes vary by {amplitude_spread:.3e}, \
-             limit {AMPLITUDE_SPREAD:e}"
-        ));
-    }
-    Ok(Oscillation {
-        frequency: 1.0 / period,
-        periods,
-        period_spread,
-        amplitude,
-        amplitude_spread,
-    })
-}
-
-/// The samples of one saved vector, all finite.
-fn samples(plot: &RawData, name: &str) -> Result<Vec<f64>, String> {
-    let signal = plot.signal(name).ok_or(format!("no vector {name}"))?;
-    let values: Vec<f64> = signal.samples.iter().map(|sample| sample.re).collect();
-    match values.iter().position(|value| !value.is_finite()) {
-        Some(index) => Err(format!("{name} is not finite at point {index}")),
-        None => Ok(values),
-    }
-}
-
 /// One timed run. The time covers the ngspice process, with the library load
 /// and the ASCII raw file, and the harness reading that file back.
 fn run(harness: &Harness, library: &Path) -> Result<(Oscillation, Duration), String> {
@@ -174,7 +71,7 @@ fn run(harness: &Harness, library: &Path) -> Result<(Oscillation, Duration), Str
         Some(&last) if last > STOP - STEP => {}
         last => return Err(format!("the run stopped early, at {last:?} s")),
     }
-    Ok((measure(&time, &voltage)?, elapsed))
+    Ok((measure(&time, &voltage, VDD, WINDOW)?, elapsed))
 }
 
 #[test]
@@ -244,7 +141,7 @@ fn wave(envelope: impl Fn(f64) -> f64) -> (Vec<f64>, Vec<f64>) {
 #[test]
 fn the_measurement_finds_the_frequency_of_a_steady_wave() {
     let (time, voltage) = wave(|_| 1.0);
-    let result = measure(&time, &voltage).map_err(|err| err.to_string());
+    let result = measure(&time, &voltage, VDD, WINDOW).map_err(|err| err.to_string());
     let result = result.unwrap_or_else(|err| panic!("{err}"));
     assert!((result.frequency / 2e9 - 1.0).abs() < 1e-6);
 }
@@ -258,6 +155,6 @@ fn the_measurement_rejects_what_is_not_a_steady_oscillation() {
         ("decays", |time| 1.0 - time * 3e7),
     ] {
         let (time, voltage) = wave(envelope);
-        assert!(measure(&time, &voltage).is_err(), "{what}");
+        assert!(measure(&time, &voltage, VDD, WINDOW).is_err(), "{what}");
     }
 }
