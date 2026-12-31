@@ -5,33 +5,36 @@ unmodified Verilog-A by `compactc` and by OpenVAF-Reloaded, run in one
 ngspice build on the PDK's own cards, and compared. The comparison is the
 opt-in test [`compactc/tests/pdk_sg13g2.rs`](../../compactc/tests/pdk_sg13g2.rs);
 this page records its inputs, limits, cases and the results of a run; the
-command at the end reproduces it. The PDK's two MoM capacitor models were
-added later and have [their own section](#mom-capacitors-cap_cmomi-and-cap_cmomf)
-with its own run and tool record. Numbers outside that section are from the
-first run, made before the fix for #147 and before the change to the
-transient load described there.
+command at the end reproduces it. The PDK's two MoM capacitor models have
+[their own section](#mom-capacitors-cap_cmomi-and-cap_cmomf). All numbers on
+this page, other than the history under
+[the defect the transient found](#the-defect-the-transient-found) and the
+exploratory runs marked as such, are from the one run recorded under
+[Inputs](#inputs).
 
 ## Result
 
+All 227 cases are within the limits, and none is excused:
+
+```text
+cases: 227 run in 8.6 s; 0 above the limits
+```
+
 - **R3_CMC and MOSVAR agree to rounding.** Over 27 DC sweeps, three noise
   spectra and 45 AC cases, the largest relative difference between the two
-  libraries is 3.7e-8 (a resistor current of 2.6e-17 A at zero bias, where
-  the floor applies); everywhere else it is below 1e-8, and the varactor
-  currents and capacitances agree to 4.2e-16.
-- **VBIC 1.3 agrees to rounding once both builds take the same temperature
-  mapping** (the *aligned* decks below): 1e-13 or better in DC, AC and the
-  operating point, 1e-8 in the transients, 8.4e-10 in the noise spectrum.
-  At 27 °C without self-heating the as-compiled libraries agree the same way.
-- **As compiled with default settings, the VBIC libraries differ off the
-  nominal temperature**, by up to 2.4e-3 in Ic with self-heating and 3.7 %
-  in a switching transient at −40 °C. The cause is not the model code: the
-  CMC macro file selects its compact-modeling definitions with
-  `` `ifdef __VAMS_COMPACT_MODELING__ ``, which OpenVAF-Reloaded predefines
-  and compactc does not, and refuses on the command line. Setting the
-  override exponents the gate selects on the card removes the difference
-  entirely. Filed as [#147](https://github.com/2AMLogic/compactc/issues/147)
-  with a one-device reproducer; the as-compiled cases off temperature are
-  reported and excused, the aligned ones are held to the limits.
+  libraries is 3.7e-8 (a resistor current of 4.5e-19 A at zero bias, where
+  the floor applies). The varactor currents and capacitances are identical.
+- **VBIC 1.3, as compiled with default settings, agrees at −40, 27 and
+  125 °C, with and without self-heating.** With the PDK resistances, AC and
+  the operating points agree to 1.2e-11 relative or better and the noise
+  spectra to 2.5e-14; the largest relative figures in DC and transient,
+  3.1e-5 or less, are on currents near the floor.
+- **An earlier run found differences away from nominal temperature.**
+  `compactc` did not then predefine `__VAMS_COMPACT_MODELING__`, so the CMC
+  macros took other branches than in the OpenVAF build
+  ([#147](https://github.com/2AMLogic/compactc/issues/147), since fixed). The
+  cases excused for that reason, and the decks that worked around it by
+  setting the override exponents on the card, are gone.
 
 ## Inputs
 
@@ -39,10 +42,13 @@ transient load described there.
 |---|---|
 | PDK | `IHP-GmbH/IHP-Open-PDK` at `e73adb4045731ddec21634146d536380057f6a26`, files under `ihp-sg13g2/libs.tech/` |
 | Reference compiler | OpenVAF-Reloaded `v24.0.2mob`, Linux x86_64 archive `openvaf-r-v24.0.2mob-linux-x86_64.tar.gz`, SHA-256 `b12b7b1726d103e18c2588c3a1f91f8475cf03df8a3bde14d919797d221e3110` |
-| Candidate compiler | `compactc` at the commit of this page, debug build, default options (`-D fiveTerminal` for the five-terminal module only) |
-| Simulator | `ngspice-47`, build of Mon Dec 7 11:16:27 UTC 2026, `OMP_THREAD_LIMIT=1` |
+| Reference compiler executable | SHA-256 `ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a` |
+| Candidate compiler | `compactc` at commit `ebb9915062b879d70fd8e0efd71421def2b25b4d`, debug build, default options (`-D fiveTerminal` for the five-terminal module only); C compiler GCC 13.3.0, rustc 1.100.1 |
+| Simulator | `ngspice-47`, build of Fri Nov 13 23:19:32 UTC 2026, executable SHA-256 `e12148baf532d879d2e2053cecc5b498680bd4156a0dc3f69ce4f83e741e1314`, `OMP_THREAD_LIMIT=1` |
+| Host | Linux 6.8.0 x86_64, 22 logical CPUs, shared |
+| Command | `COMPACTC_PDK_SG13G2=1 NGSPICE_BIN=/path/to/ngspice OMP_THREAD_LIMIT=1 cargo test -p compactc --test pdk_sg13g2 -- --nocapture` |
 
-The test fetches 47 PDK files from `raw.githubusercontent.com` at the pinned
+The test fetches 49 PDK files from `raw.githubusercontent.com` at the pinned
 revision and checks each against a pinned SHA-256 before it is used; the
 hashes are in the test's `FILES` table. The whole `ngspice/models` directory
 is pinned because ngspice follows the includes of every section while it
@@ -51,18 +57,20 @@ and instantiated once before any case runs; ngspice exits 0 after refusing
 a library, so the test reads its diagnostic instead
 (`compactc-harness/README.md`). No PDK file or card is committed.
 
-The four sources compile unmodified with both compilers. OpenVAF emits
+The six sources compile unmodified with both compilers. OpenVAF emits
 OSDI 0.4 and compactc 0.3; ngspice-47 loads both. Build times and sizes of
-the run (debug `compactc`, shared host, 8 vCPU):
+the run (debug `compactc`):
 
 | Source | Module | compactc | OpenVAF |
 |---|---|---|---|
-| `vbic_1p3.va` | `vbic13_4t` | 8.7 s, 600 992 B | 0.84 s, 171 160 B |
-| `vbic_1p3.va`, `-D fiveTerminal` | `vbic13_5t` | 8.8 s, 600 992 B | 0.76 s, 171 168 B |
-| `r3_cmc.va` | `r3_cmc` | 10.2 s, 730 512 B | 0.54 s, 139 696 B |
-| `mosvar.va` | `mosvar` | 16.9 s, 1 160 288 B | 0.54 s, 111 832 B |
+| `vbic_1p3.va` | `vbic13_4t` | 1.8 s, 209 800 B | 0.34 s, 171 160 B |
+| `vbic_1p3.va`, `-D fiveTerminal` | `vbic13_5t` | 1.8 s, 209 800 B | 0.36 s, 171 168 B |
+| `r3_cmc.va` | `r3_cmc` | 2.2 s, 257 696 B | 0.24 s, 139 696 B |
+| `mosvar.va` | `mosvar` | 4.6 s, 497 704 B | 0.26 s, 111 832 B |
+| `cap_cmomi.va` | `cap_cmomi` | 0.16 s, 25 384 B | 0.08 s, 35 368 B |
+| `cap_cmomf.va` | `cap_cmomf` | 0.09 s, 17 120 B | 0.06 s, 26 800 B |
 
-The 235 cases took 26 s of simulation.
+The 227 cases took 8.6 s of simulation.
 
 ## The decks
 
@@ -74,16 +82,15 @@ case family with the report.
   built-in VBIC (`level = 9`, instantiated with `Q`). The test rewrites
   that subcircuit at run time: the instance becomes an `N` instance on
   `c b e s`, the model type becomes `vbic13_4t`, the built-in-only
-  `level`, `vbe_max`, `vbc_max` and `vce_max` are dropped, the `Rt` dummy
-  on the removed thermal node goes, and the instance's `dtemp` argument
-  moves to the model card as `trise`. The `hbt_typ` parameters of
+  `level`, `vbe_max`, `vbc_max` and `vce_max` are dropped, and the `Rt` dummy
+  on the removed thermal node goes. The instance keeps the PDK's `dtemp`
+  argument, which the model declares as an alias of `trise`; it is 0 in
+  these decks. The `hbt_typ` parameters of
   `cornerHBT.lib` and `.param temper=27` complete the card. Instance
   settings are the PDK's own: `Nx=1`, `selft` 0 or 1 (self-heating: the
   card scales `rth` by it), `sw_nqs` 0 or 1 (excess phase: the card sets
   `td = sw_nqs*2.80E-13*(Nx*0.25)**0`, so on means `td` = 0.28 ps).
-  A zero-resistance deck appends `re=0 rcx=0 rbx=0 rs=0` to the card; an
-  aligned deck appends `xrcx=xrc xrci=xrc xrbp=xrc xrbx=xrb xrbi=xrb` with
-  the card's own `xrc` and `xrb`.
+  A zero-resistance deck appends `re=0 rcx=0 rbx=0 rs=0` to the card.
 - **VBIC, five terminals.** `npn13G2_5t` and `vbic13_5t`, same rewrite,
   thermal node `t` exposed.
 - **Resistors.** `.lib cornerRES.lib res_typ` and `X1 1 2 bn <rsil|rppd|rhigh>
@@ -110,7 +117,7 @@ valid for and its nominal temperature.
 | resistor noise | 1 mA through the device, `V1 out 0 1 ac 1` returning it | `.noise v(in) V1 dec 10 1 1e7` | `onoise_spectrum` |
 | varactor | well and substrate grounded, both gates at Vg with AC 1 V | `.ac dec 1 1e6 1e8` | `i(vg1)`, `i(vg2)`, `i(vw)`, and `|imag i(vg1)|/(2 pi f)` at 1, 10 and 100 MHz |
 
-The matrix: VBIC four terminals over {as compiled, aligned} × {−40, 27,
+The matrix: VBIC four terminals over {−40, 27,
 125 °C} × {self-heating off, on} × {PDK resistances, zero} × {excess phase
 off, on} for `ac` and `switch`, the other families without the excess-phase
 loop; the transients with the PDK resistances only (see below).
@@ -133,60 +140,57 @@ common output grid (`.option interp`), missing or non-finite values fail.
 | current gain | `gain·floor·(1/|Ic| + 1/|Ib|)` | 1e-6 | the gain inherits the current floor of its deck |
 | `fT`, capacitance | 0 | 1e-6 | |
 
-The rule near zero is the absolute part. The as-compiled VBIC decks at
-−40 and 125 °C and those with self-heating are excused from these limits by
-#147 and reported; every other case, including every aligned deck, must be
-within them.
+The rule near zero is the absolute part. Every case must be within these
+limits.
 
 ## Results
 
-Largest relative deviation per quantity over the cases held to the limits.
-The relative figure is the largest over all points; where it sits on a
-reference near the floor, the absolute difference and the reference are
-given.
+Largest deviation per quantity over all cases of a row. A relative figure is
+the largest over all points; where it sits on a reference near the floor, the
+absolute difference is given.
 
 | Model, family | Quantity | Largest relative | At |
 |---|---|---|---|
 | R3_CMC `rsil`, `rppd`, `rhigh`, DC | `i(v1)` | 1.0e-8, 3.1e-8, 3.7e-8 | 2.6e-17 A, 1.6e-18 A, 4.5e-19 A at V = 0 |
 | R3_CMC noise | `onoise_spectrum` | 0 (`rsil`, `rppd`), 4.2e-16 (`rhigh`) | |
-| MOSVAR | `i(vg1)`, `i(vg2)`, `i(vw)`, capacitance | 4.2e-16, 4.0e-16, 3.4e-16, 3.9e-16 | 1 MHz, Vg = −0.25 V, 27 °C |
-| VBIC `gummel`, aligned | `i(vc)`, `i(vb)` | 5.5e-12 A, 1.6e-12 A absolute | zero resistances; below 1e-16 A absolute at every point with the PDK resistances (3e-5 relative at the 1e-12 A floor) |
-| VBIC `output`, aligned | `i(vc)`, `i(vb)` | 6.7e-8, 2.0e-12 A absolute | −40 °C |
-| VBIC `ac`, 27 °C, as compiled | `i(vc)`, `i(vb)`, `fT` | 9.4e-8, 5.7e-9, 5.9e-10 | fT = 310.8 GHz (`sw_nqs=0`), 333.6 GHz (`sw_nqs=1`), to 2.2e-15 in the aligned decks |
-| VBIC `noise`, 27 °C, as compiled | `onoise_spectrum` | 8.4e-10 | 1 Hz, 8.4e-7 V/√Hz |
-| VBIC `switch`, aligned | `v(c)`, `i(vvcc)`, `v(bi)` | 8.3e-11, 6.1e-6, 1.0e-7 | `i(vvcc)`: 2.9e-15 A on −8.9e-4 A at 3.28 ns, −40 °C |
-| VBIC `thermal`, aligned | `v(c)`, `i(vvcc)` | 5.8e-11, 1.1e-5 | `i(vvcc)`: 6.0e-17 A on −5.7e-12 A at 10.2 µs, the device off |
-| VBIC `thermal-node-5t`, aligned | `i(vc)`, `i(vb)`, `v(t)`, `i(vt)` | 3.2e-15, 4.4e-13, 0, 8.1e-15 | |
+| MOSVAR | `i(vg1)`, `i(vg2)`, `i(vw)`, capacitance | 0 | |
+| VBIC `gummel`, PDK resistances | `i(vc)`, `i(vb)`, gain | 9.3e-6, 3.1e-5, 5.5e-8 | currents: 8.4e-17 A and 2.9e-17 A largest absolute; the relative figures are at the low-current end |
+| VBIC `output`, PDK resistances | `i(vc)`, `i(vb)` | 5.5e-13, 7.3e-9 | |
+| VBIC `ac`, PDK resistances | `i(vc)`, `i(vb)`, `fT` | 5.8e-13, 1.2e-11, 1.3e-14 | at 27 °C without self-heating fT = 310.8 GHz (`sw_nqs=0`), 333.6 GHz (`sw_nqs=1`) |
+| VBIC `noise`, PDK resistances | `onoise_spectrum` | 2.5e-14 | |
+| VBIC `switch` | `v(c)`, `i(vvcc)`, `v(bi)` | 1.2e-10, 5.8e-6, 8.9e-8 | `i(vvcc)`: 8.2e-14 A largest absolute, on −1.9e-5 A at 3.47 ns, −40 °C |
+| VBIC `thermal` | `v(c)`, `i(vvcc)` | 2.1e-13, 1.4e-5 | `i(vvcc)`: 4.5e-17 A on −6.0e-12 A at 16.6 µs, the device off |
+| VBIC `thermal-node-5t` | `i(vc)`, `i(vb)`, `v(t)`, `i(vt)` | 3.2e-15, 4.4e-13, 2.7e-15, 8.0e-15 | |
+| VBIC `ac`, zero resistances | `i(vc)`, `i(vb)`, `fT` | 1.7e-12, 5.7e-9, 8.2e-12 | |
+| VBIC `noise`, zero resistances | `onoise_spectrum` | 1.7e-10 | |
+
+In the zero-resistance DC sweeps the largest absolute differences are
+3.6e-10 A in `i(vc)` and 1.3e-11 A in `i(vb)` of `gummel`, and 8.5e-11 A and
+2.2e-12 A in `output`, all within 1e-11 A + 1e-6 relative.
 
 The current gain in the zero-resistance Gummel sweeps deviates by up to
-1.1e-2 relative at Vbe 0.64 V, where `|Ib|` is 7.9e-11 A and a gain of 3009
-is the ratio of two currents at the floor; with the PDK resistances the
-largest deviation of the gain is 5.5e-8.
+1.1e-2 relative at Vbe 0.64 V (27 °C). The gain is 3009 there: `|Ic|`, about
+385 nA, is 38,500 times the 0.01 nA absolute floor, but `|Ib|`, about
+0.128 nA, is only 13 times it, so the sensitivity comes from the denominator.
+With the PDK resistances the largest deviation of the gain is 5.5e-8.
 
-The excused cases, as compiled, show the size of #147: with the five-terminal
-thermal node held 50 K above ambient, Ic differs by 7.4e-4 and Ib by 1.1e-3;
-with the node free and self-heating on, the temperature rise is 84.35 K
-against 84.15 K and Ic differs by 2.4e-3; a switching transient at −40 °C
-differs by 31 mV at the collector at 3.4 ns (3.7 %) and by up to 35 % in
-`i(vvcc)`; the AC sweep at −40 °C differs by 7.5 % in `i(vc)` at 794 GHz.
-The aligned decks run the same circuits to the limits above.
+With the five-terminal node free and self-heating on, both libraries give a
+temperature rise of 84.15 K (Vbe 1.0 V, Vce 1.5 V).
 
 ## What the zero-resistance decks showed
 
 - The model clamps a zero resistance at 1 mΩ (`Gcx = rcx_t > 1e-3 ?
   1/rcx_t : 1e3`, and the same for `re`, `rci`, `rbx`, `rbi`, `rbp`, `rs`),
-  and the two libraries then agree only to about 5e-12 A in DC, the floor
-  above. This is the same in both.
-- With `rbp`, `rbi` or `rci` at zero as well, ngspice stops over part of the
+  and DC currents near zero then differ by more than with the PDK
+  resistances, hence the higher floor above.
+- With `rbp`, `rbi` or `rci` at zero as well, ngspice stopped over part of the
   Gummel and output sweeps for one library or the other (`singular matrix`
   and `Transient op failed, timestep too small`), which is why the
-  zero-resistance decks zero the other four.
-- With the zero resistances, neither library has an operating point for the
-  transient decks, so they run with the PDK resistances only.
-- With the zero resistances and self-heating on, both libraries settle at
-  Ic ≈ 48 mA and Vbe 1 V, a thermal runaway, where the as-compiled
-  difference of #147 grows to tens of percent and the aligned decks still
-  agree to 5e-12 A.
+  zero-resistance decks zero the other four. This was an exploratory run,
+  not part of the recorded suite.
+- With the zero resistances, neither library had an operating point for the
+  transient decks (also exploratory), so they run with the PDK resistances
+  only.
 - A 0 Ω resistor between the base source and the device made `i(vb)`
   meaningless in both libraries (ngspice raises it to 1e-12 Ω and the
   current is the ratio of two node voltages at their resolution); the base
@@ -201,10 +205,10 @@ The aligned decks run the same circuits to the limits above.
   as the model parameter `selft` where 1.3 has the instance parameter
   `sw_et`, and has no `sw_noise`. The two are therefore not the same
   equations and the built-in is not a reference here. For orientation only,
-  at Vbe 0.85 V and Vce 1.5 V both compiled libraries give Ic = 617.3 µA with
-  the card's default self-heating on (617.35 µA compactc, 617.31 µA
-  OpenVAF, the temperature rise 10.5 K) and 514.4 µA with it off; the issue
-  records 617 µA for the built-in.
+  at Vbe 0.85 V, Vce 1.5 V and 27 °C both compiled libraries give
+  Ic = 617.31 µA with the card's default self-heating on (temperature rise
+  10.52 K) and 514.43 µA with it off (a separate operating-point probe with
+  the same tools, on the five-terminal subcircuit).
 - **R3_CMC: left out.** ngspice-47 has no built-in R3_CMC; its manual
   (§3.3.5) makes the model available through OSDI only, and the PDK card
   fails to parse without the library.
@@ -223,18 +227,13 @@ are within the suite's current limit, 1e-15 A + 1e-6 relative, on both ports.
 
 ### Run
 
-| Input | Identity |
-|---|---|
-| PDK | the revision above |
-| `verilog-a/cap_cmomi/cap_cmomi.va` | SHA-256 `f8618465b9aa74d596983ded0e10780a9bccba3103b3a2daf58a44243ab5c210` |
-| `verilog-a/cap_cmomf/cap_cmomf.va` | SHA-256 `f0f8c3c3c31a6b553c365f36ec04e6f1a5870d3ff06b6eba90ddefbc2f48cc6e` |
-| Reference compiler | OpenVAF-Reloaded `v24.0.2mob`, the archive above |
-| Candidate compiler | `compactc` at the commit of this section, debug build, default options; C compiler GCC 13.3.0, rustc 1.100.0 |
-| Simulator | `ngspice-47`, build of Fri Nov 13 23:19:32 UTC 2026, `OMP_THREAD_LIMIT=1` |
-| Host | Linux x86_64 |
-
-Tool prerequisites: `curl`, `sha256sum`, `tar`, a C compiler and an ngspice
-that loads OSDI 0.3 and 0.4. The 72 cases took 5 s of simulation.
+The 72 MoM cases are part of the run recorded under [Inputs](#inputs), with
+the same PDK revision, tools and host. The sources are
+`verilog-a/cap_cmomi/cap_cmomi.va` (SHA-256
+`f8618465b9aa74d596983ded0e10780a9bccba3103b3a2daf58a44243ab5c210`) and
+`verilog-a/cap_cmomf/cap_cmomf.va` (SHA-256
+`f0f8c3c3c31a6b553c365f36ec04e6f1a5870d3ff06b6eba90ddefbc2f48cc6e`). To run
+only these cases:
 
 ```sh
 COMPACTC_PDK_SG13G2=1 COMPACTC_PDK_ONLY=cmom NGSPICE_BIN=/path/to/ngspice \
@@ -334,8 +333,8 @@ COMPACTC_PDK_SG13G2=1 NGSPICE_BIN=/path/to/ngspice \
 `OPENVAF_BIN` names another OpenVAF binary instead of the pinned release;
 `COMPACTC_OPENVAF_ARCHIVE` a copy of the pinned archive on disk;
 `COMPACTC_PDK_CACHE` the download directory; `COMPACTC_PDK_ONLY=<text>`
-runs the cases whose name contains `<text>`, for example
-`COMPACTC_PDK_ONLY=thermal-node-5t` for the reproducer of #147 and
+runs the cases whose name contains `<text>` (and fails if none does), for example
+`COMPACTC_PDK_ONLY=thermal-node-5t` for the five-terminal cases and
 `COMPACTC_PDK_ONLY=cmom` for the MoM capacitors. The
 report, with one deck per family and every case's widest deviations, goes
 to the test's output.

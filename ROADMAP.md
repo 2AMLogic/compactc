@@ -56,10 +56,9 @@ and loads libraries in-process and skips the external ngspice checks.
   [Reduced transient](docs/bsimcmg-transient.md)
 - **Other IHP SG13G2 devices.** The comparison covers VBIC 1.3, the R3_CMC
   resistor and the MOSVAR varactor (#137), plus two MoM capacitors (#172).
-  The original VBIC run found differences away from nominal temperature
-  when both compilers used their defaults. That run predates the fix for #147, which
-  made `compactc` predefine `__VAMS_COMPACT_MODELING__`. The capacitors have
-  a separate run in the same report. [PDK decks, results and reproduction
+  With both compilers at their defaults, all 227 cases of the recorded run
+  are within the written limits, including VBIC away from nominal temperature
+  (#185). [PDK decks, results and reproduction
   commands](docs/pdk-comparisons/ihp-sg13g2.md)
 
 ### Batched evaluation

@@ -1253,22 +1253,21 @@ ngspice 47 test.
 
 ### IHP SG13G2 models
 
-`tests/pdk_sg13g2.rs` is an opt-in comparison of three models of the open
+`tests/pdk_sg13g2.rs` is an opt-in comparison of five models of the open
 IHP SG13G2 PDK, each compiled by `compactc` and by OpenVAF-Reloaded from the
 same unmodified Verilog-A and run on the PDK's own cards in one ngspice
 build: VBIC 1.3 (Gummel and output curves, current gain, `fT`, noise, a
 switching and a thermal transient, over temperature, self-heating, excess
 phase and zero parasitic resistances), R3_CMC (DC over bias, size and
 temperature, and noise) and MOSVAR (capacitance against voltage at three
-frequencies and three temperatures). The test fetches the PDK files at a
+frequencies and three temperatures) and the MoM capacitors `cap_cmomi` and
+`cap_cmomf` (DC, AC and transient). The test fetches the PDK files at a
 pinned revision and checks their hashes; nothing of the PDK is committed,
 and the normal test run skips it. The inputs, limits, decks, results and
 the reproducing command are in
 [`docs/pdk-comparisons/ihp-sg13g2.md`](../docs/pdk-comparisons/ihp-sg13g2.md).
-Its main finding is #147: compactc does not predefine
-`__VAMS_COMPACT_MODELING__`, so a CMC model compiled with default settings
-takes the generic branches of the CMC macros, and VBIC 1.3 then differs
-from the OpenVAF build off the nominal temperature.
+In the recorded run every case is within the limits, with VBIC 1.3 compiled
+with default settings at every temperature of the matrix.
 
 ### Integer operators
 

@@ -19,7 +19,8 @@
 //! `compactc/ihp-sg13g2` under `$XDG_CACHE_HOME` or `~/.cache` by default.
 //! A failed download, hash, compilation, library load or simulation fails
 //! the test naming the input or case. `COMPACTC_PDK_ONLY` restricts the run
-//! to the cases whose name contains its value. The limits, the decks and
+//! to the cases whose name contains its value, and fails if there is none.
+//! The limits, the decks and
 //! the results of a run are recorded in `docs/pdk-comparisons/ihp-sg13g2.md`.
 
 mod common;
@@ -318,15 +319,6 @@ const MOM_RESONANCES: [(&str, f64, f64); 2] = [
     ("w=10u l=60u mmin=3 mmax=5", 3.758374e10, 3.981072e10),
 ];
 
-/// Why the as-compiled decks are excused off nominal temperature and with
-/// self-heating: compactc's default build evaluates `TESTGIVEN` to 1, so
-/// the parasitic resistances lose the temperature dependence the card's
-/// `xrc` and `xrb` give them (#147). The aligned decks set the override
-/// exponents to those values, which removes the cause, and are held to the
-/// limits everywhere.
-const VARIANT_CAUSE: &str =
-    "compactc's default build takes the TESTGIVEN branches of the CMC macros";
-
 #[test]
 fn the_sg13g2_models_match_openvaf_in_ngspice() {
     if std::env::var_os("COMPACTC_PDK_SG13G2").is_none() {
@@ -357,9 +349,8 @@ fn the_sg13g2_models_match_openvaf_in_ngspice() {
     let hbt_card = read(&pdk.join("ngspice/models/sg13g2_hbt_mod.lib"));
     let corner = read(&pdk.join("ngspice/models/cornerHBT.lib"));
     let params = scratch.write("hbt_typ_params.lib", &section_params(&corner, "hbt_typ"));
-    let (xrc, xrb) = card_exponents(&hbt_card);
     let context = HbtContext {
-        variants: adapt_variants(&hbt_card, &xrc, &xrb, scratch.path()),
+        variants: adapt_variants(&hbt_card, scratch.path()),
         params: params.clone(),
     };
 
@@ -373,21 +364,13 @@ fn the_sg13g2_models_match_openvaf_in_ngspice() {
     report.decks(&cases);
 
     let only = std::env::var("COMPACTC_PDK_ONLY").ok();
+    let selected = select_cases(&cases, only.as_deref()).unwrap_or_else(|err| panic!("{err}"));
     let started = Instant::now();
     let mut failures = Vec::new();
-    let mut excused = 0;
-    let mut skipped = 0;
-    for case in &cases {
-        if only.as_ref().is_some_and(|only| !case.name.contains(only)) {
-            skipped += 1;
-            continue;
-        }
+    for case in &selected {
         match run_case(&harness, case) {
             Ok(outcome) => {
                 report.case(&outcome);
-                if outcome.excused {
-                    excused += 1;
-                }
                 failures.extend(outcome.failures);
             }
             Err(err) => {
@@ -397,12 +380,50 @@ fn the_sg13g2_models_match_openvaf_in_ngspice() {
             }
         }
     }
-    report.finished(cases.len() - skipped, excused, started.elapsed(), &failures);
+    report.finished(selected.len(), started.elapsed(), &failures);
     assert!(
         failures.is_empty(),
         "{} case(s) above the limits:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// The cases whose name contains `only`, or all of them without a filter.
+/// A filter that matches no case is an error: the run would compare nothing.
+fn select_cases<'a>(cases: &'a [Case], only: Option<&str>) -> Result<Vec<&'a Case>, String> {
+    let selected: Vec<&Case> = cases
+        .iter()
+        .filter(|case| only.is_none_or(|only| case.name.contains(only)))
+        .collect();
+    match only {
+        Some(only) if selected.is_empty() => Err(format!(
+            "COMPACTC_PDK_ONLY={only:?} matches none of the {} case names",
+            cases.len()
+        )),
+        _ => Ok(selected),
+    }
+}
+
+#[test]
+fn a_case_filter_that_matches_nothing_is_an_error() {
+    let case = Case {
+        name: "gummel temp=27".to_owned(),
+        compactc: PathBuf::new(),
+        openvaf: PathBuf::new(),
+        deck: Rc::new(|_| Deck::new("unused")),
+        analysis: Analysis::Op,
+        derived: Vec::new(),
+        zero_resistors: false,
+        shape: None,
+    };
+    let cases = [case];
+    let count = |only| select_cases(&cases, only).map(|selected| selected.len());
+    assert_eq!(count(None), Ok(1));
+    assert_eq!(count(Some("gummel")), Ok(1));
+    assert_eq!(
+        count(Some("aligned=0")),
+        Err("COMPACTC_PDK_ONLY=\"aligned=0\" matches none of the 1 case names".to_owned())
     );
 }
 
@@ -427,8 +448,8 @@ struct Pair {
     openvaf: PathBuf,
 }
 
-/// One case: the deck for a library, its analysis, the quantities derived
-/// from its plot, and the filed cause that excuses it, if any.
+/// One case: the deck for a library, its analysis and the quantities derived
+/// from its plot.
 struct Case {
     name: String,
     compactc: PathBuf,
@@ -436,7 +457,6 @@ struct Case {
     deck: Rc<dyn Fn(&Path) -> Deck>,
     analysis: Analysis,
     derived: Vec<Derived>,
-    excused: Option<&'static str>,
     /// Whether the deck sets the parasitic resistances to zero, which
     /// moves the current floor to [`CURRENT_ZERO`].
     zero_resistors: bool,
@@ -494,7 +514,6 @@ struct VectorStat {
 /// The outcome of one case.
 struct Outcome {
     name: String,
-    excused: bool,
     vectors: Vec<VectorStat>,
     failures: Vec<String>,
     /// The samples that showed the [`Shape`] of the case.
@@ -847,9 +866,6 @@ struct HbtVariant {
 /// The settings of the four-terminal HBT cases.
 #[derive(Clone, Copy)]
 struct Vbic {
-    /// Whether the override exponents are set so that both builds take the
-    /// same temperature mapping of the parasitic resistances.
-    aligned: bool,
     temperature: f64,
     /// The PDK's self-heating switch, 0 or 1.
     selft: u8,
@@ -861,29 +877,21 @@ struct Vbic {
 
 impl Vbic {
     fn variant(&self) -> &'static str {
-        match (self.aligned, self.zero) {
-            (false, false) => "4t",
-            (false, true) => "4t_zero",
-            (true, false) => "4t_aligned",
-            (true, true) => "4t_zero_aligned",
+        if self.zero {
+            "4t_zero"
+        } else {
+            "4t"
         }
     }
 
     fn tag(&self) -> String {
         format!(
-            "aligned={} temp={} selft={} resistors={} nqs={}",
-            usize::from(self.aligned),
+            "temp={} selft={} resistors={} nqs={}",
             self.temperature,
             self.selft,
             if self.zero { "zero" } else { "pdk" },
             self.nqs
         )
-    }
-
-    /// The filed cause when the as-compiled decks are off the nominal
-    /// temperature or self-heating, and none otherwise.
-    fn excused(&self) -> Option<&'static str> {
-        (!self.aligned && (self.temperature != 27.0 || self.selft == 1)).then_some(VARIANT_CAUSE)
     }
 
     /// The lines every HBT deck shares up to the device, which ends at the
@@ -925,18 +933,13 @@ impl Vbic {
 /// over part of the Gummel and output sweeps (it reports a singular matrix
 /// and stops), and with the zero resistances neither library has one for
 /// the transient decks, which therefore run with the PDK resistances only.
-fn adapt_variants(card: &str, xrc: &str, xrb: &str, scratch: &Path) -> Vec<HbtVariant> {
+fn adapt_variants(card: &str, scratch: &Path) -> Vec<HbtVariant> {
     let zero = "re=0 rcx=0 rbx=0 rs=0";
-    let aligned = format!("xrcx={xrc} xrci={xrc} xrbp={xrc} xrbx={xrb} xrbi={xrb}");
-    let both = format!("{zero} {aligned}");
     let mut variants = Vec::new();
     for (name, subckt, module, extra) in [
         ("4t", "npn13G2", "vbic13_4t", ""),
         ("4t_zero", "npn13G2", "vbic13_4t", zero),
-        ("4t_aligned", "npn13G2", "vbic13_4t", aligned.as_str()),
-        ("4t_zero_aligned", "npn13G2", "vbic13_4t", both.as_str()),
         ("5t", "npn13G2_5t", "vbic13_5t", ""),
-        ("5t_aligned", "npn13G2_5t", "vbic13_5t", aligned.as_str()),
     ] {
         let text = adapt_hbt(card, subckt, module, extra)
             .unwrap_or_else(|err| panic!("cannot adapt subcircuit {subckt}: {err}"));
@@ -971,25 +974,6 @@ fn section_params(corner: &str, section: &str) -> String {
         "section {section} of the corner library has no parameters"
     );
     out
-}
-
-/// The values the PDK's `npn13G2` card gives `xrc` and `xrb`, as written,
-/// to repeat them as the override exponents of the aligned decks.
-fn card_exponents(card: &str) -> (String, String) {
-    let model = logical_lines(card)
-        .into_iter()
-        .find(|line| line.starts_with(".model npn13G2_NX_vbic "))
-        .expect("the npn13G2 model card");
-    let tokens = tokens(&model);
-    let value = |name: &str| {
-        tokens
-            .iter()
-            .position(|token| token.eq_ignore_ascii_case(name))
-            .filter(|&at| tokens.get(at + 1).map(String::as_str) == Some("="))
-            .map(|at| tokens[at + 2].clone())
-            .unwrap_or_else(|| panic!("the card does not set {name}"))
-    };
-    (value("xrc"), value("xrb"))
 }
 
 /// Splits a card into its tokens, keeping a quoted expression whole.
@@ -1027,9 +1011,9 @@ fn logical_lines(text: &str) -> Vec<String> {
 /// Rewrites the PDK subcircuit `subckt` for the compiled module `module`:
 /// its `Q` instance becomes an `N` instance on the module's terminals, and
 /// its model takes the module's type, loses the built-in-only `level`,
-/// `vbe_max`, `vbc_max` and `vce_max`, gains `extra`, and carries the
-/// instance's `dtemp` argument as `trise`, the name the compiled model
-/// exports. The rest of the subcircuit is kept as it is.
+/// `vbe_max`, `vbc_max` and `vce_max`, and gains `extra`. The instance keeps
+/// its `dtemp` argument, which the compiled model exports as an alias of
+/// `trise`. The rest of the subcircuit is kept as it is.
 fn adapt_hbt(card: &str, subckt: &str, module: &str, extra: &str) -> Result<String, String> {
     let lines = logical_lines(card);
     let start = lines
@@ -1066,7 +1050,6 @@ fn adapt_hbt(card: &str, subckt: &str, module: &str, extra: &str) -> Result<Stri
             if !five {
                 parts.remove(5);
             }
-            parts.retain(|part| part != "dtemp=dtemp");
             written = parts.join(" ");
             instance = true;
         } else if lower.starts_with(".model ") {
@@ -1087,7 +1070,6 @@ fn adapt_hbt(card: &str, subckt: &str, module: &str, extra: &str) -> Result<Stri
                 kept.push(parts[at].clone());
                 at += 1;
             }
-            kept.push("trise=dtemp".to_owned());
             if !extra.is_empty() {
                 kept.push(extra.to_owned());
             }
@@ -1177,124 +1159,118 @@ const THERMAL: Circuit = Circuit {
 /// sweeps, the noise spectrum and the thermal transient, and with both
 /// excess-phase switches the AC sweep and the switching transient.
 fn hbt_cases(cases: &mut Vec<Case>, context: &HbtContext, pair: &Pair) {
-    for aligned in [false, true] {
-        for temperature in TEMPERATURES {
-            for selft in [0, 1] {
-                for zero in [false, true] {
-                    for nqs in [0, 1] {
-                        let settings = Vbic {
-                            aligned,
-                            temperature,
-                            selft,
-                            zero,
-                            nqs,
-                        };
-                        let tag = settings.tag();
-                        let excused = settings.excused();
-                        let mut add =
-                            |family: &str,
-                             options: &'static str,
-                             circuit: &'static Circuit,
-                             analysis: Analysis,
-                             derived: Vec<Derived>| {
-                                let (context, settings) = (context.clone(), settings);
-                                cases.push(Case {
-                                    name: format!("vbic/{family}/{tag}"),
-                                    compactc: pair.compactc.clone(),
-                                    openvaf: pair.openvaf.clone(),
-                                    deck: Rc::new(move |library| {
-                                        let mut deck = settings
-                                            .common(library, &context)
-                                            .line(options)
-                                            .line(settings.instance(&context, circuit.base));
-                                        for line in circuit.lines {
-                                            deck = deck.line(*line);
-                                        }
-                                        deck.saves(circuit.saves.iter().copied())
-                                    }),
-                                    analysis,
-                                    derived,
-                                    excused,
-                                    zero_resistors: zero,
-                                    shape: None,
-                                });
-                            };
-                        if nqs == 0 {
-                            add(
-                                "gummel",
-                                DC_OPTIONS,
-                                &GUMMEL,
-                                Analysis::Dc {
-                                    source: "Vb".to_owned(),
-                                    start: 0.3,
-                                    stop: 1.0,
-                                    step: 0.005,
-                                },
-                                vec![Derived::Beta],
-                            );
-                            add(
-                                "output",
-                                DC_OPTIONS,
-                                &OUTPUT,
-                                Analysis::Dc {
-                                    source: "Vc".to_owned(),
-                                    start: 0.0,
-                                    stop: 2.0,
-                                    step: 0.02,
-                                },
-                                vec![],
-                            );
-                            add(
-                                "noise",
-                                DC_OPTIONS,
-                                &NOISE_BIAS,
-                                Analysis::Noise {
-                                    output: "v(c)".to_owned(),
-                                    source: "Vb".to_owned(),
-                                    scale: AcScale::Dec,
-                                    points: 10,
-                                    start: 1.0,
-                                    stop: 1.0e9,
-                                },
-                                vec![],
-                            );
-                            if !zero {
-                                add(
-                                    "thermal",
-                                    TRAN_OPTIONS,
-                                    &THERMAL,
-                                    Analysis::Tran {
-                                        step: 20.0e-9,
-                                        stop: 20.0e-6,
-                                    },
-                                    vec![],
-                                );
-                            }
-                        }
+    for temperature in TEMPERATURES {
+        for selft in [0, 1] {
+            for zero in [false, true] {
+                for nqs in [0, 1] {
+                    let settings = Vbic {
+                        temperature,
+                        selft,
+                        zero,
+                        nqs,
+                    };
+                    let tag = settings.tag();
+                    let mut add = |family: &str,
+                                   options: &'static str,
+                                   circuit: &'static Circuit,
+                                   analysis: Analysis,
+                                   derived: Vec<Derived>| {
+                        let (context, settings) = (context.clone(), settings);
+                        cases.push(Case {
+                            name: format!("vbic/{family}/{tag}"),
+                            compactc: pair.compactc.clone(),
+                            openvaf: pair.openvaf.clone(),
+                            deck: Rc::new(move |library| {
+                                let mut deck = settings
+                                    .common(library, &context)
+                                    .line(options)
+                                    .line(settings.instance(&context, circuit.base));
+                                for line in circuit.lines {
+                                    deck = deck.line(*line);
+                                }
+                                deck.saves(circuit.saves.iter().copied())
+                            }),
+                            analysis,
+                            derived,
+                            zero_resistors: zero,
+                            shape: None,
+                        });
+                    };
+                    if nqs == 0 {
                         add(
-                            "ac",
+                            "gummel",
                             DC_OPTIONS,
-                            &TRANSIT,
-                            Analysis::Ac {
+                            &GUMMEL,
+                            Analysis::Dc {
+                                source: "Vb".to_owned(),
+                                start: 0.3,
+                                stop: 1.0,
+                                step: 0.005,
+                            },
+                            vec![Derived::Beta],
+                        );
+                        add(
+                            "output",
+                            DC_OPTIONS,
+                            &OUTPUT,
+                            Analysis::Dc {
+                                source: "Vc".to_owned(),
+                                start: 0.0,
+                                stop: 2.0,
+                                step: 0.02,
+                            },
+                            vec![],
+                        );
+                        add(
+                            "noise",
+                            DC_OPTIONS,
+                            &NOISE_BIAS,
+                            Analysis::Noise {
+                                output: "v(c)".to_owned(),
+                                source: "Vb".to_owned(),
                                 scale: AcScale::Dec,
                                 points: 10,
-                                start: 1.0e7,
-                                stop: 1.0e12,
+                                start: 1.0,
+                                stop: 1.0e9,
                             },
-                            vec![Derived::TransitFrequency],
+                            vec![],
                         );
                         if !zero {
                             add(
-                                "switch",
+                                "thermal",
                                 TRAN_OPTIONS,
-                                &SWITCH,
+                                &THERMAL,
                                 Analysis::Tran {
-                                    step: 5.0e-12,
-                                    stop: 5.0e-9,
+                                    step: 20.0e-9,
+                                    stop: 20.0e-6,
                                 },
                                 vec![],
                             );
                         }
+                    }
+                    add(
+                        "ac",
+                        DC_OPTIONS,
+                        &TRANSIT,
+                        Analysis::Ac {
+                            scale: AcScale::Dec,
+                            points: 10,
+                            start: 1.0e7,
+                            stop: 1.0e12,
+                        },
+                        vec![Derived::TransitFrequency],
+                    );
+                    if !zero {
+                        add(
+                            "switch",
+                            TRAN_OPTIONS,
+                            &SWITCH,
+                            Analysis::Tran {
+                                step: 5.0e-12,
+                                stop: 5.0e-9,
+                            },
+                            vec![],
+                        );
                     }
                 }
             }
@@ -1307,63 +1283,57 @@ fn hbt_cases(cases: &mut Vec<Case>, context: &HbtContext, pair: &Pair) {
 /// reads the temperature rise, and with it held 50 K above ambient, which
 /// reads the temperature mapping alone.
 fn five_terminal_cases(cases: &mut Vec<Case>, context: &HbtContext, pair: &Pair) {
-    for aligned in [false, true] {
-        for rise in [None, Some(50.0)] {
-            let settings = Vbic {
-                aligned,
-                temperature: 27.0,
-                selft: 1,
-                zero: false,
-                nqs: 0,
-            };
-            let (context, settings) = (context.to_owned(), settings);
-            let name = format!(
-                "vbic/thermal-node-5t/aligned={}/{}",
-                usize::from(aligned),
-                if rise.is_some() { "forced=50K" } else { "free" }
-            );
-            let variant_name = if aligned { "5t_aligned" } else { "5t" };
-            cases.push(Case {
-                name,
-                compactc: pair.compactc.clone(),
-                openvaf: pair.openvaf.clone(),
-                deck: Rc::new(move |library| {
-                    let variant = context
-                        .variants
-                        .iter()
-                        .find(|variant| variant.name == variant_name)
-                        .expect("the five-terminal variant");
-                    let mut deck = Deck::new("hbt 5t op")
-                        .pre_osdi(library)
-                        .line(".option temp=27")
-                        .line(DC_OPTIONS)
-                        .line(".param temper=27")
-                        .line(format!(".include {}", context.params.display()))
-                        .line(format!(".include {}", variant.file.display()))
-                        .line("Vc c 0 1.5")
-                        .line("Vb b 0 1.0")
-                        .line("Ve e 0 0")
-                        .line("Vbn bn 0 0")
-                        .line(format!(
-                            "Xq c b e bn t {} Nx=1 selft={} sw_nqs={}",
-                            variant.subckt, settings.selft, settings.nqs
-                        ));
-                    if let Some(rise) = rise {
-                        deck = deck.line(format!("Vt t 0 {rise}"));
-                    }
-                    let mut deck = deck.saves(["i(vc)", "i(vb)", "v(t)"]);
-                    if rise.is_some() {
-                        deck = deck.saves(["i(vt)"]);
-                    }
-                    deck
-                }),
-                analysis: Analysis::Op,
-                derived: vec![],
-                excused: settings.excused(),
-                zero_resistors: false,
-                shape: None,
-            });
-        }
+    for rise in [None, Some(50.0)] {
+        let settings = Vbic {
+            temperature: 27.0,
+            selft: 1,
+            zero: false,
+            nqs: 0,
+        };
+        let (context, settings) = (context.to_owned(), settings);
+        let name = format!(
+            "vbic/thermal-node-5t/{}",
+            if rise.is_some() { "forced=50K" } else { "free" }
+        );
+        cases.push(Case {
+            name,
+            compactc: pair.compactc.clone(),
+            openvaf: pair.openvaf.clone(),
+            deck: Rc::new(move |library| {
+                let variant = context
+                    .variants
+                    .iter()
+                    .find(|variant| variant.name == "5t")
+                    .expect("the five-terminal variant");
+                let mut deck = Deck::new("hbt 5t op")
+                    .pre_osdi(library)
+                    .line(".option temp=27")
+                    .line(DC_OPTIONS)
+                    .line(".param temper=27")
+                    .line(format!(".include {}", context.params.display()))
+                    .line(format!(".include {}", variant.file.display()))
+                    .line("Vc c 0 1.5")
+                    .line("Vb b 0 1.0")
+                    .line("Ve e 0 0")
+                    .line("Vbn bn 0 0")
+                    .line(format!(
+                        "Xq c b e bn t {} Nx=1 selft={} sw_nqs={}",
+                        variant.subckt, settings.selft, settings.nqs
+                    ));
+                if let Some(rise) = rise {
+                    deck = deck.line(format!("Vt t 0 {rise}"));
+                }
+                let mut deck = deck.saves(["i(vc)", "i(vb)", "v(t)"]);
+                if rise.is_some() {
+                    deck = deck.saves(["i(vt)"]);
+                }
+                deck
+            }),
+            analysis: Analysis::Op,
+            derived: vec![],
+            zero_resistors: false,
+            shape: None,
+        });
     }
 }
 
@@ -1401,7 +1371,6 @@ fn resistor_cases(cases: &mut Vec<Case>, pdk: &Path, pair: &Pair) {
                         step: 0.1,
                     },
                     derived: vec![],
-                    excused: None,
                     zero_resistors: false,
                     shape: None,
                 });
@@ -1433,7 +1402,6 @@ fn resistor_cases(cases: &mut Vec<Case>, pdk: &Path, pair: &Pair) {
                 stop: 1.0e7,
             },
             derived: vec![],
-            excused: None,
             zero_resistors: false,
             shape: None,
         });
@@ -1474,7 +1442,6 @@ fn varactor_cases(cases: &mut Vec<Case>, pdk: &Path, pair: &Pair) {
                     stop: 1.0e8,
                 },
                 derived: vec![Derived::Capacitance("i(vg1)")],
-                excused: None,
                 zero_resistors: false,
                 shape: None,
             });
@@ -1560,7 +1527,6 @@ fn mom_cases(cases: &mut Vec<Case>, pdk: &Path, kind: &'static str, pair: &Pair)
                     }),
                     analysis: analysis.clone(),
                     derived: vec![],
-                    excused: None,
                     zero_resistors: false,
                     shape,
                 });
@@ -1639,7 +1605,7 @@ fn run_case(harness: &Harness, case: &Case) -> Result<Outcome, Error> {
     }
     let failures = vectors
         .iter()
-        .filter(|vector| vector.mismatches > 0 && case.excused.is_none())
+        .filter(|vector| vector.mismatches > 0)
         .map(|vector| {
             format!(
                 "{}: {} has {} value(s) outside {}, first {}",
@@ -1653,7 +1619,6 @@ fn run_case(harness: &Harness, case: &Case) -> Result<Outcome, Error> {
         .collect();
     Ok(Outcome {
         name: case.name.clone(),
-        excused: case.excused.is_some() && vectors.iter().any(|vector| vector.mismatches > 0),
         vectors,
         failures,
         notes,
@@ -2164,8 +2129,6 @@ impl Report {
                 vector.max_rel,
                 if vector.mismatches == 0 {
                     "within".to_owned()
-                } else if outcome.excused {
-                    format!("{} excused", vector.mismatches)
                 } else {
                     format!("{} ABOVE", vector.mismatches)
                 }
@@ -2178,14 +2141,14 @@ impl Report {
         }
     }
 
-    fn finished(&mut self, cases: usize, excused: usize, elapsed: Duration, failures: &[String]) {
+    fn finished(&mut self, cases: usize, elapsed: Duration, failures: &[String]) {
         let mut lines = self.header.clone();
         lines.push(String::from("builds:"));
         lines.extend(self.builds.iter().cloned());
         lines.push(String::from("loads:"));
         lines.extend(self.loaded.iter().cloned());
         lines.push(format!(
-            "cases: {cases} run in {:.1} s; {excused} above their limit and excused by the filed cause; {} above the limits",
+            "cases: {cases} run in {:.1} s; {} above the limits",
             elapsed.as_secs_f64(),
             failures.len()
         ));
