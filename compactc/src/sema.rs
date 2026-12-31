@@ -3230,7 +3230,9 @@ impl Analyzer {
         }
     }
 
-    fn port(&mut self, name: &Ident) -> Option<NodeId> {
+    /// The port `name` refers to. `not_a_port` words the diagnostic for a
+    /// net that is not a port; the other failures read the same everywhere.
+    fn port(&mut self, name: &Ident, not_a_port: impl FnOnce(&str) -> String) -> Option<NodeId> {
         match self.lookup(&name.name) {
             Some(Binding::Node(id))
                 if matches!(self.module.nodes[id.0].kind, NodeKind::Port { .. }) =>
@@ -3238,11 +3240,7 @@ impl Analyzer {
                 Some(id)
             }
             Some(Binding::Node(_)) => {
-                self.error(
-                    Kind::Undeclared,
-                    name.span,
-                    format!("`{}` is a net of the module and not a port", name.name),
-                );
+                self.error(Kind::Undeclared, name.span, not_a_port(&name.name));
                 None
             }
             Some(_) => {
@@ -3262,6 +3260,13 @@ impl Analyzer {
                 None
             }
         }
+    }
+
+    /// [`Self::port`], worded for a port branch access or declaration.
+    fn branch_port(&mut self, name: &Ident) -> Option<NodeId> {
+        self.port(name, |n| {
+            format!("`{n}` is a net of the module and not a port")
+        })
     }
 
     fn branch_path(
@@ -3345,7 +3350,7 @@ impl Analyzer {
                 self.branch_path(first, second, BranchKind::Named, from.span)
             }
             ast::BranchTerminals::Port(name) => {
-                let port = self.port(name)?;
+                let port = self.branch_port(name)?;
                 self.branch_path(port, None, BranchKind::Port, name.span)
             }
         }
@@ -5748,40 +5753,9 @@ impl Analyzer {
             );
             return Expr::invalid(span);
         };
-        let port = match self.lookup(&name.name) {
-            Some(Binding::Node(id)) => {
-                if matches!(self.module.nodes[id.0].kind, NodeKind::Port { .. }) {
-                    Some(id)
-                } else {
-                    self.error(
-                        Kind::Undeclared,
-                        name.span,
-                        format!(
-                            "`{}` is not a port: `$port_connected` names a port of the module header",
-                            name.name
-                        ),
-                    );
-                    None
-                }
-            }
-            Some(_) => {
-                self.error(
-                    Kind::Undeclared,
-                    name.span,
-                    format!("`{}` is not a port", name.name),
-                );
-                None
-            }
-            None => {
-                self.error(
-                    Kind::Undeclared,
-                    name.span,
-                    format!("`{}` is not a declared port", name.name),
-                );
-                None
-            }
-        };
-        let Some(port) = port else {
+        let Some(port) = self.port(name, |n| {
+            format!("`{n}` is not a port: `$port_connected` names a port of the module header")
+        }) else {
             return Expr::invalid(span);
         };
         Expr {
@@ -6178,7 +6152,7 @@ impl Analyzer {
             ast::AccessBranch::Nets { from, to } => {
                 (self.net(from)?, Some(self.net(to)?), BranchKind::Unnamed)
             }
-            ast::AccessBranch::Port(name) => (self.port(name)?, None, BranchKind::Port),
+            ast::AccessBranch::Port(name) => (self.branch_port(name)?, None, BranchKind::Port),
         };
         Some((None, self.branch_path(from, to, kind, span)?))
     }
