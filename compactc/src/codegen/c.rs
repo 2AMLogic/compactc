@@ -3007,16 +3007,7 @@ impl Model<'_> {
         }
         some.extend(&checks.noise);
         some.extend(self.opvars.iter().map(|opvar| opvar.value));
-        for message in lowered.messages() {
-            some.extend(message.conditions.iter().map(|&(condition, _)| condition));
-            some.extend(message.arguments());
-            some.extend(&message.checks);
-        }
-        for step in lowered.bound_steps() {
-            some.extend(step.conditions.iter().map(|&(condition, _)| condition));
-            some.push(step.bound);
-            some.extend(&step.checks);
-        }
+        some.extend(lowered.task_roots());
         let mut reached = BTreeSet::new();
         self.mark_dependencies(&mut reached, some.clone());
         let order = self.order(&always);
@@ -5098,16 +5089,7 @@ impl Model<'_> {
         let mut elsewhere = roots.to_vec();
         elsewhere.extend_from_slice(&checks.analog);
         elsewhere.extend(self.opvars.iter().map(|opvar| opvar.value));
-        for message in lowered.messages() {
-            elsewhere.extend(message.conditions.iter().map(|&(node, _)| node));
-            elsewhere.extend(message.arguments());
-            elsewhere.extend_from_slice(&message.checks);
-        }
-        for step in lowered.bound_steps() {
-            elsewhere.extend(step.conditions.iter().map(|&(node, _)| node));
-            elsewhere.push(step.bound);
-            elsewhere.extend_from_slice(&step.checks);
-        }
+        elsewhere.extend(lowered.task_roots());
         let mut noise = checks.noise.to_vec();
         for source in self.noise() {
             noise.push(source.argument);

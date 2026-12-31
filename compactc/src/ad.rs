@@ -1110,6 +1110,29 @@ impl Lowered {
         !self.bounds.is_empty()
     }
 
+    /// Every node a message task or a `$bound_step` reads: its conditions,
+    /// its arguments and its integer checks. This is for reachability;
+    /// running a task has its own order.
+    pub(crate) fn task_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.messages
+            .iter()
+            .flat_map(|message| {
+                message
+                    .conditions
+                    .iter()
+                    .map(|&(node, _)| node)
+                    .chain(message.arguments())
+                    .chain(message.checks.iter().copied())
+            })
+            .chain(self.bounds.iter().flat_map(|step| {
+                step.conditions
+                    .iter()
+                    .map(|&(node, _)| node)
+                    .chain(std::iter::once(step.bound))
+                    .chain(step.checks.iter().copied())
+            }))
+    }
+
     /// The `$limit` calls of the analog block (Accellera Verilog-AMS LRM,
     /// 9.17.3), in the order of the DAG: each with the node of the call and
     /// the conditions that lead to it. The index of a call is its state
@@ -1347,26 +1370,6 @@ impl Lowered {
             return;
         }
         let mut live = vec![false; self.nodes.len()];
-        // Task arguments and guards may be the only consumers of setup values,
-        // and so may the argument of a `$bound_step`.
-        let task_roots = self
-            .messages
-            .iter()
-            .flat_map(|message| {
-                message
-                    .conditions
-                    .iter()
-                    .map(|&(node, _)| node)
-                    .chain(message.arguments())
-                    .chain(message.checks.iter().copied())
-            })
-            .chain(self.bounds.iter().flat_map(|step| {
-                step.conditions
-                    .iter()
-                    .map(|&(node, _)| node)
-                    .chain(std::iter::once(step.bound))
-                    .chain(step.checks.iter().copied())
-            }));
         // The access function and the arguments of a `$limit` may be the
         // only readers of a setup value.
         let limit_roots: Vec<NodeId> = self
@@ -1381,9 +1384,11 @@ impl Lowered {
             })
             .collect();
         let loop_roots = self.loops.all.iter().flat_map(RuntimeLoop::roots);
+        // Task arguments and guards may be the only consumers of setup values,
+        // and so may the argument of a `$bound_step`.
         for root in self
             .output_roots()
-            .chain(task_roots)
+            .chain(self.task_roots())
             .chain(limit_roots)
             .chain(loop_roots)
         {
