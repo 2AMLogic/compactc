@@ -1514,7 +1514,7 @@ impl Lowered {
             }
             NodeKind::Function { function, args } => {
                 let args: Vec<f64> = args.iter().map(|id| value(*id)).collect();
-                math(*function, &args)
+                function.apply(&args)
             }
             NodeKind::Limexp(operand) => limexp(value(*operand)),
             // No limiting function is called here: the value of the access
@@ -2822,7 +2822,7 @@ impl<'a> Builder<'a> {
                     .iter()
                     .map(|arg| known(*arg))
                     .collect::<Option<Vec<f64>>>()
-                    .map(|args| math(function, &args)),
+                    .map(|args| function.apply(&args)),
                 NodeKind::Limexp(operand) => known(operand).map(limexp),
                 NodeKind::Round(operand) => known(operand).map(f64::round),
                 // The integer operators, as `Lowered::evaluate` computes
@@ -4965,40 +4965,6 @@ fn binary(op: BinaryOp, lhs: f64, rhs: f64) -> f64 {
         BinaryOp::LogAnd => f64::from(lhs != 0.0 && rhs != 0.0),
         BinaryOp::LogOr => f64::from(lhs != 0.0 || rhs != 0.0),
         _ => f64::NAN,
-    }
-}
-
-/// The mathematical functions (Accellera Verilog-AMS LRM, 4.3).
-fn math(function: MathFunction, args: &[f64]) -> f64 {
-    let x = args.first().copied().unwrap_or(f64::NAN);
-    let y = args.get(1).copied().unwrap_or(f64::NAN);
-    match function {
-        MathFunction::Ln => x.ln(),
-        MathFunction::Ln1p => x.ln_1p(),
-        MathFunction::Log => x.log10(),
-        MathFunction::Exp => x.exp(),
-        MathFunction::Expm1 => x.exp_m1(),
-        MathFunction::Sqrt => x.sqrt(),
-        MathFunction::Abs => x.abs(),
-        MathFunction::Floor => x.floor(),
-        MathFunction::Ceil => x.ceil(),
-        MathFunction::Min => x.min(y),
-        MathFunction::Max => x.max(y),
-        MathFunction::Pow => x.powf(y),
-        MathFunction::Sin => x.sin(),
-        MathFunction::Cos => x.cos(),
-        MathFunction::Tan => x.tan(),
-        MathFunction::Asin => x.asin(),
-        MathFunction::Acos => x.acos(),
-        MathFunction::Atan => x.atan(),
-        MathFunction::Atan2 => x.atan2(y),
-        MathFunction::Hypot => x.hypot(y),
-        MathFunction::Sinh => x.sinh(),
-        MathFunction::Cosh => x.cosh(),
-        MathFunction::Tanh => x.tanh(),
-        MathFunction::Asinh => x.asinh(),
-        MathFunction::Acosh => x.acosh(),
-        MathFunction::Atanh => x.atanh(),
     }
 }
 
