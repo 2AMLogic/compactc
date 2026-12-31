@@ -1624,18 +1624,12 @@ impl Analyzed {
 
     /// The nature `name` declares.
     pub fn nature(&self, name: &str) -> Option<NatureId> {
-        self.natures
-            .iter()
-            .position(|nature| nature.name.name == name)
-            .map(NatureId)
+        find_nature(&self.natures, name)
     }
 
     /// The discipline `name` declares.
     pub fn discipline(&self, name: &str) -> Option<DisciplineId> {
-        self.disciplines
-            .iter()
-            .position(|discipline| discipline.name.name == name)
-            .map(DisciplineId)
+        find_discipline(&self.disciplines, name)
     }
 
     /// The units of a nature: those of the base nature it is derived from
@@ -1677,6 +1671,22 @@ impl Analyzed {
     pub fn render(&self, source: &Preprocessed) -> String {
         self.diags.render(source.source_map())
     }
+}
+
+/// The first of `natures` declared as `name`.
+fn find_nature(natures: &[Nature], name: &str) -> Option<NatureId> {
+    natures
+        .iter()
+        .position(|nature| nature.name.name == name)
+        .map(NatureId)
+}
+
+/// The first of `disciplines` declared as `name`.
+fn find_discipline(disciplines: &[Discipline], name: &str) -> Option<DisciplineId> {
+    disciplines
+        .iter()
+        .position(|discipline| discipline.name.name == name)
+        .map(DisciplineId)
 }
 
 impl Index<NatureId> for Analyzed {
@@ -2094,23 +2104,9 @@ impl Analyzer {
             .push(Diagnostic::error(kind, Some(span), message.into()));
     }
 
-    fn nature_id(&self, name: &str) -> Option<NatureId> {
-        self.natures
-            .iter()
-            .position(|nature| nature.name.name == name)
-            .map(NatureId)
-    }
-
-    fn discipline_id(&self, name: &str) -> Option<DisciplineId> {
-        self.disciplines
-            .iter()
-            .position(|discipline| discipline.name.name == name)
-            .map(DisciplineId)
-    }
-
     /// The discipline `name` declares, reported where it is not declared.
     fn known_discipline(&mut self, name: &Ident) -> Option<DisciplineId> {
-        let discipline = self.discipline_id(&name.name);
+        let discipline = find_discipline(&self.disciplines, &name.name);
         if discipline.is_none() {
             self.error(
                 Kind::Undeclared,
@@ -2125,7 +2121,7 @@ impl Analyzer {
         if decl.name.name.is_empty() {
             return;
         }
-        if self.nature_id(&decl.name.name).is_some() {
+        if find_nature(&self.natures, &decl.name.name).is_some() {
             self.error(
                 Kind::Redeclared,
                 decl.name.span,
@@ -2151,7 +2147,7 @@ impl Analyzer {
         if decl.name.name.is_empty() {
             return;
         }
-        if self.discipline_id(&decl.name.name).is_some() {
+        if find_discipline(&self.disciplines, &decl.name.name).is_some() {
             self.error(
                 Kind::Redeclared,
                 decl.name.span,
@@ -2249,7 +2245,7 @@ impl Analyzer {
     }
 
     fn known_nature(&mut self, name: &Ident) -> Option<NatureId> {
-        let id = self.nature_id(&name.name);
+        let id = find_nature(&self.natures, &name.name);
         if id.is_none() {
             self.error(
                 Kind::Undeclared,
@@ -5560,7 +5556,7 @@ impl Analyzer {
             );
             let nature = match &arg.kind {
                 ast::ExprKind::Ident(name) if tolerance && self.lookup(&name.name).is_none() => {
-                    self.nature_id(&name.name)
+                    find_nature(&self.natures, &name.name)
                 }
                 _ => None,
             };
