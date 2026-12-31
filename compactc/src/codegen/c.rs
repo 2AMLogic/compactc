@@ -858,15 +858,6 @@ impl<'a> Model<'a> {
             .contains(&Input::HoldsInitialCondition)
     }
 
-    /// The derivative of the residual of the unknown at `index` with
-    /// respect to the `$limit` call of state slot `slot`: its static part
-    /// and its charge, each `None` where the residual does not read the
-    /// call through that part.
-    fn limit_gradient(&self, slot: usize, index: usize) -> Option<&Residual> {
-        let (_, unknown) = self.unknowns().nth(index)?;
-        self.dag.jacobian().limit_gradient(slot, unknown)
-    }
-
     /// The base of the C name of the setup value of `var`: its name when it
     /// is a module variable whose name is a C identifier. A variable of a
     /// named block may shadow another, and one macro use gives its escaped
@@ -2991,7 +2982,7 @@ impl Model<'_> {
             .chain(checks.analog.iter().copied())
             .chain((0..self.limits().len()).flat_map(|slot| {
                 self.unknowns()
-                    .filter_map(move |(index, _)| self.limit_gradient(slot, index))
+                    .filter_map(move |(_, row)| jacobian.limit_gradient(slot, row))
                     .flat_map(|gradient| [gradient.static_part, gradient.charge])
                     .flatten()
             }))
@@ -4582,8 +4573,9 @@ impl Model<'_> {
         let gradients: Vec<Vec<(usize, Residual)>> = (0..self.limits().len())
             .map(|slot| {
                 self.unknowns()
-                    .filter_map(|(index, _)| {
-                        self.limit_gradient(slot, index)
+                    .filter_map(|(index, row)| {
+                        jacobian
+                            .limit_gradient(slot, row)
                             .cloned()
                             .map(|gradient| (index, gradient))
                     })
@@ -5221,7 +5213,7 @@ impl Model<'_> {
         let jacobian = self.dag.jacobian();
         let nodes = self
             .unknowns()
-            .map(|(index, node)| (index, jacobian.residual(node).cloned()))
+            .map(|(index, node)| (index, node, jacobian.residual(node).cloned()))
             .collect::<Vec<_>>();
         let entries = jacobian.entries();
         let row = |index: usize| {
@@ -5234,15 +5226,17 @@ impl Model<'_> {
         // Which residuals read a `$limit` call through each part: their
         // rows carry a term of the limiting right-hand side.
         let slots = self.limits().len();
-        let reads_limit = |index: usize, charge: bool| {
+        let reads_limit = |unknown: Unknown, charge: bool| {
             (0..slots).any(|slot| {
-                self.limit_gradient(slot, index).is_some_and(|gradient| {
-                    if charge {
-                        gradient.charge.is_some()
-                    } else {
-                        gradient.static_part.is_some()
-                    }
-                })
+                jacobian
+                    .limit_gradient(slot, unknown)
+                    .is_some_and(|gradient| {
+                        if charge {
+                            gradient.charge.is_some()
+                        } else {
+                            gradient.static_part.is_some()
+                        }
+                    })
             })
         };
         self.write_load_noise(p, out);
@@ -5255,14 +5249,14 @@ impl Model<'_> {
                 out,
                 "static void {p}{name}(void *inst, void *model, double *dst) {{"
             );
-            if nodes.iter().any(|(_, residual)| {
+            if nodes.iter().any(|(_, _, residual)| {
                 residual.as_ref().is_some_and(|r| {
                     (reactive && r.charge.is_some()) || (!reactive && r.static_part.is_some())
                 })
             }) {
                 let _ = writeln!(out, "    const {p}Instance *in = inst;");
                 let _ = writeln!(out, "    (void)model;");
-                for (index, residual) in &nodes {
+                for (index, _, residual) in &nodes {
                     let part =
                         residual.as_ref().and_then(
                             |r| {
@@ -5297,8 +5291,8 @@ impl Model<'_> {
             ] {
                 let rows: Vec<usize> = self
                     .unknowns()
+                    .filter(|&(_, unknown)| reads_limit(unknown, charge))
                     .map(|(index, _)| index)
-                    .filter(|index| reads_limit(*index, charge))
                     .collect();
                 let _ = writeln!(out);
                 let _ = writeln!(
@@ -5338,7 +5332,7 @@ impl Model<'_> {
             );
             let rows = nodes
                 .iter()
-                .filter(|(_, residual)| {
+                .filter(|(_, _, residual)| {
                     residual
                         .as_ref()
                         .is_some_and(|r| r.static_part.is_some() || transient)
@@ -5366,7 +5360,7 @@ impl Model<'_> {
                     out,
                     "    /* J x minus the stored current (§2.4), through the node mapping. */"
                 );
-                for (index, residual) in rows {
+                for (index, unknown, residual) in rows {
                     let static_residual =
                         residual.as_ref().is_some_and(|r| r.static_part.is_some());
                     // The conductances and the charges are summed apart, and
@@ -5399,10 +5393,10 @@ impl Model<'_> {
                     // Evaluated at a limited value, the linearization is
                     // taken from there: the terms of §2.4 that move it.
                     let mut limit = String::new();
-                    if reads_limit(*index, false) {
+                    if reads_limit(*unknown, false) {
                         limit.push_str(&format!(" + in->resist_limit_rhs[{index}]"));
                     }
-                    if transient && reads_limit(*index, true) {
+                    if transient && reads_limit(*unknown, true) {
                         charges.push(format!("in->react_limit_rhs[{index}]"));
                     }
                     if !charges.is_empty() {
