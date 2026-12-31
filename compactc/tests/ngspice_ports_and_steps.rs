@@ -14,9 +14,8 @@
 mod common;
 
 use std::path::Path;
-use std::process::Command;
 
-use common::Scratch;
+use common::{ngspice, Scratch};
 use compactc::codegen;
 use compactc_harness::{Analysis, Deck, Harness, RawData, RawFormat};
 
@@ -67,21 +66,13 @@ fn accepted(harness: &Harness, deck: &Deck, analysis: &Analysis) -> RawData {
         .replace(".option interp\n", "");
     assert!(!text.contains("interp"));
     let scratch = Scratch::new("ngspice-steps");
-    let deck_path = scratch.write("deck.cir", &text);
-    let raw_path = scratch.path().join("plot.raw");
-    let output = Command::new(harness.ngspice().path())
-        .args(["-n", "-b", "-r"])
-        .arg(&raw_path)
-        .arg(&deck_path)
-        .output()
-        .expect("run ngspice");
+    let (raw_path, output) = ngspice::batch(harness, &scratch, "deck.cir", &text);
     assert!(
         output.status.success(),
-        "ngspice failed on\n{text}\n{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "ngspice failed on\n{text}\n{}",
+        ngspice::console(&output)
     );
-    let bytes = std::fs::read(&raw_path).expect("ngspice writes the plot");
+    let bytes = std::fs::read(raw_path).expect("ngspice writes the plot");
     RawData::parse(&bytes).expect("the plot reads")
 }
 

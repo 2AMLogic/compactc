@@ -9,9 +9,8 @@
 mod common;
 
 use std::f64::consts::TAU;
-use std::process::Command;
 
-use common::Scratch;
+use common::{ngspice, Scratch};
 use compactc_harness::{Analysis, Deck, Harness};
 
 fn close(actual: f64, expected: f64, tolerance: f64, what: &str) {
@@ -26,17 +25,7 @@ fn ngspice_loads_the_fixture_and_simulates_its_known_values() {
     let Some(harness) = Harness::for_test() else {
         return;
     };
-    let version = Command::new(harness.ngspice().path())
-        .arg("-v")
-        .output()
-        .expect("run ngspice -v");
-    let banner = String::from_utf8_lossy(&version.stdout).to_string()
-        + &String::from_utf8_lossy(&version.stderr);
-    let release = banner
-        .lines()
-        .find(|line| line.contains("ngspice-"))
-        .unwrap_or("ngspice, version unknown");
-    eprintln!("osdi layout check: {}", release.trim());
+    eprintln!("osdi layout check: {}", ngspice::release(&harness));
 
     let scratch = Scratch::new("ngspice");
     let source = common::crate_dir()
