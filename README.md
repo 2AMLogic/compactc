@@ -45,7 +45,9 @@ fallback.
 
 The [BSIM-CMG 107 comparisons](docs/bsimcmg.md) cover a standalone DC smoke
 check, a ring oscillator, an in-process Jacobian check and a DC, AC, noise
-and transient matrix. Two ASAP7 nMOS matrix cells fail.
+and transient matrix. All 24 analysis cells passed, including the transient
+with the adjusted ASAP7 nMOS card. Only the published-card load check failed.
+OpenVAF rejected its `EOTACC` value and compactc accepted it.
 
 The [DIODE_CMC comparison](docs/diode-cmc.md) covers forward and reverse DC,
 AC capacitance, noise and switching. Both cards passed all five checks at

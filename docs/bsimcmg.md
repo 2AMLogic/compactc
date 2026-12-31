@@ -7,9 +7,9 @@ polarities, at the shipped defaults and with one public FinFET parameter set.
 It is not part of `cargo test`: the inputs are external downloads and neither
 they nor any binary is committed.
 
-**Matrix result: FAIL.** OpenVAF rejects the published ASAP7 nMOS card. With
-the adjusted card, the drain and source current differences exceed the
-transient limit.
+**All 24 analysis cells passed.** These include the transient with the adjusted
+ASAP7 nMOS card. The separate load check failed because OpenVAF rejected the
+published nMOS card, so the script reported an overall failure.
 The [standalone DC sweep](#standalone-dc-smoke-check) and
 [ring oscillator](#ring-oscillator) use default parameters at 27 °C. The
 [Jacobian check](#jacobian) runs in-process with only the model download.
@@ -121,50 +121,52 @@ tolerance of 1e-9. Each AC plot must contain complex samples.
 
 ## Results
 
-Measured on 2026-12-29 with the command above on Linux x86_64 (Intel Xeon
-Platinum 8488C), ngspice 47 built as above, C compiler GCC 13.3.0, against
-OpenVAF-Reloaded v24.0.2mob. Each entry is the largest deviation divided by its
-allowed bound over every quantity of the analysis; a cell passes at 1 or below.
+Measured on 2026-12-31 from a clean checkout of `main` at `6151d7f`, on
+Linux x86_64 with an Intel Xeon Platinum 8488C (16 logical CPUs) and
+GCC 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.2).
 
-The run was at compactc revision `9e8f65b`. SHA-256 of the executables:
-`openvaf-r`
-`ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a`, ngspice
-`61d61098c605e6e5260d9f7d4502f504460015d56baea339dbf4bf57ddd276b3`, test
-executable
-`baaca4ede39d211b70cfafdebee892f91f3096a7dba7abfa09f71a952eb5f6fe`.
+```sh
+CARGO_TARGET_DIR="$PWD/target" \
+SPICE_LIB_DIR=/opt/eda/ngspice-47/ngspice/share/ngspice \
+NGSPICE_BIN=/opt/eda/ngspice-47/ngspice/bin/ngspice scripts/bsimcmg.sh
+```
+
+| Executable | SHA-256 |
+|---|---|
+| OpenVAF-Reloaded v24.0.2mob (`openvaf-r`) | `ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a` |
+| ngspice 47 | `8b94cdad49b3cf0e3ff5ce20421ac44e9051e6aa4f1756d1d6144542ac3aaa3c` |
+| `bsimcmg` release test executable containing compactc | `b021739214f93e8d538e1388bbd34e82917e60ec1d065896f2b1fe2d80e6756a` |
+
+Each entry is the largest ratio of the reported `diff` to `allowed` over
+all quantities in that cell, rounded to two significant figures. A cell
+passes at 1 or below. All 120 quantity rows passed.
 
 | Device | dc-gate | dc-drain | ac-gate | ac-drain | noise | tran |
 |---|---|---|---|---|---|---|
-| `default-n` | 1.0e-8 | 9.7e-10 | 4.4e-10 | 9.7e-10 | 1.4e-9 | 1.1e-4 |
-| `default-p` | 7.0e-9 | 1.0e-9 | 8.6e-10 | 1.4e-9 | 1.3e-9 | 1.1e-2 |
-| `asap7-n` | 8.9e-10 | 4.0e-10 | 2.6e-10 | 3.1e-10 | 5.1e-10 | **5.9 FAIL** |
-| `asap7-p` | 1.0e-9 | 4.1e-10 | 6.0e-10 | 4.0e-10 | 1.5e-3 | 6.7e-3 |
+| `default-n` | 1.0e-8 | 9.7e-10 | 4.4e-10 | 9.7e-10 | 1.4e-9 | 1.8e-5 |
+| `default-p` | 7.0e-9 | 1.0e-9 | 8.6e-10 | 1.4e-9 | 1.3e-9 | 2.7e-7 |
+| `asap7-n` | 8.9e-10 | 4.0e-10 | 2.6e-10 | 3.1e-10 | 5.1e-10 | 8.4e-12 |
+| `asap7-p` | 1.0e-9 | 4.1e-10 | 6.0e-10 | 4.0e-10 | 1.5e-3 | 8.8e-12 |
 
 Some quantities are zero or far below the absolute limit in both builds (for
 example the default device's gate and body DC currents), so their pass says
 only that neither build produces a current there. The report's
 `max abs openvaf` column shows which.
 
-### Failing: published ASAP7 nMOS card (#154)
+### Oracle refusal on the published ASAP7 nMOS card (#154)
 
 The card sets `eotacc = 1e-10`, the closed lower bound of the model's
-`EOTACC from [0.1n:inf)`. The compactc build runs; the OpenVAF build reports
-`Parameter EOTACC is out of bounds!`. This is one failed cell, and the
-reproducer is in #154. So that the other `asap7-n` cells can be measured, both
-libraries get `eotacc=1.000000000000001e-10` in those decks. The pMOS card
-(`eotacc = 3e-10`) is unchanged.
+`EOTACC from [0.1n:inf)`. The load check requires both builds to run.
+The script reported the following results and exited with status 101.
 
-### Failing: `asap7-n` transient (#155)
+```text
+asap7-n published card: openvaf failed: Parameter EOTACC is out of bounds!; compactc ran: FAIL
+overall: FAIL
+```
 
-| Quantity | Time | compactc | openvaf |
-|---|---|---|---|
-| `i(vd)` | 565 ps | -1.489036725e-5 A | -1.490450270e-5 A |
-| `i(vs)` | 565 ps | 1.423363727e-5 A | 1.424790044e-5 A |
-
-The two builds take different time steps under `chgtol=1e-18`. The smallest
-failing deck found has one non-default parameter, `pvag=0`; it and the
-comparison at default tolerances are in #155. The declared options were not
-changed after seeing this.
+All six `asap7-n` analyses in the table used `eotacc=1.000000000000001e-10`
+in both libraries. The six `asap7-p` analyses used the published pMOS value
+of `3e-10`. [Lower-bound reproducer](#eotacc-at-its-closed-lower-bound)
 
 ## Standalone DC smoke check
 
@@ -466,9 +468,11 @@ as a modified card alongside the result at the published `1e-010`.
 
 ## Single-device transient
 
-The reduced `devtype=1 pvag=0` pulse test records the original drain-current
-failure, the attempted steps where the two runs separate, and a comparison
-at two internal step caps. [Experiment and reproducing command](bsimcmg-transient.md)
+In the 2026-12-29 matrix at `9e8f65b`, the adjusted `asap7-n` transient
+exceeded its drain and source current bounds at 565 ps (#155). The reduced
+`devtype=1 pvag=0` pulse test recorded where ngspice selected different time
+steps and how the currents compared at two tighter step caps.
+[Experiment and reproducing command](bsimcmg-transient.md)
 
 ## Jacobian
 
