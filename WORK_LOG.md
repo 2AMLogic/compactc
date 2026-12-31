@@ -10,8 +10,44 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #199**: Share the direct ngspice version and batch-run code across integration tests
+- **PR #198**: Derive C compiler failure diagnostics from the launched command
+- **PR #194**: Share the OSDI evaluator's paired residual load checks
+- **PR #197**: Share the Rust evaluator for Verilog-A math builtins
+- **PR #190**: Share nature and discipline name lookups between Analyzer and Analyzed
+- **PR #191**: Remove descriptor-index round trips from OSDI limiting gradients
+- **PR #195**: Share the port-name lookup between Analyzer::port and $port_connected
+- **PR #193**: Re-export Scratch directly from the integration test helpers
+- **PR #192**: Share the DAG roots for message tasks and step bounds
+- **PR #188**: Re-run the SG13G2 comparison after #147 and drop the excusal
+- **PR #187**: docs: refresh the BSIM-CMG 107 matrix results
+- **PR #184**: Compare DIODE_CMC against OpenVAF in ngspice 47
+- **PR #183**: Bring the roadmap up to date with model comparisons and active work
+- **Issue #153** (closed): Share the direct ngspice version and batch-run code across integration tests
+- **Issue #149** (closed): Derive C compiler failure diagnostics from the launched command
+- **Issue #160** (closed): Share the OSDI evaluator’s paired residual load checks
+- **Issue #169** (closed): Use one Rust evaluator for Verilog-A math builtins
+- **Issue #132** (closed): Share nature and discipline name lookups between Analyzer and Analyzed
+- **Issue #146** (closed): Remove descriptor-index round trips from OSDI limiting gradients
+- **Issue #165** (closed): Share the port-name lookup between Analyzer::port and $port_connected
+- **Issue #189** (closed): Re-export the integration test Scratch struct directly
+- **Issue #175** (closed): Share the DAG roots for message tasks and step bounds
+- **Issue #185** (closed): Re-run the SG13G2 VBIC as-compiled decks after #147 and stop excusing them off nominal temperature
+- **Issue #186** (closed): Re-run the BSIM-CMG 107 matrix and correct the stale asap7-n transient FAIL in docs, README and ROADMAP
+- **Issue #181** (closed): Compare the CMC diode model (diode_cmc) compiled by compactc with OpenVAF in ngspice
+- **Issue #182** (closed): Bring ROADMAP.md up to date with main
+
 ### 2026-12-30
 
+- **PR #180**: refactor(ad): remove the unused public with_expressions wrapper
+- **PR #179**: Remove the OSDI log callback setter and evaluation log lock
+- **PR #178**: Reclaim the synthetic OSDI fixture after each loader test
+- **Issue #106** (closed): Remove the uncalled public wrapper Differentiated::with_expressions
+- **Issue #46** (closed): Remove the uncalled Library::set_log_callback and the read lock it requires
+- **Issue #82** (closed): Let the in-process OSDI loader tests reclaim their synthetic fixture
+- **Issue #55** (closed): Remove redundant error counters from front-end diagnostics
 - **Issue #163** (closed): BSIM-CMG 107: reduce time spent computing values on demand
 - **PR #176**: Reduce BSIM-CMG 107 on-demand value computation by splitting guard entries
 

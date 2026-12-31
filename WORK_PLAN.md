@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T12:27:05Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T18:45:20Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -65,18 +65,7 @@ _None._
 
 ## Proposed (Architect / Hermit)
 
-- **#46**: Remove the uncalled Library::set_log_callback and the read lock it requires *(hermit)* *(held)*
-- **#55**: Remove redundant error counters from front-end diagnostics *(hermit)* *(held)*
-- **#82**: Let the in-process OSDI loader tests reclaim their synthetic fixture *(hermit)* *(held)*
-- **#106**: Remove the uncalled public wrapper Differentiated::with_expressions *(hermit)* *(held)*
-- **#132**: Share nature and discipline name lookups between Analyzer and Analyzed *(hermit)*
-- **#146**: Remove descriptor-index round trips from OSDI limiting gradients *(hermit)*
-- **#149**: Derive C compiler failure diagnostics from the launched command *(hermit)*
-- **#153**: Share the direct ngspice version and batch-run code across integration tests *(hermit)*
-- **#160**: Share the OSDI evaluator’s paired residual load checks *(hermit)*
-- **#165**: Share the port-name lookup between Analyzer::port and $port_connected *(hermit)*
-- **#169**: Use one Rust evaluator for Verilog-A math builtins *(hermit)*
-- **#175**: Share the DAG roots for message tasks and step bounds *(hermit)*
+- **#196**: Share diagnostic helpers across preprocessor unit tests *(hermit)*
 
 ## Epics
 
@@ -95,6 +84,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 0 |
-| Architect / Hermit proposals | 12 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
