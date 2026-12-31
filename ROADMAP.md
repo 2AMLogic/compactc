@@ -1,190 +1,113 @@
 # Roadmap
 
-`compactc` is a from-scratch, MIT-licensed Rust compiler that turns Verilog-A
-compact device models into OSDI shared objects and into in-process batched
-SIMD evaluation kernels, with analytical automatic-differentiation Jacobians
-([`README.md`](README.md)). It is driving toward compiling the CMC standard
-models (nonlinear R/C/diode, EKV, PSP 103, BSIM-CMG 107/111) to portable
-native builds on x86_64 and arm64, Linux and macOS, with zero copyleft compiler
-dependency, and toward a structure-of-arrays multi-instance kernel backend for
-[capsaicin](https://github.com/2AMLogic/capsaicin) and
-[chronos](https://github.com/2AMLogic/chronos). Every stage is checked against
-cases with known exact answers and differentially against ngspice and OpenVAF
-run strictly as external black-box binaries, sharing no oracle source code.
+`compactc` is a from-scratch, MIT-licensed Rust compiler for Verilog-A compact
+device models. It emits OSDI v0.3 shared libraries. The long-term targets
+include portable native builds of the CMC standard models and an in-process
+batched SIMD Rust backend for capsaicin and chronos.
 
-Status as of 2026-12-27, `main` @ `a39f455` with #13. This file orders the
-work. It is not the plan of record and not the backlog: the plan is
-[`README.md` §The plan](README.md#the-plan), the licence boundary is
-[`CONTRIBUTING.md`](CONTRIBUTING.md), the working rules are
-[`CLAUDE.md`](CLAUDE.md), and acceptance criteria live in the issues linked
-below. `WORK_PLAN.md` is a generated snapshot of tracker labels, not direction.
+Checked on 2026-12-31 against `origin/main` at
+[`9277420`](https://github.com/2AMLogic/compactc/commit/927742009f7c09a47b262a878cbee1ba6e91fb4c)
+and the issue tracker. The [README](README.md#the-plan) sets out the five
+plan items. Issues hold the acceptance criteria, and [WORK_PLAN.md](WORK_PLAN.md)
+is a generated tracker snapshot.
 
 ## Where it stands
 
-Plan items 1 and 2 are on `main`, and so is the first backend of plan item 3:
-`compactc` compiles two-terminal resistor, capacitor and diode models and a
-four-terminal MOSFET to OSDI v0.3 shared libraries and loads them
-in-process. No speed or accuracy figure exists for the result.
+The command line compiles a Verilog-A module to a native library with
+`compactc model.va -o model.osdi`. The front end preprocesses, parses and
+type-checks the model. The differentiator constructs sparse current and
+charge Jacobians, and the C99 generator emits the OSDI descriptor, setup,
+evaluation and load functions. The compiler also handles analog functions,
+loops, setup-time initialization, white and flicker noise, and inline noise
+tables. [Compiler guide](compactc/README.md)
 
-- **On `main`:**
-  - The five-item plan ([`README.md`](README.md)), the clean-room licence
-    rule and the spec route for copyleft sources
-    ([`CONTRIBUTING.md`](CONTRIBUTING.md)), and the specification header
-    format ([`docs/specs/README.md`](docs/specs/README.md)).
-  - **The licence gate**, plan item 1 (**#1**, closed by PR #16): the
-    `cargo-deny` allow list ([`deny.toml`](deny.toml)), and the copyleft
-    notice scan and the spec-route PR isolation
-    ([`scripts/licence-gate.sh`](scripts/licence-gate.sh)).
-  - **The black-box differential harness**, plan item 1 (**#1**): the
-    `compactc-harness` crate, which runs an external ngspice and compares
-    the plots it writes
-    ([`compactc-harness/src/lib.rs`](compactc-harness/src/lib.rs)), with
-    ngspice installed on both CI runners since **#32**.
-  - **The preprocessor**, plan item 2: source mapping and `include`
-    resolution (**#4**, closed by PR #27), then macros and conditional
-    directives (**#5**)
-    ([`compactc/src/preproc.rs`](compactc/src/preproc.rs)), with
-    `disciplines.vams` and `constants.vams` bundled
-    ([`compactc/include/disciplines.vams`](compactc/include/disciplines.vams)).
-  - **The lexer and the parser**: declarations (**#6**, closed by PR #30),
-    then the analog block of a module, its statements, contributions and
-    expressions (**#8**)
-    ([`compactc/src/syntax/mod.rs`](compactc/src/syntax/mod.rs)).
-  - **Resolution and type checking** into a typed HIR with branch
-    orientation (**#9**)
-    ([`compactc/src/sema.rs`](compactc/src/sema.rs)).
-  - **Lowering and differentiation**: contributions as static and charge
-    expression DAGs (**#10**), their analytical derivatives and the sparse
-    node Jacobian stamps (**#11**)
-    ([`compactc/src/ad.rs`](compactc/src/ad.rs)).
-  - **The OSDI v0.3 ABI declarations, an in-process loader and an
-    evaluator** with a finite-difference check of every Jacobian entry
-    (**#12**, closed by PR #28; **#33**)
-    ([`compactc/src/osdi/mod.rs`](compactc/src/osdi/mod.rs)).
-  - **Code generation**, plan item 3 (**#13**): standalone C99 that the
-    host C compiler builds into an OSDI v0.3 library
-    ([`compactc/src/codegen/mod.rs`](compactc/src/codegen/mod.rs)), with
-    the parameter table, the setup routines and their range checks, the
-    residuals, the exact Jacobians and the loads
-    ([`compactc/README.md`](compactc/README.md)).
-  - **Noise sources** (#67): `white_noise` and `flicker_noise` in a
-    contribution to a flow, alone or multiplied by factors, are lowered to
-    nodes of the DAG apart from the residuals
-    ([`compactc/src/sema.rs`](compactc/src/sema.rs),
-    [`compactc/src/ad.rs`](compactc/src/ad.rs)) and written as the noise
-    source table of the descriptor with the densities `load_noise` gives
-    ([`compactc/src/codegen/c.rs`](compactc/src/codegen/c.rs)); the harness
-    runs a noise analysis and ngspice gives a compiled resistor the spectrum
-    of its built-in one
-    ([`compactc/tests/ngspice_noise.rs`](compactc/tests/ngspice_noise.rs)).
-  - **Analog functions and loops** (#71): `analog function` declarations
-    typed with their `input`, `output` and `inout` arguments and every call
-    inlined, and `repeat`, `while` and `for` loops unrolled as the module is
-    compiled, or run when an instance is set up where the count depends on
-    parameters or temperature (#111), with their fixtures under
-    `compactc/tests/fixtures/analog`
-    ([`compactc/src/sema.rs`](compactc/src/sema.rs),
-    [`compactc/src/ad.rs`](compactc/src/ad.rs)).
-  - Noise tables (#94): `noise_table` and `noise_table_log` (4.6.4.3,
-    4.6.4.4) with their table written inline as an assignment pattern
-    `'{f1, p1, f2, p2, ...}`, which the lexer and the parser read
-    ([`compactc/src/syntax/`](compactc/src/syntax/)), the semantic stage
-    checks and sorts by frequency
-    ([`compactc/src/sema.rs`](compactc/src/sema.rs)), and the lowering and
-    the generated `load_noise` interpolate at the frequency, linearly or in
-    the base-10 logarithms of both
-    ([`compactc/src/ad.rs`](compactc/src/ad.rs),
-    [`compactc/src/codegen/c.rs`](compactc/src/codegen/c.rs)); a file name
-    or an array as the input is refused.
-  - A four-terminal MOSFET (#92): the square law of Shichman and Hodges
-    with the body effect, the channel-length modulation and three constant
-    gate overlap capacitances, written from scratch as
-    [`compactc/tests/fixtures/osdi/mosfet.va`](compactc/tests/fixtures/osdi/mosfet.va),
-    compiles to a library whose residuals and Jacobians match the closed
-    form and the finite differences in process
-    ([`compactc/tests/codegen.rs`](compactc/tests/codegen.rs)), and which
-    ngspice gives the drain current in DC, the terminal currents in AC and
-    the output of a CMOS inverter in transient of its built-in level 1
-    MOSFET
-    ([`compactc/tests/ngspice_mosfet.rs`](compactc/tests/ngspice_mosfet.rs)).
-  - Setup-time initialization (#79): the assignments of the `analog
-    initial` blocks are lowered to values the analog block reads before it
-    assigns their variables
-    ([`compactc/src/ad.rs`](compactc/src/ad.rs)), and `setup_instance`
-    computes each once per instance, from its parameters and its
-    temperature, where `eval` reads it
-    ([`compactc/src/codegen/c.rs`](compactc/src/codegen/c.rs)); two instances
-    of one model hold a value each
-    ([`compactc/tests/codegen.rs`](compactc/tests/codegen.rs)).
-  - A two-crate Cargo workspace, `compactc` and `compactc-harness`
-    ([`Cargo.toml`](Cargo.toml)), and CI running fmt, strict clippy and
-    tests on Linux x86_64 and Linux arm64, and the licence gate on Linux
-    x86_64 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-- **Not on `main`:**
-  - ngspice DC, AC and transient parity of a generated library and its
-    portability, including a macOS arm64 CI job (**#14**).
-  - The batched SIMD kernel backend, plan item 5.
-  - Any specification under `docs/specs/` other than its
-    [`README.md`](docs/specs/README.md).
-- **No speed or accuracy figure exists for `compactc`.** The measurements on
-  `main` are of external programs run as black boxes:
-  [`compactc-harness/README.md`](compactc-harness/README.md) records which
-  ngspice build loads an OSDI v0.4 library and what a transient plot file
-  holds,
-  [`compactc/tests/fixtures/synthetic.rs`](compactc/tests/fixtures/synthetic.rs)
-  records the residual sign conventions and the parameter table order that
-  ngspice 42 and 47 accept, and
-  [`compactc/README.md`](compactc/README.md) records what ngspice 47 needs
-  of a generated library to instantiate it. A speed or accuracy claim still
-  has to cite the benchmark, hardware, reference version and reproducing
-  command ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
+The licence gate and black-box harness are in place. The primitive suite
+compares compiled resistors, capacitors and diodes with ngspice’s built-in
+devices in DC, AC and transient analyses (PR #128 closed #14). CI
+requires ngspice on Linux x86_64 and arm64. The macOS arm64 job compiles
+and loads libraries in-process and skips the external ngspice checks.
+[Primitive test decks](compactc/tests/ngspice_primitives.rs) ·
+[CI jobs](.github/workflows/ci.yml) · [Licence gate](scripts/licence-gate.sh)
+
+### Model comparisons
+
+- **MOSFET and EKV 2.6.** The four-terminal MOSFET fixture is compared with
+  ngspice level 1 (#92). The long-channel EKV fixture (#96) implements a
+  subset of the published equations. Its tests use an independent evaluation
+  of those equations and an optional OpenVAF build of the same fixture.
+  [MOSFET test](compactc/tests/ngspice_mosfet.rs) ·
+  [EKV model, sweeps and reproduction commands](compactc/README.md#ekv-26)
+- **PSP103 on IHP SG13G2.** The quasi-static PSP103VA (#135) and
+  non-quasi-static PSPNQS103VA (#170) comparisons run the PDK models built
+  by `compactc` and OpenVAF in the same ngspice executable. A separate strict DC gate sweep of
+  a long-channel PMOS completed with the OpenVAF library. With the
+  `compactc` library, ngspice timed out during its transient operating-point
+  fallback. [PSP103 comparison runs](docs/psp103-verification.md) ·
+  [Strict DC sweep and controls](docs/psp103-strict-dc.md)
+- **BSIM-CMG 107.** The record includes a standalone DC sweep, a nine-stage
+  ring oscillator, evaluation-cost measurements and an in-process check of
+  the analytical Jacobian against finite differences. The DC, AC, noise
+  and transient matrix **failed**. OpenVAF rejected the published ASAP7
+  nMOS card (#154). With the adjusted card, the differences in drain and
+  source currents exceeded the transient bound (#155). Both issues closed.
+  A follow-up traced the difference in accepted time steps on a reduced
+  deck and met its bounds with two tighter step caps. [Matrix and device
+  measurements](docs/bsimcmg.md) · [Reduced transient](docs/bsimcmg-transient.md)
+- **Other IHP SG13G2 devices.** The comparison covers VBIC 1.3, the R3_CMC
+  resistor and the MOSVAR varactor (#137), plus two MoM capacitors (#172).
+  The original VBIC run found differences away from nominal temperature
+  when both compilers used their defaults. That run predates the fix for #147, which
+  made `compactc` predefine `__VAMS_COMPACT_MODELING__`. The capacitors have
+  a separate run in the same report. [PDK decks, results and reproduction
+  commands](docs/pdk-comparisons/ihp-sg13g2.md)
+
+### Batched evaluation
+
+The opt-in `--experimental-batch` flag (#136, PR #167) adds a DC entry point
+to the generated C. One call evaluates many instances of the same descriptor
+using the existing scalar evaluator. The benchmark compares that call with
+scalar OSDI calls on x86_64 and arm64. Which has higher throughput depends on
+the fixture, batch size and host. The Rust SIMD backend in plan item 5
+remains unimplemented. [Batch interface, benchmark and measured rates](compactc/README.md#experimental-batched-dc-evaluation)
 
 ## Now
 
-Nothing is held. **#14** is the one filed issue that waits on #13 alone: the
-DC, AC and transient parity of the resistor, capacitor and diode libraries
-in ngspice, and their portability, with a macOS arm64 CI job. Its bounds are
-open question 3 below.
+The active model comparison is [#181](https://github.com/2AMLogic/compactc/issues/181).
+It calls for compiling the same unmodified CMC `diode_cmc` model with
+`compactc` and OpenVAF-Reloaded, then comparing forward and reverse DC, AC
+junction capacitance, noise and switching transients in ngspice.
 
 ## Next
 
-Each of these is filed and parked behind an issue that is still open. They
-are listed in dependency order, which is the order to build them. A blocker
-that has closed is not named.
-
-Plan items 3 and 4, scoped to two-terminal resistor, capacitor and diode
-models on OSDI v0.3. Parent **#3** waits on #14:
-
-1. **#14** native OSDI portability and ngspice DC, AC and transient parity,
-   including a macOS arm64 CI job. Waits on #13.
+The tracker gives no ordered successor to #181. The primitive parity issue
+[#14](https://github.com/2AMLogic/compactc/issues/14) is complete, and its
+parent [#3](https://github.com/2AMLogic/compactc/issues/3) closed as
+“not planned.”
 
 ## Later
 
-In the README plan, with no issue filed yet. An Architect proposal here should
-cite the plan item it advances.
+The [README plan](README.md#the-plan) leaves work beyond the comparisons
+above. No sequence has been set for these items.
 
-- **Numerical conditioning guards** beyond `limexp` (smooth clamping), and
-  the noise #67 and #94 left out (correlated noise, and a `noise_table`
-  input read from a file or an array), from plan item 3. #3 and its
-  children cover `dI/dV` and `dQ/dV` only.
-- **CMC standard models beyond R/C/diode** (EKV, PSP 103, BSIM-CMG 107/111),
-  verified in ngspice, from plan item 4.
-- **OSDI v0.4**, named beside v0.3 in plan item 4. Every filed issue targets
-  v0.3; see the open questions.
-- **Batched SIMD Rust kernel backend**, plan item 5: structure-of-arrays
-  multi-instance evaluation for capsaicin and chronos.
-- **Spec-route specifications** under `docs/specs/`. None exists and no
-  `Spec:` issue is open; one is written only when an implementation needs
-  behaviour that is documented nowhere but a copyleft source
-  ([`CONTRIBUTING.md`](CONTRIBUTING.md#the-spec-route-for-copyleft-sources)).
+- Plan item 3 includes numerical conditioning beyond `limexp`, such as
+  smooth clamping. Correlated noise, table inputs from arrays or files, and
+  the timing of noise derivatives also remain open.
+- Plan item 4 names BSIM-CMG 111 and OSDI v0.4. The recorded BSIM-CMG
+  comparisons use version 107, and `compactc` emits OSDI v0.3.
+- Plan item 5 calls for a structure-of-arrays Rust SIMD backend. Its timing
+  and the capsaicin/chronos interface remain undecided.
+
+The [specification route](CONTRIBUTING.md#the-spec-route-for-copyleft-sources)
+applies when an implementation needs behaviour documented only in a copyleft
+source. The [specification directory](docs/specs/README.md) holds the format
+for such a record.
 
 ## Blocked and waiting
 
-- **Nothing is held.** PR #16 merged on 2026-12-24, and the #15 digest,
-  last updated 2026-12-23, lists no held pull request.
-- **#14 waits on #13 alone.** The other blockers it was parked on have
-  closed: #11 and #12.
-- **#15** is an auto-maintained digest of held pull requests, not a work item.
+The tracker lists no blocker for #181. The [merge-risk digest
+(#15)](https://github.com/2AMLogic/compactc/issues/15) tracks pull requests.
+Its December 28 entry concerned [PR #85](https://github.com/2AMLogic/compactc/pull/85),
+which has since merged.
 
 ## Not planned
 
@@ -206,24 +129,21 @@ Ruled out by the repository's own rules:
 
 ## Open direction questions
 
-1. Is OSDI v0.4 still a target? Plan item 4 in `README.md` says "v0.3/v0.4",
-   every filed issue (#3, #12, #13, #14) targets v0.3 only, and
-   [`compactc-harness/README.md`](compactc-harness/README.md) records that
-   the ngspice 47 build loads a v0.4 library compiled by OpenVAF-Reloaded
-   while the ngspice 42 build refuses it. If v0.4 stays, which external
-   binary is its oracle?
-2. In what order do the CMC models follow resistor, capacitor and diode?
-   Plan item 4 lists EKV, PSP 103 and BSIM-CMG 107/111 without ordering them,
-   and `README.md` §Why build this also names VBIC, HICUM and MEXTRAM, which
-   plan item 4 does not: are those three in scope?
-3. What is the acceptance bar for ngspice parity? Plan item 4 says "verified
-   bit-for-bit", while #14 accepts 1e-9 V / 1e-9 A absolute error against
-   built-in primitives. Which one governs, and does it differ for the larger
-   models?
-4. When does the batched SIMD backend (plan item 5) start: after the OSDI
-   backend handles the CMC models, or as soon as the differentiator (#11)
-   lands? And where is its interface to capsaicin and chronos to be agreed,
-   given the "Siblings first" rule in `CLAUDE.md`?
-5. Where do noise derivatives (plan item 3) land: before the first CMC model
-   beyond the diode, or after DC, AC and transient parity is established for
-   all of them?
+1. Is OSDI v0.4 still a target, and which external binary would serve as its
+   oracle? Plan item 4 names v0.3/v0.4. The harness records an ngspice 47
+   build that loads OpenVAF-Reloaded’s v0.4 output and an ngspice 42 build
+   that refuses it. [Harness compatibility measurements](compactc-harness/README.md)
+2. **Model scope (narrowed).** Work has already reached the long-channel EKV
+   fixture, PSP103, BSIM-CMG 107 and VBIC. BSIM-CMG 111 is named in plan
+   item 4. Do HICUM and MEXTRAM, named in the README’s motivation, also
+   belong in the verification plan? [README](README.md#why-build-this)
+3. What is the acceptance bar for ngspice parity? Plan item 4 says
+   “verified bit-for-bit.” The primitive suite uses absolute bounds of
+   1e-9 V and 1e-9 A. Which criterion governs, and does it differ for the
+   larger models? [Primitive test criteria](compactc/tests/ngspice_primitives.rs)
+4. **Batched backend (narrowed).** The C-generator experiment ran first.
+   Issue #136 records an automatic choice under `--yolo`. When should the
+   Rust backend start, and where will capsaicin and chronos agree on its
+   interface? [Decision on the experiment](https://github.com/2AMLogic/compactc/issues/136#issuecomment-8197077540)
+5. Where do noise derivatives (plan item 3) fit in the remaining model
+   verification work?
