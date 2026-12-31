@@ -7,6 +7,9 @@ path. DIODE_CMC was developed by NXP Semiconductors, Hiroshima University and
 the Silicon Integration Initiative (Si2). The model and its licence notice
 stay in the downloaded archive.
 
+**All 20 cells passed.** 1,205 of 2,508 samples agreed bit for bit,
+including every AC capacitance and noise sample.
+
 ## Reproduce
 
 On Linux x86_64 with Rust, a C compiler, curl and ngspice 47 with OSDI support:
@@ -61,3 +64,47 @@ Both plots must contain every finite sample on the declared grid (relative
 coordinate tolerance 1e-9), and AC must supply complex data. Missing or
 invalid data, compilation, library load or simulation errors, a run without
 comparisons, and any out-of-bound measurement make the command fail.
+
+## Recorded run
+
+Measured on 2026-12-31 on Linux x86_64 (Intel Xeon Platinum 8488C, 16 logical
+CPUs). The grids and limits were committed at `2adb30f` before the first
+comparison. The command below ran the full matrix at compactc revision
+`2b7d9e59d0efb1271ecdf36f92e43ae8b04a1714`.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" NGSPICE_BIN=/opt/eda/ngspice-47/ngspice/bin/ngspice scripts/diode-cmc.sh
+```
+
+| Executable | Version | SHA-256 |
+|---|---|---|
+| ngspice | 47 | `8b94cdad49b3cf0e3ff5ce20421ac44e9051e6aa4f1756d1d6144542ac3aaa3c` |
+| openvaf-r | v24.0.2mob release (`--version` prints `OpenVAF-reloaded unknown`) | `ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a` |
+| diode_cmc test, including compactc | Cargo release build, rustc 1.99.0 | `b315730527b7423a8f419b55e0e5e35b20ab2ec0259d28957dc9e0def427927a` |
+| cc | GCC 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.2) | `d32b775cee11c3940d0ae8ca0cac87a0ff7d0506792b036100172134e8c0337c` |
+
+Deviation and bound use the units in the protocol above. The largest fraction
+of any bound was 4.718433e-9, for the default card during switching at 85 °C.
+
+| Card | °C | Analysis | Deviation | Bound | Ratio | Bit-exact samples | Result |
+|---|---:|---|---:|---:|---:|---:|---|
+| default | 27 | forward DC | 0.000000e0 | 1.000000e-15 | 0.000000e0 | 33/33 | pass |
+| default | 27 | reverse DC | 8.470329e-22 | 1.060912e-12 | 7.984004e-10 | 120/121 | pass |
+| default | 27 | AC capacitance | 0.000000e0 | 2.427328e-21 | 0.000000e0 | 31/31 | pass |
+| default | 27 | noise | 0.000000e0 | 1.013452e-15 | 0.000000e0 | 41/41 | pass |
+| default | 27 | switching | 3.395100e-18 | 1.000186e-9 | 3.394470e-9 | 102/401 | pass |
+| default | 85 | forward DC | 5.169879e-26 | 1.122683e-15 | 4.604932e-11 | 31/33 | pass |
+| default | 85 | reverse DC | 1.110223e-16 | 6.923736e-8 | 1.603503e-9 | 120/121 | pass |
+| default | 85 | AC capacitance | 0.000000e0 | 2.447476e-21 | 0.000000e0 | 31/31 | pass |
+| default | 85 | noise | 0.000000e0 | 1.007424e-15 | 0.000000e0 | 41/41 | pass |
+| default | 85 | switching | 7.719011e-18 | 1.635927e-9 | 4.718433e-9 | 103/401 | pass |
+| custom | 27 | forward DC | 2.067952e-25 | 1.330326e-15 | 1.554470e-10 | 30/33 | pass |
+| custom | 27 | reverse DC | 1.654361e-24 | 6.171897e-15 | 2.680474e-10 | 119/121 | pass |
+| custom | 27 | AC capacitance | 0.000000e0 | 3.140992e-21 | 0.000000e0 | 31/31 | pass |
+| custom | 27 | noise | 0.000000e0 | 1.013454e-15 | 0.000000e0 | 41/41 | pass |
+| custom | 27 | switching | 7.091360e-18 | 2.533789e-9 | 2.798718e-9 | 103/401 | pass |
+| custom | 85 | forward DC | 0.000000e0 | 1.000000e-15 | 0.000000e0 | 33/33 | pass |
+| custom | 85 | reverse DC | 5.293956e-23 | 1.088526e-13 | 4.863418e-10 | 117/121 | pass |
+| custom | 85 | AC capacitance | 0.000000e0 | 3.171214e-21 | 0.000000e0 | 31/31 | pass |
+| custom | 85 | noise | 0.000000e0 | 1.007402e-15 | 0.000000e0 | 41/41 | pass |
+| custom | 85 | switching | 9.520650e-18 | 2.797442e-9 | 3.403342e-9 | 6/401 | pass |

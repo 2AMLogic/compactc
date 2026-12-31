@@ -47,6 +47,10 @@ The [BSIM-CMG 107 comparisons](docs/bsimcmg.md) cover a standalone DC smoke
 check, a ring oscillator, an in-process Jacobian check and a DC, AC, noise
 and transient matrix. Two ASAP7 nMOS matrix cells fail.
 
+The [DIODE_CMC comparison](docs/diode-cmc.md) covers forward and reverse DC,
+AC capacitance, noise and switching. Both cards passed all five checks at
+27 °C and 85 °C.
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
