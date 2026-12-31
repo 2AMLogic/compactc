@@ -12,6 +12,8 @@ VAF_SHA=b12b7b1726d103e18c2588c3a1f91f8475cf03df8a3bde14d919797d221e3110
 CARD_REV=58d72c9d291e186a77468586ab0c43d8a21eda6a
 CARD_URL=https://raw.githubusercontent.com/The-OpenROAD-Project/asap7_pdk_r1p7/$CARD_REV/models/hspice/7nm_TT_160803.pm
 CARD_SHA=684708eec0f7d5960be1df6a045de811c8dd2d6b0e1ed7d0f805a3f697f262fc
+MODEL111_URL=https://www.bsim.berkeley.edu/BSIMCMG/BSIM-CMG_111.2.1_06062022.tar.gz
+MODEL111_SHA=39f9ab340b24e51d56488b64b5d689314e0583d111a7c1c297ca0db2e013e266
 
 fail() {
     echo "$suite: $*" >&2
@@ -27,6 +29,7 @@ case "$suite" in
         target=bsimcmg
         set -- --exact default_dc_sweeps_agree_with_openvaf
         ;;
+    bsimcmg111) set -- --exact compactc_111_is_verified ;;
     *) set -- ;;
 esac
 
@@ -54,9 +57,11 @@ if [ "$suite" != bsimcmg_jacobian ]; then
     [ -x "$NGSPICE_BIN" ] || fail "NGSPICE_BIN is not executable: $NGSPICE_BIN"
     NGSPICE_BIN=$(readlink -f "$NGSPICE_BIN")
     version=$("$NGSPICE_BIN" -v)
-    if [ "$suite" = diode_cmc ]; then
-        echo "$version" | grep -Eq 'ngspice-47([[:space:]]|$)' || fail "expected ngspice 47"
-    fi
+    case "$suite" in
+        diode_cmc|bsimcmg111)
+            echo "$version" | grep -Eq 'ngspice-47([[:space:]]|$)' || fail "expected ngspice 47"
+            ;;
+    esac
     fetch "$VAF_URL" "$VAF_SHA" "$work/openvaf"
     OPENVAF_BIN=$work/openvaf/$VAF/bin/openvaf-r
     export OPENVAF_BIN NGSPICE_BIN
@@ -66,16 +71,31 @@ if [ "$suite" != bsimcmg_jacobian ]; then
     echo "$version" | grep -E 'ngspice-|Creation Date'
 fi
 
-fetch "$MODEL_URL" "$MODEL_SHA" "$work/model"
-models=$work/model/CMC.jl-$MODEL_REV/cmc_models
-if [ "$suite" = diode_cmc ]; then
-    DIODE_CMC_SOURCE=$models/diode_cmc_160823/diode_cmc.va
-    export DIODE_CMC_SOURCE
+if [ "$suite" = bsimcmg111 ]; then
+    # The release archive also carries the manuals; take only the sources,
+    # and check each of the eight before anything compiles them.
+    download "$MODEL111_URL" "$MODEL111_SHA" "$work/model.tar.gz"
+    mkdir "$work/model"
+    while read -r _ file; do
+        tar -xzf "$work/model.tar.gz" -C "$work/model" --strip-components 1 "code/$file"
+    done <"$root/scripts/bsimcmg111.sha256"
+    (cd "$work/model" && sha256sum -c "$root/scripts/bsimcmg111.sha256") ||
+        fail "a model source does not match scripts/bsimcmg111.sha256"
+    BSIMCMG111_SOURCE=$work/model/bsimcmg.va
+    export BSIMCMG111_SOURCE
+    echo "input SHA-256: model $MODEL111_SHA"
 else
-    BSIMCMG_SOURCE=$models/bsimcmg107/bsimcmg.va
-    export BSIMCMG_SOURCE
+    fetch "$MODEL_URL" "$MODEL_SHA" "$work/model"
+    models=$work/model/CMC.jl-$MODEL_REV/cmc_models
+    if [ "$suite" = diode_cmc ]; then
+        DIODE_CMC_SOURCE=$models/diode_cmc_160823/diode_cmc.va
+        export DIODE_CMC_SOURCE
+    else
+        BSIMCMG_SOURCE=$models/bsimcmg107/bsimcmg.va
+        export BSIMCMG_SOURCE
+    fi
+    echo "input SHA-256: model $MODEL_SHA"
 fi
-echo "input SHA-256: model $MODEL_SHA"
 
 if [ "$suite" = bsimcmg ]; then
     ASAP7_MODELCARD=$work/7nm_TT_160803.pm
