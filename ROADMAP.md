@@ -46,13 +46,14 @@ and loads libraries in-process and skips the external ngspice checks.
   [Strict DC sweep and controls](docs/psp103-strict-dc.md)
 - **BSIM-CMG 107.** The record includes a standalone DC sweep, a nine-stage
   ring oscillator, evaluation-cost measurements and an in-process check of
-  the analytical Jacobian against finite differences. The DC, AC, noise
-  and transient matrix **failed**. OpenVAF rejected the published ASAP7
-  nMOS card (#154). With the adjusted card, the differences in drain and
-  source currents exceeded the transient bound (#155). Both issues closed.
-  A follow-up traced the difference in accepted time steps on a reduced
-  deck and met its bounds with two tighter step caps. [Matrix and device
-  measurements](docs/bsimcmg.md) · [Reduced transient](docs/bsimcmg-transient.md)
+  the analytical Jacobian against finite differences. On 2026-12-31 all 24
+  DC, AC, noise and transient cells passed, including the adjusted ASAP7 nMOS
+  transient. Only the published-card load check failed. OpenVAF rejected the
+  nMOS `EOTACC` value that compactc accepted (#154). A follow-up to the
+  earlier transient result (#155) traced the different time steps ngspice
+  accepted on a reduced deck. The currents met their bounds with two tighter
+  step caps. [Matrix and device measurements](docs/bsimcmg.md) ·
+  [Reduced transient](docs/bsimcmg-transient.md)
 - **Other IHP SG13G2 devices.** The comparison covers VBIC 1.3, the R3_CMC
   resistor and the MOSVAR varactor (#137), plus two MoM capacitors (#172).
   The original VBIC run found differences away from nominal temperature
