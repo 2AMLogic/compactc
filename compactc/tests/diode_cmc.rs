@@ -14,7 +14,10 @@ use compactc_harness::{AcScale, Analysis, Deck, Harness, Ngspice, Tolerance};
 
 const CARDS: [(&str, &str); 2] = [
     ("default", ""),
-    ("custom", "vbrbot=6 vbrsti=7 cjorbot=0.002 tt=5e-10 kf=1e-22"),
+    (
+        "custom",
+        "vbrbot=6 vbrsti=7 cjorbot=0.002 tt=5e-10 kf=1e-22",
+    ),
 ];
 
 struct Case {
@@ -78,7 +81,10 @@ fn cases() -> [Case; 5] {
                 stop: 10e-9,
             },
             points: 401,
-            circuit: &["VB drive 0 PULSE(0.7 -1 2n 0.5n 0.5n 4n 12n)", "RB drive a 100"],
+            circuit: &[
+                "VB drive 0 PULSE(0.7 -1 2n 0.5n 0.5n 4n 12n)",
+                "RB drive a 100",
+            ],
             vector: "i(vb)",
             limit: Tolerance::new(1e-9, 1e-4),
         },
@@ -104,20 +110,25 @@ impl Case {
             .map_err(|err| err.to_string())?;
         validate_plot(&plot, &self.analysis, self.points, &[self.vector])?;
         let signal = plot.signal(self.vector).expect("validated vector");
-        signal.samples.iter().zip(signal.sweep).map(|(sample, at)| {
-            let value = match self.analysis {
-                // VB applies one volt AC. The diode draws the negative of
-                // the voltage source current, so C = -Im(I(VB)) / (2*pi*f).
-                Analysis::Ac { .. } => -sample.im / (std::f64::consts::TAU * at),
-                Analysis::Noise { .. } => sample.re,
-                _ => -sample.re,
-            };
-            if value.is_finite() {
-                Ok(value)
-            } else {
-                Err(format!("non-finite observable at {at:e}"))
-            }
-        }).collect()
+        signal
+            .samples
+            .iter()
+            .zip(signal.sweep)
+            .map(|(sample, at)| {
+                let value = match self.analysis {
+                    // VB applies one volt AC. The diode draws the negative of
+                    // the voltage source current, so C = -Im(I(VB)) / (2*pi*f).
+                    Analysis::Ac { .. } => -sample.im / (std::f64::consts::TAU * at),
+                    Analysis::Noise { .. } => sample.re,
+                    _ => -sample.re,
+                };
+                if value.is_finite() {
+                    Ok(value)
+                } else {
+                    Err(format!("non-finite observable at {at:e}"))
+                }
+            })
+            .collect()
     }
 }
 
@@ -137,7 +148,11 @@ impl Measurement {
 fn compare(reference: &[f64], candidate: &[f64], limit: Tolerance) -> Measurement {
     assert!(!reference.is_empty());
     assert_eq!(reference.len(), candidate.len());
-    let mut worst = Measurement { deviation: 0.0, bound: limit.bound(reference[0]), exact: 0 };
+    let mut worst = Measurement {
+        deviation: 0.0,
+        bound: limit.bound(reference[0]),
+        exact: 0,
+    };
     for (&want, &got) in reference.iter().zip(candidate) {
         let deviation = (got - want).abs();
         let bound = limit.bound(want);
@@ -151,7 +166,9 @@ fn compare(reference: &[f64], candidate: &[f64], limit: Tolerance) -> Measuremen
 }
 
 fn required(name: &str) -> PathBuf {
-    std::env::var_os(name).unwrap_or_else(|| panic!("set {name} with scripts/diode-cmc.sh")).into()
+    std::env::var_os(name)
+        .unwrap_or_else(|| panic!("set {name} with scripts/diode-cmc.sh"))
+        .into()
 }
 
 #[test]
@@ -173,17 +190,22 @@ fn compactc_agrees_with_openvaf() {
             for case in cases() {
                 let deck = case.deck(card, temperature);
                 let cell = format!("{name} | {temperature} | {}", case.name);
-                let run = |library: &Path| case.measure(&harness, &deck, library)
-                    .map_err(|err| format!("{cell} with {}: {err}", library.display()));
+                let run = |library: &Path| {
+                    case.measure(&harness, &deck, library)
+                        .map_err(|err| format!("{cell} with {}: {err}", library.display()))
+                };
                 match (run(&reference), run(&candidate)) {
                     (Ok(want), Ok(got)) => {
                         let result = compare(&want, &got, case.limit);
                         let ratio = result.ratio();
-                        let verdict = if ratio <= 1.0 { "pass" } else { "FAIL" };
-                        println!("| {cell} | {:.6e} | {:.6e} | {ratio:.6e} | {}/{} | {verdict} |",
-                            result.deviation, result.bound, result.exact, case.points);
+                        let passed = ratio <= 1.0;
+                        let verdict = if passed { "pass" } else { "FAIL" };
+                        println!(
+                            "| {cell} | {:.6e} | {:.6e} | {ratio:.6e} | {}/{} | {verdict} |",
+                            result.deviation, result.bound, result.exact, case.points
+                        );
                         measured += 1;
-                        if ratio > 1.0 {
+                        if !passed {
                             failures.push(format!("{cell}: ratio {ratio:e} exceeds 1"));
                         }
                     }
@@ -203,7 +225,14 @@ fn compactc_agrees_with_openvaf() {
 fn worst_ratio_uses_its_own_bound_and_exact_counts_bits() {
     // The largest absolute error (2) passes its bound at 100. The smaller
     // error at zero fails its bound. Signed zeros agree within tolerance.
-    let result = compare(&[100.0, 0.0, -0.0, 4.0], &[102.0, 1.5, 0.0, 4.0], Tolerance::new(1.0, 0.1));
-    assert_eq!((result.deviation, result.bound, result.ratio()), (1.5, 1.0, 1.5));
+    let result = compare(
+        &[100.0, 0.0, -0.0, 4.0],
+        &[102.0, 1.5, 0.0, 4.0],
+        Tolerance::new(1.0, 0.1),
+    );
+    assert_eq!(
+        (result.deviation, result.bound, result.ratio()),
+        (1.5, 1.0, 1.5)
+    );
     assert_eq!(result.exact, 1);
 }

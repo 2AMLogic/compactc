@@ -22,8 +22,7 @@ suite=$1
 target=$suite
 # The positional parameters become the test harness filter.
 case "$suite" in
-    diode_cmc) set -- --exact compactc_agrees_with_openvaf ;;
-    bsimcmg) set -- --exact compactc_agrees_with_openvaf ;;
+    diode_cmc|bsimcmg) set -- --exact compactc_agrees_with_openvaf ;;
     bsimcmg_dc)
         target=bsimcmg
         set -- --exact default_dc_sweeps_agree_with_openvaf
@@ -54,8 +53,9 @@ if [ "$suite" != bsimcmg_jacobian ]; then
     [ -n "${NGSPICE_BIN:-}" ] || fail "set NGSPICE_BIN to an ngspice 47 executable"
     [ -x "$NGSPICE_BIN" ] || fail "NGSPICE_BIN is not executable: $NGSPICE_BIN"
     NGSPICE_BIN=$(readlink -f "$NGSPICE_BIN")
+    version=$("$NGSPICE_BIN" -v)
     if [ "$suite" = diode_cmc ]; then
-        "$NGSPICE_BIN" -v | grep -Eq 'ngspice-47([[:space:]]|$)' || fail "expected ngspice 47"
+        echo "$version" | grep -Eq 'ngspice-47([[:space:]]|$)' || fail "expected ngspice 47"
     fi
     fetch "$VAF_URL" "$VAF_SHA" "$work/openvaf"
     OPENVAF_BIN=$work/openvaf/$VAF/bin/openvaf-r
@@ -63,7 +63,7 @@ if [ "$suite" != bsimcmg_jacobian ]; then
     echo "input SHA-256: openvaf $VAF_SHA"
     "$OPENVAF_BIN" --version
     sha256sum "$OPENVAF_BIN" "$NGSPICE_BIN"
-    "$NGSPICE_BIN" -v | grep -E 'ngspice-|Creation Date'
+    echo "$version" | grep -E 'ngspice-|Creation Date'
 fi
 
 fetch "$MODEL_URL" "$MODEL_SHA" "$work/model"

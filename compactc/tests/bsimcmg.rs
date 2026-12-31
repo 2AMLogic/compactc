@@ -16,9 +16,7 @@ use std::path::{Path, PathBuf};
 use cmc::{compile_libraries, validate_plot};
 use common::Scratch;
 use compactc::osdi::Library;
-use compactc_harness::{
-    AcScale, Analysis, Compare, Deck, Harness, Ngspice, RawData, Tolerance,
-};
+use compactc_harness::{AcScale, Analysis, Compare, Deck, Harness, Ngspice, RawData, Tolerance};
 
 // The limits and grids below were committed before the matrix was first run.
 // A sample passes iff |compactc - openvaf| <= abs_tol + rel_tol * |openvaf|,
@@ -328,7 +326,11 @@ fn compactc_agrees_with_openvaf() {
     let harness = Harness::new(Ngspice::new(required("NGSPICE_BIN")));
 
     let scratch = Scratch::new("bsimcmg");
-    let (candidate, reference) = compile_libraries(scratch.path(), &required("BSIMCMG_SOURCE"), &required("OPENVAF_BIN"));
+    let (candidate, reference) = compile_libraries(
+        scratch.path(),
+        &required("BSIMCMG_SOURCE"),
+        &required("OPENVAF_BIN"),
+    );
 
     let devices = [
         ("default-n", 1.0, Vec::new()),
@@ -408,7 +410,11 @@ fn compactc_agrees_with_openvaf() {
 fn default_dc_sweeps_agree_with_openvaf() {
     let harness = Harness::new(Ngspice::new(required("NGSPICE_BIN")));
     let scratch = Scratch::new("bsimcmg-dc");
-    let (candidate, reference) = compile_libraries(scratch.path(), &required("BSIMCMG_SOURCE"), &required("OPENVAF_BIN"));
+    let (candidate, reference) = compile_libraries(
+        scratch.path(),
+        &required("BSIMCMG_SOURCE"),
+        &required("OPENVAF_BIN"),
+    );
     let mut failures = Vec::new();
     for (polarity, sign) in [("n", 1.0), ("p", -1.0)] {
         let devtype = i32::from(sign > 0.0);
