@@ -1308,10 +1308,9 @@ impl MathFunction {
         }
     }
 
-    /// The value of the function at `args`, which have the arity of the
-    /// function.
-    fn apply(self, args: &[f64]) -> f64 {
-        let x = args[0];
+    /// Evaluates the function with NaN for each missing operand.
+    pub(crate) fn apply(self, args: &[f64]) -> f64 {
+        let x = args.first().copied().unwrap_or(f64::NAN);
         let y = args.get(1).copied().unwrap_or(f64::NAN);
         match self {
             Self::Ln => x.ln(),
