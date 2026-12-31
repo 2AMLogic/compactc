@@ -9,10 +9,17 @@ use compactc_harness::Harness;
 
 use super::Scratch;
 
+fn binary_path(harness: &Harness) -> PathBuf {
+    // Discovery can return a caller-relative path, and batch changes the cwd.
+    let path = harness.ngspice().path();
+    std::path::absolute(path)
+        .unwrap_or_else(|err| panic!("cannot resolve {}: {err}", path.display()))
+}
+
 /// Everything `ngspice -v` prints, standard output first.
 pub fn banner(harness: &Harness) -> String {
-    let path = harness.ngspice().path();
-    let output = Command::new(path)
+    let path = binary_path(harness);
+    let output = Command::new(&path)
         .arg("-v")
         .output()
         .unwrap_or_else(|err| panic!("cannot run {}: {err}", path.display()));
@@ -40,7 +47,7 @@ pub fn release(harness: &Harness) -> String {
 pub fn batch(harness: &Harness, scratch: &Scratch, name: &str, deck: &str) -> (PathBuf, Output) {
     let deck_path = scratch.write(name, deck);
     let raw_path = deck_path.with_extension("raw");
-    let output = Command::new(harness.ngspice().path())
+    let output = Command::new(binary_path(harness))
         .args(["-n", "-b", "-r"])
         .arg(&raw_path)
         .arg(&deck_path)

@@ -20,7 +20,8 @@ pub struct Scratch {
 impl Scratch {
     /// A new, empty directory.
     pub fn new(tag: &str) -> Self {
-        let temp = std::env::temp_dir();
+        let temp =
+            std::path::absolute(std::env::temp_dir()).expect("resolve the temporary directory");
         for _ in 0..64 {
             let path = temp.join(format!(
                 "compactc-{tag}-{}-{}",
@@ -36,7 +37,7 @@ impl Scratch {
         panic!("no free scratch directory name")
     }
 
-    /// The directory.
+    /// The absolute path of the directory.
     pub fn path(&self) -> &Path {
         &self.path
     }

@@ -219,3 +219,32 @@ fn ngspice_limits_the_stiff_diode_to_the_operating_point_it_finds_without_limiti
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn direct_batch_accepts_relative_ngspice_and_tmpdir() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let caller = Scratch::new("ngspice-relative-paths");
+    let binary = std::path::absolute(harness.ngspice().path()).unwrap();
+    std::os::unix::fs::symlink(binary, caller.path().join("simulator")).unwrap();
+
+    // Run the limiting test in its own process so the relative paths exercise
+    // simulator discovery, deck and plot I/O, and OSDI loading.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ngspice_limits_the_stiff_diode_to_the_operating_point_it_finds_without_limiting",
+            "--nocapture",
+        ])
+        .current_dir(caller.path())
+        .env("NGSPICE_BIN", "./simulator")
+        .env("TMPDIR", ".")
+        .env("COMPACTC_REQUIRE_NGSPICE", "1")
+        .output()
+        .unwrap();
+    let log = ngspice::console(&output);
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("limiting check:"), "{log}");
+}
