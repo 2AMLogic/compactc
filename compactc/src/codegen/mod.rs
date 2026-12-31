@@ -485,12 +485,7 @@ fn compile_text(
         path: source.to_path_buf(),
         source: err,
     })?;
-    let compiled = toolchain::compile(
-        &compiler,
-        &toolchain::flags(&options.c_flags),
-        &source,
-        &staged,
-    );
+    let compiled = toolchain::compile(&compiler, &options.c_flags, &source, &staged);
     let _ = std::fs::remove_file(&source);
     if let Err(error) = compiled {
         let _ = std::fs::remove_file(&staged);

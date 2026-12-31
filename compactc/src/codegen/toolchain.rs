@@ -135,33 +135,32 @@ pub(super) fn flags(extra: &[OsString]) -> Vec<OsString> {
         .collect()
 }
 
-/// The command line of a compilation, as text.
-fn line(compiler: &OsStr, flags: &[OsString], source: &Path, output: &Path) -> String {
-    let mut words = vec![compiler.to_string_lossy().into_owned()];
-    words.extend(flags.iter().map(|flag| flag.to_string_lossy().into_owned()));
-    words.extend([
-        "-o".to_owned(),
-        output.display().to_string(),
-        source.display().to_string(),
-    ]);
-    words.extend(LIBRARIES.map(str::to_owned));
-    words.join(" ")
+/// The command line of `command`, as text.
+fn line(command: &Command) -> String {
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(OsStr::to_string_lossy)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// Compiles `source` into the shared library `library`, with `flags`.
+/// Compiles `source` into the shared library `library`, with [`FLAGS`] and
+/// then `extra`.
 pub(super) fn compile(
     compiler: &OsStr,
-    flags: &[OsString],
+    extra: &[OsString],
     source: &Path,
     library: &Path,
 ) -> Result<(), ToolchainError> {
-    let run = Command::new(compiler)
-        .args(flags)
+    let mut command = Command::new(compiler);
+    command
+        .args(FLAGS)
+        .args(extra)
         .arg("-o")
         .arg(library)
         .arg(source)
-        .args(LIBRARIES)
-        .output();
+        .args(LIBRARIES);
+    let run = command.output();
     let result = match run {
         Ok(result) => result,
         Err(err) => {
@@ -176,7 +175,7 @@ pub(super) fn compile(
     }
     Err(ToolchainError::Failed {
         compiler: compiler.to_string_lossy().into_owned(),
-        command: line(compiler, flags, source, library),
+        command: line(&command),
         status: match result.status.code() {
             Some(code) => format!("exit status {code}"),
             None => "it was terminated by a signal".to_owned(),
