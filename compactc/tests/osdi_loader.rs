@@ -415,6 +415,47 @@ fn eval_residuals_jacobian_and_operating_point_match_the_closed_forms() {
 }
 
 #[test]
+fn paired_loads_write_nothing_unless_both_can_run() {
+    for (problem, residual, limit) in [
+        (
+            "no_react_loads",
+            "load_residual_react",
+            "load_limit_rhs_react",
+        ),
+        ("no_loads", "load_residual_resist", "load_limit_rhs_resist"),
+    ] {
+        let (_scratch, path) = malformed(problem);
+        let library = Library::open(path).unwrap();
+        let descriptor = library.descriptor(0).unwrap();
+        let mut device = Device::setup(descriptor, 300.15, &[], &[("rs", 400.0)]).unwrap();
+        let mut point = device.evaluate(&[1.0, 0.0, 0.5]).unwrap();
+        let mut r = [7.0; 4];
+        let mut q = [7.0; 4];
+        assert_eq!(
+            point.load_residuals(&mut r, &mut q),
+            Err(EvalError::MissingCallback(residual))
+        );
+        assert_eq!(
+            point.load_limit_rhs(&mut r, &mut q),
+            Err(EvalError::MissingCallback(limit))
+        );
+        // A short slice, here without the ground slot, is reported first.
+        for (r_len, q_len) in [(3, 4), (4, 3)] {
+            let short = Err(EvalError::ShortDestination);
+            assert_eq!(
+                point.load_residuals(&mut r[..r_len], &mut q[..q_len]),
+                short
+            );
+            assert_eq!(
+                point.load_limit_rhs(&mut r[..r_len], &mut q[..q_len]),
+                short
+            );
+        }
+        assert_eq!((r, q), ([7.0; 4], [7.0; 4]));
+    }
+}
+
+#[test]
 fn the_spice_rhs_loads_add_jacobian_times_solution_minus_residual() {
     let scratch = Scratch::new("rhs-flags");
     let path = common::compile(

@@ -36,6 +36,8 @@
 //! without `$bound_step` does (§5.1.20).
 //! `--cfg shared_output` shares a current and charge slot.
 //! `--cfg rhs_flags` makes the SPICE loads depend on the eval flags.
+//! `--cfg malformed="no_react_loads"` omits the reactive residual and limit
+//! loads, and `"no_loads"` the resistive ones too.
 
 #[path = "../../src/osdi/abi.rs"]
 mod abi;
@@ -313,10 +315,10 @@ static PROBE: Frozen<OsdiDescriptor> = Frozen(OsdiDescriptor {
     setup_instance: Some(setup_instance),
     eval: if cfg!(malformed = "eval") { None } else { Some(eval) },
     load_noise: Some(load_noise),
-    load_residual_resist: Some(load_residual_resist),
-    load_residual_react: Some(load_residual_react),
-    load_limit_rhs_resist: Some(load_limits),
-    load_limit_rhs_react: Some(load_limits),
+    load_residual_resist: if cfg!(malformed = "no_loads") { None } else { Some(load_residual_resist) },
+    load_residual_react: if cfg!(any(malformed = "no_loads", malformed = "no_react_loads")) { None } else { Some(load_residual_react) },
+    load_limit_rhs_resist: if cfg!(malformed = "no_loads") { None } else { Some(load_limits) },
+    load_limit_rhs_react: if cfg!(any(malformed = "no_loads", malformed = "no_react_loads")) { None } else { Some(load_limits) },
     load_spice_rhs_dc: Some(load_spice_rhs_dc),
     load_spice_rhs_tran: Some(load_spice_rhs_tran),
     load_jacobian_resist: Some(load_jacobian_resist),
