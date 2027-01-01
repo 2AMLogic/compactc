@@ -593,6 +593,8 @@ pub enum Input {
     /// The circuit temperature, `$temperature` (Accellera Verilog-AMS LRM,
     /// 9.15), in kelvin.
     Temperature,
+    /// Simulation time in seconds during this evaluation (OSDI v0.3 §5.10.2).
+    Abstime,
     /// Whether a parameter was given a value from outside the module,
     /// `$param_given` (Accellera Verilog-AMS LRM, clause 9): 1 or 0.
     Given(ParamId),
@@ -823,8 +825,7 @@ enum Key {
 pub struct Node {
     /// What the node is.
     pub kind: NodeKind,
-    /// Whether the node depends on no branch signal, so that it depends on
-    /// parameters and the temperature alone and stays constant in time.
+    /// Whether this expression can scale a charge without varying with time or bias.
     pub time_invariant: bool,
     /// Where the node was first written.
     pub span: Span,
@@ -1765,12 +1766,12 @@ impl Inputs {
         self.values.insert(input, value);
     }
 
-    /// Task phases default to enabled for stand-alone DAG evaluation. An
-    /// unset circuit or instance input has value `nan`.
+    /// Stand-alone DAG evaluation starts at time zero with task phases enabled.
+    /// Unset branch signals and instance parameters have value `nan`.
     pub fn get(&self, input: Input) -> f64 {
         self.values.get(&input).copied().unwrap_or(match input {
             Input::TaskPhase(_) | Input::HoldsInitialCondition => 1.0,
-            Input::SeedingHistory | Input::InitialStepSize => 0.0,
+            Input::Abstime | Input::SeedingHistory | Input::InitialStepSize => 0.0,
             _ => f64::NAN,
         })
     }
@@ -2324,6 +2325,7 @@ impl<'a> Builder<'a> {
             NodeKind::Const(_) | NodeKind::SimParamGiven(_) => true,
             NodeKind::Input(
                 Input::Probe { .. }
+                | Input::Abstime
                 | Input::TaskPhase(_)
                 | Input::Integral(_)
                 | Input::HoldsInitialCondition
@@ -3101,7 +3103,7 @@ impl<'a> Builder<'a> {
             _ => {
                 self.unsupported(
                     span,
-                    "a variable that holds `ddt` is assigned under a condition that depends on the bias, and cannot be written as the time derivative of a charge",
+                    "a variable that holds `ddt` is assigned under a condition that depends on the bias or simulation time, and cannot be written as the time derivative of a charge",
                 );
                 None
             }
@@ -3128,7 +3130,7 @@ impl<'a> Builder<'a> {
             if conditional {
                 self.unsupported(
                     span,
-                    "a contribution with `ddt` stands under a condition that depends on the bias, and cannot be written as the time derivative of a charge",
+                    "a contribution with `ddt` stands under a condition that depends on the bias or simulation time, and cannot be written as the time derivative of a charge",
                 );
                 None
             } else {
@@ -3183,7 +3185,7 @@ impl<'a> Builder<'a> {
         let other = usize::from(target.side == Side::Flow);
         let charged = std::mem::take(&mut self.sources[target.branch.0].charged[other]);
         if conditional && charged {
-            self.unsupported(span, "a bias-dependent condition discards a contribution with `ddt`, and what is left cannot be written as the time derivative of a charge");
+            self.unsupported(span, "a bias-dependent or time-dependent condition discards a contribution with `ddt`, and what is left cannot be written as the time derivative of a charge");
             return;
         }
         let discard = self.guarded(differs, span);
@@ -3217,7 +3219,7 @@ impl<'a> Builder<'a> {
             let source = self.sources[branch];
             let potential = source.potential;
             if !self.nodes[potential.0].time_invariant {
-                self.unsupported(source.switched_at, "switching a branch between potential and flow under a bias-dependent condition is not supported");
+                self.unsupported(source.switched_at, "switching a branch between potential and flow under a bias-dependent condition or one that reads simulation time is not supported");
             }
             if let Some(contribution) = &mut self.contributions[branch] {
                 (contribution.side, contribution.potential_when) = if potential == self.zero {
@@ -3347,28 +3349,31 @@ impl<'a> Builder<'a> {
     /// less than [`Node::time_invariant`], as a simulator may change what
     /// `$simparam` reads between evaluations.
     fn fixed_at_setup(&self, node: NodeId) -> bool {
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stack = vec![node];
+        self.nodes[node.0].time_invariant
+            && !self.depends_on(node, |kind| {
+                matches!(
+                    kind,
+                    NodeKind::Input(Input::SimParam(_))
+                        | NodeKind::SimParamGiven(_)
+                        | NodeKind::Limit { .. }
+                )
+            })
+    }
+
+    fn depends_on(&self, root: NodeId, matches: impl Fn(&NodeKind) -> bool) -> bool {
+        let mut seen = vec![false; root.0 + 1];
+        let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             if std::mem::replace(&mut seen[node.0], true) {
                 continue;
             }
-            match &self.nodes[node.0].kind {
-                NodeKind::Input(
-                    Input::Probe { .. }
-                    | Input::TaskPhase(_)
-                    | Input::SimParam(_)
-                    | Input::Integral(_)
-                    | Input::HoldsInitialCondition
-                    | Input::SeedingHistory
-                    | Input::InitialStepSize,
-                )
-                | NodeKind::SimParamGiven(_)
-                | NodeKind::Limit { .. } => return false,
-                kind => stack.extend(kind.operands()),
+            let kind = &self.nodes[node.0].kind;
+            if matches(kind) {
+                return true;
             }
+            stack.extend(kind.operands());
         }
-        true
+        false
     }
 
     fn clear_when(
@@ -3808,7 +3813,7 @@ impl<'a> Builder<'a> {
             self.unsupported(
                 span,
                 format!(
-                    "a `ddt` is {verb} an expression that depends on the bias, and cannot be written as the time derivative of a charge"
+                    "a `ddt` is {verb} an expression that depends on the bias or simulation time, and cannot be written as the time derivative of a charge"
                 ),
             );
             return None;
@@ -3859,7 +3864,7 @@ impl<'a> Builder<'a> {
             } else {
                 self.unsupported(
                     span,
-                    "a `ddt` is divided by an expression that depends on the bias, and cannot be written as the time derivative of a charge",
+                    "a `ddt` is divided by an expression that depends on the bias or simulation time, and cannot be written as the time derivative of a charge",
                 );
                 None
             }
@@ -3968,6 +3973,7 @@ impl<'a> Builder<'a> {
             Function::Temperature => {
                 Form::of(self.intern(NodeKind::Input(Input::Temperature), span))
             }
+            Function::Abstime => Form::of(self.intern(NodeKind::Input(Input::Abstime), span)),
             Function::ParamGiven(id) if self.local_params.contains_key(&id) => Form::of(self.zero),
             Function::ParamGiven(id) => {
                 Form::of(self.intern(NodeKind::Input(Input::Given(id)), span))
@@ -4047,9 +4053,21 @@ impl<'a> Builder<'a> {
             );
             return Form::zero();
         }
+        let charge = operand.static_part.unwrap_or(self.zero);
+        if self.keys.contains_key(&Key::Input(Input::Abstime))
+            && self.depends_on(charge, |kind| {
+                matches!(kind, NodeKind::Input(Input::Abstime))
+            })
+        {
+            self.unsupported(
+                span,
+                "`ddt` of an expression that reads `$abstime` is unsupported",
+            );
+            return Form::zero();
+        }
         Form {
             static_part: None,
-            charge: Some(operand.static_part.unwrap_or(self.zero)),
+            charge: Some(charge),
         }
     }
 

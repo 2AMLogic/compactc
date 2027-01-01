@@ -120,6 +120,7 @@ pub(crate) struct Loops {
 struct Unavailable<'a> {
     bias: bool,
     task_phase: bool,
+    abstime: bool,
     multiplier: bool,
     connection: bool,
     sim_params: BTreeSet<&'a str>,
@@ -130,6 +131,9 @@ impl Unavailable<'_> {
         let mut depends = Vec::new();
         if self.bias {
             depends.push("the bias, through a branch signal".to_owned());
+        }
+        if self.abstime {
+            depends.push("simulation time, through `$abstime`".to_owned());
         }
         if self.task_phase {
             depends.push("the phase in which a system task runs".to_owned());
@@ -371,6 +375,7 @@ impl<'a> Builder<'a> {
                     | Input::InitialStepSize,
                 )
                 | NodeKind::Limit { .. } => found.bias = true,
+                NodeKind::Input(Input::Abstime) => found.abstime = true,
                 NodeKind::Input(Input::TaskPhase(_)) => found.task_phase = true,
                 NodeKind::Input(Input::Mfactor) => found.multiplier = true,
                 // Known at `setup_instance`, but refused deliberately, to

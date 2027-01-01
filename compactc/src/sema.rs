@@ -1097,6 +1097,8 @@ pub enum Function {
     /// `$temperature`: the ambient temperature (Accellera Verilog-AMS LRM,
     /// 9.15).
     Temperature,
+    /// Simulation time in seconds (OSDI v0.3 §5.10.2).
+    Abstime,
     /// `$param_given(p)`: whether `p` was given a value from outside the
     /// module (Accellera Verilog-AMS LRM, clause 9).
     ParamGiven(ParamId),
@@ -1124,6 +1126,7 @@ impl Function {
             Self::Operator(operator) => operator.as_str(),
             Self::Vt => "$vt",
             Self::Temperature => "$temperature",
+            Self::Abstime => "$abstime",
             Self::ParamGiven(_) => "$param_given",
             Self::User(_) => "an analog function",
             Self::PortConnected(_) => "$port_connected",
@@ -1139,7 +1142,7 @@ impl Function {
             Self::Math(function) => function.arity(),
             Self::Operator(operator) => operator.arity(),
             Self::Vt => (0, Some(1)),
-            Self::Temperature => (0, Some(0)),
+            Self::Temperature | Self::Abstime => (0, Some(0)),
             Self::ParamGiven(_) => (1, Some(1)),
             Self::User(_) => (0, None),
             Self::PortConnected(_) => (1, Some(1)),
@@ -1854,7 +1857,7 @@ pub fn analyze(items: &[ast::Item], options: &Options) -> Analyzed {
         in_initial: false,
         in_event: false,
         in_declaration: false,
-        in_parameter_default: false,
+        in_parameter_expr: false,
         conditional: false,
         in_analog: false,
         in_function: None,
@@ -1949,6 +1952,8 @@ struct Signature {
     arguments: Vec<(Direction, Ident)>,
     /// This function and its callees read no varying inputs apart from their arguments.
     static_with_static_args: bool,
+    /// The body or one of its callees reads simulation time.
+    reads_abstime: bool,
 }
 
 /// A circuit connection in its written orientation. An explicitly named
@@ -2068,8 +2073,8 @@ struct Analyzer {
     /// declaration, which is in place before any `analog initial` block
     /// runs and shall read no variable.
     in_declaration: bool,
-    /// Whether the expression being typed is a parameter default.
-    in_parameter_default: bool,
+    /// Whether the expression being typed is a parameter default or range.
+    in_parameter_expr: bool,
     /// Whether what is being lowered runs under a condition that is not
     /// constant.
     conditional: bool,
@@ -3072,9 +3077,8 @@ impl Analyzer {
             // The parameter is bound after its default is typed: a default
             // cannot name the parameter it belongs to.
             let branches = self.module.branches.len();
-            self.in_parameter_default = true;
+            self.in_parameter_expr = true;
             let mut default = convert(decl.ty, self.expr(&param.default));
-            self.in_parameter_default = false;
             let simulator = reads_simulator(&self.module.params, &default);
             let value = if default.is_invalid() {
                 None
@@ -3114,6 +3118,7 @@ impl Analyzer {
                 .iter()
                 .map(|range| self.value_range(range, decl.ty))
                 .collect();
+            self.in_parameter_expr = false;
             self.module.params.push(Param {
                 name: param.name.clone(),
                 span: param.span,
@@ -3408,6 +3413,7 @@ impl Analyzer {
             span: decl.span,
             arguments,
             static_with_static_args: false,
+            reads_abstime: false,
         });
     }
 
@@ -3540,11 +3546,15 @@ impl Analyzer {
         let count = self.module.functions.len();
         let mut calls = vec![Vec::new(); count];
         let mut static_body = vec![true; count];
+        let mut reads_abstime = vec![false; count];
         for (index, function) in self.module.functions.iter().enumerate() {
             InlineNode::Statement(&function.statement).visit_calls(|_, callee, arity, _| {
                 match callee {
                     Function::User(id) => calls[index].push(id),
-                    _ => static_body[index] &= static_intrinsic(callee, arity),
+                    _ => {
+                        static_body[index] &= static_intrinsic(callee, arity);
+                        reads_abstime[index] |= callee == Function::Abstime;
+                    }
                 }
             });
         }
@@ -3561,6 +3571,11 @@ impl Analyzer {
             }
         }
         for from in 0..count {
+            self.signatures[from].reads_abstime = reads_abstime[from]
+                || reaches[from]
+                    .iter()
+                    .zip(&reads_abstime)
+                    .any(|(&calls, &reads)| calls && reads);
             self.signatures[from].static_with_static_args = static_body[from]
                 && reaches[from]
                     .iter()
@@ -5099,18 +5114,12 @@ impl Analyzer {
         let function = match name.name.as_str() {
             "$vt" => Some(Function::Vt),
             "$temperature" => Some(Function::Temperature),
+            "$abstime" => Some(Function::Abstime),
             "$mfactor" => Some(Function::Mfactor),
             _ => None,
         };
         if let Some(function) = function {
-            return Expr {
-                kind: ExprKind::Call {
-                    function,
-                    args: Vec::new(),
-                },
-                ty: Type::Real,
-                span: name.span,
-            };
+            return self.intrinsic(function, &name.name, &[], name.span);
         }
         let message = match MathFunction::from_system_name(&name.name) {
             Some(function) => {
@@ -5151,7 +5160,7 @@ impl Analyzer {
                         .to_owned()
                 }
                 _ => format!(
-                    "`{}` is not a system function the stage reads: `$vt`, `$temperature`, `$param_given`, `$simparam`, `$mfactor` and `$port_connected` are",
+                    "`{}` is not a system function the stage reads: `$vt`, `$temperature`, `$abstime`, `$param_given`, `$simparam`, `$mfactor` and `$port_connected` are",
                     name.name
                 ),
             },
@@ -5390,6 +5399,7 @@ impl Analyzer {
             match callee.name.as_str() {
                 "$vt" => function = Some(Function::Vt),
                 "$temperature" => function = Some(Function::Temperature),
+                "$abstime" => function = Some(Function::Abstime),
                 "$param_given" => return self.param_given(args, span),
                 "$simparam" => return self.sim_param(args, span),
                 "$mfactor" => function = Some(Function::Mfactor),
@@ -5452,6 +5462,19 @@ impl Analyzer {
                 ),
             );
             return Expr::invalid(span);
+        }
+        if self.signatures[id.0].reads_abstime {
+            if let Some(context) = self.setup_context() {
+                self.error(
+                    Kind::InvalidContext,
+                    span,
+                    format!(
+                        "`{}` reads `$abstime`, which is unavailable {context}",
+                        name.name
+                    ),
+                );
+                return Expr::invalid(span);
+            }
         }
         let miscounted = args.len() != arguments.len();
         if miscounted {
@@ -5540,6 +5563,19 @@ impl Analyzer {
                 span,
                 format!("`{name}` takes {expected}, found {}", args.len()),
             );
+        }
+        if function == Function::Abstime {
+            if let Some(context) = self.setup_context().or(self
+                .in_parameter_expr
+                .then_some("in a parameter default or range"))
+            {
+                self.error(
+                    Kind::InvalidContext,
+                    span,
+                    format!("`$abstime` is unavailable {context}"),
+                );
+                return Expr::invalid(span);
+            }
         }
         // Select the integer or real overload before promoting the arguments.
         let overloaded = matches!(
@@ -5920,7 +5956,7 @@ impl Analyzer {
             }
             // A function body imposes this requirement when inlined, and a
             // parameter default only where it is taken.
-            None if self.in_function.is_none() && !self.in_parameter_default => {
+            None if self.in_function.is_none() && !self.in_parameter_expr => {
                 self.module.sim_params[id.0].required = true
             }
             None => {}

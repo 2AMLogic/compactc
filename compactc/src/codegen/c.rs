@@ -1036,6 +1036,7 @@ fn prelude() -> String {
 #define OSDI_CALC_NOISE 16u
 #define OSDI_CALC_OP 32u
 #define OSDI_ANALYSIS_NOISE 1024u
+#define OSDI_ANALYSIS_DC 2048u
 #define OSDI_ANALYSIS_AC 4096u
 #define OSDI_ANALYSIS_TRAN 8192u
 #define OSDI_ANALYSIS_IC 16384u
@@ -2368,6 +2369,12 @@ impl<'a> Block<'a> {
                     Kind::Unsupported,
                     Some(span),
                     "the value a loop computes is read where the model is set up, which no constant expression does",
+                )),
+            },
+            Input::Abstime => match self.callback {
+                Callback::Eval => Ok("((c->info->flags & (OSDI_ANALYSIS_TRAN | OSDI_ANALYSIS_DC | OSDI_ANALYSIS_AC | OSDI_ANALYSIS_NOISE)) == OSDI_ANALYSIS_TRAN ? c->info->abstime : 0.0)".to_owned()),
+                Callback::Setup(_) => Err(Diagnostic::error(
+                    Kind::Unsupported, Some(span), "`$abstime` is unavailable during setup",
                 )),
             },
             Input::Temperature => match self.callback.scope() {
