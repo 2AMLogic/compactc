@@ -382,7 +382,24 @@ calls and one function called at two places; `tests/ad.rs` finds the stamp
 of `soft_step.va` the same as that of the model with its functions written
 out, within 1e-12 relative.
 
-**System names.** The stages accept the system functions `$vt`,
+**System names.** `$abstime` and `$abstime()` return the current simulation
+time as a real number in seconds (OSDI v0.3 §5.10.2). Transient evaluations
+read the simulator's time. DC (including the operating point and experimental
+batch evaluator), AC and noise evaluations return zero. Analog functions,
+branch contributions, `$bound_step` and message tasks can read time during
+evaluation. For in-process evaluation, pass a finite, nonnegative time to
+`Device::evaluate_transient_at(bias, seconds)`. The existing
+`Device::evaluate_transient(bias)` uses zero.
+
+Time is unavailable in parameter and localparam defaults and ranges, variable
+declaration initializers, `analog initial`, and `@(initial_step)`. A loop
+that runs at setup must also have time-independent control, body and enclosing
+guards. The compiler diagnoses `ddt` of an expression that reads `$abstime` and a
+charge derivative scaled by a time-dependent factor, such as
+`$abstime * ddt(V(p,n))`. Explicit time has zero partial derivative with
+respect to the circuit unknowns.
+
+The stages also accept the system functions `$vt`,
 `$temperature`, `$param_given`, `$port_connected(p)` and
 `$simparam("name" [, default])` (9.15), and `$mfactor` (6.3.6, 9.18).
 `$port_connected` (clause 9) takes the name of a port of the module header
@@ -437,7 +454,7 @@ constant, `$log` (`log` is written `$log10`), and a `$`-spelled function
 without its argument list are reported where they stand. **Still refused**,
 each reported
 where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
-`$yposition`, `$angle`, `$hflip` and `$vflip`; `$abstime`; `$debug` and
+`$yposition`, `$angle`, `$hflip` and `$vflip`; `$debug` and
 `$monitor`; the file tasks `$fopen`, `$fclose`, `$fgets`, `$fdisplay`,
 `$fwrite`, `$fstrobe`, `$fmonitor`, `$fscanf`, `$sscanf`, `$swrite`,
 `$sformat`, `$feof`, `$ferror`, `$fflush`, `$rewind`, `$fseek` and `$ftell`;

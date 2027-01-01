@@ -1,0 +1,7 @@
+`include "disciplines.vams"
+
+module clock(p, n);
+  inout p, n;
+  electrical p, n;
+  analog I(p,n) <+ $abstime;
+endmodule

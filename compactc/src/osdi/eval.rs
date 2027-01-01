@@ -70,6 +70,7 @@ pub enum EvalError {
     },
     ShortDestination,
     InvalidBias,
+    InvalidTime,
     InvalidFrequency,
     InvalidTolerance,
     Evaluation(u32),
@@ -110,6 +111,7 @@ impl fmt::Display for EvalError {
             }
             Self::ShortDestination => write!(f, "load destination omits a mapped slot"),
             Self::InvalidBias => write!(f, "voltages must be finite"),
+            Self::InvalidTime => write!(f, "simulation time must be finite and nonnegative"),
             Self::InvalidFrequency => write!(f, "frequency must be finite"),
             Self::InvalidTolerance => write!(f, "tolerances must be finite and nonnegative"),
             Self::Evaluation(flags) => write!(f, "eval returned flags {flags:#x}"),
@@ -668,14 +670,26 @@ impl<'lib> Device<'lib> {
     /// Limiting is off (OSDI v0.3 §6.5.9): a `$limit` call gives the value
     /// of its access function. The model can still update internal state.
     pub fn evaluate(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
-        self.evaluate_as(bias, calc::ANALYSIS_DC | calc::ANALYSIS_STATIC, None)
+        self.evaluate_as(bias, calc::ANALYSIS_DC | calc::ANALYSIS_STATIC, 0.0, None)
     }
 
     /// [`Self::evaluate`] as a transient analysis at time zero asks for it,
     /// where [`Self::evaluate`] asks as a DC operating point does: a model
     /// bounds the time step in a time-domain analysis alone.
     pub fn evaluate_transient(&mut self, bias: &[f64]) -> Result<Evaluation<'_, 'lib>, EvalError> {
-        self.evaluate_as(bias, calc::ANALYSIS_TRAN, None)
+        self.evaluate_transient_at(bias, 0.0)
+    }
+
+    /// Evaluate at the supplied finite, nonnegative transient time in seconds (OSDI v0.3 §5.10.2).
+    pub fn evaluate_transient_at(
+        &mut self,
+        bias: &[f64],
+        abstime: f64,
+    ) -> Result<Evaluation<'_, 'lib>, EvalError> {
+        if !abstime.is_finite() || abstime < 0.0 {
+            return Err(EvalError::InvalidTime);
+        }
+        self.evaluate_as(bias, calc::ANALYSIS_TRAN, abstime, None)
     }
 
     /// [`Self::evaluate`] as the small-signal analysis that follows an
@@ -686,7 +700,7 @@ impl<'lib> Device<'lib> {
         bias: &[f64],
     ) -> Result<Evaluation<'_, 'lib>, EvalError> {
         let analysis = calc::ANALYSIS_DC | calc::ANALYSIS_AC | calc::ANALYSIS_STATIC;
-        self.evaluate_as(bias, analysis, None)
+        self.evaluate_as(bias, analysis, 0.0, None)
     }
 
     /// [`Self::evaluate`] with the `$limit` functions applied (OSDI v0.3
@@ -708,13 +722,19 @@ impl<'lib> Device<'lib> {
         bias: &[f64],
         init: bool,
     ) -> Result<Evaluation<'_, 'lib>, EvalError> {
-        self.evaluate_as(bias, calc::ANALYSIS_DC | calc::ANALYSIS_STATIC, Some(init))
+        self.evaluate_as(
+            bias,
+            calc::ANALYSIS_DC | calc::ANALYSIS_STATIC,
+            0.0,
+            Some(init),
+        )
     }
 
     fn evaluate_as(
         &mut self,
         bias: &[f64],
         analysis: u32,
+        abstime: f64,
         limiting: Option<bool>,
     ) -> Result<Evaluation<'_, 'lib>, EvalError> {
         if bias.len() != self.unknowns.len() {
@@ -735,7 +755,7 @@ impl<'lib> Device<'lib> {
         self.next_state.copy_from_slice(&self.state);
         let mut info = OsdiSimInfo {
             paras: self.sim_params.as_raw(),
-            abstime: 0.0,
+            abstime,
             prev_solve: solution.as_mut_ptr(),
             prev_state: self.state.as_mut_ptr(),
             next_state: self.next_state.as_mut_ptr(),
@@ -1123,6 +1143,53 @@ impl Evaluation<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abstime_drives_the_residual_jacobian_and_step_bound() {
+        use crate::{codegen, osdi::Library, scratch::Scratch};
+
+        let dir = Scratch::new("abstime-eval");
+        let path = dir.path().join("clock.osdi");
+        let source = r#"`include "disciplines.vams"
+            module clock(p);
+              inout p; electrical p;
+              analog function real scale;
+                input x; real x;
+                scale = $abstime() * x;
+              endfunction
+              analog begin
+                I(p) <+ $abstime + scale(V(p));
+                $bound_step(1.0 + $abstime);
+              end
+            endmodule"#;
+        codegen::compile_source("clock.va", source, &path, &codegen::Options::default()).unwrap();
+        let library = Library::open(&path).unwrap();
+        let mut device = Device::setup(library.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+        let bias = [2.0];
+        let check = |mut point: Evaluation<'_, '_>, t| {
+            assert_eq!(point.residuals().unwrap()[0].resistive, 3.0 * t);
+            assert_eq!(point.jacobian().unwrap()[&(0, 0)].resistive, t);
+        };
+        for time in [0.0, 0.125, 0.5] {
+            let point = device.evaluate_transient_at(&bias, time).unwrap();
+            assert_eq!(point.bound_step(), Some(1.0 + time));
+            check(point, time);
+        }
+        check(device.evaluate_transient(&bias).unwrap(), 0.0);
+        for analysis in [calc::ANALYSIS_DC, calc::ANALYSIS_AC, calc::ANALYSIS_NOISE] {
+            // Supply a stale nonzero time to the generated OSDI callback.
+            check(
+                device.evaluate_as(&bias, analysis, 0.75, None).unwrap(),
+                0.0,
+            );
+        }
+        for invalid in [-1.0, f64::INFINITY, f64::NAN] {
+            assert!(matches!(
+                device.evaluate_transient_at(&bias, invalid),
+                Err(EvalError::InvalidTime)
+            ));
+        }
+    }
 
     #[test]
     fn sim_params_compare_and_format_by_content() {

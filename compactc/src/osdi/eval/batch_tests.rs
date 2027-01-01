@@ -139,6 +139,7 @@ impl Lane {
                 }
                 lane.bias = vec![0.9 - x / 110.0, 0.2 + (key % 11) as f64 / 8.0, 0.05, -0.4];
             }
+            "clock" => lane.bias = vec![x, 0.0],
             "initialized_resistor" => {
                 lane.instance.push(("p", 0.002 + x / 1000.0));
                 lane.bias = vec![0.8, 0.02 * x];
@@ -357,6 +358,7 @@ fn batch_matches_scalar() {
         "mosfet",
         "ekv26",
         "initialized_resistor",
+        "clock",
     ] {
         let path = dir.path().join(format!("{name}.osdi"));
         codegen::compile(&fixture(name), &path, &options).unwrap();
@@ -374,7 +376,7 @@ fn batch_matches_scalar() {
                 scalar.descriptor(0).unwrap(),
                 &kernel,
                 &driver,
-                measure && name != "initialized_resistor",
+                measure && matches!(name, "resistor" | "diode" | "mosfet" | "ekv26"),
             );
         }
     }
