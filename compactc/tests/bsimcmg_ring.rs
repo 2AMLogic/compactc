@@ -4,7 +4,7 @@
 //! The model and the reference compiler are external downloads, so the test
 //! is ignored by default. `scripts/bsimcmg-ring.sh` fetches both, checks their
 //! hashes and runs it; `docs/bsimcmg.md` describes the setup and states the
-//! measurement rules that the constants below implement.
+//! measurement rules, which `common/ring.rs` implements.
 
 mod common;
 #[path = "common/ring.rs"]
@@ -15,16 +15,9 @@ use std::time::{Duration, Instant};
 
 use common::Scratch;
 use compactc::codegen;
-use compactc_harness::{compile_openvaf, Analysis, Deck, Harness, Ngspice, RawFormat};
-use oscillation::{measure, samples, Oscillation};
+use compactc_harness::{compile_openvaf, Deck, Harness, Ngspice, RawFormat};
+use oscillation::{measure, measure_plot, Oscillation, STEP, STOP, TRANSIENT, VDD, WINDOW};
 
-const STAGES: usize = 9;
-const VDD: f64 = 0.7;
-/// Output step, and so the largest internal step, of the transient.
-const STEP: f64 = 1e-12;
-const STOP: f64 = 6e-9;
-/// Start of the measurement window, which ends at [`STOP`].
-const WINDOW: f64 = 1.5e-9;
 /// The bound on `|f_compactc - f_openvaf| / f_openvaf`.
 const FREQUENCY_LIMIT: f64 = 1e-3;
 /// The path an environment variable must name.
@@ -34,44 +27,26 @@ fn required(name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("set {name}; see docs/bsimcmg.md"))
 }
 
-/// The ring with one library loaded. Nothing else depends on the library.
 fn ring(library: &Path) -> Deck {
-    let mut deck = Deck::new("BSIM-CMG 107 nine-stage ring oscillator")
-        .pre_osdi(library)
-        .line(".temp 27")
-        .line(".model nch bsimcmg devtype=1")
-        .line(".model pch bsimcmg devtype=0")
-        .line(format!("VDD vdd 0 {VDD}"));
-    for stage in 1..=STAGES {
-        let next = stage % STAGES + 1;
-        deck = deck
-            .line(format!("NP{stage} n{next} n{stage} vdd vdd pch"))
-            .line(format!("NN{stage} n{next} n{stage} 0 0 nch"))
-            .line(format!("C{stage} n{next} 0 1f"));
-    }
-    // Starts the ring off its unstable operating point.
-    deck.line(".ic v(n1)=0").saves(["v(n1)"])
+    oscillation::ring(
+        "BSIM-CMG 107 nine-stage ring oscillator",
+        library,
+        [
+            ".model nch bsimcmg devtype=1",
+            ".model pch bsimcmg devtype=0",
+        ],
+    )
 }
 
 /// One timed run. The time covers the ngspice process, with the library load
 /// and the ASCII raw file, and the harness reading that file back.
 fn run(harness: &Harness, library: &Path) -> Result<(Oscillation, Duration), String> {
-    let analysis = Analysis::Tran {
-        step: STEP,
-        stop: STOP,
-    };
     let start = Instant::now();
     let plot = harness
-        .run(&ring(library), &analysis)
+        .run(&ring(library), &TRANSIENT)
         .map_err(|err| err.to_string())?;
     let elapsed = start.elapsed();
-    let time = samples(&plot, "time")?;
-    let voltage = samples(&plot, "v(n1)")?;
-    match time.last() {
-        Some(&last) if last > STOP - STEP => {}
-        last => return Err(format!("the run stopped early, at {last:?} s")),
-    }
-    Ok((measure(&time, &voltage, VDD, WINDOW)?, elapsed))
+    Ok((measure_plot(&plot)?, elapsed))
 }
 
 #[test]
@@ -92,12 +67,8 @@ fn ring_oscillator_frequencies_agree_with_openvaf() {
 
     // The deck of a failure, for the record.
     let deck = |library: &Path| {
-        let analysis = Analysis::Tran {
-            step: STEP,
-            stop: STOP,
-        };
         ring(library)
-            .render(&analysis, RawFormat::Ascii)
+            .render(&TRANSIENT, RawFormat::Ascii)
             .expect("the deck renders")
     };
     let [expected, actual] =

@@ -1,6 +1,23 @@
-//! The steady-oscillation measurement of the ring oscillator tests.
+//! The nine-stage ring oscillator of the BSIM-CMG tests: the circuit, its
+//! transient, and the steady-oscillation measurement. `docs/bsimcmg.md` states
+//! the setup and the measurement rules; each test has its own pass criteria.
 
-use compactc_harness::RawData;
+use std::path::Path;
+
+use compactc_harness::{Analysis, Deck, RawData};
+
+const STAGES: usize = 9;
+pub const VDD: f64 = 0.7;
+/// Output step, and so the largest internal step, of the transient.
+pub const STEP: f64 = 1e-12;
+pub const STOP: f64 = 6e-9;
+/// Start of the measurement window, which ends at [`STOP`].
+pub const WINDOW: f64 = 1.5e-9;
+/// The transient that [`measure_plot`] expects.
+pub const TRANSIENT: Analysis = Analysis::Tran {
+    step: STEP,
+    stop: STOP,
+};
 
 /// Steady oscillation: at least this many full periods in the window,
 pub const MIN_PERIODS: usize = 5;
@@ -19,6 +36,39 @@ pub struct Oscillation {
     pub period_spread: f64,
     pub amplitude: f64,
     pub amplitude_spread: f64,
+}
+
+/// The ring with one library loaded. The cards define the models `nch` and
+/// `pch`, in that order. Nothing else depends on the library.
+pub fn ring(title: &str, library: &Path, cards: [&str; 2]) -> Deck {
+    let [nch, pch] = cards;
+    let mut deck = Deck::new(title)
+        .pre_osdi(library)
+        .line(".temp 27")
+        .line(nch)
+        .line(pch)
+        .line(format!("VDD vdd 0 {VDD}"));
+    for stage in 1..=STAGES {
+        let next = stage % STAGES + 1;
+        deck = deck
+            .line(format!("NP{stage} n{next} n{stage} vdd vdd pch"))
+            .line(format!("NN{stage} n{next} n{stage} 0 0 nch"))
+            .line(format!("C{stage} n{next} 0 1f"));
+    }
+    // Starts the ring off its unstable operating point.
+    deck.line(".ic v(n1)=0").saves(["v(n1)"])
+}
+
+/// The oscillation in the plot of a [`ring`] run over [`TRANSIENT`]. A sample
+/// that is not finite or a run that stopped early is an error.
+pub fn measure_plot(plot: &RawData) -> Result<Oscillation, String> {
+    let time = samples(plot, "time")?;
+    let voltage = samples(plot, "v(n1)")?;
+    match time.last() {
+        Some(&last) if last > STOP - STEP => {}
+        last => return Err(format!("the run stopped early, at {last:?} s")),
+    }
+    measure(&time, &voltage, VDD, WINDOW)
 }
 
 /// The largest deviation from the mean, relative to it, and the mean.
@@ -103,7 +153,7 @@ pub fn measure(
 }
 
 /// The samples of one saved vector, all finite.
-pub fn samples(plot: &RawData, name: &str) -> Result<Vec<f64>, String> {
+fn samples(plot: &RawData, name: &str) -> Result<Vec<f64>, String> {
     let signal = plot.signal(name).ok_or(format!("no vector {name}"))?;
     let values: Vec<f64> = signal.samples.iter().map(|sample| sample.re).collect();
     match values.iter().position(|value| !value.is_finite()) {
