@@ -6636,6 +6636,36 @@ fn integer_errors_in_a_task_argument_follow_its_guards() {
 }
 
 #[test]
+fn inlined_table_calls_check_the_outer_slope_only_for_the_task_that_reads_it() {
+    // The calls share data and coordinates. The strobe needs only the first
+    // isoline, while the step bound needs the slope to the second one too.
+    let text = framed(
+        r#"analog function real curve;
+             input x; real x;
+             curve = $table_model(x, 0.5, '{1,1,2,2}, '{0,2,1,2}, '{4,8,6,10}, "E,E");
+           endfunction"#,
+        r#"$strobe("%g", curve(V(a,b)));
+           $bound_step(ddx(curve(V(a,b)), V(a)));"#,
+    );
+    let (out, analyzed, lowered) = lower("task-tables.va", &text);
+    assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+    let module = last_module(&analyzed);
+    let mut inputs = Inputs::new();
+    inputs.set(potential(between(module, "a", "b")), 1.0);
+    let check = |dag: &ad::Lowered, inputs: &mut Inputs| {
+        inputs.set(Input::TaskPhase(ad::TaskPhase::Transient), 0.0);
+        assert!(!dag.evaluate(inputs).failed());
+        inputs.set(Input::TaskPhase(ad::TaskPhase::Transient), 1.0);
+        assert!(dag.evaluate(inputs).failed());
+    };
+    check(&lowered, &mut inputs);
+    check(
+        lowered.differentiate(module, &Default::default()).lowered(),
+        &mut inputs,
+    );
+}
+
+#[test]
 fn inlined_arguments_update_variables_in_the_enabled_task_phases() {
     // The unused charge is local to each call. Only the update to n crosses
     // the phase boundary and contributes to the branch.

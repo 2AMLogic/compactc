@@ -7818,6 +7818,23 @@ fn raw_eval(library: &Library, sim_params: &[(&str, f64)], flags: u32) -> (u32, 
 }
 
 #[test]
+fn a_noise_argument_checks_its_table_slope_only_when_noise_is_requested() {
+    // raw_eval sets (a, c) to (1, 0). Only the outer partial needs the
+    // second isoline, whose inner range starts at 1.
+    let (_scratch, library) = compiled(
+        "noise-slope",
+        r#"`include "disciplines.vams"
+        module noisy(a, c);
+          inout a, c; electrical a, c;
+          analog I(a, c) <+ $limit(V(a, c), "fetlim", 0.5) + white_noise(
+            ddx($table_model(V(a), V(c), '{1,1,2,2}, '{0,2,1,2}, '{4,8,6,10}, "E,E"), V(a)));
+        endmodule"#,
+    );
+    assert_eq!(raw_eval(&library, &[], 0).0, 0);
+    assert_eq!(raw_eval(&library, &[], calc::NOISE).0, eval_ret::FATAL);
+}
+
+#[test]
 fn a_limit_in_a_noise_argument_runs_where_noise_is_computed() {
     let module = |body: &str| {
         format!(

@@ -3,7 +3,6 @@
 //! Their outer slope gives the first partial (or the mixed partial).
 //! `codegen::c::table` holds the same algorithm in C.
 
-use super::{Lowered, NodeKind};
 use crate::sema::{Extrapolation, Table};
 
 /// The samples a lookup reads on one axis. Equal indices select one sample:
@@ -111,44 +110,5 @@ fn extend(y: f64, k: f64, [p, q]: [f64; 2]) -> f64 {
         value
     } else {
         2.0 * (0.5 * y + k * (0.5 * p - 0.5 * q))
-    }
-}
-
-impl Lowered {
-    /// At an isoline a value reads that isoline alone, but an outer partial
-    /// also reads a neighbour, whose inner range can exclude the lookup.
-    /// Check this for the calls whose outer partial an output or a task reads.
-    pub(super) fn check_table_slopes(&mut self) {
-        if self.checks.table_slopes.is_empty() {
-            return;
-        }
-        let mut live = vec![false; self.nodes.len()];
-        for root in self.output_roots().chain(self.task_roots()) {
-            live[root.0] = true;
-        }
-        let mut read = Vec::new();
-        // Each node comes after its operands, so one reverse pass suffices.
-        for (index, node) in self.nodes.iter().enumerate().rev() {
-            if !live[index] {
-                continue;
-            }
-            for operand in node.kind.operands() {
-                live[operand.0] = true;
-            }
-            if let NodeKind::TableModel {
-                table,
-                args,
-                partial: [true, _],
-            } = &node.kind
-            {
-                read.push((*table, args.clone()));
-            }
-        }
-        for (table, args, check) in std::mem::take(&mut self.checks.table_slopes) {
-            if read.contains(&(table, args)) {
-                self.checks.analog.push(check);
-                self.checks.table_errors.insert(check);
-            }
-        }
     }
 }

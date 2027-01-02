@@ -66,12 +66,16 @@ fn ngspice_dc_matches_the_two_conductances_through_a_series_resistor() {
 }
 
 fn model(expression: &str) -> String {
+    with_analog(&format!("I(a) <+ {expression};"))
+}
+
+fn with_analog(statement: &str) -> String {
     format!(
         r#"`include "disciplines.vams"
 module lookup(a,b);
   inout a,b; electrical a,b;
   parameter real k = 1;
-  analog I(a) <+ {expression};
+  analog {statement}
 endmodule
 "#
     )
@@ -468,6 +472,65 @@ fn an_outer_slope_is_checked_only_where_something_reads_it() {
         let expected = fatal.then_some(EvalError::Evaluation(eval_ret::FATAL));
         assert_eq!(error, expected, "{value}");
     }
+}
+
+// At (1, 0.5) the first isoline supplies a value, but finding the outer
+// slope would extrapolate on the second. At (0, 0.5) even the value fails.
+const OUTER_SLOPE: &str =
+    r#"ddx($table_model(V(a), V(b), '{1,1,2,2}, '{0,2,1,2}, '{4,8,6,10}, "E,E"), V(a))"#;
+
+#[test]
+fn a_strobe_checks_its_table_slope_only_on_the_first_repeat() {
+    let text = with_analog(&format!(
+        r#"begin I(a) <+ V(a); $strobe("%g", {OUTER_SLOPE}); end"#
+    ));
+    let (_dir, lib) = compiled("table", "strobe-slope", &text);
+    for bias in [[0.0, 0.5], [1.0, 0.5]] {
+        let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+        dev.evaluate(&bias).unwrap();
+        assert!(dev.messages().is_empty());
+        assert_eq!(
+            dev.evaluate(&bias).err(),
+            Some(EvalError::Evaluation(eval_ret::FATAL)),
+        );
+        assert!(dev
+            .messages()
+            .iter()
+            .any(|(msg, level)| *level == log::LVL_FATAL && msg.contains("$table_model")));
+    }
+    let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+    dev.evaluate(&[1.5, 1.5]).unwrap();
+    dev.evaluate(&[1.5, 1.5]).unwrap();
+    assert_eq!(dev.messages(), &[("1\n".to_owned(), log::LVL_DISPLAY)]);
+}
+
+#[test]
+fn a_step_bound_checks_its_table_slope_only_in_transient_analysis() {
+    let text = with_analog(&format!(
+        "begin I(a) <+ V(a); $bound_step({OUTER_SLOPE}); end"
+    ));
+    let (_dir, lib) = compiled("table", "bound-slope", &text);
+    for bias in [[0.0, 0.5], [1.0, 0.5]] {
+        let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+        assert_eq!(
+            dev.evaluate(&bias).unwrap().bound_step(),
+            Some(f64::INFINITY)
+        );
+        assert!(dev.messages().is_empty());
+        assert_eq!(
+            dev.evaluate_transient(&bias).err(),
+            Some(EvalError::Evaluation(eval_ret::FATAL)),
+        );
+        assert!(dev
+            .messages()
+            .iter()
+            .any(|(msg, level)| *level == log::LVL_FATAL && msg.contains("$table_model")));
+    }
+    let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+    assert_eq!(
+        dev.evaluate_transient(&[1.5, 1.5]).unwrap().bound_step(),
+        Some(1.0)
+    );
 }
 
 #[test]

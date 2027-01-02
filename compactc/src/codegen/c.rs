@@ -2555,6 +2555,7 @@ impl<'a> Block<'a> {
                 table,
                 args,
                 partial,
+                ..
             } => {
                 let lookup = self.table_lookup(*table, args)?;
                 Ok(format!(

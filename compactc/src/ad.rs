@@ -193,6 +193,11 @@
 //! depends on no branch signal, which is what lets a factor pass through
 //! `ddt`.
 //!
+//! Each fallible two-dimensional `$table_model` call has its own range
+//! check. Two calls inlined from the same function can share coordinates
+//! and table data while only one needs an outer partial. The check runs
+//! with the call, including inside task and noise arguments.
+//!
 //! The inputs are the branch signals the model reads, its parameters, the
 //! circuit temperature (`$temperature`, 9.15), whether a parameter was given
 //! (`$param_given`, clause 9), whether the simulator connected a port of
@@ -698,6 +703,9 @@ pub enum NodeKind {
         args: Vec<NodeId>,
         /// Take the partial derivative in each marked dimension.
         partial: [bool; 2],
+        /// The 2-D range check to extend if the outer partial is read.
+        /// It runs under the call's guards, independently of the value.
+        range: Option<NodeId>,
     },
     /// Zero where a `$table_model` lookup is within the range its controls
     /// allow, and no value elsewhere. It keeps a forbidden extrapolation
@@ -793,11 +801,11 @@ impl NodeKind {
         }
     }
 
-    /// `path` holds the conditions that lead to the node, which tell the
-    /// calls of `$limit` apart and no other node.
-    fn key(&self, path: &[(NodeId, bool)]) -> Key {
+    /// The key for a shareable node. Only `$limit` uses the conditions
+    /// in `path` to tell calls apart.
+    fn key(&self, path: &[(NodeId, bool)]) -> Option<Key> {
         use NodeKind::*;
-        match self {
+        Some(match self {
             Const(value) => Key::Const(value.to_bits()),
             Input(input) => Key::Input(*input),
             SimParamGiven(id) => Key::SimParamGiven(*id),
@@ -818,15 +826,18 @@ impl NodeKind {
                 table,
                 args,
                 partial,
-            } => Key::TableModel(*table, args.clone(), *partial),
-            TableRange { table, args, slope } => Key::TableRange(*table, args.clone(), *slope),
+                range,
+            } => Key::TableModel(*table, args.clone(), *partial, *range),
+            // In one dimension the value and slope have the same domain.
+            TableRange { table, args, .. } if args.len() == 1 => Key::TableRange1D(*table, args[0]),
+            TableRange { .. } => return None,
             Limexp(operand) => Key::Limexp(*operand),
             Vt { temp } => Key::Vt(*temp),
             Round(operand) => Key::Round(*operand),
             ToInteger(operand) => Key::ToInteger(*operand),
             IntUnary { op, operand } => Key::IntUnary(*op, *operand),
             IntBinary { op, lhs, rhs } => Key::IntBinary(*op, *lhs, *rhs),
-        }
+        })
     }
 }
 
@@ -843,8 +854,8 @@ enum Key {
     Limit(usize, NodeId, Vec<NodeId>, Vec<(NodeId, bool)>),
     Select(NodeId, NodeId, NodeId),
     Function(MathFunction, Vec<NodeId>),
-    TableModel(TableId, Vec<NodeId>, [bool; 2]),
-    TableRange(TableId, Vec<NodeId>, bool),
+    TableModel(TableId, Vec<NodeId>, [bool; 2], Option<NodeId>),
+    TableRange1D(TableId, NodeId),
     Limexp(NodeId),
     Vt(Option<NodeId>),
     Round(NodeId),
@@ -927,7 +938,7 @@ pub struct Message {
     /// The conditions of the statements that lead to the task, and the way
     /// each goes: the task reports where every one of them holds.
     pub conditions: Vec<(NodeId, bool)>,
-    /// Fallible integer operations evaluated with the task arguments.
+    /// Fallible operations evaluated with the task arguments.
     pub(crate) checks: Vec<NodeId>,
     /// From the name of the task to the semicolon.
     pub span: Span,
@@ -971,7 +982,7 @@ pub struct BoundStep {
     /// The conditions of the statements that lead to the call, and the way
     /// each goes: the call runs where every one of them holds.
     pub conditions: Vec<(NodeId, bool)>,
-    /// Fallible integer operations evaluated with the argument.
+    /// Fallible operations evaluated with the argument.
     pub(crate) checks: Vec<NodeId>,
     /// From the name of the task to the semicolon.
     pub span: Span,
@@ -1051,9 +1062,6 @@ pub(crate) struct Checks {
     pub(crate) noise: Vec<NodeId>,
     /// Guarded checks that must also log a table extrapolation error.
     pub(crate) table_errors: HashSet<NodeId>,
-    /// The guarded check each call needs if its outer partial is read.
-    /// Differentiation moves those it needs to `analog`.
-    table_slopes: Vec<(TableId, Vec<NodeId>, NodeId)>,
     parameters: Vec<NodeId>,
 }
 
@@ -1403,10 +1411,10 @@ impl Lowered {
             .chain(self.checks.output_checks())
     }
 
-    /// Both arms of a selection can run at different biases. Follow every
-    /// operand here, even though evaluation at one bias chooses a single arm.
-    fn mark_needed_setup(&mut self) {
-        if self.setup.iter().all(Option::is_none) {
+    /// Mark setup values and outer table partials that the finished DAG
+    /// reads. Both arms of a selection can run at different biases.
+    fn mark_setup_and_table_slopes(&mut self) {
+        if self.setup.iter().all(Option::is_none) && self.checks.table_errors.is_empty() {
             return;
         }
         let mut live = vec![false; self.nodes.len()];
@@ -1435,15 +1443,30 @@ impl Lowered {
             live[root.0] = true;
         }
         // Each node comes after its operands, so one reverse pass suffices.
-        for (index, node) in self.nodes.iter().enumerate().rev() {
-            if let NodeKind::Input(Input::Setup(var)) = node.kind {
+        for index in (0..self.nodes.len()).rev() {
+            let kind = &self.nodes[index].kind;
+            if let NodeKind::Input(Input::Setup(var)) = kind {
                 self.setup[var.0]
                     .as_mut()
                     .expect("setup input has a value")
                     .needed = live[index];
             } else if live[index] {
-                for operand in node.kind.operands() {
+                for operand in kind.operands() {
                     live[operand.0] = true;
+                }
+                // At a knot the outer partial needs a neighbour as well as
+                // the value's isoline. Strengthen the existing check so it
+                // keeps the call's guards and execution phase.
+                if let NodeKind::TableModel {
+                    partial: [true, _],
+                    range: Some(range),
+                    ..
+                } = *kind
+                {
+                    let NodeKind::TableRange { slope, .. } = &mut self.nodes[range.0].kind else {
+                        unreachable!("a table's range check")
+                    };
+                    *slope = true;
                 }
             }
         }
@@ -1566,6 +1589,7 @@ impl Lowered {
                 table,
                 args,
                 partial,
+                ..
             } => self.tables[table.0].lookup(
                 value(args[0]),
                 args.get(1).copied().map(value),
@@ -2260,7 +2284,7 @@ impl<'a> Builder<'a> {
             loops: self.loops,
             diags: self.diags,
         };
-        lowered.mark_needed_setup();
+        lowered.mark_setup_and_table_slopes();
         lowered
     }
 
@@ -2291,12 +2315,12 @@ impl<'a> Builder<'a> {
         let keys = nodes
             .iter()
             .enumerate()
-            .map(|(index, node)| {
+            .filter_map(|(index, node)| {
                 let path = limits
                     .iter()
                     .find(|call| call.node.0 == index)
                     .map_or(&[][..], |call| &call.conditions);
-                (node.kind.key(path), NodeId(index))
+                Some((node.kind.key(path)?, NodeId(index)))
             })
             .collect();
         let mut builder = Self {
@@ -2375,7 +2399,7 @@ impl<'a> Builder<'a> {
             NodeKind::Limit { .. } => kind.key(&self.path()),
             _ => kind.key(&[]),
         };
-        if let Some(&id) = self.keys.get(&key) {
+        if let Some(&id) = key.as_ref().and_then(|key| self.keys.get(key)) {
             return id;
         }
         let time_invariant = match &kind {
@@ -2431,7 +2455,9 @@ impl<'a> Builder<'a> {
             time_invariant,
             span,
         });
-        self.keys.insert(key, id);
+        if let Some(key) = key {
+            self.keys.insert(key, id);
+        }
         self.reach(id);
         id
     }
@@ -2902,6 +2928,7 @@ impl<'a> Builder<'a> {
                     table,
                     args,
                     partial,
+                    ..
                 } => {
                     let table = &self.module.tables[table.0];
                     known(args[0]).and_then(|first| match args.get(1) {
@@ -3973,14 +4000,24 @@ impl<'a> Builder<'a> {
         form
     }
 
-    fn table_check(&mut self, table: TableId, args: &[NodeId], slope: bool, span: Span) -> NodeId {
-        let range = NodeKind::TableRange {
-            table,
-            args: args.to_vec(),
-            slope,
-        };
-        let range = self.intern(range, span);
-        self.guarded(range, span)
+    /// Record the guarded check at the call site. In two dimensions keep
+    /// the underlying range node so a live partial can extend the check.
+    fn table_check(&mut self, table: TableId, args: &[NodeId], span: Span) -> Option<NodeId> {
+        if !self.module.tables[table.0].can_fail() {
+            return None;
+        }
+        let range = self.intern(
+            NodeKind::TableRange {
+                table,
+                args: args.to_vec(),
+                slope: false,
+            },
+            span,
+        );
+        let check = self.guarded(range, span);
+        self.check_list().push(check);
+        self.checks.table_errors.insert(check);
+        (args.len() == 2).then_some(range)
     }
 
     fn call(&mut self, function: Function, args: &[Expr], span: Span, env: &Env) -> Form {
@@ -3995,22 +4032,13 @@ impl<'a> Builder<'a> {
                     return Form::zero();
                 }
                 Form::maybe(self.arguments(args, "$table_model", env).map(|args| {
-                    if data.can_fail() {
-                        let check = self.table_check(table, &args, false, span);
-                        self.check_list().push(check);
-                        self.checks.table_errors.insert(check);
-                        // An `analog initial` block reads no probe, so
-                        // its lookups have no partials.
-                        if args.len() == 2 && !self.initial {
-                            let check = self.table_check(table, &args, true, span);
-                            self.checks.table_slopes.push((table, args.clone(), check));
-                        }
-                    }
+                    let range = self.table_check(table, &args, span);
                     self.intern(
                         NodeKind::TableModel {
                             table,
                             args,
                             partial: [false; 2],
+                            range,
                         },
                         span,
                     )
@@ -4608,6 +4636,7 @@ impl Builder<'_> {
                 table,
                 args,
                 partial,
+                range,
             } => {
                 // Within a cell the function is affine in each coordinate
                 // separately. Only the mixed second partial can survive ddx.
@@ -4623,6 +4652,7 @@ impl Builder<'_> {
                             table,
                             args: args.clone(),
                             partial: next,
+                            range,
                         },
                         span,
                     );
@@ -5106,10 +5136,8 @@ impl<'a> Differentiator<'a> {
             })
             .collect();
         let Self { dag, diags, .. } = self;
-        let mut lowered = dag.finish_with(roots);
-        lowered.check_table_slopes();
         Differentiated {
-            lowered,
+            lowered: dag.finish_with(roots),
             jacobian: Jacobian {
                 entries,
                 residuals,
