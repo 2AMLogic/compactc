@@ -1200,7 +1200,8 @@ pub(super) const STANDING: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preproc::{Diagnostic, Severity};
+    use crate::preproc::test_support::{diags, locations, messages};
+    use crate::preproc::Severity;
     use crate::scratch::Scratch;
     use std::path::PathBuf;
 
@@ -1212,32 +1213,16 @@ mod tests {
         }
     }
 
-    fn diags(failure: &Failure) -> Vec<&Diagnostic> {
-        failure.diagnostics().iter().collect()
-    }
-
     /// Where each diagnostic is, as `(file name, line, column)`.
     fn places(failure: &Failure) -> Vec<(String, usize, usize)> {
-        diags(failure)
-            .into_iter()
-            .map(|diagnostic| {
-                let loc = failure
-                    .source_map()
-                    .lookup(diagnostic.span.expect("a span").lo)
-                    .expect("located");
+        locations(failure)
+            .map(|loc| {
                 (
                     failure.source_map().file(loc.file).name().to_owned(),
                     loc.line,
                     loc.column,
                 )
             })
-            .collect()
-    }
-
-    fn messages(failure: &Failure) -> Vec<String> {
-        diags(failure)
-            .into_iter()
-            .map(|diagnostic| diagnostic.message.clone())
             .collect()
     }
 

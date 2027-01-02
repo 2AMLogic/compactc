@@ -974,9 +974,9 @@ fn body_range(bytes: &[u8], from: usize) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preproc::test_support::{diags, locations, messages};
     use crate::preproc::{
-        preprocess, preprocess_source, Diagnostic, Failure, Kind, Loc, Options, Preprocessed,
-        Severity, Span,
+        preprocess, preprocess_source, Failure, Kind, Loc, Options, Preprocessed, Severity, Span,
     };
     use crate::scratch::Scratch;
     use std::path::Path;
@@ -994,21 +994,10 @@ mod tests {
         preprocessed(text).expect_err("the pass fails")
     }
 
-    fn diags(failure: &Failure) -> Vec<&Diagnostic> {
-        failure.diagnostics().iter().collect()
-    }
-
     fn kinds(failure: &Failure) -> Vec<Kind> {
         diags(failure)
             .into_iter()
             .map(|diagnostic| diagnostic.kind)
-            .collect()
-    }
-
-    fn messages(failure: &Failure) -> Vec<String> {
-        diags(failure)
-            .into_iter()
-            .map(|diagnostic| diagnostic.message.clone())
             .collect()
     }
 
@@ -1027,15 +1016,8 @@ mod tests {
 
     /// Where each diagnostic is, as `(line, column)` in its file.
     fn places(failure: &Failure) -> Vec<(usize, usize)> {
-        diags(failure)
-            .into_iter()
-            .map(|diagnostic| {
-                let loc = failure
-                    .source_map()
-                    .lookup(diagnostic.span.expect("a span").lo)
-                    .expect("located");
-                (loc.line, loc.column)
-            })
+        locations(failure)
+            .map(|loc| (loc.line, loc.column))
             .collect()
     }
 
