@@ -688,7 +688,11 @@ first. An empty field uses the defaults. Each field accepts an optional
 One character applies to both ends. Two apply to the low and high ends in
 that order. In the example, `1CL` clamps below 0 and continues linearly above
 2. The inner `1E` requires the second input to be in range on each isoline
-used. A clamped outer input uses only the endpoint isoline.
+used. A clamped outer input uses only the endpoint isoline. An outer input
+exactly at an isoline also uses that isoline alone for the value and the inner
+slope. If the Jacobian or a `ddx` needs the outer slope there, it takes the
+segment to the left when `E` forbids the one to the right. The evaluation is
+fatal when `E` forbids both.
 
 The optional selector `;1` selects the sole output. Discrete lookup (`D`),
 quadratic and cubic splines (`2`, `3`), ignored columns (`I`), other selectors,

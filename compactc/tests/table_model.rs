@@ -4,7 +4,7 @@ mod common;
 
 use common::{compiled, place, Scratch};
 use compactc::codegen::{self, Options};
-use compactc::osdi::{eval_ret, log, Device, EvalError};
+use compactc::osdi::{eval_ret, log, Device, EvalError, Library};
 use compactc_harness::{Analysis, Deck, Harness};
 
 const RESISTOR: &str = include_str!("fixtures/analog/table_resistor.va");
@@ -370,17 +370,24 @@ fn the_chain_rule_adds_both_paths_from_a_shared_probe() {
     check(&expression, &[([0.5, 1.5], [8.0, 7.0, 3.0])], &[]);
 }
 
-#[test]
-fn a_reached_call_is_checked_even_when_its_result_is_overwritten() {
-    let text = model("y").replace(
+// The first value of `y` is dead. Only its check can keep the call.
+fn overwritten(control: &str) -> String {
+    model("y").replace(
         "analog I(a) <+ y;",
-        r#"real y;
+        &format!(
+            r#"real y;
   analog begin
-    if (V(b) > 0) y = $table_model(V(a), '{0,1}, '{1,3}, "E");
+    if (V(b) > 0) y = $table_model(V(a), '{{0,1}}, '{{1,3}}, "{control}");
     y = V(a);
     I(a) <+ y;
-  end"#,
-    );
+  end"#
+        ),
+    )
+}
+
+#[test]
+fn a_reached_call_is_checked_even_when_its_result_is_overwritten() {
+    let text = overwritten("E");
     let (_dir, lib) = compiled("table", "unused", &text);
     let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
     dev.evaluate(&[2.0, -1.0]).unwrap();
@@ -390,4 +397,184 @@ fn a_reached_call_is_checked_even_when_its_result_is_overwritten() {
         Some(EvalError::Evaluation(eval_ret::FATAL))
     );
     assert!(dev.messages()[0].0.contains("$table_model"));
+}
+
+#[test]
+fn an_exact_outer_sample_reads_only_its_own_isoline() {
+    // Inner domains [0,2] and [1,2]. The outer input is constant.
+    let fixed = |outer: &str| {
+        format!("$table_model({outer}, V(b), '{{0,0,1,1}}, '{{0,2,1,2}}, '{{4,8,6,10}}, \"C,E\")")
+    };
+    check(
+        &fixed("0"),
+        &[
+            ([0.0, 0.0], [4.0, 0.0, 2.0]),
+            ([0.0, 0.5], [5.0, 0.0, 2.0]),
+            ([0.0, 2.0], [8.0, 0.0, 2.0]),
+        ],
+        &[[0.0, -0.5], [0.0, 2.5]],
+    );
+    check(
+        &fixed("1"),
+        &[
+            ([0.0, 1.0], [6.0, 0.0, 4.0]),
+            ([0.0, 2.0], [10.0, 0.0, 4.0]),
+        ],
+        &[[0.0, 0.5]],
+    );
+    // Between the isolines the second one is needed.
+    check(
+        &fixed("0.5"),
+        &[([0.0, 1.0], [6.0, 0.0, 3.0])],
+        &[[0.0, 0.5]],
+    );
+    // The outer slope at the sample needs the neighbour as well, and cannot
+    // be a silent `nan` in the Jacobian. Constant extension has none.
+    check(
+        &fixed("V(a)"),
+        &[
+            ([0.0, 1.0], [6.0, 0.0, 2.0]),
+            ([-1.0, 0.5], [5.0, 0.0, 2.0]),
+        ],
+        &[[0.0, 0.5], [0.5, 0.5], [1.0, 0.5]],
+    );
+}
+
+#[test]
+fn the_outer_slope_takes_the_left_segment_where_the_right_one_is_forbidden() {
+    let call = r#"$table_model(V(a), V(b),
+        '{0,0,1,1,2,2}, '{0,2,0,2,1,2}, '{0,2,3,7,9,9}, "1E,1E")"#;
+    check(
+        call,
+        &[([1.0, 0.5], [4.0, 3.5, 2.0]), ([1.0, 1.0], [5.0, 4.0, 2.0])],
+        &[[1.5, 0.5], [2.0, 0.5]],
+    );
+}
+
+#[test]
+fn an_outer_slope_is_checked_only_where_something_reads_it() {
+    let surface = "$table_model(V(a), V(b), '{0,0,1,1}, '{0,2,1,2}, '{4,8,6,10}, \"C,E\")";
+    for (value, fatal) in [
+        (surface.to_owned(), false),
+        (format!("ddx({surface}, V(a))"), true),
+    ] {
+        let text = model("y").replace(
+            "analog I(a) <+ y;",
+            &format!("real y;\n  analog begin y = {value}; $strobe(\"%g\", y); I(a) <+ V(b); end"),
+        );
+        let (_dir, lib) = compiled("table", "strobe", &text);
+        let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+        let error = dev.evaluate(&[0.0, 0.5]).err();
+        let expected = fatal.then_some(EvalError::Evaluation(eval_ret::FATAL));
+        assert_eq!(error, expected, "{value}");
+    }
+}
+
+#[test]
+fn finite_samples_of_opposite_sign_do_not_overflow() {
+    let call = |xs, ys| format!("$table_model(V(a), '{{{xs}}}, '{{{ys}}}, \"E\")");
+    let huge = "-1e308,1e308";
+    check(
+        &call(huge, huge),
+        &[
+            ([0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([-1e308, 0.0], [-1e308, 1.0, 0.0]),
+            ([5e307, 0.0], [5e307, 1.0, 0.0]),
+        ],
+        &[[1.1e308, 0.0]],
+    );
+    check(
+        &call(huge, "-1,1"),
+        &[
+            ([0.0, 0.0], [0.0, 1e-308, 0.0]),
+            ([5e307, 0.0], [0.5, 1e-308, 0.0]),
+        ],
+        &[],
+    );
+    check(
+        &call("-2,2", huge),
+        &[
+            ([0.0, 0.0], [0.0, 5e307, 0.0]),
+            ([1.0, 0.0], [5e307, 5e307, 0.0]),
+        ],
+        &[],
+    );
+    // The same on the outer axis, and beyond both ends.
+    check(
+        "$table_model(V(a), V(b), '{-1e308,-1e308,1e308,1e308}, '{0,1,0,1}, '{-1e308,-1e308,1e308,1e308})",
+        &[
+            ([0.0, 0.5], [0.0, 1.0, 0.0]),
+            ([1.5e308, 0.5], [1.5e308, 1.0, 0.0]),
+            ([-1.5e308, 0.5], [-1.5e308, 1.0, 0.0]),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn a_lookup_that_is_not_a_number_is_no_extrapolation_error() {
+    // The slope overflows, but the value between the samples does not.
+    let steep = "$table_model(V(a), '{0,1e-10}, '{-1e308,1e308}, \"E\")";
+    for (expression, bias) in [
+        (steep, 5e-11),
+        ("$table_model(sqrt(V(a)), '{0,1}, '{1,3}, \"E\")", -1.0),
+    ] {
+        let (_dir, lib) = compiled("table", "nan", &model(expression));
+        let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+        let current = dev.evaluate(&[bias, 0.0]).unwrap().residuals().unwrap()[0].resistive;
+        if bias < 0.0 {
+            assert!(current.is_nan(), "{expression}: {current}");
+        } else {
+            assert_eq!(current, 0.0, "{expression}");
+        }
+        assert!(dev.messages().is_empty());
+    }
+}
+
+#[test]
+fn only_the_tables_the_library_reads_are_written_under_strict_warnings() {
+    let dir = Scratch::new("table-strict");
+    for (name, text, tables) in [
+        ("dead", overwritten("L"), 0),
+        ("checked", overwritten("E"), 1),
+        ("surface", model(&surface("E,1EE")), 1),
+        (
+            "initial",
+            model("y").replace(
+                "analog I(a)",
+                r#"real y, z;
+  analog initial begin
+    z = $table_model(k, '{0,1}, '{1,7}, "L");
+    y = $table_model(k, '{0,1}, '{1,5}, "L");
+  end
+  analog I(a)"#,
+            ),
+            1,
+        ),
+    ] {
+        let c = codegen::c_source_text("strict.va", &text, &Options::default()).unwrap();
+        let count = c.matches("static const CompactcTable ").count();
+        assert_eq!(count, tables, "{name}");
+        for cc in ["cc", "clang"] {
+            if cc == "clang"
+                && std::process::Command::new(cc)
+                    .arg("--version")
+                    .output()
+                    .is_err()
+            {
+                continue;
+            }
+            let options = Options {
+                compiler: Some(cc.into()),
+                c_flags: ["-Wall", "-Wextra", "-Werror", "-Wshadow"]
+                    .map(Into::into)
+                    .to_vec(),
+                ..Options::default()
+            };
+            let library = dir.path().join(format!("{name}-{cc}.osdi"));
+            codegen::compile_source("strict.va", &text, &library, &options)
+                .unwrap_or_else(|error| panic!("{name} with {cc}: {error}"));
+            Library::open(&library).unwrap();
+        }
+    }
 }

@@ -154,6 +154,7 @@
 mod batch;
 mod table;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -311,6 +312,8 @@ struct Opvar {
 pub(super) struct Model<'a> {
     /// Descriptor index, also used to name file-scope data in setup and eval.
     index: usize,
+    /// The `$table_model` calls whose data the routines written so far read.
+    read_tables: RefCell<BTreeSet<usize>>,
     /// The module of the HIR.
     source: &'a Module,
     /// Its DAG with the derivatives, the defaults and the bounds.
@@ -716,6 +719,7 @@ impl<'a> Model<'a> {
             .collect();
         Ok(Self {
             index,
+            read_tables: RefCell::default(),
             branch_units,
             source,
             dag,
@@ -2423,6 +2427,18 @@ impl<'a> Block<'a> {
         }
     }
 
+    /// The leading arguments of a lookup helper: the data and the coordinates.
+    fn table_lookup(&mut self, table: ad::TableId, args: &[NodeId]) -> Result<String, Diagnostic> {
+        self.model.read_tables.borrow_mut().insert(table.0);
+        let first = self.value(args[0])?;
+        let second = match args.get(1) {
+            Some(&arg) => self.value(arg)?,
+            None => "0.0".to_owned(),
+        };
+        let index = self.model.index;
+        Ok(format!("&m{index}_table_{}, {first}, {second}", table.0))
+    }
+
     /// The operation of `node` over the values of the nodes it reads, as C.
     fn expression(&mut self, node: NodeId) -> Result<String, Diagnostic> {
         let lowered = self.model.lowered();
@@ -2540,15 +2556,15 @@ impl<'a> Block<'a> {
                 args,
                 partial,
             } => {
-                let first = self.value(args[0])?;
-                let second = match args.get(1) {
-                    Some(&arg) => self.value(arg)?,
-                    None => "0.0".to_owned(),
-                };
+                let lookup = self.table_lookup(*table, args)?;
                 Ok(format!(
-                    "compactc_table_model(&m{}_table_{}, {first}, {second}, {}, {})",
-                    self.model.index, table.0, partial[0], partial[1]
+                    "compactc_table_model({lookup}, {}, {})",
+                    partial[0], partial[1]
                 ))
+            }
+            NodeKind::TableRange { table, args, slope } => {
+                let lookup = self.table_lookup(*table, args)?;
+                Ok(format!("compactc_table_range({lookup}, {slope})"))
             }
             // Computed once per evaluation in the block of its call, which
             // runs ahead of every other.
@@ -3232,6 +3248,7 @@ impl Model<'_> {
         let prefix = format!("m{index}_");
         let layout = self.layout(&prefix);
         self.write_structs(index, &layout, out);
+        let data = out.len();
         self.write_tables(&prefix, out);
         self.write_access(&prefix, out);
         self.write_module_name(&prefix, out);
@@ -3243,6 +3260,13 @@ impl Model<'_> {
                     .map_err(|diagnostic| vec![diagnostic])
             })?;
         self.write_loads(&prefix, out);
+        // The lookup data goes ahead of the routines that read it. A call
+        // whose value and checks nothing reads has none.
+        let mut tables = String::new();
+        for &id in self.read_tables.borrow().iter() {
+            table::write(&self.source.tables[id], &prefix, id, &mut tables);
+        }
+        out.insert_str(data, &tables);
         Ok(())
     }
 
@@ -3453,11 +3477,8 @@ impl Model<'_> {
     }
 
     /// Writes the constant tables of the descriptor: the unknowns, the
-    /// Jacobian entries, parameters and inline lookup data.
+    /// Jacobian entries and the parameters.
     fn write_tables(&self, p: &str, out: &mut String) {
-        for (id, data) in self.source.tables.iter().enumerate() {
-            table::write(data, p, id, out);
-        }
         let jacobian = self.dag.jacobian();
         let nodes = self.unknowns().count();
         if nodes > 0 {
