@@ -4,7 +4,7 @@
 //! name in them, and lowers each module to a typed HIR that the stages after
 //! this one work on. The clauses cited are those of the published Accellera
 //! Verilog-AMS LRM, with the clause numbers of Accellera Std VAMS-2023 and of
-//! version 2.4, which agree for every clause cited.
+//! version 2.4 unless a specific edition is named.
 //!
 //! ```
 //! use compactc::preproc::{preprocess_source, Options as SourceOptions};
@@ -208,7 +208,7 @@
 //! another function, multiplied by another noise function, subtracted,
 //! negated, divided by or contributed to a potential, is reported where the
 //! call stands.
-//! The input of a table function (4.6.4.3, 4.6.4.4) is an assignment
+//! The input of a noise table (4.6.4.3, 4.6.4.4) is an assignment
 //! pattern `'{f1, p1, f2, p2, ...}` of frequencies in hertz and the powers
 //! at them, written inline: each entry is a number, or an expression of
 //! numbers alone, evaluated when the model is compiled, so that no value an
@@ -216,8 +216,13 @@
 //! frequency; an empty pattern, an odd number of entries, a frequency given
 //! twice, a negative entry, and a zero one where `noise_table_log` takes its
 //! logarithm, are reported where they stand. A file name or an array as the
-//! input is reported as not supported. An assignment pattern anywhere else
-//! is reported where it stands.
+//! input is reported as not supported.
+//!
+//! `$table_model` (VAMS-2023 §§4.2.14, 9.21) takes one or two lookup
+//! expressions, an inline assignment pattern for each coordinate column,
+//! one more for the values, and an optional control string. The module
+//! owns the validated columns. Only lookup expressions enter the DAG.
+//! Assignment patterns elsewhere are reported where they stand.
 //!
 //! An analog function shall have at least one argument (4.7.1), each typed
 //! by a declaration of its body and declared `input`, `output` or `inout`
@@ -287,9 +292,14 @@
 //!
 //! [`syntax::parse`]: crate::syntax::parse
 
+mod table;
+
+pub use table::{Extrapolation, Table};
+
 use std::collections::HashMap;
 use std::mem;
 use std::ops::Index;
+use std::sync::Arc;
 
 pub use crate::preproc::{
     BytePos, Diagnostic, Diagnostics, FileId, Kind, Loc, Preprocessed, Severity, SourceFile,
@@ -342,6 +352,8 @@ identifiers! {
     FunctionId,
     /// A simulation parameter a module reads through `$simparam`.
     SimParamId,
+    /// A set of immutable columns read by `$table_model`.
+    TableId,
 }
 
 /// A nature as the stage resolved it (Accellera Verilog-AMS LRM, 3.6.1).
@@ -424,6 +436,8 @@ pub struct Module {
     /// The simulation parameters the module reads with `$simparam`, in the
     /// order of the first call, whether or not a call gives a default.
     pub sim_params: Vec<SimParam>,
+    /// Inline tables in the module, shared by all expansions of a call.
+    pub tables: Vec<Arc<Table>>,
 }
 
 /// A simulation parameter a module reads through `$simparam` (Accellera
@@ -1116,6 +1130,8 @@ pub enum Function {
     /// `$simparam("name" [, default])`: a real simulation parameter of the
     /// simulator (Accellera Verilog-AMS LRM, 9.15).
     SimParam(SimParamId),
+    /// Interpolate the table at the given lookup coordinates (VAMS-2023 §9.21).
+    TableModel(TableId),
 }
 
 impl Function {
@@ -1132,6 +1148,7 @@ impl Function {
             Self::PortConnected(_) => "$port_connected",
             Self::Mfactor => "$mfactor",
             Self::SimParam(_) => "$simparam",
+            Self::TableModel(_) => "$table_model",
         }
     }
 
@@ -1148,6 +1165,7 @@ impl Function {
             Self::PortConnected(_) => (1, Some(1)),
             Self::Mfactor => (0, Some(0)),
             Self::SimParam(_) => (1, Some(2)),
+            Self::TableModel(_) => (1, Some(2)),
         }
     }
 }
@@ -1724,6 +1742,7 @@ impl Module {
             functions: Vec::new(),
             analog: Vec::new(),
             sim_params: Vec::new(),
+            tables: Vec::new(),
         }
     }
 
@@ -2631,6 +2650,7 @@ impl Analyzer {
             functions: Vec::new(),
             analog: Vec::new(),
             sim_params: Vec::new(),
+            tables: Vec::new(),
         };
         self.bindings = vec![HashMap::new()];
         self.in_initial = false;
@@ -4769,23 +4789,18 @@ impl Analyzer {
         Some(points.into_iter().map(|(point, _)| point).collect())
     }
 
-    /// The value of one entry of a noise table (Accellera Verilog-AMS LRM,
-    /// 4.6.4.3): a number, or an expression of numbers alone, which the
-    /// compiler evaluates when it compiles the model. `None`, reported at
-    /// the entry, when it cannot be evaluated then, when it is not finite
-    /// or is negative, or when it is zero and `function` interpolates in
-    /// its logarithm.
-    fn table_entry(
+    /// Evaluate inline data without freezing an instance parameter at its default.
+    fn constant_table_entry(
         &mut self,
-        function: NoiseFunction,
         entry: &ast::Expr,
+        name: &str,
         what: &str,
+        clause: &str,
     ) -> Option<f64> {
         let typed = self.expr(entry);
         if typed.is_invalid() {
             return None;
         }
-        let name = function.as_str();
         let value = match evaluate(&[], &typed) {
             Ok(number) => as_real(number),
             Err(reason) => {
@@ -4800,7 +4815,7 @@ impl Analyzer {
                     Kind::Unsupported,
                     span,
                     format!(
-                        "an entry of the table of `{name}` shall be a number, or an expression of numbers alone, as the compiler evaluates the table when it compiles the model (Accellera Verilog-AMS LRM, 4.6.4.3): this one {why}"
+                        "an entry of the table of `{name}` shall be a number, or an expression of numbers alone, as the compiler evaluates the table when it compiles the model (Accellera Verilog-AMS LRM, {clause}): this one {why}"
                     ),
                 );
                 return None;
@@ -4811,11 +4826,28 @@ impl Analyzer {
                 Kind::InvalidCall,
                 entry.span,
                 format!(
-                    "the {what} {value:?} of the table of `{name}` is not a finite number (Accellera Verilog-AMS LRM, 4.6.4.3)"
+                    "the {what} {value:?} of the table of `{name}` is not a finite number (Accellera Verilog-AMS LRM, {clause})"
                 ),
             );
             return None;
         }
+        Some(value)
+    }
+
+    /// The value of one entry of a noise table (Accellera Verilog-AMS LRM,
+    /// 4.6.4.3): a number, or an expression of numbers alone, which the
+    /// compiler evaluates when it compiles the model. `None`, reported at
+    /// the entry, when it cannot be evaluated then, when it is not finite
+    /// or is negative, or when it is zero and `function` interpolates in
+    /// its logarithm.
+    fn table_entry(
+        &mut self,
+        function: NoiseFunction,
+        entry: &ast::Expr,
+        what: &str,
+    ) -> Option<f64> {
+        let name = function.as_str();
+        let value = self.constant_table_entry(entry, name, what, "4.6.4.3")?;
         if value < 0.0 {
             self.error(
                 Kind::InvalidCall,
@@ -5003,7 +5035,7 @@ impl Analyzer {
                 self.error(
                     Kind::Unsupported,
                     span,
-                    "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)",
+                    "an assignment pattern is supported only as inline data for `noise_table`, `noise_table_log` or `$table_model` (VAMS-2023 §4.2.14)",
                 );
                 Expr::invalid(span)
             }
@@ -5402,6 +5434,7 @@ impl Analyzer {
                 "$abstime" => function = Some(Function::Abstime),
                 "$param_given" => return self.param_given(args, span),
                 "$simparam" => return self.sim_param(args, span),
+                "$table_model" => return self.table_model(args, span),
                 "$mfactor" => function = Some(Function::Mfactor),
                 "$port_connected" => return self.port_connected(args, span),
                 "$limit" => return self.limit(args, span),
@@ -7345,6 +7378,7 @@ fn is_constant(expr: &Expr) -> bool {
 fn static_intrinsic(function: Function, arity: usize) -> bool {
     match function {
         Function::Math(_)
+        | Function::TableModel(_)
         | Function::ParamGiven(_)
         | Function::PortConnected(_)
         | Function::Mfactor => true,

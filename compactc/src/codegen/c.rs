@@ -152,6 +152,7 @@
 //! [`no_ops`]: no_ops
 
 mod batch;
+mod table;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -308,6 +309,8 @@ struct Opvar {
 /// One module, lowered, differentiated and stamped, ready to be written.
 #[derive(Debug)]
 pub(super) struct Model<'a> {
+    /// Descriptor index, also used to name file-scope data in setup and eval.
+    index: usize,
     /// The module of the HIR.
     source: &'a Module,
     /// Its DAG with the derivatives, the defaults and the bounds.
@@ -515,6 +518,7 @@ impl<'a> Model<'a> {
     /// library needs of its parameters. What a pass reports, or what the code
     /// generation cannot write, is the error, in the order it was found.
     pub(super) fn lower(
+        index: usize,
         analyzed: &Analyzed,
         source: &'a Module,
         options: &ad::Options,
@@ -711,6 +715,7 @@ impl<'a> Model<'a> {
             .map(|branch| branch_units(analyzed, source, branch))
             .collect();
         Ok(Self {
+            index,
             branch_units,
             source,
             dag,
@@ -1767,9 +1772,14 @@ impl<'a> Block<'a> {
         }
         self.write_run(&open, &run, &mut out)?;
         for &check in checks {
+            let log = if lowered.checks().table_errors.contains(&check) {
+                " compactc_table_error(handle);"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "{}if (isnan({})) {{ {on_failure}; }}",
+                "{}if (isnan({})) {{ {on_failure};{log} }}",
                 self.indent,
                 self.name(check)
             );
@@ -2189,9 +2199,14 @@ impl<'a> Block<'a> {
     ) -> Result<(), Diagnostic> {
         for &check in checks {
             let value = self.value(check)?;
+            let report = if self.model.lowered().checks().table_errors.contains(&check) {
+                " c->table_error = true;"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "{indent}if (isnan({value})) {{ flags |= OSDI_EVAL_FATAL; }}"
+                "{indent}if (isnan({value})) {{ flags |= OSDI_EVAL_FATAL;{report} }}"
             );
         }
         Ok(())
@@ -2520,6 +2535,21 @@ impl<'a> Block<'a> {
                 Ok(format!("{}({args})", c_function(*function)))
             }
             NodeKind::Limexp(operand) => Ok(format!("compactc_limexp({})", self.value(*operand)?)),
+            NodeKind::TableModel {
+                table,
+                args,
+                partial,
+            } => {
+                let first = self.value(args[0])?;
+                let second = match args.get(1) {
+                    Some(&arg) => self.value(arg)?,
+                    None => "0.0".to_owned(),
+                };
+                Ok(format!(
+                    "compactc_table_model(&m{}_table_{}, {first}, {second}, {}, {})",
+                    self.model.index, table.0, partial[0], partial[1]
+                ))
+            }
             // Computed once per evaluation in the block of its call, which
             // runs ahead of every other.
             NodeKind::Limit { .. } => Ok(format!("{}lim{}", self.context(), node.0)),
@@ -2660,14 +2690,19 @@ pub(super) fn library(
     );
     let _ = writeln!(out);
     out.push_str(&prelude());
+    if models.iter().any(|model| !model.source.tables.is_empty()) {
+        out.push_str(table::HELPERS);
+    }
     no_ops(&mut out, models);
     lim_table(&mut out, models);
     // Where the block of each module starts in the table of `lim_table`.
     let mut lim_base = 0;
-    for (index, model) in models.iter().enumerate() {
-        model.write(index, lim_base, &mut out)?;
+    for model in models {
+        model.write(lim_base, &mut out)?;
         if experimental_batch {
-            model.write_batch(index, &mut out).map_err(|d| vec![d])?;
+            model
+                .write_batch(model.index, &mut out)
+                .map_err(|d| vec![d])?;
         }
         lim_base += model.limits().len();
     }
@@ -3192,12 +3227,8 @@ impl Model<'_> {
     }
 
     /// Writes the module: its data, its tables and its routines.
-    fn write(
-        &self,
-        index: usize,
-        lim_base: usize,
-        out: &mut String,
-    ) -> Result<(), Vec<Diagnostic>> {
+    fn write(&self, lim_base: usize, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+        let index = self.index;
         let prefix = format!("m{index}_");
         let layout = self.layout(&prefix);
         self.write_structs(index, &layout, out);
@@ -3422,8 +3453,11 @@ impl Model<'_> {
     }
 
     /// Writes the constant tables of the descriptor: the unknowns, the
-    /// Jacobian entries and the parameters.
+    /// Jacobian entries, parameters and inline lookup data.
     fn write_tables(&self, p: &str, out: &mut String) {
+        for (id, data) in self.source.tables.iter().enumerate() {
+            table::write(data, p, id, out);
+        }
         let jacobian = self.dag.jacobian();
         let nodes = self.unknowns().count();
         if nodes > 0 {
@@ -4851,6 +4885,9 @@ impl Model<'_> {
         }
         let _ = writeln!(out, "    int first_repeat;");
         let _ = writeln!(out, "    bool before_fatal;");
+        if !checks.table_errors.is_empty() {
+            let _ = writeln!(out, "    bool table_error;");
+        }
         for id in &used.required_sim_params {
             let _ = writeln!(out, "    bool need_sim_{id};");
         }
@@ -4953,6 +4990,9 @@ impl Model<'_> {
             let _ = writeln!(out, "    const bool need_sim_{id} = c->need_sim_{id};");
         }
         self.write_sim_param_checks(Callback::Eval, used.required_sim_params, out);
+        if !checks.table_errors.is_empty() {
+            let _ = writeln!(out, "    if (c->table_error) compactc_table_error(handle);");
+        }
         if self.logs_fatal_once() {
             let _ = writeln!(out, "    if (in->fatal_reported) flags |= OSDI_EVAL_FATAL;");
         }

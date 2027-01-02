@@ -5102,6 +5102,7 @@ fn hand_made(statements: Vec<Stmt>) -> Module {
             },
         }],
         sim_params: Vec::new(),
+        tables: Vec::new(),
     }
 }
 

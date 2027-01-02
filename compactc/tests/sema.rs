@@ -5926,13 +5926,13 @@ fn a_noise_table_is_checked_and_what_is_wrong_with_it_is_reported_where_it_stand
             "x = '{1.0, r};",
             "'{1.0, r}",
             Kind::Unsupported,
-            "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+            "an assignment pattern is supported only as inline data for `noise_table`, `noise_table_log` or `$table_model` (VAMS-2023 §4.2.14)".to_owned(),
         ),
         (
             "I(a, b) <+ white_noise('{1.0});",
             "'{1.0}",
             Kind::Unsupported,
-            "an assignment pattern stands as the input of `noise_table` and `noise_table_log` alone (Accellera Verilog-AMS LRM, 4.6.4.3)".to_owned(),
+            "an assignment pattern is supported only as inline data for `noise_table`, `noise_table_log` or `$table_model` (VAMS-2023 §4.2.14)".to_owned(),
         ),
     ] {
         let text = framed(&format!("    {body}\n"));

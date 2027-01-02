@@ -1,0 +1,8 @@
+`include "disciplines.vams"
+
+// The conductance changes from 1 mS to 3 mS at zero bias.
+module table_resistor(a, b);
+  inout a, b;
+  electrical a, b;
+  analog I(a, b) <+ $table_model(V(a, b), '{-1, 0, 1}, '{-1m, 0, 3m});
+endmodule

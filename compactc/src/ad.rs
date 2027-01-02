@@ -502,6 +502,7 @@
 //! [`Input::Setup`]: Input::Setup
 
 mod loops;
+mod table;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Index;
@@ -517,7 +518,9 @@ use crate::sema::{
 pub use loops::MAX_RUNTIME_ITERATIONS;
 pub(crate) use loops::{LoopTest, Loops, RuntimeLoop};
 
-pub use crate::sema::{Format, LimitFunction, NoiseFunction, NoisePoint, SimParamId, TaskKind};
+pub use crate::sema::{
+    Format, LimitFunction, NoiseFunction, NoisePoint, SimParamId, TableId, TaskKind,
+};
 
 mod event;
 
@@ -687,6 +690,15 @@ pub enum NodeKind {
     },
     /// `limexp`, kept apart from `exp` (Accellera Verilog-AMS LRM, 4.5.13).
     Limexp(NodeId),
+    /// Linear interpolation on isolines (VAMS-2023 §9.21).
+    TableModel {
+        /// The immutable data of the source call.
+        table: TableId,
+        /// Lookup coordinates, outermost first.
+        args: Vec<NodeId>,
+        /// Take the partial derivative in each marked dimension.
+        partial: [bool; 2],
+    },
     /// `$limit(access, "name", args)` (Accellera Verilog-AMS LRM, 9.17.3):
     /// the value of `value`, the access function, as a built-in limiting
     /// function of the simulator `function` limits it from iteration to
@@ -763,7 +775,7 @@ impl NodeKind {
                 then,
                 otherwise,
             } => vec![*condition, *then, *otherwise],
-            Function { args, .. } => args.clone(),
+            Function { args, .. } | TableModel { args, .. } => args.clone(),
             Vt { temp } => temp.iter().copied().collect(),
         }
     }
@@ -789,6 +801,11 @@ impl NodeKind {
                 otherwise,
             } => Key::Select(*condition, *then, *otherwise),
             Function { function, args } => Key::Function(*function, args.clone()),
+            TableModel {
+                table,
+                args,
+                partial,
+            } => Key::TableModel(*table, args.clone(), *partial),
             Limexp(operand) => Key::Limexp(*operand),
             Vt { temp } => Key::Vt(*temp),
             Round(operand) => Key::Round(*operand),
@@ -812,6 +829,7 @@ enum Key {
     Limit(usize, NodeId, Vec<NodeId>, Vec<(NodeId, bool)>),
     Select(NodeId, NodeId, NodeId),
     Function(MathFunction, Vec<NodeId>),
+    TableModel(TableId, Vec<NodeId>, [bool; 2]),
     Limexp(NodeId),
     Vt(Option<NodeId>),
     Round(NodeId),
@@ -971,6 +989,7 @@ struct Setup {
 /// What one lowering pass made of a module.
 #[derive(Debug)]
 pub struct Lowered {
+    tables: Vec<std::sync::Arc<crate::sema::Table>>,
     nodes: Vec<Node>,
     inputs: Vec<Input>,
     contributions: Vec<Option<Contribution>>,
@@ -1009,12 +1028,14 @@ pub struct Lowered {
 }
 
 /// Values of fallible operators at their source execution sites. A skipped
-/// site contributes zero, an executed site with no integer result contributes NaN.
+/// site contributes zero, an executed site with no result contributes NaN.
 #[derive(Debug, Default)]
 pub(crate) struct Checks {
     pub(crate) initial: Vec<NodeId>,
     pub(crate) analog: Vec<NodeId>,
     pub(crate) noise: Vec<NodeId>,
+    /// Guarded checks that must also log a table extrapolation error.
+    pub(crate) table_errors: HashSet<NodeId>,
     parameters: Vec<NodeId>,
 }
 
@@ -1112,7 +1133,7 @@ impl Lowered {
     }
 
     /// Every node a message task or a `$bound_step` reads: its conditions,
-    /// its arguments and its integer checks. This is for reachability;
+    /// its arguments and its checks. This is for reachability;
     /// running a task has its own order.
     pub(crate) fn task_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.messages
@@ -1470,7 +1491,7 @@ impl Lowered {
     }
 
     /// The value of the node over the values of the nodes it reads, or
-    /// `None` when an integer operator it stands for has no value.
+    /// `None` when an integer operation or table lookup has no value.
     fn compute(&self, index: usize, values: &[Option<f64>], inputs: &Inputs) -> Option<f64> {
         let value = |id: NodeId| values[id.0].unwrap_or(f64::NAN);
         // The operand of an integer operator, as an integer of 32 bits: a
@@ -1523,6 +1544,15 @@ impl Lowered {
                 function.apply(&args)
             }
             NodeKind::Limexp(operand) => limexp(value(*operand)),
+            NodeKind::TableModel {
+                table,
+                args,
+                partial,
+            } => self.tables[table.0].lookup(
+                value(args[0]),
+                args.get(1).copied().map(value),
+                *partial,
+            )?,
             // No limiting function is called here: the value of the access
             // function, as the generated library gives it where the
             // simulator disables limiting (OSDI v0.3 §6.5.9).
@@ -1793,10 +1823,10 @@ impl Evaluated {
         self.values.get(node.0).copied().flatten()
     }
 
-    /// Whether an integer operator the evaluation reached has no value: a
-    /// remainder by zero, or a power by a negative exponent (Accellera
-    /// Verilog-AMS LRM, 4.2), whose node then holds `nan`. An operator a
-    /// selection passes over is not reached, and reports nothing.
+    /// Whether evaluation exceeded a loop limit, reached an invalid integer
+    /// operation (remainder by zero or power by a negative exponent), or
+    /// tried to extrapolate beyond an `E` end of a `$table_model` axis.
+    /// Operations skipped by a selection report nothing.
     pub fn failed(&self) -> bool {
         self.failed
     }
@@ -2186,6 +2216,7 @@ impl<'a> Builder<'a> {
     fn finish_with(mut self, roots: Vec<NodeId>) -> Lowered {
         self.checks.analog.append(&mut self.integral_checks);
         let mut lowered = Lowered {
+            tables: self.module.tables.clone(),
             nodes: self.nodes,
             inputs: self.inputs,
             contributions: self.contributions,
@@ -2350,7 +2381,7 @@ impl<'a> Builder<'a> {
                     && self.nodes[then.0].time_invariant
                     && self.nodes[otherwise.0].time_invariant
             }
-            NodeKind::Function { args, .. } => {
+            NodeKind::Function { args, .. } | NodeKind::TableModel { args, .. } => {
                 args.iter().all(|arg| self.nodes[arg.0].time_invariant)
             }
             NodeKind::Limit { value, args, .. } => {
@@ -2415,6 +2446,16 @@ impl<'a> Builder<'a> {
         self.intern(NodeKind::Binary { op, lhs, rhs }, span)
     }
 
+    /// The checks for the current phase, including those a loop or a task
+    /// will take with its body.
+    fn check_list(&mut self) -> &mut Vec<NodeId> {
+        if self.initial {
+            &mut self.checks.initial
+        } else {
+            &mut self.checks.analog
+        }
+    }
+
     fn int_binary(&mut self, op: BinaryOp, lhs: NodeId, rhs: NodeId, span: Span) -> NodeId {
         let commutative = matches!(
             op,
@@ -2433,11 +2474,7 @@ impl<'a> Builder<'a> {
         let node = self.intern(NodeKind::IntBinary { op, lhs, rhs }, span);
         if matches!(op, BinaryOp::Rem | BinaryOp::Pow) {
             let check = self.guarded(node, span);
-            if self.initial {
-                self.checks.initial.push(check);
-            } else {
-                self.checks.analog.push(check);
-            }
+            self.check_list().push(check);
         }
         node
     }
@@ -2831,6 +2868,17 @@ impl<'a> Builder<'a> {
                     .collect::<Option<Vec<f64>>>()
                     .map(|args| function.apply(&args)),
                 NodeKind::Limexp(operand) => known(operand).map(limexp),
+                NodeKind::TableModel {
+                    table,
+                    args,
+                    partial,
+                } => {
+                    let table = &self.module.tables[table.0];
+                    known(args[0]).and_then(|first| match args.get(1) {
+                        Some(&arg) => table.lookup(first, Some(known(arg)?), partial),
+                        None => table.lookup(first, None, partial),
+                    })
+                }
                 NodeKind::Round(operand) => known(operand).map(f64::round),
                 // The integer operators, as `Lowered::evaluate` computes
                 // them: a count of 32 bits wraps as it does at run time, and
@@ -3389,7 +3437,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// A contribution or integer check has its value only when execution
+    /// A contribution or check has its value only when execution
     /// reaches it. The outermost guard must be tested first.
     fn guarded(&mut self, node: NodeId, span: Span) -> NodeId {
         self.guarded_or(node, self.zero, span)
@@ -3897,6 +3945,32 @@ impl<'a> Builder<'a> {
 
     fn call(&mut self, function: Function, args: &[Expr], span: Span, env: &Env) -> Form {
         match function {
+            Function::TableModel(table) => {
+                let Some(data) = self.module.tables.get(table.0) else {
+                    self.unsupported(span, "missing `$table_model` data");
+                    return Form::zero();
+                };
+                if args.len() != data.dimensions() {
+                    self.unsupported(span, "wrong number of `$table_model` coordinates");
+                    return Form::zero();
+                }
+                Form::maybe(self.arguments(args, "$table_model", env).map(|args| {
+                    let node = self.intern(
+                        NodeKind::TableModel {
+                            table,
+                            args,
+                            partial: [false; 2],
+                        },
+                        span,
+                    );
+                    if data.can_fail() {
+                        let check = self.guarded(node, span);
+                        self.check_list().push(check);
+                        self.checks.table_errors.insert(check);
+                    }
+                    node
+                }))
+            }
             Function::Math(math) => {
                 let operands = self.arguments(args, math.as_str(), env);
                 Form::maybe(operands.map(|args| {
@@ -4485,6 +4559,33 @@ impl Builder<'_> {
             NodeKind::Binary { .. } => None,
             NodeKind::Select { condition, .. } => self.chosen(condition, d[1], d[2], span),
             NodeKind::Function { function, args } => self.function(node, function, &args, &d, span),
+            NodeKind::TableModel {
+                table,
+                args,
+                partial,
+            } => {
+                // Within a cell the function is affine in each coordinate
+                // separately. Only the mixed second partial can survive ddx.
+                let mut result = None;
+                for (axis, derivative) in d.iter().enumerate() {
+                    if derivative.is_none() || partial[axis] {
+                        continue;
+                    }
+                    let mut next = partial;
+                    next[axis] = true;
+                    let slope = self.intern(
+                        NodeKind::TableModel {
+                            table,
+                            args: args.clone(),
+                            partial: next,
+                        },
+                        span,
+                    );
+                    let term = self.times(slope, *derivative, span);
+                    result = self.sum(result, term, span);
+                }
+                result
+            }
             NodeKind::Limexp(operand) => {
                 let slope = self.limexp_slope(operand, span);
                 self.times(slope, d[0], span)
