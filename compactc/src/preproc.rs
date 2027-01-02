@@ -289,6 +289,9 @@ mod scan;
 mod search;
 mod source;
 
+#[cfg(test)]
+mod test_support;
+
 pub use diag::{Diagnostic, Diagnostics, Kind, Severity};
 pub use expand::MAX_MACRO_DEPTH;
 pub use expand::{
