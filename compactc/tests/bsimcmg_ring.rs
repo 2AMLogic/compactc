@@ -13,9 +13,9 @@ mod oscillation;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use common::cmc::compile_libraries;
 use common::Scratch;
-use compactc::codegen;
-use compactc_harness::{compile_openvaf, Deck, Harness, Ngspice, RawFormat};
+use compactc_harness::{Deck, Harness, Ngspice, RawFormat};
 use oscillation::{measure, measure_plot, Oscillation, STEP, STOP, TRANSIENT, VDD, WINDOW};
 
 /// The bound on `|f_compactc - f_openvaf| / f_openvaf`.
@@ -57,13 +57,7 @@ fn ring_oscillator_frequencies_agree_with_openvaf() {
     let harness = Harness::new(Ngspice::new(required("NGSPICE_BIN")));
 
     let scratch = Scratch::new("bsimcmg-ring");
-    let candidate = scratch.path().join("compactc.osdi");
-    let reference = scratch.path().join("openvaf.osdi");
-    let text = std::fs::read_to_string(&source).expect("read the model");
-    let name = source.to_str().expect("a UTF-8 path");
-    codegen::compile_source(name, &text, &candidate, &codegen::Options::default())
-        .unwrap_or_else(|err| panic!("compactc: {err:?}"));
-    compile_openvaf(&openvaf, &source, &reference).expect("OpenVAF compiles the model");
+    let (candidate, reference) = compile_libraries(scratch.path(), &source, &openvaf);
 
     // The deck of a failure, for the record.
     let deck = |library: &Path| {

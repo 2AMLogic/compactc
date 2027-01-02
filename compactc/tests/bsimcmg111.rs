@@ -9,10 +9,6 @@
 //! test so that the slow compactc build happens once; every check runs, and
 //! the test fails at the end if any of them did.
 
-// The builds here are the test's own; only `validate_plot` is used.
-#[allow(dead_code)]
-#[path = "common/cmc.rs"]
-mod cmc;
 mod common;
 #[path = "common/bsimcmg_matrix.rs"]
 mod matrix;

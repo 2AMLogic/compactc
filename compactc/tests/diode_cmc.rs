@@ -2,13 +2,11 @@
 //! scripts/diode-cmc.sh supplies the inputs. See docs/diode-cmc.md for units
 //! and the measurement protocol.
 
-#[path = "common/cmc.rs"]
-mod cmc;
 mod common;
 
 use std::path::{Path, PathBuf};
 
-use cmc::{compile_libraries, validate_plot};
+use common::cmc::{compile_libraries, validate_plot};
 use common::Scratch;
 use compactc_harness::{AcScale, Analysis, Deck, Harness, Ngspice, Tolerance};
 

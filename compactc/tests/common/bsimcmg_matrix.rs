@@ -7,7 +7,7 @@ use std::path::Path;
 use compactc::osdi::Library;
 use compactc_harness::{AcScale, Analysis, Compare, Deck, Harness, RawData, Tolerance};
 
-use super::cmc::validate_plot;
+use crate::common::cmc::validate_plot;
 
 // The limits and grids below were committed before the matrix was first run.
 // A sample passes iff |compactc - openvaf| <= abs_tol + rel_tol * |openvaf|,
