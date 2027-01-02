@@ -11,20 +11,25 @@ type Segment = (usize, usize);
 
 impl Table {
     /// `None` when the lookup needs an extrapolation its controls forbid.
-    /// A coordinate that is not a number gives `nan`, and is in no range.
+    /// A coordinate that is not a number gives `nan`. It is in no range
+    /// itself, but cannot hide an outer coordinate that is out of range. An
+    /// outer one selects no isoline, so the inner one then has no range.
     pub(super) fn lookup(
         &self,
         first: f64,
         second: Option<f64>,
         partial: [bool; 2],
     ) -> Option<f64> {
-        if first.is_nan() || second.is_some_and(f64::is_nan) {
+        if first.is_nan() {
             return Some(f64::NAN);
         }
         let Some(second) = second else {
             return self.isoline(0, first, partial[0]);
         };
         let (mut lo, mut hi) = segment(&self.outer, first, self.ends[0], partial[0])?;
+        if second.is_nan() {
+            return Some(f64::NAN);
+        }
         // The segment on the right of a knot may need a forbidden inner
         // extrapolation where the one on the left does not.
         if partial[0]
@@ -73,9 +78,10 @@ fn segment(xs: &[f64], x: f64, ends: [Extrapolation; 2], slope: bool) -> Option<
     })
 }
 
-/// The line through two samples, or its slope. Within the segment the value
-/// is weighted by the position, which stays finite where a slope does not.
-/// Outside it, extend from the nearer end.
+/// The line through two samples, or its slope. The value starts from the
+/// nearer sample, as the other could round a small one away. Within the
+/// segment it is weighted by the position, which stays finite where a slope
+/// does not.
 fn linear(xs: &[f64], (lo, hi): Segment, [a, b]: [f64; 2], x: f64, slope: bool) -> f64 {
     if lo == hi {
         return if slope { 0.0 } else { a };
@@ -83,13 +89,18 @@ fn linear(xs: &[f64], (lo, hi): Segment, [a, b]: [f64; 2], x: f64, slope: bool) 
     let (x0, x1) = (xs[lo], xs[hi]);
     let m = quotient([b, a], [x1, x0]);
     if slope {
-        m
-    } else if (x0..=x1).contains(&x) || !m.is_finite() {
-        extend(a, quotient([x, x0], [x1, x0]), [b, a])
-    } else if x < x0 {
-        extend(a, m, [x, x0])
+        return m;
+    }
+    let (near, far) = if x - x0 <= x1 - x {
+        ((x0, a), (x1, b))
     } else {
-        extend(b, m, [x, x1])
+        ((x1, b), (x0, a))
+    };
+    if (x0..=x1).contains(&x) || !m.is_finite() {
+        let weight = quotient([x, near.0], [far.0, near.0]);
+        extend(near.1, weight, [far.1, near.1])
+    } else {
+        extend(near.1, m, [x, near.0])
     }
 }
 

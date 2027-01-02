@@ -669,7 +669,8 @@ points on every isoline and at least two isolines for a 2-D table. **Supply
 sorted rows** in increasing outer order, then increasing inner order within
 each isoline. This is stricter than §9.21.1, which allows unordered rows.
 Identical rows count once. Conflicting values at the same coordinates are
-errors. Entries must be finite numeric constants or expressions of constants.
+errors. Entries must be finite numeric constants or expressions of constants. A based
+literal keeps its size and sign, so `32'h8000_0000` is `2147483648.0`.
 The C generator stores the data once per source call as file-scope constants
 shared by all instances of the descriptor. Parameters can supply lookup
 coordinates but cannot appear in the data columns.
@@ -692,7 +693,12 @@ used. A clamped outer input uses only the endpoint isoline. An outer input
 exactly at an isoline also uses that isoline alone for the value and the inner
 slope. If the Jacobian or a `ddx` needs the outer slope there, it takes the
 segment to the left when `E` forbids the one to the right. The evaluation is
-fatal when `E` forbids both.
+fatal when `E` forbids both. This check runs only when the `ddx` runs or the
+simulator requests the Jacobian (or the limiting right-hand side), even if the
+lookup was stored in a variable earlier.
+
+A NaN lookup input gives NaN. This is not a range error, but an outer input
+beyond an `E` end is still fatal when the inner input is NaN.
 
 The optional selector `;1` selects the sole output. Discrete lookup (`D`),
 quadratic and cubic splines (`2`, `3`), ignored columns (`I`), other selectors,

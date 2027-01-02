@@ -160,7 +160,7 @@ use std::fmt::Write as _;
 
 use crate::ad::{
     self, Differentiated, Input, LoopTest, Lowered, Message, MessagePart, NodeId, NodeKind,
-    Residual, Unknown,
+    Residual, SlopeReader, Unknown,
 };
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
@@ -2555,7 +2555,6 @@ impl<'a> Block<'a> {
                 table,
                 args,
                 partial,
-                ..
             } => {
                 let lookup = self.table_lookup(*table, args)?;
                 Ok(format!(
@@ -3056,6 +3055,7 @@ impl Model<'_> {
             some.extend(source.exponent);
         }
         some.extend(&checks.noise);
+        some.extend(checks.slopes.iter().map(|&(_, check)| check));
         some.extend(self.opvars.iter().map(|opvar| opvar.value));
         some.extend(lowered.task_roots());
         let mut reached = BTreeSet::new();
@@ -4666,6 +4666,11 @@ impl Model<'_> {
             }))
             .collect::<Vec<_>>();
         let checks = self.lowered().checks();
+        // The checks of the table partials that only `reader` needs.
+        let slopes = |reader: SlopeReader| -> Vec<NodeId> {
+            let read = checks.slopes.iter().filter(|(by, _)| *by == reader);
+            read.map(|&(_, check)| check).collect()
+        };
         let noise = self.noise();
         let mut block = Block {
             model: self,
@@ -4776,9 +4781,19 @@ impl Model<'_> {
         // respect to the call times the change the limiting function made,
         // zero where the call did not run.
         if self.has_limits() {
-            for (flag, field, charge) in [
-                ("OSDI_CALC_RESIST_LIM_RHS", "resist_limit_rhs", false),
-                ("OSDI_CALC_REACT_LIM_RHS", "react_limit_rhs", true),
+            for (flag, field, charge, reader) in [
+                (
+                    "OSDI_CALC_RESIST_LIM_RHS",
+                    "resist_limit_rhs",
+                    false,
+                    SlopeReader::ResistiveLimit,
+                ),
+                (
+                    "OSDI_CALC_REACT_LIM_RHS",
+                    "react_limit_rhs",
+                    true,
+                    SlopeReader::ReactiveLimit,
+                ),
             ] {
                 let mut stores = String::new();
                 for (index, _) in &nodes {
@@ -4807,6 +4822,7 @@ impl Model<'_> {
                 }
                 if !stores.is_empty() {
                     let _ = writeln!(text, "    if ((info->flags & {flag}) != 0u) {{");
+                    block.write_checks(&slopes(reader), "        ", &mut text)?;
                     text.push_str(&stores);
                     let _ = writeln!(text, "    }}");
                 }
@@ -4819,6 +4835,11 @@ impl Model<'_> {
                 text,
                 "    if ((info->flags & OSDI_CALC_RESIST_JACOBIAN) != 0u) {{"
             );
+            block.write_checks(
+                &slopes(SlopeReader::ResistiveJacobian),
+                "        ",
+                &mut text,
+            )?;
             for (index, entry) in jacobian.entries().iter().enumerate() {
                 let _ = writeln!(
                     text,
@@ -4831,6 +4852,11 @@ impl Model<'_> {
                 text,
                 "    if ((info->flags & OSDI_CALC_REACT_JACOBIAN) != 0u) {{"
             );
+            block.write_checks(
+                &slopes(SlopeReader::ReactiveJacobian),
+                "        ",
+                &mut text,
+            )?;
             for (index, entry) in jacobian.entries().iter().enumerate() {
                 let _ = writeln!(
                     text,

@@ -193,10 +193,11 @@
 //! depends on no branch signal, which is what lets a factor pass through
 //! `ddt`.
 //!
-//! Each fallible two-dimensional `$table_model` call has its own range
-//! check. Two calls inlined from the same function can share coordinates
-//! and table data while only one needs an outer partial. The check runs
-//! with the call, including inside task and noise arguments.
+//! A fallible `$table_model` call checks the range its value needs where the
+//! call runs. The outer partial of a two-dimensional table can need one more
+//! isoline. That is checked where the partial is read: where a `ddx` runs, in
+//! its task or noise argument if it stands in one, or with the Jacobian
+//! entries or the limiting right-hand side that read it.
 //!
 //! The inputs are the branch signals the model reads, its parameters, the
 //! circuit temperature (`$temperature`, 9.15), whether a parameter was given
@@ -703,9 +704,6 @@ pub enum NodeKind {
         args: Vec<NodeId>,
         /// Take the partial derivative in each marked dimension.
         partial: [bool; 2],
-        /// The 2-D range check to extend if the outer partial is read.
-        /// It runs under the call's guards, independently of the value.
-        range: Option<NodeId>,
     },
     /// Zero where a `$table_model` lookup is within the range its controls
     /// allow, and no value elsewhere. It keeps a forbidden extrapolation
@@ -801,11 +799,11 @@ impl NodeKind {
         }
     }
 
-    /// The key for a shareable node. Only `$limit` uses the conditions
-    /// in `path` to tell calls apart.
-    fn key(&self, path: &[(NodeId, bool)]) -> Option<Key> {
+    /// `path` holds the conditions that lead to the node, which tell the
+    /// calls of `$limit` apart and no other node.
+    fn key(&self, path: &[(NodeId, bool)]) -> Key {
         use NodeKind::*;
-        Some(match self {
+        match self {
             Const(value) => Key::Const(value.to_bits()),
             Input(input) => Key::Input(*input),
             SimParamGiven(id) => Key::SimParamGiven(*id),
@@ -826,18 +824,15 @@ impl NodeKind {
                 table,
                 args,
                 partial,
-                range,
-            } => Key::TableModel(*table, args.clone(), *partial, *range),
-            // In one dimension the value and slope have the same domain.
-            TableRange { table, args, .. } if args.len() == 1 => Key::TableRange1D(*table, args[0]),
-            TableRange { .. } => return None,
+            } => Key::TableModel(*table, args.clone(), *partial),
+            TableRange { table, args, slope } => Key::TableRange(*table, args.clone(), *slope),
             Limexp(operand) => Key::Limexp(*operand),
             Vt { temp } => Key::Vt(*temp),
             Round(operand) => Key::Round(*operand),
             ToInteger(operand) => Key::ToInteger(*operand),
             IntUnary { op, operand } => Key::IntUnary(*op, *operand),
             IntBinary { op, lhs, rhs } => Key::IntBinary(*op, *lhs, *rhs),
-        })
+        }
     }
 }
 
@@ -854,8 +849,8 @@ enum Key {
     Limit(usize, NodeId, Vec<NodeId>, Vec<(NodeId, bool)>),
     Select(NodeId, NodeId, NodeId),
     Function(MathFunction, Vec<NodeId>),
-    TableModel(TableId, Vec<NodeId>, [bool; 2], Option<NodeId>),
-    TableRange1D(TableId, NodeId),
+    TableModel(TableId, Vec<NodeId>, [bool; 2]),
+    TableRange(TableId, Vec<NodeId>, bool),
     Limexp(NodeId),
     Vt(Option<NodeId>),
     Round(NodeId),
@@ -1060,6 +1055,9 @@ pub(crate) struct Checks {
     pub(crate) initial: Vec<NodeId>,
     pub(crate) analog: Vec<NodeId>,
     pub(crate) noise: Vec<NodeId>,
+    /// Checks of the outer table partials that the Jacobian and the limiting
+    /// right-hand side read, each with the output that reads them.
+    pub(crate) slopes: Vec<(SlopeReader, NodeId)>,
     /// Guarded checks that must also log a table extrapolation error.
     pub(crate) table_errors: HashSet<NodeId>,
     parameters: Vec<NodeId>,
@@ -1072,7 +1070,18 @@ impl Checks {
             .chain(&self.noise)
             .chain(&self.parameters)
             .copied()
+            .chain(self.slopes.iter().map(|&(_, check)| check))
     }
+}
+
+/// What an evaluation computes from derivatives. A simulator requests each
+/// separately (OSDI v0.3 §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlopeReader {
+    ResistiveJacobian,
+    ReactiveJacobian,
+    ResistiveLimit,
+    ReactiveLimit,
 }
 
 /// A noise source of a module (Accellera Verilog-AMS LRM, 4.6.4): one call
@@ -1411,10 +1420,10 @@ impl Lowered {
             .chain(self.checks.output_checks())
     }
 
-    /// Mark setup values and outer table partials that the finished DAG
-    /// reads. Both arms of a selection can run at different biases.
-    fn mark_setup_and_table_slopes(&mut self) {
-        if self.setup.iter().all(Option::is_none) && self.checks.table_errors.is_empty() {
+    /// Both arms of a selection can run at different biases. Follow every
+    /// operand here, even though evaluation at one bias chooses a single arm.
+    fn mark_needed_setup(&mut self) {
+        if self.setup.iter().all(Option::is_none) {
             return;
         }
         let mut live = vec![false; self.nodes.len()];
@@ -1443,30 +1452,15 @@ impl Lowered {
             live[root.0] = true;
         }
         // Each node comes after its operands, so one reverse pass suffices.
-        for index in (0..self.nodes.len()).rev() {
-            let kind = &self.nodes[index].kind;
-            if let NodeKind::Input(Input::Setup(var)) = kind {
+        for (index, node) in self.nodes.iter().enumerate().rev() {
+            if let NodeKind::Input(Input::Setup(var)) = node.kind {
                 self.setup[var.0]
                     .as_mut()
                     .expect("setup input has a value")
                     .needed = live[index];
             } else if live[index] {
-                for operand in kind.operands() {
+                for operand in node.kind.operands() {
                     live[operand.0] = true;
-                }
-                // At a knot the outer partial needs a neighbour as well as
-                // the value's isoline. Strengthen the existing check so it
-                // keeps the call's guards and execution phase.
-                if let NodeKind::TableModel {
-                    partial: [true, _],
-                    range: Some(range),
-                    ..
-                } = *kind
-                {
-                    let NodeKind::TableRange { slope, .. } = &mut self.nodes[range.0].kind else {
-                        unreachable!("a table's range check")
-                    };
-                    *slope = true;
                 }
             }
         }
@@ -1589,7 +1583,6 @@ impl Lowered {
                 table,
                 args,
                 partial,
-                ..
             } => self.tables[table.0].lookup(
                 value(args[0]),
                 args.get(1).copied().map(value),
@@ -2119,6 +2112,9 @@ struct Builder<'a> {
     /// The derivative of a node with respect to a probe, once computed:
     /// `None` when it is zero.
     derivatives: HashMap<(NodeId, Seed), Option<NodeId>>,
+    /// The check of the outer table partials a node reads, once computed:
+    /// `None` when none of them can fail.
+    slope_checks: HashMap<NodeId, Option<NodeId>>,
     diags: Diagnostics,
 }
 
@@ -2164,6 +2160,7 @@ impl<'a> Builder<'a> {
             probes: Vec::new(),
             reaches: Vec::new(),
             derivatives: HashMap::new(),
+            slope_checks: HashMap::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
         };
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
@@ -2284,7 +2281,7 @@ impl<'a> Builder<'a> {
             loops: self.loops,
             diags: self.diags,
         };
-        lowered.mark_setup_and_table_slopes();
+        lowered.mark_needed_setup();
         lowered
     }
 
@@ -2315,12 +2312,12 @@ impl<'a> Builder<'a> {
         let keys = nodes
             .iter()
             .enumerate()
-            .filter_map(|(index, node)| {
+            .map(|(index, node)| {
                 let path = limits
                     .iter()
                     .find(|call| call.node.0 == index)
                     .map_or(&[][..], |call| &call.conditions);
-                Some((node.kind.key(path)?, NodeId(index)))
+                (node.kind.key(path), NodeId(index))
             })
             .collect();
         let mut builder = Self {
@@ -2363,6 +2360,7 @@ impl<'a> Builder<'a> {
             probes: Vec::new(),
             reaches: Vec::new(),
             derivatives: HashMap::new(),
+            slope_checks: HashMap::new(),
             diags,
         };
         // A node reads a probe when it is the probe, or reads a node that
@@ -2399,7 +2397,7 @@ impl<'a> Builder<'a> {
             NodeKind::Limit { .. } => kind.key(&self.path()),
             _ => kind.key(&[]),
         };
-        if let Some(&id) = key.as_ref().and_then(|key| self.keys.get(key)) {
+        if let Some(&id) = self.keys.get(&key) {
             return id;
         }
         let time_invariant = match &kind {
@@ -2455,9 +2453,7 @@ impl<'a> Builder<'a> {
             time_invariant,
             span,
         });
-        if let Some(key) = key {
-            self.keys.insert(key, id);
-        }
+        self.keys.insert(key, id);
         self.reach(id);
         id
     }
@@ -2928,7 +2924,6 @@ impl<'a> Builder<'a> {
                     table,
                     args,
                     partial,
-                    ..
                 } => {
                     let table = &self.module.tables[table.0];
                     known(args[0]).and_then(|first| match args.get(1) {
@@ -4000,24 +3995,90 @@ impl<'a> Builder<'a> {
         form
     }
 
-    /// Record the guarded check at the call site. In two dimensions keep
-    /// the underlying range node so a live partial can extend the check.
-    fn table_check(&mut self, table: TableId, args: &[NodeId], span: Span) -> Option<NodeId> {
-        if !self.module.tables[table.0].can_fail() {
-            return None;
+    /// Check where the call runs that its value needs no forbidden
+    /// extrapolation.
+    fn check_table(&mut self, table: TableId, args: &[NodeId], span: Span) {
+        if self.module.tables[table.0].can_fail() {
+            let args = args.to_vec();
+            let slope = false;
+            let range = self.intern(NodeKind::TableRange { table, args, slope }, span);
+            self.record_table_check(range, span);
         }
-        let range = self.intern(
-            NodeKind::TableRange {
-                table,
-                args: args.to_vec(),
-                slope: false,
-            },
-            span,
-        );
-        let check = self.guarded(range, span);
+    }
+
+    /// Run a table check under the guards of the current path.
+    fn record_table_check(&mut self, check: NodeId, span: Span) {
+        let check = self.guarded(check, span);
         self.check_list().push(check);
         self.checks.table_errors.insert(check);
-        (args.len() == 2).then_some(range)
+    }
+
+    /// The check of every outer table partial that `root` reads, if any can
+    /// fail. It follows the selections `root` makes, so that a partial in an
+    /// arm not taken is not checked. Like [`Self::derivative`], it visits
+    /// each node once and follows no recursion.
+    fn slope_check(&mut self, root: NodeId) -> Option<NodeId> {
+        let tables = &self.module.tables;
+        if !tables.iter().any(|t| t.dimensions() == 2 && t.can_fail()) {
+            return None;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((node, ready)) = stack.pop() {
+            if self.slope_checks.contains_key(&node) {
+                continue;
+            }
+            let kind = self.nodes[node.0].kind.clone();
+            if !ready {
+                stack.push((node, true));
+                stack.extend(kind.operands().into_iter().map(|operand| (operand, false)));
+                continue;
+            }
+            let span = self.nodes[node.0].span;
+            let check = match kind {
+                NodeKind::Select {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    let arms = [then, otherwise].map(|arm| self.slope_checks[&arm]);
+                    let chosen = arms.iter().any(Option::is_some).then(|| {
+                        let [then, otherwise] = arms.map(|arm| arm.unwrap_or(self.zero));
+                        self.select(condition, then, otherwise, span)
+                    });
+                    self.both_checks(self.slope_checks[&condition], chosen, span)
+                }
+                kind => {
+                    let mut check = None;
+                    for operand in kind.operands() {
+                        check = self.both_checks(check, self.slope_checks[&operand], span);
+                    }
+                    match kind {
+                        NodeKind::TableModel {
+                            table,
+                            args,
+                            partial: [true, _],
+                        } if args.len() == 2 && self.module.tables[table.0].can_fail() => {
+                            let slope = true;
+                            let range =
+                                self.intern(NodeKind::TableRange { table, args, slope }, span);
+                            self.both_checks(check, Some(range), span)
+                        }
+                        _ => check,
+                    }
+                }
+            };
+            self.slope_checks.insert(node, check);
+        }
+        self.slope_checks[&root]
+    }
+
+    /// Zero where both checks pass, and no value where either fails.
+    fn both_checks(&mut self, a: Option<NodeId>, b: Option<NodeId>, span: Span) -> Option<NodeId> {
+        if a == b {
+            a
+        } else {
+            self.sum(a, b, span)
+        }
     }
 
     fn call(&mut self, function: Function, args: &[Expr], span: Span, env: &Env) -> Form {
@@ -4032,13 +4093,12 @@ impl<'a> Builder<'a> {
                     return Form::zero();
                 }
                 Form::maybe(self.arguments(args, "$table_model", env).map(|args| {
-                    let range = self.table_check(table, &args, span);
+                    self.check_table(table, &args, span);
                     self.intern(
                         NodeKind::TableModel {
                             table,
                             args,
                             partial: [false; 2],
-                            range,
                         },
                         span,
                     )
@@ -4378,6 +4438,9 @@ impl<'a> Builder<'a> {
             let of_voltage = self.signed(of_probe, leaves == positive, span);
             derivative = self.sum(derivative, of_voltage, span);
         }
+        if let Some(check) = derivative.and_then(|slope| self.slope_check(slope)) {
+            self.record_table_check(check, span);
+        }
         // A partial that is zero is a value all the same: an expression
         // that reads it negates it and divides by it.
         Form::of(derivative.unwrap_or(self.zero))
@@ -4636,7 +4699,6 @@ impl Builder<'_> {
                 table,
                 args,
                 partial,
-                range,
             } => {
                 // Within a cell the function is affine in each coordinate
                 // separately. Only the mixed second partial can survive ddx.
@@ -4652,7 +4714,6 @@ impl Builder<'_> {
                             table,
                             args: args.clone(),
                             partial: next,
-                            range,
                         },
                         span,
                     );
@@ -5045,6 +5106,19 @@ impl<'a> Differentiator<'a> {
         dest.charge = self.dag.sum(dest.charge, charge, span);
     }
 
+    /// Check the outer table partials that `derivative` reads when an
+    /// evaluation computes `reader`.
+    fn check_slopes(&mut self, reader: SlopeReader, derivative: Option<NodeId>) {
+        let Some(check) = derivative.and_then(|node| self.dag.slope_check(node)) else {
+            return;
+        };
+        let checks = &mut self.dag.checks;
+        if !checks.slopes.contains(&(reader, check)) {
+            checks.slopes.push((reader, check));
+            checks.table_errors.insert(check);
+        }
+    }
+
     fn stamp(mut self, equations: Vec<Equation>) -> Differentiated {
         let mut entries = BTreeMap::new();
         let mut residuals = BTreeMap::new();
@@ -5123,6 +5197,14 @@ impl<'a> Differentiator<'a> {
                     .flatten()
             }));
             gradients.push(gradient);
+        }
+        for residual in entries.values() {
+            self.check_slopes(SlopeReader::ResistiveJacobian, residual.static_part);
+            self.check_slopes(SlopeReader::ReactiveJacobian, residual.charge);
+        }
+        for residual in gradients.iter().flat_map(BTreeMap::values) {
+            self.check_slopes(SlopeReader::ResistiveLimit, residual.static_part);
+            self.check_slopes(SlopeReader::ReactiveLimit, residual.charge);
         }
         roots.sort_unstable();
         roots.dedup();

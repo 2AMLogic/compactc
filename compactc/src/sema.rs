@@ -4797,7 +4797,7 @@ impl Analyzer {
         what: &str,
         clause: &str,
     ) -> Option<f64> {
-        let typed = self.expr(entry);
+        let typed = convert(Type::Real, self.expr(entry));
         if typed.is_invalid() {
             return None;
         }

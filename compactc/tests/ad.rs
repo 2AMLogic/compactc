@@ -6666,6 +6666,46 @@ fn inlined_table_calls_check_the_outer_slope_only_for_the_task_that_reads_it() {
 }
 
 #[test]
+fn a_stored_table_value_leaves_its_outer_slope_to_the_readers_of_the_slope() {
+    let table = r#"y = $table_model(V(a), V(b), '{0,0,1,1}, '{0,2,1,2}, '{4,8,6,10}, "C,E");"#;
+    // Whether the DAG fails at (0, 0.5) before and after it gains a Jacobian,
+    // outside and inside a transient analysis.
+    for (reader, before, after) in [
+        (
+            "I(a) <+ V(a); $bound_step(ddx(y, V(a)));",
+            [false, true],
+            [false, true],
+        ),
+        ("I(a) <+ V(a); $bound_step(y);", [false; 2], [false; 2]),
+        ("I(a) <+ (V(b) > 0.75 ? y : V(a));", [false; 2], [false; 2]),
+        ("I(a) <+ y;", [false; 2], [true; 2]),
+        ("I(a) <+ ddx(y, V(a));", [true; 2], [true; 2]),
+    ] {
+        let text = framed("  real y;\n", &format!("    {table} {reader}\n"));
+        let (out, analyzed, lowered) = lower("stored-table.va", &text);
+        assert!(!lowered.has_errors(), "{}", lowered.render(&out));
+        let module = last_module(&analyzed);
+        let mut inputs = Inputs::new();
+        for (index, path) in module.branches.iter().enumerate() {
+            let at_b = path.from == Terminal::Node(module.node("b").unwrap());
+            inputs.set(
+                potential(sema::BranchId(index)),
+                if at_b { 0.5 } else { 0.0 },
+            );
+        }
+        let failed = |dag: &ad::Lowered, inputs: &mut Inputs| {
+            [0.0, 1.0].map(|transient| {
+                inputs.set(Input::TaskPhase(ad::TaskPhase::Transient), transient);
+                dag.evaluate(inputs).failed()
+            })
+        };
+        assert_eq!(failed(&lowered, &mut inputs), before, "{reader}");
+        let dag = lowered.differentiate(module, &Default::default());
+        assert_eq!(failed(dag.lowered(), &mut inputs), after, "{reader}");
+    }
+}
+
+#[test]
 fn inlined_arguments_update_variables_in_the_enabled_task_phases() {
     // The unused charge is local to each call. Only the update to n crosses
     // the phase boundary and contributes to the branch.

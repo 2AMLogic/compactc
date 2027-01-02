@@ -91,17 +91,21 @@ COMPACTC_INLINE double compactc_extend(double y, double k, double p, double q) {
     return isfinite(value) ? value : 2.0 * (0.5 * y + k * (0.5 * p - 0.5 * q));
 }
 
-/* Weight by position within the segment, where a slope could overflow.
-   Outside it, extend from the nearer end. */
+/* Start from the nearer sample, as the other could round a small one away.
+   Weight by position within the segment, where a slope could overflow. */
 COMPACTC_INLINE double compactc_linear(const double *xs, CompactcInterval s,
                                       double a, double b, double x, bool slope) {
     if (s.lo == s.hi) return slope ? 0.0 : a;
     double x0 = xs[s.lo], x1 = xs[s.hi];
     double m = compactc_quotient(b, a, x1, x0);
     if (slope) return m;
-    if ((x >= x0 && x <= x1) || !isfinite(m))
-        return compactc_extend(a, compactc_quotient(x, x0, x1, x0), b, a);
-    return x < x0 ? compactc_extend(a, m, x, x0) : compactc_extend(b, m, x, x1);
+    bool left = x - x0 <= x1 - x;
+    double near_x = left ? x0 : x1, near_y = left ? a : b;
+    if ((x >= x0 && x <= x1) || !isfinite(m)) {
+        double weight = compactc_quotient(x, near_x, left ? x1 : x0, near_x);
+        return compactc_extend(near_y, weight, left ? b : a, near_y);
+    }
+    return compactc_extend(near_y, m, x, near_x);
 }
 
 /* False, leaving *y alone, where E forbids the extrapolation. */
@@ -117,10 +121,12 @@ COMPACTC_INLINE bool compactc_isoline(const CompactcTable *t, size_t line,
 
 COMPACTC_INLINE bool compactc_table_lookup(const CompactcTable *t, double first, double second,
                                           bool d1, bool d2, double *y) {
-    if (isnan(first) || isnan(second)) return true;
+    if (isnan(first)) return true;
     if (!t->lines) return compactc_isoline(t, 0, first, d1, y);
     CompactcInterval s;
     if (!compactc_interval(t->outer, t->lines, first, t->ends[0], d1, &s)) return false;
+    /* An inner NaN cannot hide an outer coordinate that is out of range. */
+    if (isnan(second)) return true;
     double a, b;
     /* The right segment of a knot may need a forbidden inner extrapolation
        where the left one does not. */

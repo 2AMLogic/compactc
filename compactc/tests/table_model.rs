@@ -641,3 +641,153 @@ fn only_the_tables_the_library_reads_are_written_under_strict_warnings() {
         }
     }
 }
+
+// At (0, 0.5) the first isoline gives the value 5. Only the outer slope
+// needs the second one, whose inner range starts at 1.
+const STORED: &str = r#"y = $table_model(V(a), V(b), '{0,0,1,1}, '{0,2,1,2}, '{4,8,6,10}, "C,E");"#;
+
+fn stored(statements: &str) -> String {
+    with_analog(&format!("begin {STORED} {statements} end"))
+        .replace("  analog", "  real y;\n  analog")
+}
+
+#[test]
+fn a_derivative_of_a_stored_lookup_is_checked_only_where_it_runs() {
+    let fatal = Some(EvalError::Evaluation(eval_ret::FATAL));
+    for (name, task) in [
+        ("bound", "$bound_step(ddx(y, V(a)));"),
+        ("bound-value", "$bound_step(y);"),
+        ("strobe", r#"$strobe("%g", ddx(y, V(a)));"#),
+        ("arm", "if (V(b) > 0.75) $bound_step(ddx(y, V(a)));"),
+    ] {
+        let (_dir, lib) = compiled("table", name, &stored(&format!("I(a) <+ 1m*V(a); {task}")));
+        let setup = || Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+        // The first DC evaluation runs no task.
+        let mut dev = setup();
+        dev.evaluate(&[0.0, 0.5]).unwrap();
+        assert!(dev.messages().is_empty(), "{name}");
+        // The value itself is checked where the lookup runs.
+        assert_eq!(dev.evaluate(&[0.0, -0.5]).err(), fatal, "{name}");
+        let mut dev = setup();
+        match name {
+            "bound" => {
+                assert_eq!(dev.evaluate_transient(&[0.0, 0.5]).err(), fatal);
+                let step = dev.evaluate_transient(&[0.0, 1.5]).unwrap().bound_step();
+                assert_eq!(step, Some(1.0));
+            }
+            "bound-value" => {
+                let step = dev.evaluate_transient(&[0.0, 0.5]).unwrap().bound_step();
+                assert_eq!(step, Some(5.0));
+            }
+            "strobe" => {
+                dev.evaluate(&[0.0, 0.5]).unwrap();
+                assert_eq!(dev.evaluate(&[0.0, 0.5]).err(), fatal);
+            }
+            _ => {
+                dev.evaluate_transient(&[0.0, 0.5]).unwrap();
+                assert_eq!(dev.evaluate_transient(&[0.0, 0.8]).err(), fatal);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_jacobian_checks_a_stored_lookup_only_in_the_selected_arm() {
+    let text = stored("I(a) <+ (V(b) > 0.75 ? y : 1m*V(a));");
+    let (_dir, lib) = compiled("table", "jacobian-arm", &text);
+    let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+    let mut point = dev.evaluate(&[0.0, 0.5]).unwrap();
+    assert_eq!(point.jacobian().unwrap()[&(0, 0)].resistive, 1e-3);
+    assert!(dev.messages().is_empty());
+    assert_eq!(
+        dev.evaluate(&[0.0, 0.8]).err(),
+        Some(EvalError::Evaluation(eval_ret::FATAL))
+    );
+}
+
+#[test]
+fn ngspice_dc_ignores_the_step_bound_of_a_stored_lookup() {
+    let Some(harness) = Harness::for_test() else {
+        return;
+    };
+    let dir = Scratch::new("table-bound-dc");
+    let library = dir.path().join("bound.osdi");
+    let text = stored("I(a) <+ 1m*V(a); $bound_step(ddx(y, V(a)));");
+    codegen::compile_source("bound.va", &text, &library, &Options::default()).unwrap();
+    let deck = Deck::new("step bound of a stored table slope")
+        .pre_osdi(&library)
+        .line(".model dut lookup")
+        .line("V1 a 0 DC 0")
+        .line("V2 b 0 DC 0.5")
+        .line("N1 a b dut")
+        .saves(["v(a)", "i(v1)"]);
+    let sweep = Analysis::Dc {
+        source: "V1".into(),
+        start: -0.5,
+        stop: 0.0,
+        step: 0.25,
+    };
+    let plot = harness.run(&deck, &sweep).unwrap();
+    let current = plot.signal("i(v1)").unwrap();
+    assert_eq!(current.samples.len(), 3);
+    for (&v, sample) in current.sweep.iter().zip(current.samples) {
+        assert!((sample.re + 1e-3 * v).abs() <= 1e-9, "{v}: {sample:?}");
+    }
+}
+
+#[test]
+fn an_inner_nan_does_not_hide_an_outer_range_violation() {
+    let text = stored("I(a) <+ y;").replace(
+        STORED,
+        r#"y = $table_model(V(a), sqrt(V(b)), '{1,1,2,2}, '{0,2,1,2}, '{4,8,6,10}, "E,L");"#,
+    );
+    let (_dir, lib) = compiled("table", "inner-nan", &text);
+    let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+    let current = dev.evaluate(&[1.5, -1.0]).unwrap().residuals().unwrap()[0].resistive;
+    assert!(current.is_nan(), "{current}");
+    assert!(dev.messages().is_empty());
+    check(
+        r#"$table_model(V(a), sqrt(V(b)), '{1,1,2,2}, '{0,2,1,2}, '{4,8,6,10}, "E,L")"#,
+        &[([1.0, 1.0], [6.0, 0.0, 1.0])],
+        &[[2.5, -1.0], [2.5, 1.0], [0.5, -1.0]],
+    );
+}
+
+#[test]
+fn a_value_near_a_small_sample_keeps_its_sign_and_size() {
+    for (xs, ys) in [("-1,1e-18", "1,1e-18"), ("-1e-18,1", "1e-18,1")] {
+        let table = format!("$table_model(V(a), '{{{xs}}}, '{{{ys}}})");
+        // 1e-18 / 2e-18, where a lost sample would divide by zero.
+        for (expression, expected) in [(table.clone(), 2e-18), (format!("1e-18/{table}"), 0.5)] {
+            let (_dir, lib) = compiled("table", "small", &model(&expression));
+            let mut dev = Device::setup(lib.descriptor(0).unwrap(), 300.0, &[], &[]).unwrap();
+            let current = dev.evaluate(&[0.0, 0.0]).unwrap().residuals().unwrap()[0].resistive;
+            assert!(
+                (current / expected - 1.0).abs() < 1e-15,
+                "{expression}: {current}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_based_sample_is_promoted_to_real_with_its_sign() {
+    let big = 2147483648.0;
+    for (sample, value) in [
+        ("32'h8000_0000", big),
+        ("32'sh8000_0000", -big),
+        ("32'h8000_0000 + 0", -big),
+    ] {
+        check(
+            &format!("$table_model(V(a), '{{0.0,1.0}}, '{{0.0,{sample}}})"),
+            &[([1.0, 0.0], [value, value, 0.0])],
+            &[],
+        );
+    }
+    // As a coordinate, the unsigned literal sorts after zero.
+    check(
+        "$table_model(V(a), '{0,32'h8000_0000}, '{0,32'h8000_0000})",
+        &[([1.0, 0.0], [1.0, 1.0, 0.0])],
+        &[],
+    );
+}
