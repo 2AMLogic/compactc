@@ -7818,6 +7818,79 @@ fn raw_eval(library: &Library, sim_params: &[(&str, f64)], flags: u32) -> (u32, 
 }
 
 #[test]
+fn a_noise_argument_checks_its_table_slope_only_when_noise_is_requested() {
+    // raw_eval sets (a, c) to (1, 0). Only the outer partial needs the
+    // second isoline, whose inner range starts at 1.
+    let (_scratch, library) = compiled(
+        "noise-slope",
+        r#"`include "disciplines.vams"
+        module noisy(a, c);
+          inout a, c; electrical a, c;
+          analog I(a, c) <+ $limit(V(a, c), "fetlim", 0.5) + white_noise(
+            ddx($table_model(V(a), V(c), '{1,1,2,2}, '{0,2,1,2}, '{4,8,6,10}, "E,E"), V(a)));
+        endmodule"#,
+    );
+    assert_eq!(raw_eval(&library, &[], 0).0, 0);
+    assert_eq!(raw_eval(&library, &[], calc::NOISE).0, eval_ret::FATAL);
+}
+
+#[test]
+fn a_table_slope_is_checked_only_for_the_derivative_that_is_requested() {
+    // At (1, 0) the first isoline gives 4. The outer slope needs the second.
+    const TABLE: &str = r#"'{1,1,2,2}, '{0,2,1,2}, '{4,8,6,10}, "E,E")"#;
+    let limited = r#"$limit(V(a, c), "fetlim", 0.5)"#;
+    for (name, body, current, fatal) in [
+        (
+            "resistive",
+            format!("I(a) <+ $table_model(V(a), V(c), {TABLE} + 0*{limited};"),
+            4.0,
+            calc::RESIST_JACOBIAN,
+        ),
+        (
+            "reactive",
+            format!("I(a) <+ {limited} + ddt($table_model(V(a), V(c), {TABLE});"),
+            1.0,
+            calc::REACT_JACOBIAN,
+        ),
+        (
+            "limited",
+            format!("I(a) <+ $table_model({limited}, V(c), {TABLE};"),
+            4.0,
+            calc::RESIST_JACOBIAN | calc::RESIST_LIM_RHS,
+        ),
+        (
+            "limited-charge",
+            format!("I(a) <+ ddt($table_model({limited}, V(c), {TABLE});"),
+            0.0,
+            calc::REACT_JACOBIAN | calc::REACT_LIM_RHS,
+        ),
+    ] {
+        let source = format!(
+            "`include \"disciplines.vams\"\nmodule slopes(a, c);\n  inout a, c; electrical a, c;\n  analog {body}\nendmodule\n"
+        );
+        let (_scratch, library) = compiled(name, &source);
+        for flag in [
+            0,
+            calc::REACT_RESIDUAL,
+            calc::RESIST_JACOBIAN,
+            calc::REACT_JACOBIAN,
+            calc::RESIST_LIM_RHS,
+            calc::REACT_LIM_RHS,
+            calc::NOISE,
+        ] {
+            let (returned, _, value) = raw_eval(&library, &[], flag);
+            assert_eq!(value, current, "{name} with flag {flag}");
+            let expected = if fatal & flag != 0 {
+                eval_ret::FATAL
+            } else {
+                0
+            };
+            assert_eq!(returned, expected, "{name} with flag {flag}");
+        }
+    }
+}
+
+#[test]
 fn a_limit_in_a_noise_argument_runs_where_noise_is_computed() {
     let module = |body: &str| {
         format!(

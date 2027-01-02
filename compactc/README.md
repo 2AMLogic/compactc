@@ -276,8 +276,9 @@ take the operators, the mathematical functions, the analog operators such as
 and the calls of the analog functions of the module. Statements can also
 invoke system tasks such as `$strobe("x is %g", x);` and `$finish;`. An
 assignment pattern `'{a, b, ...}` is read as an expression that holds its
-entries as a list: the inline table `noise_table` and `noise_table_log` read
-(4.6.4.3). Name resolution follows parsing, as does the check of where a
+entries as a list. The noise tables (4.6.4.3) and
+[`$table_model`](#inline-table-lookup) read these lists.
+Name resolution follows parsing, as does the check of where a
 pattern may stand. Of the event controls, `@(initial_step)` is read, with or
 without a list of analyses. `forever` loops, `return` statements, the other
 event controls (`cross`, `timer`, `above`, `final_step` and events combined
@@ -318,12 +319,13 @@ explicit node for each conversion it inserts, and checks the assignments, the
 contributions, the case statements and the calls of the mathematical
 functions, the analog operators `ddt`, `idt`, `limexp`, `absdelay`,
 `transition`, `slew`, `ddx` and `last_crossing`, and the system functions
-`$vt`, `$param_given`, `$port_connected`, `$simparam` and `$mfactor`, and the noise functions `white_noise`,
+`$vt`, `$param_given`, `$port_connected`, `$simparam`, `$mfactor` and
+`$table_model`, and the noise functions `white_noise`,
 `flicker_noise`, `noise_table` and `noise_table_log` where they may stand:
 as a term of the value of a contribution to a flow, alone or multiplied by
 factors (4.6.4). Each such term is one `sema::NoiseSource` of the
 contribution, with its power, its exponent, its table and its factor; the
-value of the contribution is what the other terms add. The input of a table
+value of the contribution is what the other terms add. The input of a noise table
 function is an assignment pattern `'{f1, p1, f2, p2, ...}` of frequencies
 in hertz and the powers at them, written inline; the HIR holds the points
 sorted by frequency, as `sema::NoisePoint`s, whatever the order they are
@@ -459,7 +461,7 @@ where it stands: `$simparam$str`; the hierarchical parameters `$xposition`,
 `$fwrite`, `$fstrobe`, `$fmonitor`, `$fscanf`, `$sscanf`, `$swrite`,
 `$sformat`, `$feof`, `$ferror`, `$fflush`, `$rewind`, `$fseek` and `$ftell`;
 `$random`, `$arandom` and the `$dist_*` and `$rdist_*` functions;
-`$realtobits` and `$bitstoreal`; `$simprobe`, `$table_model` and
+`$realtobits` and `$bitstoreal`; `$simprobe` and
 the node aliases; `$clog2`; the format specifications `%b`, `%c`,
 `%s`, `%l`, `%m` with flags, a width or a precision, `%r`, `%t`, `%u`, `%v` and `%z`; and every other system
 name, which the Accellera Verilog-AMS LRM lists in its Tables 9-1 to 9-20
@@ -634,6 +636,75 @@ The tests under `tests/ad.rs` check every entry of the stamp against closed
 forms, against a dual-number oracle written from the
 formulas of the models at seeded random biases to within 1e-11, and against a
 fourth-order central difference of the residuals.
+
+### Inline table lookup
+
+`$table_model` accepts one or two real-valued input expressions, one inline
+column per input, one output column and an optional literal control string.
+Assignment patterns are permitted by [Accellera VAMS-2023 §4.2.14](https://www.accellera.org/images/downloads/standards/v-ams/VAMS-LRM-2023.pdf#page=74).
+[Section 9.21](https://www.accellera.org/images/downloads/standards/v-ams/VAMS-LRM-2023.pdf#page=267)
+defines the column layout and interpolation rules.
+
+```verilog
+// Current in amperes at three voltages. Linear on both ends by default.
+I(a, b) <+ $table_model(V(a, b), '{-1, 0, 1}, '{-1m, 0, 3m});
+
+// The first input selects the outer coordinate. Each group of equal
+// outer coordinates is an isoline with its own inner sample positions.
+I(a) <+ $table_model(V(a), V(b),
+                     '{0, 0, 0, 2, 2},
+                     '{0, 1, 3, 0, 3},
+                     '{0, 2, 10, 6, 12}, "1CL,1E");
+```
+
+Each column has one entry per sample. In two dimensions, the evaluator
+interpolates the second input on the two bracketing isolines, then interpolates
+those results along the first input. Isolines may differ in length, range and
+spacing. The Jacobian uses the slope of the selected segment on each axis.
+At a knot it uses the segment to the right, except at the last knot where it
+uses the segment to the left.
+
+The compiler checks equal column lengths and requires at least two distinct
+points on every isoline and at least two isolines for a 2-D table. **Supply
+sorted rows** in increasing outer order, then increasing inner order within
+each isoline. This is stricter than §9.21.1, which allows unordered rows.
+Identical rows count once. Conflicting values at the same coordinates are
+errors. Entries must be finite numeric constants or expressions of constants. A based
+literal keeps its size and sign, so `32'h8000_0000` is `2147483648.0`.
+The C generator stores the data once per source call as file-scope constants
+shared by all instances of the descriptor. Parameters can supply lookup
+coordinates but cannot appear in the data columns.
+
+An omitted or empty control string selects linear interpolation and linear
+extrapolation. Otherwise give one comma-separated field per input, outer
+first. An empty field uses the defaults. Each field accepts an optional
+`1` (linear) followed by up to two extrapolation characters.
+
+| Character | Behaviour outside the sampled range |
+| --- | --- |
+| `L` | Continue the end segment with its slope (default). |
+| `C` | Hold the endpoint value with zero slope along that axis. |
+| `E` | Log a fatal message and return `OSDI_EVAL_FATAL` when the call executes. |
+
+One character applies to both ends. Two apply to the low and high ends in
+that order. In the example, `1CL` clamps below 0 and continues linearly above
+2. The inner `1E` requires the second input to be in range on each isoline
+used. A clamped outer input uses only the endpoint isoline. An outer input
+exactly at an isoline also uses that isoline alone for the value and the inner
+slope. If the Jacobian or a `ddx` needs the outer slope there, it takes the
+segment to the left when `E` forbids the one to the right. The evaluation is
+fatal when `E` forbids both. This check runs only when the `ddx` runs or the
+simulator requests the Jacobian (or the limiting right-hand side), even if the
+lookup was stored in a variable earlier.
+
+A NaN lookup input gives NaN. This is not a range error, but an outer input
+beyond an `E` end is still fatal when the inner input is NaN.
+
+The optional selector `;1` selects the sole output. Discrete lookup (`D`),
+quadratic and cubic splines (`2`, `3`), ignored columns (`I`), other selectors,
+additional dimensions, array variables and file-based tables are unsupported.
+Run `COMPACTC_REQUIRE_NGSPICE=1 cargo test -p compactc --test table_model` for
+the analytic cases, finite-difference Jacobian check and resistor DC sweep.
 
 ## Code generation
 

@@ -60,7 +60,7 @@ impl LoopTest {
 pub(crate) struct Region {
     /// The loops nested in the part, in order.
     pub loops: Vec<usize>,
-    /// The fallible integer operations of the part.
+    /// The fallible operations of the part.
     pub checks: Vec<NodeId>,
 }
 
@@ -200,14 +200,6 @@ fn assigned(loop_stmt: &LoopStmt) -> BTreeSet<VarId> {
 }
 
 impl<'a> Builder<'a> {
-    fn check_list(&mut self) -> &mut Vec<NodeId> {
-        if self.initial {
-            &mut self.checks.initial
-        } else {
-            &mut self.checks.analog
-        }
-    }
-
     /// Lowers a loop to run at setup, from the values `env` holds. `count`
     /// is the count of a `repeat` loop, and `None` for the other loops.
     pub(super) fn runtime_loop(

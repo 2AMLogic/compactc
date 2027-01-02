@@ -193,6 +193,12 @@
 //! depends on no branch signal, which is what lets a factor pass through
 //! `ddt`.
 //!
+//! A fallible `$table_model` call checks the range its value needs where the
+//! call runs. The outer partial of a two-dimensional table can need one more
+//! isoline. That is checked where the partial is read: where a `ddx` runs, in
+//! its task or noise argument if it stands in one, or with the Jacobian
+//! entries or the limiting right-hand side that read it.
+//!
 //! The inputs are the branch signals the model reads, its parameters, the
 //! circuit temperature (`$temperature`, 9.15), whether a parameter was given
 //! (`$param_given`, clause 9), whether the simulator connected a port of
@@ -502,6 +508,7 @@
 //! [`Input::Setup`]: Input::Setup
 
 mod loops;
+mod table;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Index;
@@ -517,7 +524,9 @@ use crate::sema::{
 pub use loops::MAX_RUNTIME_ITERATIONS;
 pub(crate) use loops::{LoopTest, Loops, RuntimeLoop};
 
-pub use crate::sema::{Format, LimitFunction, NoiseFunction, NoisePoint, SimParamId, TaskKind};
+pub use crate::sema::{
+    Format, LimitFunction, NoiseFunction, NoisePoint, SimParamId, TableId, TaskKind,
+};
 
 mod event;
 
@@ -687,6 +696,26 @@ pub enum NodeKind {
     },
     /// `limexp`, kept apart from `exp` (Accellera Verilog-AMS LRM, 4.5.13).
     Limexp(NodeId),
+    /// Linear interpolation on isolines (VAMS-2023 §9.21).
+    TableModel {
+        /// The immutable data of the source call.
+        table: TableId,
+        /// Lookup coordinates, outermost first.
+        args: Vec<NodeId>,
+        /// Take the partial derivative in each marked dimension.
+        partial: [bool; 2],
+    },
+    /// Zero where a `$table_model` lookup is within the range its controls
+    /// allow, and no value elsewhere. It keeps a forbidden extrapolation
+    /// apart from a lookup whose arithmetic gives `nan`.
+    TableRange {
+        /// The immutable data of the source call.
+        table: TableId,
+        /// Lookup coordinates, outermost first.
+        args: Vec<NodeId>,
+        /// Check what the partial in the outer dimension reads.
+        slope: bool,
+    },
     /// `$limit(access, "name", args)` (Accellera Verilog-AMS LRM, 9.17.3):
     /// the value of `value`, the access function, as a built-in limiting
     /// function of the simulator `function` limits it from iteration to
@@ -763,7 +792,9 @@ impl NodeKind {
                 then,
                 otherwise,
             } => vec![*condition, *then, *otherwise],
-            Function { args, .. } => args.clone(),
+            Function { args, .. } | TableModel { args, .. } | TableRange { args, .. } => {
+                args.clone()
+            }
             Vt { temp } => temp.iter().copied().collect(),
         }
     }
@@ -789,6 +820,12 @@ impl NodeKind {
                 otherwise,
             } => Key::Select(*condition, *then, *otherwise),
             Function { function, args } => Key::Function(*function, args.clone()),
+            TableModel {
+                table,
+                args,
+                partial,
+            } => Key::TableModel(*table, args.clone(), *partial),
+            TableRange { table, args, slope } => Key::TableRange(*table, args.clone(), *slope),
             Limexp(operand) => Key::Limexp(*operand),
             Vt { temp } => Key::Vt(*temp),
             Round(operand) => Key::Round(*operand),
@@ -812,6 +849,8 @@ enum Key {
     Limit(usize, NodeId, Vec<NodeId>, Vec<(NodeId, bool)>),
     Select(NodeId, NodeId, NodeId),
     Function(MathFunction, Vec<NodeId>),
+    TableModel(TableId, Vec<NodeId>, [bool; 2]),
+    TableRange(TableId, Vec<NodeId>, bool),
     Limexp(NodeId),
     Vt(Option<NodeId>),
     Round(NodeId),
@@ -894,7 +933,7 @@ pub struct Message {
     /// The conditions of the statements that lead to the task, and the way
     /// each goes: the task reports where every one of them holds.
     pub conditions: Vec<(NodeId, bool)>,
-    /// Fallible integer operations evaluated with the task arguments.
+    /// Fallible operations evaluated with the task arguments.
     pub(crate) checks: Vec<NodeId>,
     /// From the name of the task to the semicolon.
     pub span: Span,
@@ -938,7 +977,7 @@ pub struct BoundStep {
     /// The conditions of the statements that lead to the call, and the way
     /// each goes: the call runs where every one of them holds.
     pub conditions: Vec<(NodeId, bool)>,
-    /// Fallible integer operations evaluated with the argument.
+    /// Fallible operations evaluated with the argument.
     pub(crate) checks: Vec<NodeId>,
     /// From the name of the task to the semicolon.
     pub span: Span,
@@ -971,6 +1010,7 @@ struct Setup {
 /// What one lowering pass made of a module.
 #[derive(Debug)]
 pub struct Lowered {
+    tables: Vec<std::sync::Arc<crate::sema::Table>>,
     nodes: Vec<Node>,
     inputs: Vec<Input>,
     contributions: Vec<Option<Contribution>>,
@@ -1009,12 +1049,17 @@ pub struct Lowered {
 }
 
 /// Values of fallible operators at their source execution sites. A skipped
-/// site contributes zero, an executed site with no integer result contributes NaN.
+/// site contributes zero, an executed site with no result contributes NaN.
 #[derive(Debug, Default)]
 pub(crate) struct Checks {
     pub(crate) initial: Vec<NodeId>,
     pub(crate) analog: Vec<NodeId>,
     pub(crate) noise: Vec<NodeId>,
+    /// Checks of the outer table partials that the Jacobian and the limiting
+    /// right-hand side read, each with the output that reads them.
+    pub(crate) slopes: Vec<(SlopeReader, NodeId)>,
+    /// Guarded checks that must also log a table extrapolation error.
+    pub(crate) table_errors: HashSet<NodeId>,
     parameters: Vec<NodeId>,
 }
 
@@ -1025,7 +1070,18 @@ impl Checks {
             .chain(&self.noise)
             .chain(&self.parameters)
             .copied()
+            .chain(self.slopes.iter().map(|&(_, check)| check))
     }
+}
+
+/// What an evaluation computes from derivatives. A simulator requests each
+/// separately (OSDI v0.3 §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlopeReader {
+    ResistiveJacobian,
+    ReactiveJacobian,
+    ResistiveLimit,
+    ReactiveLimit,
 }
 
 /// A noise source of a module (Accellera Verilog-AMS LRM, 4.6.4): one call
@@ -1112,7 +1168,7 @@ impl Lowered {
     }
 
     /// Every node a message task or a `$bound_step` reads: its conditions,
-    /// its arguments and its integer checks. This is for reachability;
+    /// its arguments and its checks. This is for reachability;
     /// running a task has its own order.
     pub(crate) fn task_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.messages
@@ -1470,7 +1526,7 @@ impl Lowered {
     }
 
     /// The value of the node over the values of the nodes it reads, or
-    /// `None` when an integer operator it stands for has no value.
+    /// `None` when an integer operation or table lookup has no value.
     fn compute(&self, index: usize, values: &[Option<f64>], inputs: &Inputs) -> Option<f64> {
         let value = |id: NodeId| values[id.0].unwrap_or(f64::NAN);
         // The operand of an integer operator, as an integer of 32 bits: a
@@ -1523,6 +1579,23 @@ impl Lowered {
                 function.apply(&args)
             }
             NodeKind::Limexp(operand) => limexp(value(*operand)),
+            NodeKind::TableModel {
+                table,
+                args,
+                partial,
+            } => self.tables[table.0].lookup(
+                value(args[0]),
+                args.get(1).copied().map(value),
+                *partial,
+            )?,
+            NodeKind::TableRange { table, args, slope } => {
+                self.tables[table.0].lookup(
+                    value(args[0]),
+                    args.get(1).copied().map(value),
+                    [*slope, false],
+                )?;
+                0.0
+            }
             // No limiting function is called here: the value of the access
             // function, as the generated library gives it where the
             // simulator disables limiting (OSDI v0.3 §6.5.9).
@@ -1793,10 +1866,10 @@ impl Evaluated {
         self.values.get(node.0).copied().flatten()
     }
 
-    /// Whether an integer operator the evaluation reached has no value: a
-    /// remainder by zero, or a power by a negative exponent (Accellera
-    /// Verilog-AMS LRM, 4.2), whose node then holds `nan`. An operator a
-    /// selection passes over is not reached, and reports nothing.
+    /// Whether evaluation exceeded a loop limit, reached an invalid integer
+    /// operation (remainder by zero or power by a negative exponent), or
+    /// tried to extrapolate beyond an `E` end of a `$table_model` axis.
+    /// Operations skipped by a selection report nothing.
     pub fn failed(&self) -> bool {
         self.failed
     }
@@ -2039,6 +2112,9 @@ struct Builder<'a> {
     /// The derivative of a node with respect to a probe, once computed:
     /// `None` when it is zero.
     derivatives: HashMap<(NodeId, Seed), Option<NodeId>>,
+    /// The check of the outer table partials a node reads, once computed:
+    /// `None` when none of them can fail.
+    slope_checks: HashMap<NodeId, Option<NodeId>>,
     diags: Diagnostics,
 }
 
@@ -2084,6 +2160,7 @@ impl<'a> Builder<'a> {
             probes: Vec::new(),
             reaches: Vec::new(),
             derivatives: HashMap::new(),
+            slope_checks: HashMap::new(),
             diags: Diagnostics::with_limit(options.max_diagnostics),
         };
         builder.zero = builder.constant(&Number::Real(0.0), module.span);
@@ -2186,6 +2263,7 @@ impl<'a> Builder<'a> {
     fn finish_with(mut self, roots: Vec<NodeId>) -> Lowered {
         self.checks.analog.append(&mut self.integral_checks);
         let mut lowered = Lowered {
+            tables: self.module.tables.clone(),
             nodes: self.nodes,
             inputs: self.inputs,
             contributions: self.contributions,
@@ -2282,6 +2360,7 @@ impl<'a> Builder<'a> {
             probes: Vec::new(),
             reaches: Vec::new(),
             derivatives: HashMap::new(),
+            slope_checks: HashMap::new(),
             diags,
         };
         // A node reads a probe when it is the probe, or reads a node that
@@ -2350,7 +2429,9 @@ impl<'a> Builder<'a> {
                     && self.nodes[then.0].time_invariant
                     && self.nodes[otherwise.0].time_invariant
             }
-            NodeKind::Function { args, .. } => {
+            NodeKind::Function { args, .. }
+            | NodeKind::TableModel { args, .. }
+            | NodeKind::TableRange { args, .. } => {
                 args.iter().all(|arg| self.nodes[arg.0].time_invariant)
             }
             NodeKind::Limit { value, args, .. } => {
@@ -2415,6 +2496,16 @@ impl<'a> Builder<'a> {
         self.intern(NodeKind::Binary { op, lhs, rhs }, span)
     }
 
+    /// The checks for the current phase, including those a loop or a task
+    /// will take with its body.
+    fn check_list(&mut self) -> &mut Vec<NodeId> {
+        if self.initial {
+            &mut self.checks.initial
+        } else {
+            &mut self.checks.analog
+        }
+    }
+
     fn int_binary(&mut self, op: BinaryOp, lhs: NodeId, rhs: NodeId, span: Span) -> NodeId {
         let commutative = matches!(
             op,
@@ -2433,11 +2524,7 @@ impl<'a> Builder<'a> {
         let node = self.intern(NodeKind::IntBinary { op, lhs, rhs }, span);
         if matches!(op, BinaryOp::Rem | BinaryOp::Pow) {
             let check = self.guarded(node, span);
-            if self.initial {
-                self.checks.initial.push(check);
-            } else {
-                self.checks.analog.push(check);
-            }
+            self.check_list().push(check);
         }
         node
     }
@@ -2805,7 +2892,9 @@ impl<'a> Builder<'a> {
             let known = |operand: NodeId| self.constants.get(&operand).copied().flatten();
             let value = match kind {
                 NodeKind::Const(value) => Some(value),
-                // A limited value follows a branch signal.
+                // A limited value follows a branch signal. Only a check reads
+                // a table range.
+                NodeKind::TableRange { .. } => None,
                 NodeKind::Input(_) | NodeKind::SimParamGiven(_) | NodeKind::Limit { .. } => None,
                 NodeKind::Vt { temp } => temp.and_then(known).map(thermal_voltage),
                 NodeKind::Unary { op, operand } => known(operand).map(|x| match op {
@@ -2831,6 +2920,17 @@ impl<'a> Builder<'a> {
                     .collect::<Option<Vec<f64>>>()
                     .map(|args| function.apply(&args)),
                 NodeKind::Limexp(operand) => known(operand).map(limexp),
+                NodeKind::TableModel {
+                    table,
+                    args,
+                    partial,
+                } => {
+                    let table = &self.module.tables[table.0];
+                    known(args[0]).and_then(|first| match args.get(1) {
+                        Some(&arg) => table.lookup(first, Some(known(arg)?), partial),
+                        None => table.lookup(first, None, partial),
+                    })
+                }
                 NodeKind::Round(operand) => known(operand).map(f64::round),
                 // The integer operators, as `Lowered::evaluate` computes
                 // them: a count of 32 bits wraps as it does at run time, and
@@ -3389,7 +3489,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// A contribution or integer check has its value only when execution
+    /// A contribution or check has its value only when execution
     /// reaches it. The outermost guard must be tested first.
     fn guarded(&mut self, node: NodeId, span: Span) -> NodeId {
         self.guarded_or(node, self.zero, span)
@@ -3895,8 +3995,115 @@ impl<'a> Builder<'a> {
         form
     }
 
+    /// Check where the call runs that its value needs no forbidden
+    /// extrapolation.
+    fn check_table(&mut self, table: TableId, args: &[NodeId], span: Span) {
+        if self.module.tables[table.0].can_fail() {
+            let args = args.to_vec();
+            let slope = false;
+            let range = self.intern(NodeKind::TableRange { table, args, slope }, span);
+            self.record_table_check(range, span);
+        }
+    }
+
+    /// Run a table check under the guards of the current path.
+    fn record_table_check(&mut self, check: NodeId, span: Span) {
+        let check = self.guarded(check, span);
+        self.check_list().push(check);
+        self.checks.table_errors.insert(check);
+    }
+
+    /// The check of every outer table partial that `root` reads, if any can
+    /// fail. It follows the selections `root` makes, so that a partial in an
+    /// arm not taken is not checked. Like [`Self::derivative`], it visits
+    /// each node once and follows no recursion.
+    fn slope_check(&mut self, root: NodeId) -> Option<NodeId> {
+        let tables = &self.module.tables;
+        if !tables.iter().any(|t| t.dimensions() == 2 && t.can_fail()) {
+            return None;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((node, ready)) = stack.pop() {
+            if self.slope_checks.contains_key(&node) {
+                continue;
+            }
+            let kind = self.nodes[node.0].kind.clone();
+            if !ready {
+                stack.push((node, true));
+                stack.extend(kind.operands().into_iter().map(|operand| (operand, false)));
+                continue;
+            }
+            let span = self.nodes[node.0].span;
+            let check = match kind {
+                NodeKind::Select {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    let arms = [then, otherwise].map(|arm| self.slope_checks[&arm]);
+                    let chosen = arms.iter().any(Option::is_some).then(|| {
+                        let [then, otherwise] = arms.map(|arm| arm.unwrap_or(self.zero));
+                        self.select(condition, then, otherwise, span)
+                    });
+                    self.both_checks(self.slope_checks[&condition], chosen, span)
+                }
+                kind => {
+                    let mut check = None;
+                    for operand in kind.operands() {
+                        check = self.both_checks(check, self.slope_checks[&operand], span);
+                    }
+                    match kind {
+                        NodeKind::TableModel {
+                            table,
+                            args,
+                            partial: [true, _],
+                        } if args.len() == 2 && self.module.tables[table.0].can_fail() => {
+                            let slope = true;
+                            let range =
+                                self.intern(NodeKind::TableRange { table, args, slope }, span);
+                            self.both_checks(check, Some(range), span)
+                        }
+                        _ => check,
+                    }
+                }
+            };
+            self.slope_checks.insert(node, check);
+        }
+        self.slope_checks[&root]
+    }
+
+    /// Zero where both checks pass, and no value where either fails.
+    fn both_checks(&mut self, a: Option<NodeId>, b: Option<NodeId>, span: Span) -> Option<NodeId> {
+        if a == b {
+            a
+        } else {
+            self.sum(a, b, span)
+        }
+    }
+
     fn call(&mut self, function: Function, args: &[Expr], span: Span, env: &Env) -> Form {
         match function {
+            Function::TableModel(table) => {
+                let Some(data) = self.module.tables.get(table.0) else {
+                    self.unsupported(span, "missing `$table_model` data");
+                    return Form::zero();
+                };
+                if args.len() != data.dimensions() {
+                    self.unsupported(span, "wrong number of `$table_model` coordinates");
+                    return Form::zero();
+                }
+                Form::maybe(self.arguments(args, "$table_model", env).map(|args| {
+                    self.check_table(table, &args, span);
+                    self.intern(
+                        NodeKind::TableModel {
+                            table,
+                            args,
+                            partial: [false; 2],
+                        },
+                        span,
+                    )
+                }))
+            }
             Function::Math(math) => {
                 let operands = self.arguments(args, math.as_str(), env);
                 Form::maybe(operands.map(|args| {
@@ -4231,6 +4438,9 @@ impl<'a> Builder<'a> {
             let of_voltage = self.signed(of_probe, leaves == positive, span);
             derivative = self.sum(derivative, of_voltage, span);
         }
+        if let Some(check) = derivative.and_then(|slope| self.slope_check(slope)) {
+            self.record_table_check(check, span);
+        }
         // A partial that is zero is a value all the same: an expression
         // that reads it negates it and divides by it.
         Form::of(derivative.unwrap_or(self.zero))
@@ -4485,6 +4695,33 @@ impl Builder<'_> {
             NodeKind::Binary { .. } => None,
             NodeKind::Select { condition, .. } => self.chosen(condition, d[1], d[2], span),
             NodeKind::Function { function, args } => self.function(node, function, &args, &d, span),
+            NodeKind::TableModel {
+                table,
+                args,
+                partial,
+            } => {
+                // Within a cell the function is affine in each coordinate
+                // separately. Only the mixed second partial can survive ddx.
+                let mut result = None;
+                for (axis, derivative) in d.iter().enumerate() {
+                    if derivative.is_none() || partial[axis] {
+                        continue;
+                    }
+                    let mut next = partial;
+                    next[axis] = true;
+                    let slope = self.intern(
+                        NodeKind::TableModel {
+                            table,
+                            args: args.clone(),
+                            partial: next,
+                        },
+                        span,
+                    );
+                    let term = self.times(slope, *derivative, span);
+                    result = self.sum(result, term, span);
+                }
+                result
+            }
             NodeKind::Limexp(operand) => {
                 let slope = self.limexp_slope(operand, span);
                 self.times(slope, d[0], span)
@@ -4499,6 +4736,7 @@ impl Builder<'_> {
             NodeKind::Round(_)
             | NodeKind::ToInteger(_)
             | NodeKind::IntUnary { .. }
+            | NodeKind::TableRange { .. }
             | NodeKind::IntBinary { .. } => None,
         }
     }
@@ -4868,6 +5106,19 @@ impl<'a> Differentiator<'a> {
         dest.charge = self.dag.sum(dest.charge, charge, span);
     }
 
+    /// Check the outer table partials that `derivative` reads when an
+    /// evaluation computes `reader`.
+    fn check_slopes(&mut self, reader: SlopeReader, derivative: Option<NodeId>) {
+        let Some(check) = derivative.and_then(|node| self.dag.slope_check(node)) else {
+            return;
+        };
+        let checks = &mut self.dag.checks;
+        if !checks.slopes.contains(&(reader, check)) {
+            checks.slopes.push((reader, check));
+            checks.table_errors.insert(check);
+        }
+    }
+
     fn stamp(mut self, equations: Vec<Equation>) -> Differentiated {
         let mut entries = BTreeMap::new();
         let mut residuals = BTreeMap::new();
@@ -4946,6 +5197,14 @@ impl<'a> Differentiator<'a> {
                     .flatten()
             }));
             gradients.push(gradient);
+        }
+        for residual in entries.values() {
+            self.check_slopes(SlopeReader::ResistiveJacobian, residual.static_part);
+            self.check_slopes(SlopeReader::ReactiveJacobian, residual.charge);
+        }
+        for residual in gradients.iter().flat_map(BTreeMap::values) {
+            self.check_slopes(SlopeReader::ResistiveLimit, residual.static_part);
+            self.check_slopes(SlopeReader::ReactiveLimit, residual.charge);
         }
         roots.sort_unstable();
         roots.dedup();

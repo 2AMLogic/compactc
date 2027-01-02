@@ -71,6 +71,11 @@
 //! and in an analog equation they set `OSDI_EVAL_FATAL` when reached in
 //! instance setup or evaluation (§6.6.2).
 //!
+//! `$table_model` (VAMS-2023 §9.21) uses immutable inline columns shared
+//! by the descriptor's instances. The same C helper evaluates the lookup
+//! and its piecewise partials. A lookup that requires extrapolation on an
+//! `E` end logs a fatal message and sets `OSDI_EVAL_FATAL` when reached.
+//!
 //! The `analog initial` blocks run in source order when a fresh instance is
 //! set up (Accellera Verilog-AMS LRM, 5.2.1). A later block can read a value
 //! assigned by an earlier one. After resolving the instance overrides and
@@ -401,8 +406,10 @@ fn generate(name: &str, text: &str, options: &Options) -> Result<(String, Vec<St
     let models = analyzed
         .modules()
         .iter()
-        .map(|module| {
+        .enumerate()
+        .map(|(index, module)| {
             c::Model::lower(
+                index,
                 &analyzed,
                 module,
                 // Model::lower collects recorded diagnostics to signal failure.

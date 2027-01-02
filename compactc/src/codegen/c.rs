@@ -152,13 +152,15 @@
 //! [`no_ops`]: no_ops
 
 mod batch;
+mod table;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ad::{
     self, Differentiated, Input, LoopTest, Lowered, Message, MessagePart, NodeId, NodeKind,
-    Residual, Unknown,
+    Residual, SlopeReader, Unknown,
 };
 use crate::preproc::{Diagnostic, Kind, Span};
 use crate::sema::{
@@ -308,6 +310,10 @@ struct Opvar {
 /// One module, lowered, differentiated and stamped, ready to be written.
 #[derive(Debug)]
 pub(super) struct Model<'a> {
+    /// Descriptor index, also used to name file-scope data in setup and eval.
+    index: usize,
+    /// The `$table_model` calls whose data the routines written so far read.
+    read_tables: RefCell<BTreeSet<usize>>,
     /// The module of the HIR.
     source: &'a Module,
     /// Its DAG with the derivatives, the defaults and the bounds.
@@ -515,6 +521,7 @@ impl<'a> Model<'a> {
     /// library needs of its parameters. What a pass reports, or what the code
     /// generation cannot write, is the error, in the order it was found.
     pub(super) fn lower(
+        index: usize,
         analyzed: &Analyzed,
         source: &'a Module,
         options: &ad::Options,
@@ -711,6 +718,8 @@ impl<'a> Model<'a> {
             .map(|branch| branch_units(analyzed, source, branch))
             .collect();
         Ok(Self {
+            index,
+            read_tables: RefCell::default(),
             branch_units,
             source,
             dag,
@@ -1767,9 +1776,14 @@ impl<'a> Block<'a> {
         }
         self.write_run(&open, &run, &mut out)?;
         for &check in checks {
+            let log = if lowered.checks().table_errors.contains(&check) {
+                " compactc_table_error(handle);"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "{}if (isnan({})) {{ {on_failure}; }}",
+                "{}if (isnan({})) {{ {on_failure};{log} }}",
                 self.indent,
                 self.name(check)
             );
@@ -2189,9 +2203,14 @@ impl<'a> Block<'a> {
     ) -> Result<(), Diagnostic> {
         for &check in checks {
             let value = self.value(check)?;
+            let report = if self.model.lowered().checks().table_errors.contains(&check) {
+                " c->table_error = true;"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "{indent}if (isnan({value})) {{ flags |= OSDI_EVAL_FATAL; }}"
+                "{indent}if (isnan({value})) {{ flags |= OSDI_EVAL_FATAL;{report} }}"
             );
         }
         Ok(())
@@ -2408,6 +2427,18 @@ impl<'a> Block<'a> {
         }
     }
 
+    /// The leading arguments of a lookup helper: the data and the coordinates.
+    fn table_lookup(&mut self, table: ad::TableId, args: &[NodeId]) -> Result<String, Diagnostic> {
+        self.model.read_tables.borrow_mut().insert(table.0);
+        let first = self.value(args[0])?;
+        let second = match args.get(1) {
+            Some(&arg) => self.value(arg)?,
+            None => "0.0".to_owned(),
+        };
+        let index = self.model.index;
+        Ok(format!("&m{index}_table_{}, {first}, {second}", table.0))
+    }
+
     /// The operation of `node` over the values of the nodes it reads, as C.
     fn expression(&mut self, node: NodeId) -> Result<String, Diagnostic> {
         let lowered = self.model.lowered();
@@ -2520,6 +2551,21 @@ impl<'a> Block<'a> {
                 Ok(format!("{}({args})", c_function(*function)))
             }
             NodeKind::Limexp(operand) => Ok(format!("compactc_limexp({})", self.value(*operand)?)),
+            NodeKind::TableModel {
+                table,
+                args,
+                partial,
+            } => {
+                let lookup = self.table_lookup(*table, args)?;
+                Ok(format!(
+                    "compactc_table_model({lookup}, {}, {})",
+                    partial[0], partial[1]
+                ))
+            }
+            NodeKind::TableRange { table, args, slope } => {
+                let lookup = self.table_lookup(*table, args)?;
+                Ok(format!("compactc_table_range({lookup}, {slope})"))
+            }
             // Computed once per evaluation in the block of its call, which
             // runs ahead of every other.
             NodeKind::Limit { .. } => Ok(format!("{}lim{}", self.context(), node.0)),
@@ -2660,14 +2706,19 @@ pub(super) fn library(
     );
     let _ = writeln!(out);
     out.push_str(&prelude());
+    if models.iter().any(|model| !model.source.tables.is_empty()) {
+        out.push_str(table::HELPERS);
+    }
     no_ops(&mut out, models);
     lim_table(&mut out, models);
     // Where the block of each module starts in the table of `lim_table`.
     let mut lim_base = 0;
-    for (index, model) in models.iter().enumerate() {
-        model.write(index, lim_base, &mut out)?;
+    for model in models {
+        model.write(lim_base, &mut out)?;
         if experimental_batch {
-            model.write_batch(index, &mut out).map_err(|d| vec![d])?;
+            model
+                .write_batch(model.index, &mut out)
+                .map_err(|d| vec![d])?;
         }
         lim_base += model.limits().len();
     }
@@ -3004,6 +3055,7 @@ impl Model<'_> {
             some.extend(source.exponent);
         }
         some.extend(&checks.noise);
+        some.extend(checks.slopes.iter().map(|&(_, check)| check));
         some.extend(self.opvars.iter().map(|opvar| opvar.value));
         some.extend(lowered.task_roots());
         let mut reached = BTreeSet::new();
@@ -3192,15 +3244,12 @@ impl Model<'_> {
     }
 
     /// Writes the module: its data, its tables and its routines.
-    fn write(
-        &self,
-        index: usize,
-        lim_base: usize,
-        out: &mut String,
-    ) -> Result<(), Vec<Diagnostic>> {
+    fn write(&self, lim_base: usize, out: &mut String) -> Result<(), Vec<Diagnostic>> {
+        let index = self.index;
         let prefix = format!("m{index}_");
         let layout = self.layout(&prefix);
         self.write_structs(index, &layout, out);
+        let data = out.len();
         self.write_tables(&prefix, out);
         self.write_access(&prefix, out);
         self.write_module_name(&prefix, out);
@@ -3212,6 +3261,13 @@ impl Model<'_> {
                     .map_err(|diagnostic| vec![diagnostic])
             })?;
         self.write_loads(&prefix, out);
+        // The lookup data goes ahead of the routines that read it. A call
+        // whose value and checks nothing reads has none.
+        let mut tables = String::new();
+        for &id in self.read_tables.borrow().iter() {
+            table::write(&self.source.tables[id], &prefix, id, &mut tables);
+        }
+        out.insert_str(data, &tables);
         Ok(())
     }
 
@@ -4610,6 +4666,11 @@ impl Model<'_> {
             }))
             .collect::<Vec<_>>();
         let checks = self.lowered().checks();
+        // The checks of the table partials that only `reader` needs.
+        let slopes = |reader: SlopeReader| -> Vec<NodeId> {
+            let read = checks.slopes.iter().filter(|(by, _)| *by == reader);
+            read.map(|&(_, check)| check).collect()
+        };
         let noise = self.noise();
         let mut block = Block {
             model: self,
@@ -4720,9 +4781,19 @@ impl Model<'_> {
         // respect to the call times the change the limiting function made,
         // zero where the call did not run.
         if self.has_limits() {
-            for (flag, field, charge) in [
-                ("OSDI_CALC_RESIST_LIM_RHS", "resist_limit_rhs", false),
-                ("OSDI_CALC_REACT_LIM_RHS", "react_limit_rhs", true),
+            for (flag, field, charge, reader) in [
+                (
+                    "OSDI_CALC_RESIST_LIM_RHS",
+                    "resist_limit_rhs",
+                    false,
+                    SlopeReader::ResistiveLimit,
+                ),
+                (
+                    "OSDI_CALC_REACT_LIM_RHS",
+                    "react_limit_rhs",
+                    true,
+                    SlopeReader::ReactiveLimit,
+                ),
             ] {
                 let mut stores = String::new();
                 for (index, _) in &nodes {
@@ -4751,6 +4822,7 @@ impl Model<'_> {
                 }
                 if !stores.is_empty() {
                     let _ = writeln!(text, "    if ((info->flags & {flag}) != 0u) {{");
+                    block.write_checks(&slopes(reader), "        ", &mut text)?;
                     text.push_str(&stores);
                     let _ = writeln!(text, "    }}");
                 }
@@ -4763,6 +4835,11 @@ impl Model<'_> {
                 text,
                 "    if ((info->flags & OSDI_CALC_RESIST_JACOBIAN) != 0u) {{"
             );
+            block.write_checks(
+                &slopes(SlopeReader::ResistiveJacobian),
+                "        ",
+                &mut text,
+            )?;
             for (index, entry) in jacobian.entries().iter().enumerate() {
                 let _ = writeln!(
                     text,
@@ -4775,6 +4852,11 @@ impl Model<'_> {
                 text,
                 "    if ((info->flags & OSDI_CALC_REACT_JACOBIAN) != 0u) {{"
             );
+            block.write_checks(
+                &slopes(SlopeReader::ReactiveJacobian),
+                "        ",
+                &mut text,
+            )?;
             for (index, entry) in jacobian.entries().iter().enumerate() {
                 let _ = writeln!(
                     text,
@@ -4851,6 +4933,9 @@ impl Model<'_> {
         }
         let _ = writeln!(out, "    int first_repeat;");
         let _ = writeln!(out, "    bool before_fatal;");
+        if !checks.table_errors.is_empty() {
+            let _ = writeln!(out, "    bool table_error;");
+        }
         for id in &used.required_sim_params {
             let _ = writeln!(out, "    bool need_sim_{id};");
         }
@@ -4953,6 +5038,9 @@ impl Model<'_> {
             let _ = writeln!(out, "    const bool need_sim_{id} = c->need_sim_{id};");
         }
         self.write_sim_param_checks(Callback::Eval, used.required_sim_params, out);
+        if !checks.table_errors.is_empty() {
+            let _ = writeln!(out, "    if (c->table_error) compactc_table_error(handle);");
+        }
         if self.logs_fatal_once() {
             let _ = writeln!(out, "    if (in->fatal_reported) flags |= OSDI_EVAL_FATAL;");
         }
