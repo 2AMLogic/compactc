@@ -20,14 +20,15 @@ use std::process::Command;
 
 use common::Scratch;
 use compactc::osdi::{Device, Library, Tolerance};
-use compactc_harness::{compile_openvaf, Analysis, Deck, Harness, Ngspice, RawData};
+use compactc_harness::{compile_openvaf, Harness, Ngspice, RawData};
 use matrix::{cases, report, require_parameters, run, Case};
-use oscillation::{measure, samples, Oscillation};
+use oscillation::{measure_plot, ring, Oscillation, TRANSIENT};
 
 /// The module name, which is the ngspice model type.
 const MODULE: &str = "bsimcmg_va";
 /// 27 °C, in K.
 const TEMPERATURE: f64 = 300.15;
+/// Drain bias of the Jacobian points, in V.
 const VDD: f64 = 0.7;
 
 // Jacobian bounds: |analytical - finite difference| <= abs + rel * |value|.
@@ -58,11 +59,7 @@ const SETTINGS: [(&str, &[(&str, f64)]); 4] = [
     ("gate current", &[("IGCMOD", 1.0), ("IGBMOD", 1.0)]),
 ];
 
-// Ring oscillator: the transient, and the bounds on the two builds.
-const STAGES: usize = 9;
-const STEP: f64 = 1e-12;
-const STOP: f64 = 6e-9;
-const WINDOW: f64 = 1.5e-9;
+// Ring oscillator: the bounds on the two builds.
 const PERIOD_LIMIT: f64 = 1e-3;
 const SWING_LIMIT: f64 = 1e-3;
 
@@ -278,39 +275,16 @@ fn comparisons(harness: &Harness, libraries: [&Path; 2], failures: &mut Vec<Stri
     }
 }
 
-fn ring(library: &Path) -> Deck {
-    let mut deck = Deck::new("BSIM-CMG 111 nine-stage ring oscillator")
-        .pre_osdi(library)
-        .line(".temp 27")
-        .line(model_card("nch", 1.0))
-        .line(model_card("pch", -1.0))
-        .line(format!("VDD vdd 0 {VDD}"));
-    for stage in 1..=STAGES {
-        let next = stage % STAGES + 1;
-        deck = deck
-            .line(format!("NP{stage} n{next} n{stage} vdd vdd pch"))
-            .line(format!("NN{stage} n{next} n{stage} 0 0 nch"))
-            .line(format!("C{stage} n{next} 0 1f"));
-    }
-    // Starts the ring off its unstable operating point.
-    deck.line(".ic v(n1)=0").saves(["v(n1)"])
-}
-
 fn oscillate(harness: &Harness, library: &Path) -> Result<Oscillation, String> {
-    let analysis = Analysis::Tran {
-        step: STEP,
-        stop: STOP,
-    };
+    let deck = ring(
+        "BSIM-CMG 111 nine-stage ring oscillator",
+        library,
+        [&model_card("nch", 1.0), &model_card("pch", -1.0)],
+    );
     let plot = harness
-        .run(&ring(library), &analysis)
+        .run(&deck, &TRANSIENT)
         .map_err(|err| err.to_string())?;
-    let time = samples(&plot, "time")?;
-    let voltage = samples(&plot, "v(n1)")?;
-    match time.last() {
-        Some(&last) if last > STOP - STEP => {}
-        last => return Err(format!("the run stopped early, at {last:?} s")),
-    }
-    measure(&time, &voltage, VDD, WINDOW)
+    measure_plot(&plot)
 }
 
 fn ring_comparison(harness: &Harness, libraries: [&Path; 2], failures: &mut Vec<String>) {
