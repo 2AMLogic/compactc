@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+pub mod cmc;
 pub mod ngspice;
 mod scratch;
 

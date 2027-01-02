@@ -7,15 +7,13 @@
 //! them, checks their hashes and runs it; `docs/bsimcmg.md` describes the
 //! matrix and the standalone DC smoke check.
 
-#[path = "common/cmc.rs"]
-mod cmc;
 mod common;
 #[path = "common/bsimcmg_matrix.rs"]
 mod matrix;
 
 use std::path::{Path, PathBuf};
 
-use cmc::{compile_libraries, validate_plot};
+use common::cmc::{compile_libraries, validate_plot};
 use common::Scratch;
 use compactc_harness::{Compare, Deck, Harness, Ngspice, RawData};
 use matrix::{cases, dc_analysis, report, require_parameters, run, Case, DC_LIMIT, DC_POINTS};

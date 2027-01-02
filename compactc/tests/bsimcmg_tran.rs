@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::cmc::compile_libraries;
 use compactc::codegen;
 use compactc_harness::{compile_openvaf, Compare, Harness, RawData, Signal, Tolerance};
 use std::fs;
@@ -328,15 +329,7 @@ Vd d 0 1
 fn reduced_transient_and_refinement() {
     let source = required("BSIMCMG_SOURCE");
     let dir = required("BSIMCMG_RESULTS");
-    let text = fs::read_to_string(&source).unwrap();
-    codegen::compile_source(
-        source.to_str().unwrap(),
-        &text,
-        &dir.join("compactc.osdi"),
-        &codegen::Options::default(),
-    )
-    .unwrap_or_else(|err| panic!("compactc: {err:?}"));
-    compile_openvaf(required("OPENVAF_BIN"), &source, &dir.join("openvaf.osdi")).unwrap();
+    compile_libraries(&dir, &source, &required("OPENVAF_BIN"));
 
     let [reference, observed] = pair(&dir, "original", Trace::FivePs(None));
     compare("original", &reference, &observed);
